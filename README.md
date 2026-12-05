@@ -93,7 +93,7 @@ FORGEFLOW_INSTALL_VERIFICATION_TOOLS=false docker compose -f docker-compose.clou
 
 ## 生产环境上线检查清单
 
-1. **开启团队认证与 HTTPS Cookie**：云端部署务必设置 `FORGEFLOW_AUTH_MODE=team`，并在 HTTPS 反向代理后开启 `FORGEFLOW_COOKIE_SECURE=true`。
+1. **开启团队认证、HTTPS Cookie 与密钥静态加密**：云端部署务必设置 `FORGEFLOW_AUTH_MODE=team`，在 HTTPS 反向代理后开启 `FORGEFLOW_COOKIE_SECURE=true`，并建议设置 `FORGEFLOW_MASTER_KEY` 启用项目密钥（`.env.local`）AES-256-GCM 静态加密落盘。服务已内置 `SIGTERM`/`SIGINT` 优雅停机（自动保存断点并安全关闭 SQLite）。
 2. **反向代理关闭 SSE 缓冲**（Nginx 示例，保证实时日志流与状态推送不延迟）：
    ```nginx
    location / {

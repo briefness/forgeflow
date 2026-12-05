@@ -141,7 +141,7 @@ export class ProductionWatchdog {
         .find((inc) => inc.source === 'watchdog' && inc.status !== 'resolved');
 
       if (!activeWatchdog) {
-        this.orchestrator.reportIncident(projectId, {
+        await this.orchestrator.reportIncident(projectId, {
           source: 'watchdog',
           severity: 'critical',
           title: `线上健康哨兵连续 ${consecutiveFailures} 次探测失败`,

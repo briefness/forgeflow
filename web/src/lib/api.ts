@@ -302,7 +302,13 @@ export const api = {
   rollbackProject(
     projectId: string,
     payload: { targetTag?: string; reason?: string; incidentId?: string }
-  ): Promise<{ rolledBackTo: string; commitSha: string | null; pushed: boolean }> {
+  ): Promise<{
+    rolledBackTo: string;
+    commitSha: string | null;
+    pushed: boolean;
+    redeployed: boolean;
+    deployDetail: string;
+  }> {
     return request(`/api/projects/${encodeURIComponent(projectId)}/rollback`, {
       method: 'POST',
       body: JSON.stringify(payload),

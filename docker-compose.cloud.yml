@@ -27,6 +27,8 @@ services:
       # Alternatively uncomment below to share volumes directly from this container:
       # FORGEFLOW_SANDBOX_VOLUMES_FROM: "forgeflow-cloud"
       # FORGEFLOW_COOKIE_SECURE: "true"
+      # Optional: encrypt project secrets (.env.local) at rest via AES-256-GCM
+      # FORGEFLOW_MASTER_KEY: "change-to-a-long-random-secret"
       # Optional: connect remote real mobile devices (GADS / Sonic / Appium Device Farm / BrowserStack / ReDroid)
       # FORGEFLOW_ADB_REMOTE_HOST: "192.168.1.50:5555"
       # FORGEFLOW_APPIUM_FARM_URL: "http://192.168.1.60:4723"

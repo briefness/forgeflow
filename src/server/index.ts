@@ -39,6 +39,7 @@ export interface ServerApp {
   watchdog: ProductionWatchdog;
   runners: RunnerRegistry;
   auth: TeamAuthService;
+  gracefulShutdown: (signalName?: string) => Promise<void>;
 }
 
 class HttpError extends Error {
@@ -508,7 +509,7 @@ export function createForgeFlowServer(options?: {
               return sendJson(res, 403, { error: '权限不足：viewer 角色不可上报线上事故' });
             }
             const body = await readJsonBody<Record<string, unknown>>(req, maxBodyBytes);
-            const result = orchestrator.reportIncident(projectId, {
+            const result = await orchestrator.reportIncident(projectId, {
               ...body,
               reportedBy: String(body.reportedBy ?? actorTag),
             });
@@ -527,7 +528,7 @@ export function createForgeFlowServer(options?: {
             reason?: string;
             incidentId?: string;
           }>(req, maxBodyBytes);
-          const result = orchestrator.rollbackProject(projectId, {
+          const result = await orchestrator.rollbackProject(projectId, {
             targetTag: body.targetTag,
             reason: body.reason,
             incidentId: body.incidentId,
@@ -759,13 +760,45 @@ export function createForgeFlowServer(options?: {
     sseClients.clear();
   });
 
-  return { server, db, orchestrator, watchdog, runners, auth };
+  const gracefulShutdown = async (signalName = 'SIGTERM'): Promise<void> => {
+    watchdog.stop();
+    await orchestrator.shutdown(signalName);
+    await new Promise<void>((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      const forceTimer = setTimeout(resolve, 5000);
+      forceTimer.unref();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        resolve();
+      });
+    });
+    try {
+      db.close();
+    } catch {
+      // ignore double close
+    }
+  };
+
+  return { server, db, orchestrator, watchdog, runners, auth, gracefulShutdown };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT ?? 4318);
-  const { server } = createForgeFlowServer();
-  server.listen(port, '0.0.0.0', () => {
+  const app = createForgeFlowServer();
+  app.server.listen(port, '0.0.0.0', () => {
     console.log(`[forgeflow] Cloud & Team Server listening on http://0.0.0.0:${port}`);
   });
+
+  let shuttingDown = false;
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[forgeflow] Received ${sig}, draining runs and closing SQLite cleanly...`);
+      void app.gracefulShutdown(sig).finally(() => process.exit(0));
+    });
+  }
 }

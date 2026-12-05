@@ -384,7 +384,9 @@ async function handleInstantRollback(targetTag?: string, incidentId?: string) {
     });
     rollbackReason.value = '';
     await refreshProjectsAndRun();
-    showToast(`已秒级止损回滚至稳定版本 ${res.rolledBackTo}`);
+    showToast(
+      `已秒级止损回滚至稳定版本 ${res.rolledBackTo}${res.redeployed ? '，并已触发线上重新部署' : ''}`
+    );
   } catch (err) {
     showToast(err instanceof Error ? err.message : '回滚失败');
   } finally {

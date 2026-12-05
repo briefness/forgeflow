@@ -119,6 +119,31 @@ export class PipelineOrchestrator extends EventEmitter {
     return this.queue.getStatus();
   }
 
+  /**
+   * Graceful shutdown hook for SIGTERM / SIGINT (Docker/K8s rolling restarts):
+   * aborts in-flight runners/subprocesses cleanly and persists active/queued runs as `interrupted`
+   * so they can resume cleanly from the last completed stage checkpoint after restart.
+   */
+  async shutdown(reason = 'SIGTERM'): Promise<void> {
+    const staleRuns = this.db.listStaleRunningRuns();
+    for (const run of staleRuns) {
+      this.queue.removeQueued(run.id);
+      this.abortControllers.get(run.id)?.abort();
+      this.db.updateRun(run.id, {
+        status: 'interrupted',
+        errorMessage: `服务收到停机信号 (${reason})，已优雅保存断点，重启后可一键续跑`,
+      });
+      this.db.updateProject(run.projectId, { status: 'interrupted' });
+    }
+    const pending = [...this.activeExecutions.values()];
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    }
+  }
+
   recoverInterruptedRuns(): RunRecord[] {
     const stale = this.db.listStaleRunningRuns();
     for (const run of stale) {
@@ -422,9 +447,11 @@ export class PipelineOrchestrator extends EventEmitter {
 
   /**
    * Instant Production Rollback (Day-2 Ops): restores workspace to a specific or previous stable
-   * `release/v*` Git Tag, commits rollback snapshot, pushes to remote if configured, and notifies team.
+   * `release/v*` Git Tag, commits rollback snapshot, pushes to remote if configured,
+   * triggers the configured production Deploy Adapter to actually redeploy the stable release,
+   * and notifies the team.
    */
-  rollbackProject(
+  async rollbackProject(
     projectId: string,
     options?: {
       targetTag?: string | null;
@@ -432,7 +459,13 @@ export class PipelineOrchestrator extends EventEmitter {
       incidentId?: string | null;
       actor?: string;
     }
-  ): { rolledBackTo: string; commitSha: string | null; pushed: boolean } {
+  ): Promise<{
+    rolledBackTo: string;
+    commitSha: string | null;
+    pushed: boolean;
+    redeployed: boolean;
+    deployDetail: string;
+  }> {
     const project = this.db.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
 
@@ -466,6 +499,34 @@ export class PipelineOrchestrator extends EventEmitter {
       pushed = pushReleaseToRemote(project.workspacePath, project.repoUrl, rollbackRefTag).pushed;
     }
 
+    // Trigger real Deploy Adapter so production runtime actually switches back to the stable Release Tag
+    const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
+    const deployRun: RunRecord = latestRun ?? {
+      id: `rollback-${Date.now()}`,
+      projectId,
+      iterationNo: 0,
+      changeRequest: reason,
+      triggeredBy: actor,
+      status: 'running',
+      currentStage: 'S6_DEPLOY_VERIFY',
+      maxRepairAttempts: project.maxRepairAttempts,
+      maxBudgetUsd: project.maxBudgetUsd,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      durationMs: 0,
+      releaseTag: targetTag,
+      errorMessage: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    const redeployRes = await executeDeployAdapter({
+      project,
+      run: deployRun,
+      environment: 'production',
+      releaseTag: targetTag,
+    });
+
     if (options?.incidentId) {
       this.db.updateIncident(options.incidentId, {
         status: 'rolled_back',
@@ -473,38 +534,51 @@ export class PipelineOrchestrator extends EventEmitter {
       });
     }
 
-    const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
     if (latestRun) {
       this.recordAudit(
         latestRun,
         'production_rollback_executed',
         'S6_DEPLOY_VERIFY',
         actor,
-        `已一键回滚生产代码至稳定版本 ${targetTag}（原因：${reason}）`,
-        { targetTag, commitSha, pushed, incidentId: options?.incidentId ?? null }
+        `已一键回滚生产代码至稳定版本 ${targetTag} 并触发重新部署（${redeployRes.ok ? '成功' : '降级/异常'}：${redeployRes.detail}；原因：${reason}）`,
+        {
+          targetTag,
+          commitSha,
+          pushed,
+          redeployed: redeployRes.ok,
+          deployDetail: redeployRes.detail,
+          incidentId: options?.incidentId ?? null,
+        }
       );
       void this.notify(
         latestRun,
         'rollback_executed',
         `生产已止损回滚至 ${targetTag}`,
-        `操作人：${actor}；原因：${reason}`
+        `操作人：${actor}；部署同步：${redeployRes.detail}；原因：${reason}`
       );
     }
 
     this.emitStream('incident_updated', projectId, latestRun?.id ?? projectId, {
       action: 'rollback',
       targetTag,
+      redeployed: redeployRes.ok,
       incidentId: options?.incidentId ?? null,
     });
 
-    return { rolledBackTo: targetTag, commitSha, pushed };
+    return {
+      rolledBackTo: targetTag,
+      commitSha,
+      pushed,
+      redeployed: redeployRes.ok,
+      deployDetail: redeployRes.detail,
+    };
   }
 
   /**
    * Production Incident Intake: accepts direct ForgeFlow reports, Sentry webhooks, or
    * Prometheus Alertmanager alerts. Enforces "Rollback First -> Optional AI Auto-Hotfix".
    */
-  reportIncident(
+  async reportIncident(
     projectId: string,
     rawInput: Record<string, unknown> & {
       title?: string;
@@ -515,7 +589,7 @@ export class PipelineOrchestrator extends EventEmitter {
       autoRollback?: boolean;
       autoHotfix?: boolean;
     }
-  ): { incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null } {
+  ): Promise<{ incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null }> {
     const project = this.db.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
 
@@ -567,7 +641,7 @@ export class PipelineOrchestrator extends EventEmitter {
 
     if (shouldRollback && tags.length > 0) {
       try {
-        const rb = this.rollbackProject(projectId, {
+        const rb = await this.rollbackProject(projectId, {
           targetTag: tags[1] ?? tags[0],
           reason: `事故 ${incident.id.slice(0, 8)} 自动止损：${incident.title}`,
           incidentId: incident.id,
@@ -1463,8 +1537,6 @@ export class PipelineOrchestrator extends EventEmitter {
     }
 
     if (stageId === 'S5_STAGE_VERIFY') {
-      const buildRes = await this.runProfileCommand(project, run, stageId, 'build', profile.commands.build, signal);
-      if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
       const deployRes = await this.runProfileCommand(project, run, stageId, 'deploy', profile.commands.deploy, signal);
       if (!deployRes.ok) throw new Error(`预发部署失败：${deployRes.output}`);
       const stageDeploy = await executeDeployAdapter({
@@ -1481,74 +1553,230 @@ export class PipelineOrchestrator extends EventEmitter {
         { environment: 'staging', deployedUrl: stageDeploy.deployedUrl }
       );
       if (!stageDeploy.ok) throw new Error(`外部预发部署失败：${stageDeploy.detail}`);
-      const e2eRes = await this.runProfileCommand(project, run, stageId, 'e2e', profile.commands.e2e, signal);
-      if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
 
-      // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
-      const verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
-        mobile: {
-          target: project.mobileTestTarget,
-          endpoint: project.mobileDeviceEndpoint,
-          strictRealDevice: project.mobileStrictRealDevice,
-        },
-        boot: {
-          startCommand: project.appStartCommand,
-          healthPath: project.appHealthPath,
-        },
-      });
+      const maxS5Repairs = Math.min(2, Math.max(0, run.maxRepairAttempts));
+      const s5LoopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
+      const hasLockManifest = fs.existsSync(path.join(project.workspacePath, '.pipeline/test-lock.json'));
+      const lockManifest = hasLockManifest ? this.loadTestLock(project.workspacePath) : null;
+      const lockedTestFiles = lockManifest ? Object.keys(lockManifest.files) : [];
+
       const verifyReportRel = '.pipeline/verification-report.json';
-      fs.writeFileSync(
-        path.join(project.workspacePath, verifyReportRel),
-        `${JSON.stringify(verification, null, 2)}\n`,
-        'utf8'
-      );
-      this.recordAudit(
-        run,
-        verification.passed ? 'runtime_verification_passed' : 'runtime_verification_failed',
-        stageId,
-        'runtime-verifier',
-        `四维运行时验证：综合 ${verification.overallScore}/100（UI ${verification.dimensions.uiContract.score} · 安全DAST ${verification.dimensions.securityDast.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 性能P95=${verification.performance?.p95Ms ?? 0}ms）`,
-        {
-          overallScore: verification.overallScore,
-          passed: verification.passed,
-          performance: verification.performance,
-        }
-      );
-      if (!verification.passed) {
-        const failedChecks = verification.checks
-          .filter((c) => !c.passed)
-          .map((c) => `[${c.id}] ${c.detail}`)
-          .join('; ');
-        throw new Error(`四维运行时验证门禁未通过：${failedChecks}`);
-      }
-
-      // Independent Quality Scorecard Gate (Code Quality + 100% Spec-to-Test AC Traceability + Product Readiness)
-      const scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
       const reportRel = '.pipeline/quality-report.json';
-      fs.writeFileSync(
-        path.join(project.workspacePath, reportRel),
-        `${JSON.stringify(scorecard, null, 2)}\n`,
-        'utf8'
-      );
-      this.recordAudit(
-        run,
-        scorecard.passed ? 'quality_gate_passed' : 'quality_gate_failed',
-        stageId,
-        'quality-gate',
-        `质量评分卡：综合 ${scorecard.overallScore}/100（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`,
-        {
-          overallScore: scorecard.overallScore,
-          acCoveragePercent: scorecard.acCoveragePercent,
-          blockers: scorecard.blockers.length,
-        }
-      );
-      if (!scorecard.passed) {
-        const blockerText = scorecard.blockers
-          .map((b) => `[${b.rule}] ${b.file}: ${b.detail}`)
-          .join('; ');
-        throw new Error(
-          `质量门禁未通过（评分 ${scorecard.overallScore}/100，阻塞项 ${scorecard.blockers.length}）：${blockerText}`
+      let verification: RuntimeVerificationReport | null = null;
+      let scorecard: QualityScorecard | null = null;
+
+      for (let s5Attempt = 0; s5Attempt <= maxS5Repairs; s5Attempt += 1) {
+        const buildRes = await this.runProfileCommand(project, run, stageId, 'build', profile.commands.build, signal);
+        if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
+        const e2eRes = await this.runProfileCommand(project, run, stageId, 'e2e', profile.commands.e2e, signal);
+        if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+
+        // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
+        verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
+          mobile: {
+            target: project.mobileTestTarget,
+            endpoint: project.mobileDeviceEndpoint,
+            strictRealDevice: project.mobileStrictRealDevice,
+          },
+          boot: {
+            startCommand: project.appStartCommand,
+            healthPath: project.appHealthPath,
+          },
+        });
+        fs.writeFileSync(
+          path.join(project.workspacePath, verifyReportRel),
+          `${JSON.stringify(verification, null, 2)}\n`,
+          'utf8'
         );
+        this.recordAudit(
+          run,
+          verification.passed ? 'runtime_verification_passed' : 'runtime_verification_failed',
+          stageId,
+          'runtime-verifier',
+          `四维运行时验证：综合 ${verification.overallScore}/100（UI ${verification.dimensions.uiContract.score} · 安全DAST ${verification.dimensions.securityDast.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 性能P95=${verification.performance?.p95Ms ?? 0}ms）`,
+          {
+            overallScore: verification.overallScore,
+            passed: verification.passed,
+            performance: verification.performance,
+            s5Attempt,
+          }
+        );
+
+        // Independent Quality Scorecard Gate (Code Quality + 100% Spec-to-Test AC Traceability + Product Readiness)
+        scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
+        fs.writeFileSync(
+          path.join(project.workspacePath, reportRel),
+          `${JSON.stringify(scorecard, null, 2)}\n`,
+          'utf8'
+        );
+        this.recordAudit(
+          run,
+          scorecard.passed ? 'quality_gate_passed' : 'quality_gate_failed',
+          stageId,
+          'quality-gate',
+          `质量评分卡：综合 ${scorecard.overallScore}/100（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`,
+          {
+            overallScore: scorecard.overallScore,
+            acCoveragePercent: scorecard.acCoveragePercent,
+            blockers: scorecard.blockers.length,
+            s5Attempt,
+          }
+        );
+
+        if (verification.passed && scorecard.passed) {
+          break;
+        }
+
+        const failureParts: string[] = [];
+        if (!verification.passed) {
+          const failedChecks = verification.checks
+            .filter((c) => !c.passed)
+            .map((c) => `[${c.id}] ${c.detail}`);
+          failureParts.push(`四维运行时验证门禁未通过：${failedChecks.join('; ')}`);
+          for (const sc of verification.scenarioResults.filter((s) => !s.passed)) {
+            if (sc.forensics) {
+              failureParts.push(
+                `剧本[${sc.id}]失败现场：Step #${sc.forensics.failedStepIndex}, URL=${sc.forensics.currentUrl ?? 'unknown'}, consoleErrors=${sc.forensics.consoleErrors.join(' | ') || 'none'}, failedAPI=${sc.forensics.failedNetworkRequests.map((r) => `${r.method} ${r.url} -> ${r.status}`).join(', ') || 'none'}`
+              );
+            }
+          }
+        }
+        if (!scorecard.passed) {
+          const blockerText = scorecard.blockers
+            .map((b) => `[${b.rule}] ${b.file}: ${b.detail}`)
+            .join('; ');
+          failureParts.push(
+            `质量门禁未通过（评分 ${scorecard.overallScore}/100，阻塞项 ${scorecard.blockers.length}）：${blockerText}`
+          );
+        }
+        const combinedError = failureParts.join('\n');
+
+        // Exhausted automated S5->S4 repair budget or budget exceeded -> fail cleanly with full forensics
+        const currentRun = this.db.getRun(run.id)!;
+        if (s5Attempt >= maxS5Repairs || currentRun.estimatedCostUsd > currentRun.maxBudgetUsd) {
+          throw new Error(combinedError);
+        }
+
+        const repairRound = s5Attempt + 1;
+        const failureFp =
+          s5Attempt === 0
+            ? s5LoopGuard.recordInitialFailure('L3_E2E', combinedError)
+            : normalizeErrorFingerprint('L3_E2E', combinedError);
+        const strategy = selectRepairStrategy(repairRound);
+
+        this.recordAudit(
+          run,
+          's5_repair_triggered',
+          stageId,
+          'repair-engineer',
+          `S5 真实验收未通过，自动回流 S4 启动第 ${repairRound}/${maxS5Repairs} 轮现场自愈（fp=${failureFp} · ${strategy.strategy}）`,
+          { repairRound, errorFingerprint: failureFp, error: combinedError.slice(0, 600) }
+        );
+
+        const repairRes = await this.invokeRunner(project, run, {
+          role: 'repair-engineer',
+          stageId: 'S4_BUILD_HEAL',
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          signal,
+          repairContext: {
+            attemptNo: repairRound,
+            gateLayer: 'L3_E2E',
+            errorFingerprint: failureFp,
+            errorOutput: combinedError,
+            lockedTestFiles,
+            strategyInstruction: strategy.instruction,
+            previousAttemptsDigest: s5LoopGuard.formatEpisodicMemory(),
+          },
+        });
+
+        const postLock = lockManifest
+          ? verifyTestLock(project.workspacePath, lockManifest)
+          : { valid: true, tamperedFiles: [] as string[] };
+        if (!postLock.valid) {
+          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+        }
+
+        const diff = redactSecrets(getWorkingDiff(project.workspacePath));
+        const postStateHash = computeWorkspaceStateHash(project.workspacePath);
+
+        // Verify the S5 patch did not regress L1 security / static / L2 locked tests
+        const regressionCheck = postLock.valid
+          ? await this.runVerificationGates(project, run, profile, signal)
+          : {
+              layer: 'L3_E2E' as GateLayer,
+              output: `测试/业务剧本锁被破坏（已自动还原）：${postLock.tamperedFiles.join(', ')}`,
+            };
+
+        const evaluation = s5LoopGuard.evaluateAttempt({
+          attemptNo: repairRound,
+          previousLayer: 'L3_E2E',
+          nextLayer: regressionCheck ? regressionCheck.layer : null,
+          nextError: regressionCheck ? regressionCheck.output : null,
+          rootCause: repairRes.rootCause ?? repairRes.summary,
+          gitDiff: diff,
+          postStateHash,
+        });
+
+        const attemptRecord: RepairAttemptRecord = {
+          id: crypto.randomUUID(),
+          runId: run.id,
+          sliceId: 'S5_VERIFY',
+          attemptNo: repairRound,
+          gateLayer: 'L3_E2E',
+          testLockValid: postLock.valid,
+          errorFingerprint: failureFp,
+          loopVerdict: evaluation.verdict,
+          errorSummary: redactSecrets(combinedError).slice(0, 1200),
+          rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary),
+          gitDiff: diff.slice(0, 4000) || '(no working diff captured)',
+          passed: postLock.valid && regressionCheck === null && evaluation.verdict === 'continue',
+          createdAt: new Date().toISOString(),
+        };
+        this.db.insertRepairAttempt(attemptRecord);
+        this.emitStream('repair_recorded', project.id, run.id, { repair: attemptRecord });
+
+        if (!postLock.valid) {
+          throw new Error(`S5 回流修复企图篡改锁定测试/业务剧本（已还原）：${postLock.tamperedFiles.join(', ')}`);
+        }
+
+        if (
+          evaluation.verdict === 'stop_no_op' ||
+          evaluation.verdict === 'stop_duplicate_error' ||
+          evaluation.verdict === 'stop_oscillation' ||
+          evaluation.verdict === 'stop_blast_radius'
+        ) {
+          if (evaluation.verdict === 'stop_blast_radius') {
+            restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          }
+          this.recordAudit(
+            run,
+            'loop_guard_stopped',
+            stageId,
+            'anti-loop-guard',
+            `[S5 回流防死循环熔断 · ${evaluation.verdict}] ${evaluation.reason}`,
+            { attemptNo: repairRound, verdict: evaluation.verdict }
+          );
+          throw new Error(`S5 回流自愈触发防死循环熔断 (${evaluation.verdict})：${evaluation.reason}`);
+        }
+
+        if (evaluation.verdict === 'revert_regression') {
+          restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.recordAudit(
+            run,
+            'regression_reverted',
+            stageId,
+            'anti-loop-guard',
+            `S5 回流修复引入更底层回归已自动回滚：${evaluation.reason}`,
+            { attemptNo: repairRound }
+          );
+          throw new Error(`S5 回流自愈引入底层回归并已自动回滚：${evaluation.reason}`);
+        }
+
+        commitAll(project.workspacePath, `fix(s5-verify): automated repair round ${repairRound} for ${failureFp}`);
       }
 
       const res = await this.invokeRunner(project, run, {
@@ -1563,7 +1791,7 @@ export class PipelineOrchestrator extends EventEmitter {
         signal,
       });
       return {
-        summary: `${res.summary} (质量 ${scorecard.overallScore}/100 · 四维验证 ${verification.overallScore}/100)`,
+        summary: `${res.summary} (质量 ${scorecard?.overallScore ?? 0}/100 · 四维验证 ${verification?.overallScore ?? 0}/100)`,
         artifacts: [...res.filesWritten, reportRel, verifyReportRel],
       };
     }

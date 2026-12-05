@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -176,6 +177,45 @@ export function ensureWorkspaceGitignore(workspacePath: string): void {
   }
 }
 
+const ENC_PREFIX = 'ENC[aes-256-gcm:';
+
+function getMasterKeyBuffer(): Buffer | null {
+  const raw = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  if (!raw) return null;
+  return crypto.createHash('sha256').update(raw, 'utf8').digest();
+}
+
+export function encryptSecretValue(plaintext: string): string {
+  const key = getMasterKeyBuffer();
+  if (!key) return plaintext;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENC_PREFIX}${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}]`;
+}
+
+export function decryptSecretValue(stored: string): string {
+  if (!stored.startsWith(ENC_PREFIX) || !stored.endsWith(']')) {
+    return stored;
+  }
+  const key = getMasterKeyBuffer();
+  if (!key) {
+    throw new Error('检测到已加密的项目密钥，请设置环境变量 FORGEFLOW_MASTER_KEY 后重试');
+  }
+  const inner = stored.slice(ENC_PREFIX.length, -1);
+  const parts = inner.split(':');
+  if (parts.length !== 3) {
+    throw new Error('加密密钥格式损坏');
+  }
+  const iv = Buffer.from(parts[0]!, 'base64');
+  const tag = Buffer.from(parts[1]!, 'base64');
+  const ciphertext = Buffer.from(parts[2]!, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
 export function saveProjectSecret(workspacePath: string, key: string, value: string): string[] {
   const cleanKey = key.trim().toUpperCase();
   if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(cleanKey)) {
@@ -186,7 +226,7 @@ export function saveProjectSecret(workspacePath: string, key: string, value: str
 
   const envPath = path.join(workspacePath, '.env.local');
   const current = parseEnvFile(envPath);
-  current.set(cleanKey, value);
+  current.set(cleanKey, encryptSecretValue(value));
   writeEnvFile(envPath, current);
   return [...current.keys()].sort();
 }
@@ -208,7 +248,7 @@ export function loadProjectEnv(workspacePath: string): Record<string, string> {
   const envPath = path.join(workspacePath, '.env.local');
   const out: Record<string, string> = {};
   for (const [k, v] of parseEnvFile(envPath).entries()) {
-    out[k] = v;
+    out[k] = decryptSecretValue(v);
   }
   return out;
 }

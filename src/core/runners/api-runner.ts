@@ -25,6 +25,92 @@ export interface StructuredFileResponse {
   files: { path: string; content: string }[];
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+export interface FetchRetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  label?: string;
+}
+
+export async function fetchWithRetry(
+  url: string,
+  init: Omit<RequestInit, 'signal'>,
+  options?: FetchRetryOptions
+): Promise<Response> {
+  const maxRetries = Math.max(0, options?.maxRetries ?? 3);
+  const baseDelayMs = Math.max(10, options?.baseDelayMs ?? 600);
+  const timeoutMs = Math.max(
+    1000,
+    options?.timeoutMs ?? (Number(process.env.FORGEFLOW_LLM_TIMEOUT_MS ?? 120_000) || 120_000)
+  );
+  const label = options?.label ?? 'LLM API';
+
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (options?.signal?.aborted) {
+      throw new Error('RUN_CANCELLED');
+    }
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = options?.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
+    try {
+      const res = await fetch(url, { ...init, signal: combinedSignal });
+      if (res.ok || !RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+      const retryAfterSec = Number(res.headers.get('retry-after') ?? '');
+      const backoffMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(15_000, retryAfterSec * 1000)
+          : Math.min(15_000, baseDelayMs * 2 ** attempt + Math.floor(Math.random() * 120));
+      options?.onLog?.(
+        `[${label}] HTTP ${res.status} rate-limit/transient error — retrying (${attempt + 1}/${maxRetries}) in ${backoffMs}ms...\n`,
+        'stderr'
+      );
+      await waitWithSignal(backoffMs, options?.signal);
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new Error('RUN_CANCELLED');
+      }
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt === maxRetries) {
+        throw lastError;
+      }
+      const backoffMs = Math.min(15_000, baseDelayMs * 2 ** attempt + Math.floor(Math.random() * 120));
+      options?.onLog?.(
+        `[${label}] Network/timeout error (${redactSecrets(lastError.message)}) — retrying (${attempt + 1}/${maxRetries}) in ${backoffMs}ms...\n`,
+        'stderr'
+      );
+      await waitWithSignal(backoffMs, options?.signal);
+    }
+  }
+  throw lastError ?? new Error(`${label} request failed`);
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('RUN_CANCELLED'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('RUN_CANCELLED'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class DirectApiAgentRunner implements AgentRunner {
   readonly info: RunnerInfo;
   private readonly config: ApiRunnerConfig;
@@ -67,7 +153,13 @@ export class DirectApiAgentRunner implements AgentRunner {
       'stdout'
     );
 
-    const { text: rawText, usage } = await this.callProvider(apiKey, systemPrompt, userPrompt, ctx.signal);
+    const { text: rawText, usage } = await this.callProvider(
+      apiKey,
+      systemPrompt,
+      userPrompt,
+      ctx.signal,
+      ctx.onLog
+    );
     ctx.onLog?.(
       `[${this.info.id}] Response received (${usage.inputTokens} in / ${usage.outputTokens} out, $${usage.estimatedCostUsd.toFixed(4)})\n`,
       'stdout'
@@ -108,26 +200,30 @@ export class DirectApiAgentRunner implements AgentRunner {
     apiKey: string,
     system: string,
     user: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void
   ): Promise<{ text: string; usage: AgentUsageMetrics }> {
     if (this.config.provider === 'openai') {
       const base = this.config.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1';
-      const res = await fetch(`${base.replace(/\/$/, '')}/chat/completions`, {
-        method: 'POST',
-        signal,
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
+      const res = await fetchWithRetry(
+        `${base.replace(/\/$/, '')}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: this.config.model,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: system },
+              { role: 'user', content: user },
+            ],
+          }),
         },
-        body: JSON.stringify({
-          model: this.config.model,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: user },
-          ],
-        }),
-      });
+        { signal, onLog, label: this.info.id }
+      );
       if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${redactSecrets(await res.text())}`);
       const json = (await res.json()) as {
         choices?: { message?: { content?: string } }[];
@@ -148,21 +244,24 @@ export class DirectApiAgentRunner implements AgentRunner {
     if (this.config.provider === 'anthropic') {
       const base = this.config.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1';
       const maxTokens = Math.max(4096, Number(process.env.ANTHROPIC_MAX_TOKENS ?? 16384) || 16384);
-      const res = await fetch(`${base.replace(/\/$/, '')}/messages`, {
-        method: 'POST',
-        signal,
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
+      const res = await fetchWithRetry(
+        `${base.replace(/\/$/, '')}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: this.config.model,
+            max_tokens: maxTokens,
+            system,
+            messages: [{ role: 'user', content: user }],
+          }),
         },
-        body: JSON.stringify({
-          model: this.config.model,
-          max_tokens: maxTokens,
-          system,
-          messages: [{ role: 'user', content: user }],
-        }),
-      });
+        { signal, onLog, label: this.info.id }
+      );
       if (!res.ok) throw new Error(`Anthropic API error ${res.status}: ${redactSecrets(await res.text())}`);
       const json = (await res.json()) as {
         content?: { type: string; text?: string }[];
@@ -183,16 +282,19 @@ export class DirectApiAgentRunner implements AgentRunner {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       this.config.model
     )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      signal,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: { responseMimeType: 'application/json' },
-      }),
-    });
+    const res = await fetchWithRetry(
+      url,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      },
+      { signal, onLog, label: this.info.id }
+    );
     if (!res.ok) throw new Error(`Gemini API error ${res.status}: ${redactSecrets(await res.text())}`);
     const json = (await res.json()) as {
       candidates?: { content?: { parts?: { text?: string }[] } }[];
