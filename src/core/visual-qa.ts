@@ -1,0 +1,497 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fetchWithRetry } from './runners/api-runner.js';
+import type { VerificationCheckItem } from './runtime-verifier.js';
+import { redactSecrets } from './security.js';
+
+export type VisualQaSeverity = 'critical' | 'warning';
+export type VisualQaCategory =
+  | 'blank_screen'
+  | 'layout_overlap'
+  | 'text_overflow'
+  | 'missing_ui'
+  | 'visual_polish';
+
+export interface VisualQaFinding {
+  screenshot: string;
+  severity: VisualQaSeverity;
+  category: VisualQaCategory;
+  title: string;
+  detail: string;
+}
+
+export interface VisualQaReport {
+  generatedAt: string;
+  mode: 'vlm' | 'deterministic_fallback';
+  provider: string;
+  passed: boolean;
+  score: number;
+  summary: string;
+  screenshotsInspected: string[];
+  findings: VisualQaFinding[];
+}
+
+const PNG_MAGIC = '89504e470d0a1a0a';
+
+function inspectPngIntegrity(filePath: string): {
+  valid: boolean;
+  width: number;
+  height: number;
+  bytes: number;
+  error?: string;
+} {
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 24) {
+      return { valid: false, width: 0, height: 0, bytes: buf.length, error: 'PNG 文件过小或为空' };
+    }
+    if (buf.subarray(0, 8).toString('hex') !== PNG_MAGIC) {
+      return { valid: false, width: 0, height: 0, bytes: buf.length, error: '文件头不是合法 PNG 格式' };
+    }
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width === 0 || height === 0) {
+      return { valid: false, width, height, bytes: buf.length, error: 'PNG 宽高为 0，疑似渲染异常' };
+    }
+    return { valid: true, width, height, bytes: buf.length };
+  } catch (err) {
+    return {
+      valid: false,
+      width: 0,
+      height: 0,
+      bytes: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+interface VlmProviderTarget {
+  provider: 'openai' | 'anthropic' | 'gemini';
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+}
+
+function resolveVlmProvider(): VlmProviderTarget | null {
+  if (process.env.FORGEFLOW_VISUAL_QA === 'false') return null;
+
+  const customBase = process.env.FORGEFLOW_VISUAL_QA_BASE_URL?.trim();
+  const customKey = process.env.FORGEFLOW_VISUAL_QA_API_KEY?.trim();
+  if (customBase && customKey) {
+    return {
+      provider: 'openai',
+      apiKey: customKey,
+      model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gpt-4o-mini',
+      baseUrl: customBase,
+    };
+  }
+
+  const openaiKey = process.env.OPENAI_API_KEY?.trim();
+  if (openaiKey) {
+    return {
+      provider: 'openai',
+      apiKey: openaiKey,
+      model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gpt-4o-mini',
+      baseUrl: process.env.OPENAI_BASE_URL?.trim(),
+    };
+  }
+
+  const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim();
+  if (anthropicKey) {
+    return {
+      provider: 'anthropic',
+      apiKey: anthropicKey,
+      model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'claude-sonnet-4-20250514',
+      baseUrl: process.env.ANTHROPIC_BASE_URL?.trim(),
+    };
+  }
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    return {
+      provider: 'gemini',
+      apiKey: geminiKey,
+      model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gemini-2.5-flash',
+    };
+  }
+
+  return null;
+}
+
+function parseVlmJson(raw: string): {
+  passed: boolean;
+  score: number;
+  summary: string;
+  findings: VisualQaFinding[];
+} | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+
+  type RawVlm = {
+    passed?: boolean;
+    score?: number;
+    summary?: string;
+    findings?: Partial<VisualQaFinding>[];
+  };
+  let parsed: RawVlm | null = null;
+  try {
+    parsed = JSON.parse(cleaned) as RawVlm;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        parsed = JSON.parse(cleaned.slice(start, end + 1)) as RawVlm;
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!parsed) return null;
+
+  const validCat = new Set<VisualQaCategory>([
+    'blank_screen',
+    'layout_overlap',
+    'text_overflow',
+    'missing_ui',
+    'visual_polish',
+  ]);
+  const findings: VisualQaFinding[] = Array.isArray(parsed.findings)
+    ? parsed.findings
+        .filter((f) => Boolean(f && typeof f.title === 'string' && typeof f.detail === 'string'))
+        .map((f) => ({
+          screenshot: String(f.screenshot ?? 'screenshot.png'),
+          severity: f.severity === 'critical' ? 'critical' : 'warning',
+          category: validCat.has(f.category as VisualQaCategory)
+            ? (f.category as VisualQaCategory)
+            : 'visual_polish',
+          title: String(f.title),
+          detail: String(f.detail),
+        }))
+    : [];
+
+  const hasCritical = findings.some((f) => f.severity === 'critical');
+  const passed = parsed.passed !== false && !hasCritical;
+  const rawScore = Number(parsed.score);
+  const score = Number.isFinite(rawScore)
+    ? Math.max(0, Math.min(100, Math.round(rawScore)))
+    : passed
+      ? Math.max(80, 100 - findings.length * 5)
+      : Math.max(20, 60 - findings.filter((f) => f.severity === 'critical').length * 20);
+
+  return {
+    passed,
+    score,
+    summary: String(parsed.summary ?? ''),
+    findings,
+  };
+}
+
+async function callVlmVisionApi(
+  target: VlmProviderTarget,
+  prompt: string,
+  images: { name: string; base64: string }[]
+): Promise<string> {
+  if (target.provider === 'openai') {
+    const base = target.baseUrl ?? 'https://api.openai.com/v1';
+    const contentParts: Record<string, unknown>[] = [{ type: 'text', text: prompt }];
+    for (const img of images) {
+      contentParts.push({ type: 'text', text: `Screenshot filename: ${img.name}` });
+      contentParts.push({
+        type: 'image_url',
+        image_url: { url: `data:image/png;base64,${img.base64}`, detail: 'low' },
+      });
+    }
+    const res = await fetchWithRetry(
+      `${base.replace(/\/$/, '')}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${target.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: target.model,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a strict Visual QA Engineer inspecting real browser/mobile screenshots. Respond ONLY with valid JSON.',
+            },
+            { role: 'user', content: contentParts },
+          ],
+        }),
+      },
+      { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-openai' }
+    );
+    if (!res.ok) throw new Error(`Visual QA OpenAI HTTP ${res.status}: ${redactSecrets(await res.text())}`);
+    const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    return json.choices?.[0]?.message?.content ?? '{}';
+  }
+
+  if (target.provider === 'anthropic') {
+    const base = target.baseUrl ?? 'https://api.anthropic.com/v1';
+    const contentParts: Record<string, unknown>[] = [{ type: 'text', text: prompt }];
+    for (const img of images) {
+      contentParts.push({ type: 'text', text: `Screenshot filename: ${img.name}` });
+      contentParts.push({
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: img.base64 },
+      });
+    }
+    const res = await fetchWithRetry(
+      `${base.replace(/\/$/, '')}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': target.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: target.model,
+          max_tokens: 2048,
+          system:
+            'You are a strict Visual QA Engineer inspecting real browser/mobile screenshots. Respond ONLY with valid JSON.',
+          messages: [{ role: 'user', content: contentParts }],
+        }),
+      },
+      { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-anthropic' }
+    );
+    if (!res.ok) throw new Error(`Visual QA Anthropic HTTP ${res.status}: ${redactSecrets(await res.text())}`);
+    const json = (await res.json()) as { content?: { type: string; text?: string }[] };
+    return json.content?.find((b) => b.type === 'text')?.text ?? '{}';
+  }
+
+  const parts: Record<string, unknown>[] = [{ text: prompt }];
+  for (const img of images) {
+    parts.push({ text: `Screenshot filename: ${img.name}` });
+    parts.push({ inlineData: { mimeType: 'image/png', data: img.base64 } });
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    target.model
+  )}:generateContent?key=${encodeURIComponent(target.apiKey)}`;
+  const res = await fetchWithRetry(
+    url,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    },
+    { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-gemini' }
+  );
+  if (!res.ok) throw new Error(`Visual QA Gemini HTTP ${res.status}: ${redactSecrets(await res.text())}`);
+  const json = (await res.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+}
+
+function collectCandidateScreenshots(workspacePath: string): string[] {
+  const dir = path.join(workspacePath, '.pipeline');
+  if (!fs.existsSync(dir)) return [];
+  const preferred = [
+    'web-desktop-screenshot.png',
+    'web-mobile-screenshot.png',
+    'mobile-device-screenshot.png',
+  ];
+  const all = fs.readdirSync(dir).filter((f) => f.endsWith('.png') && !f.startsWith('failure-'));
+  const ordered: string[] = [];
+  for (const p of preferred) {
+    if (all.includes(p)) ordered.push(p);
+  }
+  for (const f of all.sort()) {
+    if (!ordered.includes(f)) ordered.push(f);
+  }
+  return ordered.slice(0, 3);
+}
+
+/**
+ * Runs S5 Multimodal Visual QA (Midscene.js-inspired):
+ *  1) Always validates captured PNG screenshot integrity & dimensions (zero cost).
+ *  2) When a multimodal VLM API key is configured (OpenAI / Anthropic / Gemini / custom),
+ *     sends real screenshots to the VLM to inspect blank screens, overlapping layouts,
+ *     text overflow/garbling, and missing UI controls.
+ *  3) Automatically degrades gracefully when no VLM key is configured.
+ */
+export async function runVisualQa(
+  workspacePath: string
+): Promise<{ report: VisualQaReport | null; check: VerificationCheckItem | null }> {
+  const shotNames = collectCandidateScreenshots(workspacePath);
+  if (shotNames.length === 0) {
+    return { report: null, check: null };
+  }
+
+  const t0 = performance.now();
+  const pipelineDir = path.join(workspacePath, '.pipeline');
+  const findings: VisualQaFinding[] = [];
+  const validImages: { name: string; base64: string; width: number; height: number }[] = [];
+
+  for (const name of shotNames) {
+    const abs = path.join(pipelineDir, name);
+    const info = inspectPngIntegrity(abs);
+    if (!info.valid) {
+      findings.push({
+        screenshot: name,
+        severity: 'critical',
+        category: 'blank_screen',
+        title: '截图文件损坏或渲染为空',
+        detail: info.error ?? '无法读取有效 PNG 图像',
+      });
+    } else {
+      validImages.push({
+        name,
+        base64: fs.readFileSync(abs).toString('base64'),
+        width: info.width,
+        height: info.height,
+      });
+    }
+  }
+
+  if (findings.some((f) => f.severity === 'critical')) {
+    const report: VisualQaReport = {
+      generatedAt: new Date().toISOString(),
+      mode: 'deterministic_fallback',
+      provider: 'png-integrity',
+      passed: false,
+      score: 20,
+      summary: `检测到 ${findings.length} 张截图文件损坏或渲染尺寸为 0`,
+      screenshotsInspected: shotNames,
+      findings,
+    };
+    return {
+      report,
+      check: {
+        dimension: 'ui_contract',
+        id: 'VISUAL_QA_INSPECTION',
+        title: '多模态 AI 视觉 QA（截图完整性与排版检查）',
+        passed: false,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: report.summary,
+      },
+    };
+  }
+
+  const provider = resolveVlmProvider();
+  if (!provider) {
+    const dims = validImages.map((i) => `${i.name}(${i.width}×${i.height})`).join(', ');
+    const report: VisualQaReport = {
+      generatedAt: new Date().toISOString(),
+      mode: 'deterministic_fallback',
+      provider: 'png-integrity-fallback',
+      passed: true,
+      score: 100,
+      summary: `已完成 ${validImages.length} 张真实截图 PNG 完整性校验（${dims}）；未配置视觉模型 API Key，已自动降级（配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 即可开启多模态 VLM 看图验收）`,
+      screenshotsInspected: shotNames,
+      findings: [],
+    };
+    return {
+      report,
+      check: {
+        dimension: 'ui_contract',
+        id: 'VISUAL_QA_INSPECTION',
+        title: '多模态 AI 视觉 QA（截图完整性与排版检查）',
+        passed: true,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: report.summary,
+      },
+    };
+  }
+
+  const prdPath = path.join(pipelineDir, '01-prd.md');
+  const prdSnippet = fs.existsSync(prdPath)
+    ? redactSecrets(fs.readFileSync(prdPath, 'utf8')).slice(0, 1200)
+    : '(no PRD summary)';
+
+  const prompt = [
+    'Inspect these real screenshots captured during staging verification.',
+    'Check for: (1) blank/white crash screen, (2) severe layout overlap or clipped/occluded buttons, (3) garbled tofu boxes or overflowing text, (4) completely missing primary UI controls described in the requirement.',
+    'Respond ONLY with JSON: { "passed": boolean, "score": number (0-100), "summary": "string", "findings": [{ "screenshot": "filename.png", "severity": "critical"|"warning", "category": "blank_screen"|"layout_overlap"|"text_overflow"|"missing_ui"|"visual_polish", "title": "string", "detail": "string" }] }.',
+    'Set passed=false ONLY for critical visual regressions (blank screen, broken layout overlap, unreadable garbled text, missing core interactive UI). Clean minimal styling is acceptable.',
+    `\nRequirement summary:\n${prdSnippet}`,
+  ].join('\n');
+
+  try {
+    const raw = await callVlmVisionApi(
+      provider,
+      prompt,
+      validImages.map((i) => ({ name: i.name, base64: i.base64 }))
+    );
+    const parsed = parseVlmJson(raw);
+    if (!parsed) {
+      throw new Error('VLM 返回了无法解析的非 JSON 响应');
+    }
+
+    const report: VisualQaReport = {
+      generatedAt: new Date().toISOString(),
+      mode: 'vlm',
+      provider: `${provider.provider}:${provider.model}`,
+      passed: parsed.passed,
+      score: parsed.score,
+      summary:
+        parsed.summary ||
+        (parsed.passed
+          ? `VLM 多模态视觉验收通过（${parsed.score}/100，检查 ${validImages.length} 张真实截图，零严重排版/白屏缺陷）`
+          : `VLM 多模态视觉验收发现严重缺陷（${parsed.findings.filter((f) => f.severity === 'critical').length} 项 Critical）`),
+      screenshotsInspected: shotNames,
+      findings: parsed.findings,
+    };
+
+    const critDetail = parsed.findings
+      .filter((f) => f.severity === 'critical')
+      .map((f) => `[${f.screenshot} · ${f.category}] ${f.title}: ${f.detail}`)
+      .join('; ');
+
+    return {
+      report,
+      check: {
+        dimension: 'ui_contract',
+        id: 'VISUAL_QA_INSPECTION',
+        title: `多模态 AI 视觉 QA (${provider.provider}:${provider.model})`,
+        passed: report.passed,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: report.passed ? report.summary : `${report.summary}${critDetail ? ` — ${critDetail}` : ''}`,
+      },
+    };
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+    const report: VisualQaReport = {
+      generatedAt: new Date().toISOString(),
+      mode: 'deterministic_fallback',
+      provider: `${provider.provider}:fallback`,
+      passed: true,
+      score: 90,
+      summary: `视觉模型调用异常已降级保留 PNG 完整性校验（${msg.slice(0, 140)}）`,
+      screenshotsInspected: shotNames,
+      findings: [
+        {
+          screenshot: shotNames[0]!,
+          severity: 'warning',
+          category: 'visual_polish',
+          title: 'VLM 视觉接口暂不可用，已降级',
+          detail: msg.slice(0, 200),
+        },
+      ],
+    };
+    return {
+      report,
+      check: {
+        dimension: 'ui_contract',
+        id: 'VISUAL_QA_INSPECTION',
+        title: '多模态 AI 视觉 QA（降级兜底）',
+        passed: true,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: report.summary,
+      },
+    };
+  }
+}

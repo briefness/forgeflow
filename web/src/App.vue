@@ -1549,6 +1549,45 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
+                <!-- Multimodal VLM Visual QA Card -->
+                <div
+                  v-if="runDetail.verificationReport.visualQa"
+                  class="surface-subtle rounded-2xl p-3.5 space-y-2 text-xs"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-semibold">多模态 AI 视觉 QA（看截图审白屏/排版/遮挡）</span>
+                      <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-700 dark:text-purple-300">
+                        {{ runDetail.verificationReport.visualQa.mode === 'vlm' ? runDetail.verificationReport.visualQa.provider : 'PNG 完整性兜底' }}
+                      </span>
+                    </div>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums"
+                      :class="
+                        runDetail.verificationReport.visualQa.passed
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                      "
+                    >
+                      {{ runDetail.verificationReport.visualQa.score }}/100 · {{ runDetail.verificationReport.visualQa.passed ? '通过' : '发现视觉缺陷' }}
+                    </span>
+                  </div>
+                  <div class="text-[var(--text-muted)]">{{ runDetail.verificationReport.visualQa.summary }}</div>
+                  <ul v-if="runDetail.verificationReport.visualQa.findings.length > 0" class="space-y-1.5 pt-1">
+                    <li
+                      v-for="(vf, vIdx) in runDetail.verificationReport.visualQa.findings"
+                      :key="vIdx"
+                      class="rounded-xl p-2"
+                      :class="vf.severity === 'critical' ? 'bg-rose-500/15' : 'bg-amber-500/10'"
+                    >
+                      <span class="font-mono font-semibold uppercase">[{{ vf.severity }} · {{ vf.category }}]</span>
+                      <span class="font-mono text-[var(--text-muted)] ml-1">{{ vf.screenshot }}</span>
+                      <div class="font-medium mt-0.5">{{ vf.title }}</div>
+                      <div class="text-[var(--text-muted)]">{{ vf.detail }}</div>
+                    </li>
+                  </ul>
+                </div>
+
                 <!-- Real Browser / Device Verification Screenshots Gallery -->
                 <div v-if="runDetail.screenshots.length > 0" class="pt-2 space-y-2.5">
                   <div class="text-xs font-semibold">多端真实验收与业务节点截图留痕 ({{ runDetail.screenshots.length }})</div>

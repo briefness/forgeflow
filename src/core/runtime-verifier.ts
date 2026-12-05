@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
+import { runVisualQa, type VisualQaReport } from './visual-qa.js';
 import { runRealWebBrowserChecks } from './web-browser-verifier.js';
 import type { TargetType } from './types.js';
 
@@ -49,6 +50,7 @@ export interface RuntimeVerificationReport {
   performance: PerformanceMetrics | null;
   checks: VerificationCheckItem[];
   scenarioResults: ScenarioExecutionResult[];
+  visualQa: VisualQaReport | null;
 }
 
 export interface RuntimeBootOptions {
@@ -406,6 +408,7 @@ export async function runRuntimeVerification(
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
   const scenarioResults: ScenarioExecutionResult[] = [];
+  let visualQa: VisualQaReport | null = null;
   let perfMetrics: PerformanceMetrics | null = null;
 
   const recordCheck = async (
@@ -514,6 +517,11 @@ export async function runRuntimeVerification(
         const mobileChecks = await runMobileChecks(workspacePath, options?.mobile);
         checks.push(...mobileChecks);
       }
+
+      // ---- 1.6 Multimodal VLM Visual QA (inspects real captured PNG screenshots for blank screens, overlaps & garbled UI) ----
+      const vqa = await runVisualQa(workspacePath);
+      if (vqa.report) visualQa = vqa.report;
+      if (vqa.check) checks.push(vqa.check);
 
       // ---- 2. Dynamic Security Penetration (DAST) ----
       await recordCheck('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
@@ -759,5 +767,6 @@ export async function runRuntimeVerification(
     performance: perfMetrics,
     checks,
     scenarioResults,
+    visualQa,
   };
 }

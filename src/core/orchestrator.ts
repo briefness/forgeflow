@@ -1180,6 +1180,17 @@ export class PipelineOrchestrator extends EventEmitter {
       for (const c of v.checks) {
         lines.push(`  - [${c.passed ? 'PASS' : 'FAIL'}] \`${c.id}\` ${c.title} (${c.durationMs}ms): ${c.detail}`);
       }
+      if (v.visualQa) {
+        lines.push(
+          '',
+          '### 多模态 AI 视觉 QA（截图排版与白屏审查）',
+          `- **模式 / 评分**: \`${v.visualQa.mode}\` (${v.visualQa.provider}) · ${v.visualQa.score}/100 · ${v.visualQa.passed ? 'PASSED' : 'FAILED'}`,
+          `- **摘要**: ${v.visualQa.summary}`
+        );
+        for (const vf of v.visualQa.findings) {
+          lines.push(`  - [${vf.severity.toUpperCase()} / ${vf.category}] \`${vf.screenshot}\` ${vf.title}: ${vf.detail}`);
+        }
+      }
       if (Array.isArray(v.scenarioResults) && v.scenarioResults.length > 0) {
         lines.push('', '### 业务验收剧本逐步留痕');
         for (const sc of v.scenarioResults) {

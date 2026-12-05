@@ -38,7 +38,7 @@ flowchart LR
 ### 2. 多端真实验收门禁（S5）
 - **需求驱动的锁定式业务验收剧本引擎**（`src/core/acceptance-runner.ts`）：S3 自动生成并 **SHA-256 锁死** `.pipeline/acceptance-scenarios.json`（禁止 AI 偷改用例），S5 由真实无头 Chrome CDP 与接口引擎逐步执行 `goto` 路由跳转、`fill`/`select`/`click` 真实交互、`assert_url`/`assert_text`/`assert_absent`、`reload` 强制刷新验持久化、`api_assert` 业务规则与状态机流转，并实时拦截交互过程中任何非预期 API `4xx/5xx`；任何一步失败自动留存当前 URL、Console/网络异常列表与失败现场 PNG 截图。
 - **任意公司仓库自定义起服探针**：项目配置支持填写 `appStartCommand`（如 `npm run start`）与 `appHealthPath`（如 `/healthz`），导入公司现有 Vue/React/Next.js/Express/Python 仓库同样可直接拉起跑真浏览器业务剧本与安全/压测门禁。
-- **Web 真无头浏览器 CDP 验收**（`src/core/web-browser-verifier.ts`）：零额外依赖直连 Chrome/Chromium CDP，自动执行 Desktop（1280×800）+ Mobile（390×844）真实填表点击、零 `console.error`/未捕获异常断言、CDP 真实断网 UI 提示与防卡死测试，并归档双端 PNG 截图至控制台预览（无浏览器环境自动降级为 HTTP DOM 契约兜底）。
+- **Web 真无头浏览器 CDP 验收与多模态 AI 视觉 QA**（`src/core/web-browser-verifier.ts`, `src/core/visual-qa.ts`）：零额外依赖直连 Chrome/Chromium CDP，自动执行 Desktop（1280×800）+ Mobile（390×844）真实填表点击、零 `console.error`/未捕获异常断言、CDP 真实断网 UI 提示与防卡死测试，并归档双端 PNG 截图至控制台预览；配置任意多模态模型（OpenAI / Anthropic / Gemini）后自动启用 **Midscene 式 VLM 视觉 QA**，直接看真实截图自动排查白屏、排版重叠、文字乱码与控件缺失（未配密钥时自动降级为 PNG 完整性校验不阻塞）。
 - **移动端 7 种真机池策略（支持自选 + 自动兜底）**（`src/core/mobile-verifier.ts`）：
   - `auto`（真机优先自动降级兜底）、`local-usb`（本机 USB 真机 / iOS 模拟器）、`remote-adb`（GADS / Sonic / STF 远程 ADB 隧道 + logcat）、`appium-farm`（Appium Device Farm / Sonic / GADS HTTP API）、`cloud-farm`（BrowserStack / Firebase / Maestro Cloud）、`redroid-docker`（开源云手机容器）、`contract-only`（纯云端契约兜底），另支持 `mobileStrictRealDevice` 强制真机门禁开关。
   - 静态与运行时同步校验 Store 配置（`app.json` / `eas.json`）、Maestro 与 `testID` 100% 交叉匹配、SafeArea / `>=44pt` 触控热区、离线重试与明文密钥禁令。

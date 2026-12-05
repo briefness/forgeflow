@@ -20,6 +20,7 @@ import {
 import { parseStructuredJson } from '../src/core/runners/api-runner.js';
 import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
 import type { ProjectRecord, RunRecord } from '../src/core/types.js';
+import { runVisualQa } from '../src/core/visual-qa.js';
 import { detectBrowserToolchain } from '../src/core/web-browser-verifier.js';
 
 const tempDirs: string[] = [];
@@ -31,6 +32,9 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  delete process.env.FORGEFLOW_VISUAL_QA_BASE_URL;
+  delete process.env.FORGEFLOW_VISUAL_QA_API_KEY;
+  delete process.env.FORGEFLOW_VISUAL_QA;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -408,5 +412,98 @@ server.listen(port, '127.0.0.1');
       canaryTarget.close();
       cdHook.close();
     }
+  });
+
+  it('runs Multimodal VLM Visual QA against real PNG screenshots (detects corrupted PNG, sends base64 image to VLM, blocks critical layout overlap, and degrades cleanly without key)', async () => {
+    const ws = makeTempDir('ff-vqa-');
+    const pipeDir = path.join(ws, '.pipeline');
+    fs.mkdirSync(pipeDir, { recursive: true });
+    fs.writeFileSync(path.join(pipeDir, '01-prd.md'), '# 工单系统\n需要顶部导航与表单按钮。');
+
+    // Minimal valid 1x1 PNG buffer (exact PNG signature + IHDR width=1280, height=800)
+    const fakePng = Buffer.alloc(32);
+    Buffer.from('89504e470d0a1a0a', 'hex').copy(fakePng, 0);
+    fakePng.writeUInt32BE(13, 8);
+    fakePng.write('IHDR', 12, 'ascii');
+    fakePng.writeUInt32BE(1280, 16);
+    fakePng.writeUInt32BE(800, 20);
+    fs.writeFileSync(path.join(pipeDir, 'web-desktop-screenshot.png'), fakePng);
+
+    // 1. Without VLM key -> clean deterministic PNG fallback passes
+    const fallback = await runVisualQa(ws);
+    expect(fallback.report?.mode).toBe('deterministic_fallback');
+    expect(fallback.report?.passed).toBe(true);
+    expect(fallback.check?.passed).toBe(true);
+
+    // 2. With VLM endpoint -> transmits base64 data:image/png and enforces critical visual defects
+    let receivedImageUrl = '';
+    let mockMode: 'pass' | 'fail' = 'pass';
+    const vlmServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages?: { content?: unknown }[];
+        };
+        const userParts = (body.messages?.[1]?.content as { type?: string; image_url?: { url?: string } }[]) ?? [];
+        const imgPart = userParts.find((p) => p.type === 'image_url');
+        receivedImageUrl = imgPart?.image_url?.url ?? '';
+
+        const content =
+          mockMode === 'pass'
+            ? JSON.stringify({
+                passed: true,
+                score: 96,
+                summary: '桌面视口布局清晰，无白屏或重叠遮挡',
+                findings: [],
+              })
+            : JSON.stringify({
+                passed: false,
+                score: 35,
+                summary: '提交按钮被悬浮弹窗严重遮挡',
+                findings: [
+                  {
+                    screenshot: 'web-desktop-screenshot.png',
+                    severity: 'critical',
+                    category: 'layout_overlap',
+                    title: '主提交按钮被重叠遮挡',
+                    detail: '顶部 Banner 与表单提交按钮重叠导致用户无法点击',
+                  },
+                ],
+              });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      });
+    });
+    await new Promise<void>((resolve) => vlmServer.listen(0, '127.0.0.1', resolve));
+    const vlmPort = (vlmServer.address() as { port: number }).port;
+
+    try {
+      process.env.FORGEFLOW_VISUAL_QA_BASE_URL = `http://127.0.0.1:${vlmPort}/v1`;
+      process.env.FORGEFLOW_VISUAL_QA_API_KEY = 'test-vlm-key';
+
+      const passedVlm = await runVisualQa(ws);
+      expect(passedVlm.report?.mode).toBe('vlm');
+      expect(passedVlm.report?.passed).toBe(true);
+      expect(passedVlm.report?.score).toBe(96);
+      expect(receivedImageUrl).toMatch(/^data:image\/png;base64,/);
+
+      mockMode = 'fail';
+      const failedVlm = await runVisualQa(ws);
+      expect(failedVlm.report?.mode).toBe('vlm');
+      expect(failedVlm.report?.passed).toBe(false);
+      expect(failedVlm.check?.passed).toBe(false);
+      expect(failedVlm.report?.findings[0]?.category).toBe('layout_overlap');
+    } finally {
+      vlmServer.close();
+    }
+
+    // 3. Corrupted PNG file must always be caught even in deterministic mode
+    delete process.env.FORGEFLOW_VISUAL_QA_BASE_URL;
+    delete process.env.FORGEFLOW_VISUAL_QA_API_KEY;
+    fs.writeFileSync(path.join(pipeDir, 'web-desktop-screenshot.png'), 'not-a-png');
+    const broken = await runVisualQa(ws);
+    expect(broken.report?.passed).toBe(false);
+    expect(broken.check?.passed).toBe(false);
   });
 });
