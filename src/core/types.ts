@@ -220,6 +220,8 @@ export interface ProjectRecord {
   mobileStrictRealDevice: boolean;
   deployTarget: DeployTarget;
   deployEndpoint: string | null;
+  appStartCommand: string | null;
+  appHealthPath: string | null;
   productionUrl: string | null;
   autoRollbackOnIncident: boolean;
   autoHotfixOnIncident: boolean;
@@ -376,6 +378,8 @@ export interface CreateProjectInput {
   mobileStrictRealDevice?: boolean;
   deployTarget?: DeployTarget;
   deployEndpoint?: string | null;
+  appStartCommand?: string | null;
+  appHealthPath?: string | null;
   productionUrl?: string | null;
   autoRollbackOnIncident?: boolean;
   autoHotfixOnIncident?: boolean;
@@ -398,6 +402,8 @@ export interface UpdateProjectInput {
   mobileStrictRealDevice?: boolean;
   deployTarget?: DeployTarget;
   deployEndpoint?: string | null;
+  appStartCommand?: string | null;
+  appHealthPath?: string | null;
   productionUrl?: string | null;
   autoRollbackOnIncident?: boolean;
   autoHotfixOnIncident?: boolean;

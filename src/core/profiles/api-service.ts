@@ -237,6 +237,54 @@ export function createApiService(dbPath) {
     written.push(
       writeFileEnsure(
         workspacePath,
+        '.pipeline/acceptance-scenarios.json',
+        JSON.stringify(
+          {
+            version: 1,
+            scenarios: [
+              {
+                id: 'api-job-lifecycle',
+                title: 'API 核心业务流与参数校验：健康探针 → 创建任务 → 列表查询 → 空名称拦截',
+                kind: 'api',
+                steps: [
+                  {
+                    action: 'api_assert',
+                    method: 'GET',
+                    path: '/api/health',
+                    expectStatus: 200,
+                    expectJsonContains: { ok: true },
+                    note: '验证服务健康接口返回 ok=true',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'POST',
+                    path: '/api/jobs',
+                    body: { name: 'Acceptance-Job-{{uid}}' },
+                    expectStatus: 201,
+                    expectJsonContains: { 'job.status': 'queued' },
+                    note: '创建业务任务并校验初始状态为 queued',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'POST',
+                    path: '/api/jobs',
+                    body: { name: '   ' },
+                    expectStatus: 400,
+                    note: '拦截空白任务名并返回 400',
+                  },
+                ],
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n'
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
         'tests/contract-e2e.mjs',
         `import assert from 'node:assert/strict';
 import os from 'node:os';

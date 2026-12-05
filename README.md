@@ -35,6 +35,8 @@ flowchart LR
 - **Git 仓库导入与推送**（`src/core/git.ts`）：支持导入已有 Git 仓库二次迭代、阶段自动提交、自动打 `release/v*` Tag 并推送远端。
 
 ### 2. 多端真实验收门禁（S5）
+- **需求驱动的锁定式业务验收剧本引擎**（`src/core/acceptance-runner.ts`）：S3 自动生成并 **SHA-256 锁死** `.pipeline/acceptance-scenarios.json`（禁止 AI 偷改用例），S5 由真实无头 Chrome CDP 与接口引擎逐步执行 `goto` 路由跳转、`fill`/`select`/`click` 真实交互、`assert_url`/`assert_text`/`assert_absent`、`reload` 强制刷新验持久化、`api_assert` 业务规则与状态机流转，并实时拦截交互过程中任何非预期 API `4xx/5xx`；任何一步失败自动留存当前 URL、Console/网络异常列表与失败现场 PNG 截图。
+- **任意公司仓库自定义起服探针**：项目配置支持填写 `appStartCommand`（如 `npm run start`）与 `appHealthPath`（如 `/healthz`），导入公司现有 Vue/React/Next.js/Express/Python 仓库同样可直接拉起跑真浏览器业务剧本与安全/压测门禁。
 - **Web 真无头浏览器 CDP 验收**（`src/core/web-browser-verifier.ts`）：零额外依赖直连 Chrome/Chromium CDP，自动执行 Desktop（1280×800）+ Mobile（390×844）真实填表点击、零 `console.error`/未捕获异常断言、CDP 真实断网 UI 提示与防卡死测试，并归档双端 PNG 截图至控制台预览（无浏览器环境自动降级为 HTTP DOM 契约兜底）。
 - **移动端 7 种真机池策略（支持自选 + 自动兜底）**（`src/core/mobile-verifier.ts`）：
   - `auto`（真机优先自动降级兜底）、`local-usb`（本机 USB 真机 / iOS 模拟器）、`remote-adb`（GADS / Sonic / STF 远程 ADB 隧道 + logcat）、`appium-farm`（Appium Device Farm / Sonic / GADS HTTP API）、`cloud-farm`（BrowserStack / Firebase / Maestro Cloud）、`redroid-docker`（开源云手机容器）、`contract-only`（纯云端契约兜底），另支持 `mobileStrictRealDevice` 强制真机门禁开关。
@@ -52,7 +54,7 @@ flowchart LR
 ### 5. Vue 3 Web 控制台（`web/`）
 - **项目管理**：新建项目（含 Git 导入、技术栈 Profile、部署目标、移动端真机策略、Watchdog 线上地址与止损策略）、在线修改项目配置、安全删除项目（中止运行中任务并清理磁盘）。
 - **流水线实时工作台**：SSE 6 阶段进度追踪（带断网/断线提示与恢复自动重同步）、Gate 1/Gate 2 审批与退回修订、纯 AST 零 `v-html` Markdown 安全产物预览、源码文件浏览器与一键 `.tar.gz` 源码归档下载。
-- **四大运行面板**：**实时日志流终端**、**质量评分卡与四维验证看板（含桌面/移动端真实 Chrome PNG 截图画廊）**、**线上运维与止损台（探活、一键回滚、故障上报、AI 热修）**、**团队成员 RBAC 与 Personal API Token 管理**。
+- **四大运行面板**：**实时日志流终端（永久落盘 `.pipeline/logs/<runId>.jsonl`，重启不丢并支持一键下载 `.log`）**、**质量评分卡与四维验证看板（含业务剧本逐步明细、失败取证与桌面/移动/业务节点 PNG 截图画廊）**、**线上运维与止损台（探活、一键回滚、故障上报、AI 热修）**、**团队成员 RBAC 与 Personal API Token 管理**。
 
 ---
 

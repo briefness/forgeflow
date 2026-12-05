@@ -82,6 +82,8 @@ export class ForgeFlowDB {
         mobile_strict_real_device INTEGER NOT NULL DEFAULT 0,
         deploy_target TEXT NOT NULL DEFAULT 'local-sandbox',
         deploy_endpoint TEXT,
+        app_start_command TEXT,
+        app_health_path TEXT,
         production_url TEXT,
         auto_rollback_on_incident INTEGER NOT NULL DEFAULT 1,
         auto_hotfix_on_incident INTEGER NOT NULL DEFAULT 0,
@@ -203,6 +205,8 @@ export class ForgeFlowDB {
     this.ensureColumn('projects', 'mobile_strict_real_device', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('projects', 'deploy_target', "TEXT NOT NULL DEFAULT 'local-sandbox'");
     this.ensureColumn('projects', 'deploy_endpoint', 'TEXT');
+    this.ensureColumn('projects', 'app_start_command', 'TEXT');
+    this.ensureColumn('projects', 'app_health_path', 'TEXT');
     this.ensureColumn('projects', 'production_url', 'TEXT');
     this.ensureColumn('projects', 'auto_rollback_on_incident', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('projects', 'auto_hotfix_on_incident', 'INTEGER NOT NULL DEFAULT 0');
@@ -406,11 +410,11 @@ export class ForgeFlowDB {
           id, name, slug, requirement, requested_profile_id, resolved_profile_id,
           workspace_path, runner_id, sandbox_mode, webhook_url, repo_url,
           mobile_test_target, mobile_device_endpoint, mobile_strict_real_device,
-          deploy_target, deploy_endpoint,
+          deploy_target, deploy_endpoint, app_start_command, app_health_path,
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
           require_gate_1, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -429,6 +433,8 @@ export class ForgeFlowDB {
         project.mobileStrictRealDevice ? 1 : 0,
         project.deployTarget,
         project.deployEndpoint,
+        project.appStartCommand,
+        project.appHealthPath,
         project.productionUrl,
         project.autoRollbackOnIncident ? 1 : 0,
         project.autoHotfixOnIncident ? 1 : 0,
@@ -499,6 +505,8 @@ export class ForgeFlowDB {
         | 'mobileStrictRealDevice'
         | 'deployTarget'
         | 'deployEndpoint'
+        | 'appStartCommand'
+        | 'appHealthPath'
         | 'productionUrl'
         | 'autoRollbackOnIncident'
         | 'autoHotfixOnIncident'
@@ -517,6 +525,7 @@ export class ForgeFlowDB {
          SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, webhook_url = ?,
              repo_url = ?, mobile_test_target = ?, mobile_device_endpoint = ?,
              mobile_strict_real_device = ?, deploy_target = ?, deploy_endpoint = ?,
+             app_start_command = ?, app_health_path = ?,
              production_url = ?, auto_rollback_on_incident = ?, auto_hotfix_on_incident = ?,
              max_repair_attempts = ?, max_budget_usd = ?,
              require_gate_1 = ?, require_gate_2 = ?, updated_at = ?
@@ -536,6 +545,8 @@ export class ForgeFlowDB {
         (patch.mobileStrictRealDevice ?? current.mobileStrictRealDevice) ? 1 : 0,
         patch.deployTarget ?? current.deployTarget,
         patch.deployEndpoint !== undefined ? patch.deployEndpoint : current.deployEndpoint,
+        patch.appStartCommand !== undefined ? patch.appStartCommand : current.appStartCommand,
+        patch.appHealthPath !== undefined ? patch.appHealthPath : current.appHealthPath,
         patch.productionUrl !== undefined ? patch.productionUrl : current.productionUrl,
         (patch.autoRollbackOnIncident ?? current.autoRollbackOnIncident) ? 1 : 0,
         (patch.autoHotfixOnIncident ?? current.autoHotfixOnIncident) ? 1 : 0,
@@ -913,6 +924,8 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     mobileStrictRealDevice: Number(r.mobile_strict_real_device ?? 0) === 1,
     deployTarget: (String(r.deploy_target || 'local-sandbox') as DeployTarget),
     deployEndpoint: r.deploy_endpoint ? String(r.deploy_endpoint) : null,
+    appStartCommand: r.app_start_command ? String(r.app_start_command) : null,
+    appHealthPath: r.app_health_path ? String(r.app_health_path) : null,
     productionUrl: r.production_url ? String(r.production_url) : null,
     autoRollbackOnIncident: r.auto_rollback_on_incident === undefined ? true : Number(r.auto_rollback_on_incident) === 1,
     autoHotfixOnIncident: Number(r.auto_hotfix_on_incident ?? 0) === 1,

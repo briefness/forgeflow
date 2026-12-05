@@ -591,6 +591,19 @@ export function createForgeFlowServer(options?: {
           return sendJson(res, 200, detail);
         }
 
+        const logsDownloadMatch = pathname.match(/^\/api\/runs\/([^/]+)\/logs\/download$/);
+        if (logsDownloadMatch && method === 'GET') {
+          const runId = decodeURIComponent(logsDownloadMatch[1]!);
+          const logText = orchestrator.exportRunLogsText(runId);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'text/plain; charset=utf-8',
+            'content-disposition': `attachment; filename="forgeflow-run-${runId.slice(0, 8)}.log"`,
+          });
+          res.end(logText);
+          return;
+        }
+
         const logsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/logs$/);
         if (logsMatch && method === 'GET') {
           const runId = decodeURIComponent(logsMatch[1]!);

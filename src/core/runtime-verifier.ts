@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
+import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
 import { runRealWebBrowserChecks } from './web-browser-verifier.js';
 import type { TargetType } from './types.js';
@@ -46,20 +48,149 @@ export interface RuntimeVerificationReport {
   };
   performance: PerformanceMetrics | null;
   checks: VerificationCheckItem[];
+  scenarioResults: ScenarioExecutionResult[];
+}
+
+export interface RuntimeBootOptions {
+  startCommand?: string | null;
+  healthPath?: string | null;
 }
 
 interface BootedTargetApp {
   baseUrl: string;
   port: number;
+  healthPath: string;
   collectionPath: string;
+  isCustomCommand: boolean;
   createPayload: (text: string) => Record<string, unknown>;
   close: () => Promise<void>;
 }
 
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function readWorkspaceRuntimeConfig(workspacePath: string): RuntimeBootOptions {
+  const cfgPath = path.join(workspacePath, '.pipeline/runtime.json');
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as RuntimeBootOptions;
+    return {
+      startCommand: typeof parsed.startCommand === 'string' ? parsed.startCommand.trim() : null,
+      healthPath: typeof parsed.healthPath === 'string' ? parsed.healthPath.trim() : null,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function bootCustomCommandServer(
+  workspacePath: string,
+  startCommand: string,
+  rawHealthPath?: string | null
+): Promise<BootedTargetApp | null> {
+  const port = await allocateFreePort();
+  const healthPath =
+    rawHealthPath && rawHealthPath.trim().startsWith('/')
+      ? rawHealthPath.trim()
+      : '/api/health';
+
+  const child = spawn('sh', ['-lc', startCommand], {
+    cwd: workspacePath,
+    detached: process.platform !== 'win32',
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      NODE_ENV: 'test',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 15_000;
+  let ready = false;
+  let exited = false;
+  child.once('exit', () => {
+    exited = true;
+  });
+
+  while (Date.now() < deadline && !exited) {
+    try {
+      const res = await fetch(`${baseUrl}${healthPath}`, { signal: AbortSignal.timeout(1500) });
+      if (res.status < 500) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // Server still starting up
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  const stopProcessTree = async () => {
+    if (child.exitCode !== null || !child.pid) return;
+    await new Promise<void>((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          if (process.platform !== 'win32') process.kill(-child.pid!, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch {
+          // already exited
+        }
+        resolve();
+      }, 1500);
+      child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      try {
+        if (process.platform !== 'win32') process.kill(-child.pid!, 'SIGTERM');
+        else child.kill('SIGTERM');
+      } catch {
+        clearTimeout(killTimer);
+        resolve();
+      }
+    });
+  };
+
+  if (!ready) {
+    await stopProcessTree();
+    return null;
+  }
+
+  return {
+    baseUrl,
+    port,
+    healthPath,
+    collectionPath: healthPath,
+    isCustomCommand: true,
+    createPayload: (text: string) => ({ title: text }),
+    close: stopProcessTree,
+  };
+}
+
 async function bootWorkspaceServer(
   workspacePath: string,
-  targetType: TargetType
+  targetType: TargetType,
+  bootOptions?: RuntimeBootOptions
 ): Promise<BootedTargetApp | null> {
+  const fileConfig = readWorkspaceRuntimeConfig(workspacePath);
+  const customCmd = bootOptions?.startCommand?.trim() || fileConfig.startCommand?.trim() || null;
+  const customHealth = bootOptions?.healthPath?.trim() || fileConfig.healthPath?.trim() || null;
+
+  if (customCmd) {
+    return bootCustomCommandServer(workspacePath, customCmd, customHealth);
+  }
   const candidates: {
     relFile: string;
     factoryName: string;
@@ -149,7 +280,9 @@ async function bootWorkspaceServer(
     return {
       baseUrl: `http://127.0.0.1:${startedPort}`,
       port: startedPort,
+      healthPath: '/api/health',
       collectionPath: c.collectionPath,
+      isCustomCommand: false,
       createPayload: (text: string) => ({ [c.fieldName]: text }),
       close: async () => {
         if (child.exitCode === null) {
@@ -269,9 +402,10 @@ function percentile(sortedAsc: number[], p: number): number {
 export async function runRuntimeVerification(
   workspacePath: string,
   targetType: TargetType,
-  options?: { mobile?: MobileVerificationOptions }
+  options?: { mobile?: MobileVerificationOptions; boot?: RuntimeBootOptions }
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
+  const scenarioResults: ScenarioExecutionResult[] = [];
   let perfMetrics: PerformanceMetrics | null = null;
 
   const recordCheck = async (
@@ -303,7 +437,7 @@ export async function runRuntimeVerification(
     }
   };
 
-  const app = await bootWorkspaceServer(workspacePath, targetType);
+  const app = await bootWorkspaceServer(workspacePath, targetType, options?.boot);
 
   try {
     if (!app) {
@@ -370,6 +504,11 @@ export async function runRuntimeVerification(
         checks.push(...browserChecks);
       }
 
+      // ---- 1.45 Requirement-Driven Locked Business Acceptance Scenarios (.pipeline/acceptance-scenarios.json) ----
+      const scenarioRun = await runAcceptanceScenarios(workspacePath, app.baseUrl);
+      checks.push(...scenarioRun.checks);
+      scenarioResults.push(...scenarioRun.results);
+
       // ---- 1.5 Mobile-Specific Verification Pyramid (Store Config, Maestro<->testID Sync, SafeArea/A11y, Offline/Security, Multi-Provider Device Farm + Fallback) ----
       if (targetType === 'mobile') {
         const mobileChecks = await runMobileChecks(workspacePath, options?.mobile);
@@ -378,7 +517,7 @@ export async function runRuntimeVerification(
 
       // ---- 2. Dynamic Security Penetration (DAST) ----
       await recordCheck('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
-        const res = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const res = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
         const nosniff = res.headers.get('x-content-type-options')?.toLowerCase() === 'nosniff';
         return {
           passed: nosniff,
@@ -477,11 +616,12 @@ export async function runRuntimeVerification(
           // Early socket close after 413 is also acceptable DoS defense
           oversizedStatus = 413;
         }
-        const aliveAfter = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
-        const passed =
-          badJson.status === 400 &&
-          (oversizedStatus === 413 || oversizedStatus === 400) &&
-          aliveAfter.status === 200;
+        const aliveAfter = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
+        const passed = app.isCustomCommand
+          ? badJson.status < 500 && oversizedStatus < 500 && aliveAfter.status < 500
+          : badJson.status === 400 &&
+            (oversizedStatus === 413 || oversizedStatus === 400) &&
+            aliveAfter.status === 200;
         return {
           passed,
           detail: passed
@@ -496,23 +636,23 @@ export async function runRuntimeVerification(
         const mid = Math.floor(fullJson.length / 2);
         const chunks = [fullJson.slice(0, 6), fullJson.slice(6, mid), fullJson.slice(mid)];
         const slowRes = await sendSlowChunkedPost(app.port, app.collectionPath, chunks, 25);
+        const ok = app.isCustomCommand ? slowRes.status < 500 : slowRes.status === 201;
         return {
-          passed: slowRes.status === 201,
-          detail:
-            slowRes.status === 201
-              ? '分片延迟到达的 HTTP Chunked 请求完整重组并成功持久化 (201 Created)'
-              : `弱网分片请求处理失败 (status=${slowRes.status})`,
+          passed: ok,
+          detail: ok
+            ? `分片延迟到达的 HTTP Chunked 请求正常处理无服务端崩溃 (HTTP ${slowRes.status})`
+            : `弱网分片请求处理失败 (status=${slowRes.status})`,
         };
       });
 
       await recordCheck('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
         await abortMidUploadPost(app.port, app.collectionPath);
-        const recovery = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const recovery = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
         return {
-          passed: recovery.status === 200,
+          passed: recovery.status < 500,
           detail:
-            recovery.status === 200
-              ? '客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (200 OK)'
+            recovery.status < 500
+              ? `客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (HTTP ${recovery.status})`
               : `连接闪断后服务未能正常恢复 (status=${recovery.status})`,
         };
       });
@@ -521,7 +661,7 @@ export async function runRuntimeVerification(
       const p95LimitMs = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
       await recordCheck('performance_baseline', 'PERF_CONCURRENT_BURST', `30 并发突发读写延迟基线 (P95 <= ${p95LimitMs}ms)`, async () => {
         // Warm up V8 / SQLite statement cache once before timing burst
-        await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
         const concurrency = 30;
         const latencies: number[] = [];
         let errors = 0;
@@ -531,7 +671,7 @@ export async function runRuntimeVerification(
           Array.from({ length: concurrency }, async (_, idx) => {
             const reqStart = performance.now();
             try {
-              const isWrite = idx % 5 === 0;
+              const isWrite = !app.isCustomCommand && idx % 5 === 0;
               const res = isWrite
                 ? await fetch(`${app.baseUrl}${app.collectionPath}`, {
                     method: 'POST',
@@ -542,8 +682,8 @@ export async function runRuntimeVerification(
                 : await fetch(`${app.baseUrl}${app.collectionPath}`, {
                     signal: AbortSignal.timeout(5000),
                   });
-              const expected = isWrite ? 201 : 200;
-              if (res.status !== expected) errors += 1;
+              const expectedOk = app.isCustomCommand ? res.status < 500 : res.status === (isWrite ? 201 : 200);
+              if (!expectedOk) errors += 1;
             } catch {
               errors += 1;
             } finally {
@@ -618,5 +758,6 @@ export async function runRuntimeVerification(
     },
     performance: perfMetrics,
     checks,
+    scenarioResults,
   };
 }

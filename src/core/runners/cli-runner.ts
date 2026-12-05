@@ -19,6 +19,7 @@ const PRIORITY_CONTEXT_FILES = [
   '.pipeline/02-spec.md',
   '.pipeline/schema.sql',
   '.pipeline/03-tasks.json',
+  '.pipeline/acceptance-scenarios.json',
   '.pipeline/human-feedback.md',
   '.pipeline/changelog-requests.md',
   'package.json',
@@ -171,7 +172,7 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
   const sourceExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.sql', '.json', '.yaml', '.yml']);
   for (const f of allFiles) {
     if (prioritized.includes(f)) continue;
-    if (f.startsWith('.pipeline/run-log')) continue;
+    if (f.startsWith('.pipeline/run-log') || f.startsWith('.pipeline/logs/')) continue;
     if (sourceExts.has(path.extname(f).toLowerCase())) {
       prioritized.push(f);
     }
@@ -225,7 +226,7 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(
-      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`) and create executable tests/acceptance.test.mjs covering all AC items.'
+      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items, and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios derived from the PRD.'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     lines.push(

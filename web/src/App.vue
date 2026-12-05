@@ -1220,18 +1220,27 @@ onBeforeUnmount(() => {
 
           <!-- Tab 1.5: Live Execution Terminal Logs -->
           <div v-else-if="activeTab === 'logs'" class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs text-[var(--text-muted)]">
-                通过 SSE 实时流式接收 Runner 与沙箱命令输出（敏感密钥已自动脱敏）
+                实时流式接收 Runner 与沙箱命令输出，并永久落盘至 <code>.pipeline/logs/</code>（服务重启不丢失，密钥已脱敏）
               </div>
-              <button
-                v-if="liveLogs.length > 0"
-                type="button"
-                class="h-8 px-3 rounded-lg text-xs surface-subtle hover:bg-slate-500/15"
-                @click="liveLogs = []"
-              >
-                清屏
-              </button>
+              <div class="flex items-center gap-2">
+                <a
+                  v-if="runDetail?.run.id"
+                  :href="api.getLogsDownloadUrl(runDetail.run.id)"
+                  class="h-8 px-3 rounded-lg text-xs inline-flex items-center font-medium surface-subtle hover:bg-slate-500/15"
+                >
+                  下载原始日志 (.log)
+                </a>
+                <button
+                  v-if="liveLogs.length > 0"
+                  type="button"
+                  class="h-8 px-3 rounded-lg text-xs surface-subtle hover:bg-slate-500/15"
+                  @click="liveLogs = []"
+                >
+                  清屏
+                </button>
+              </div>
             </div>
             <div class="rounded-2xl bg-slate-950 text-slate-100 p-4 min-h-[320px] max-h-[520px] overflow-auto scroller font-mono text-xs space-y-1.5">
               <div v-if="liveLogs.length === 0" class="text-slate-400">
@@ -1418,9 +1427,82 @@ onBeforeUnmount(() => {
                   </li>
                 </ul>
 
+                <!-- Requirement-Driven Business Acceptance Scenarios Trace -->
+                <div
+                  v-if="runDetail.verificationReport.scenarioResults && runDetail.verificationReport.scenarioResults.length > 0"
+                  class="pt-2 space-y-2.5"
+                >
+                  <div class="text-xs font-semibold">
+                    业务验收剧本与交互/跳转逐步留痕 ({{ runDetail.verificationReport.scenarioResults.length }})
+                  </div>
+                  <div class="space-y-2.5">
+                    <div
+                      v-for="sc in runDetail.verificationReport.scenarioResults"
+                      :key="sc.id"
+                      class="surface-subtle rounded-2xl p-3.5 space-y-2 text-xs"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span
+                            class="font-mono text-[10px] px-1.5 py-0.5 rounded font-semibold"
+                            :class="
+                              sc.passed
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            "
+                          >
+                            {{ sc.passed ? 'PASS' : 'FAIL' }}
+                          </span>
+                          <span class="font-semibold">{{ sc.title }}</span>
+                          <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300">
+                            {{ sc.kind === 'browser' ? 'Chrome CDP 真实点击/跳转' : '业务接口规则' }}
+                          </span>
+                        </div>
+                        <span class="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                          {{ sc.steps.length }} 步 · {{ sc.durationMs }}ms
+                        </span>
+                      </div>
+
+                      <ol class="space-y-1 pl-1">
+                        <li
+                          v-for="st in sc.steps"
+                          :key="st.index"
+                          class="flex flex-wrap items-start justify-between gap-2 rounded-lg px-2.5 py-1.5"
+                          :class="st.passed ? 'bg-slate-500/5' : 'bg-rose-500/15'"
+                        >
+                          <div class="min-w-0">
+                            <span class="font-mono text-[10px] text-[var(--text-muted)] mr-1.5">
+                              #{{ st.index }} {{ st.action }}
+                            </span>
+                            <span>{{ st.summary }}</span>
+                            <div v-if="st.error" class="text-rose-700 dark:text-rose-300 mt-0.5 font-mono text-[11px]">
+                              ✕ {{ st.error }}
+                            </div>
+                          </div>
+                          <span class="font-mono text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+                            {{ st.durationMs }}ms
+                          </span>
+                        </li>
+                      </ol>
+
+                      <div
+                        v-if="sc.forensics"
+                        class="rounded-xl p-2.5 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 space-y-0.5 font-mono"
+                      >
+                        <div>
+                          失败现场：Step #{{ sc.forensics.failedStepIndex }} · URL={{ sc.forensics.currentUrl || '—' }}
+                        </div>
+                        <div>
+                          Console 报错：{{ sc.forensics.consoleErrors.length }} · 未捕获异常：{{ sc.forensics.pageExceptions.length }} · 异常 API：{{ sc.forensics.failedNetworkRequests.length }}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <!-- Real Browser / Device Verification Screenshots Gallery -->
                 <div v-if="runDetail.screenshots.length > 0" class="pt-2 space-y-2.5">
-                  <div class="text-xs font-semibold">多端真实验收截图留痕 ({{ runDetail.screenshots.length }})</div>
+                  <div class="text-xs font-semibold">多端真实验收与业务节点截图留痕 ({{ runDetail.screenshots.length }})</div>
                   <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <figure
                       v-for="shot in runDetail.screenshots"
@@ -1429,7 +1511,19 @@ onBeforeUnmount(() => {
                     >
                       <figcaption class="text-xs font-mono text-[var(--text-muted)] flex items-center justify-between">
                         <span>{{ shot }}</span>
-                        <span>{{ shot.includes('desktop') ? 'Desktop 1280×800' : shot.includes('mobile') ? 'Mobile 390×844' : 'Device' }}</span>
+                        <span>
+                          {{
+                            shot.startsWith('failure-')
+                              ? '失败现场取证'
+                              : shot.startsWith('scenario-')
+                                ? '业务节点截图'
+                                : shot.includes('desktop')
+                                  ? 'Desktop 1280×800'
+                                  : shot.includes('mobile')
+                                    ? 'Mobile 390×844'
+                                    : 'Device'
+                          }}
+                        </span>
                       </figcaption>
                       <img
                         :src="api.getScreenshotUrl(runDetail.run.id, shot)"

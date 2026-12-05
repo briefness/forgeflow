@@ -195,6 +195,43 @@ export function listItems(db) {
       updatedAt: row.updated_at,
     }));
 }
+
+export function getItem(db, id) {
+  const row = db
+    .prepare('SELECT id, title, status, payload_json, created_at, updated_at FROM items WHERE id = ?')
+    .get(String(id ?? ''));
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    payload: JSON.parse(row.payload_json || '{}'),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const ALLOWED_STATUSES = new Set(['active', 'in_progress', 'completed']);
+
+export function updateItemStatus(db, id, status) {
+  const nextStatus = String(status ?? '').trim();
+  if (!ALLOWED_STATUSES.has(nextStatus)) {
+    throw new Error('VALIDATION_ERROR: invalid status transition');
+  }
+  const existing = getItem(db, id);
+  if (!existing) {
+    throw new Error('NOT_FOUND: item does not exist');
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, existing.id);
+  db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
+    crypto.randomUUID(),
+    existing.id,
+    \`STATUS_\${nextStatus.toUpperCase()}\`,
+    now
+  );
+  return { ...existing, status: nextStatus, updatedAt: now };
+}
 `
       )
     );
@@ -204,7 +241,7 @@ export function listItems(db) {
         workspacePath,
         'src/server.mjs',
         `import http from 'node:http';
-import { openAppDb, createItem, listItems } from './domain.mjs';
+import { openAppDb, createItem, listItems, getItem, updateItemStatus } from './domain.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SEC_HEADERS = {
@@ -250,6 +287,42 @@ export function createAppServer(dbPath) {
     }
     if (req.method === 'GET' && url.pathname === '/api/items') {
       return sendJson(res, 200, { items: listItems(db) });
+    }
+    const itemGetMatch = url.pathname.match(/^\\/api\\/items\\/([^/]+)$/);
+    if (req.method === 'GET' && itemGetMatch) {
+      const found = getItem(db, decodeURIComponent(itemGetMatch[1]));
+      if (!found) return sendJson(res, 404, { error: 'Item not found' });
+      return sendJson(res, 200, { item: found });
+    }
+    const itemStatusMatch = url.pathname.match(/^\\/api\\/items\\/([^/]+)\\/status$/);
+    if (req.method === 'PATCH' && itemStatusMatch) {
+      const chunks = [];
+      let total = 0;
+      let aborted = false;
+      req.on('data', (chunk) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_BODY_BYTES) {
+          aborted = true;
+          sendJson(res, 413, { error: 'Payload too large' });
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on('end', () => {
+        if (aborted || res.writableEnded) return;
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const updated = updateItemStatus(db, decodeURIComponent(itemStatusMatch[1]), parsed.status);
+          sendJson(res, 200, { item: updated });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Bad request';
+          sendJson(res, msg.startsWith('NOT_FOUND') ? 404 : 400, { error: msg });
+        }
+      });
+      return;
     }
     if (req.method === 'POST' && url.pathname === '/api/items') {
       const chunks = [];
@@ -316,7 +389,14 @@ export function createAppServer(dbPath) {
       if (seq !== loadSeq) return;
       const nodes = (data.items || []).map((it) => {
         const li = document.createElement('li');
-        li.textContent = it.title;
+        const link = document.createElement('a');
+        link.className = 'item-link';
+        link.href = '/items/' + encodeURIComponent(it.id);
+        link.textContent = it.title;
+        const badge = document.createElement('span');
+        badge.className = 'item-status';
+        badge.textContent = ' [' + it.status + ']';
+        li.append(link, badge);
         return li;
       });
       listEl.replaceChildren(...nodes);
@@ -354,6 +434,60 @@ export function createAppServer(dbPath) {
       return;
     }
 
+    const detailPageMatch = url.pathname.match(/^\\/items\\/([^/]+)$/);
+    if (req.method === 'GET' && detailPageMatch) {
+      const found = getItem(db, decodeURIComponent(detailPageMatch[1]));
+      if (!found) {
+        res.writeHead(404, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html lang="zh-CN"><body><main><h1>记录不存在</h1><a id="back-link" href="/">返回列表</a></main></body></html>');
+        return;
+      }
+      res.writeHead(200, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
+      res.end(\`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>\${escapeHtml(found.title)} - \${safeTitle}</title>
+</head>
+<body>
+  <main>
+    <a id="back-link" href="/">返回列表</a>
+    <h1 id="detail-title">\${escapeHtml(found.title)}</h1>
+    <p>状态：<span id="detail-status">\${escapeHtml(found.status)}</span></p>
+    <div id="detail-feedback" role="status" aria-live="polite"></div>
+    <button id="btn-complete" type="button" data-item-id="\${escapeHtml(found.id)}">标记完成</button>
+  </main>
+  <script type="module">
+    const btn = document.getElementById('btn-complete');
+    const statusEl = document.getElementById('detail-status');
+    const feedbackEl = document.getElementById('detail-feedback');
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/items/' + encodeURIComponent(btn.dataset.itemId) + '/status', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ status: 'completed' }),
+          signal: AbortSignal.timeout(8000),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '更新状态失败');
+        statusEl.textContent = data.item.status;
+        feedbackEl.textContent = '状态已更新';
+      } catch (err) {
+        feedbackEl.textContent = err instanceof Error ? err.message : '网络异常';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>\`);
+      return;
+    }
+
     sendJson(res, 404, { error: 'Not found' });
   });
   return { server, db };
@@ -367,6 +501,101 @@ if (import.meta.url === \`file://\${process.argv[1]}\`) {
   });
 }
 `
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        '.pipeline/acceptance-scenarios.json',
+        JSON.stringify(
+          {
+            version: 1,
+            scenarios: [
+              {
+                id: 'web-business-journey',
+                title: '端到端交互旅程：创建 → 路由跳转详情 → 点击状态流转 → 刷新持久化 → 返回列表',
+                kind: 'browser',
+                steps: [
+                  { action: 'goto', path: '/', note: '打开应用首页' },
+                  { action: 'fill', selector: '#item-title', value: '业务验收工单-{{uid}}', note: '填写新业务记录标题' },
+                  { action: 'click', selector: '#submit-btn', note: '点击提交创建记录' },
+                  { action: 'wait_for', selector: '#item-list', text: '业务验收工单-{{uid}}', note: '验证新记录渲染在列表' },
+                  { action: 'click', selector: '#item-list a.item-link', note: '点击记录链接跳转详情页' },
+                  { action: 'assert_url', includes: '/items/', note: '断言浏览器路由跳转到 /items/:id' },
+                  { action: 'assert_text', selector: '#detail-title', text: '业务验收工单-{{uid}}', note: '断言详情页标题一致' },
+                  { action: 'assert_text', selector: '#detail-status', text: 'active', note: '断言初始业务状态为 active' },
+                  { action: 'click', selector: '#btn-complete', note: '点击「标记完成」触发业务状态流转' },
+                  { action: 'assert_text', selector: '#detail-status', text: 'completed', note: '断言状态流转为 completed' },
+                  { action: 'screenshot', name: 'business-detail-completed', note: '留存状态流转完成截图' },
+                  { action: 'reload', note: '强制刷新页面验证 SQLite 持久化' },
+                  { action: 'assert_text', selector: '#detail-status', text: 'completed', note: '刷新后状态仍为 completed' },
+                  { action: 'click', selector: '#back-link', note: '点击返回列表链接' },
+                  { action: 'assert_text', selector: '#item-list', text: 'completed', note: '返回列表后状态同步展示为 completed' },
+                ],
+              },
+              {
+                id: 'web-business-rules-api',
+                title: '核心业务规则与边界约束：状态流转、非法状态拦截、空标题校验与 404 处理',
+                kind: 'api',
+                steps: [
+                  {
+                    action: 'api_assert',
+                    method: 'POST',
+                    path: '/api/items',
+                    body: { title: '接口规则测试-{{uid}}' },
+                    expectStatus: 201,
+                    expectJsonContains: { 'item.status': 'active' },
+                    saveJsonPath: { from: 'item.id', as: 'orderId' },
+                    note: '创建业务记录并提取 ID',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'PATCH',
+                    path: '/api/items/{{orderId}}/status',
+                    body: { status: 'completed' },
+                    expectStatus: 200,
+                    expectJsonContains: { 'item.status': 'completed' },
+                    note: '合法状态流转 active -> completed',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'GET',
+                    path: '/api/items/{{orderId}}',
+                    expectStatus: 200,
+                    expectJsonContains: { 'item.status': 'completed' },
+                    note: '回查持久化后的最新状态',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'PATCH',
+                    path: '/api/items/{{orderId}}/status',
+                    body: { status: 'invalid_state' },
+                    expectStatus: 400,
+                    note: '拦截非法业务状态流转 (400)',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'POST',
+                    path: '/api/items',
+                    body: { title: '   ' },
+                    expectStatus: 400,
+                    note: '拦截空白标题提交 (400)',
+                  },
+                  {
+                    action: 'api_assert',
+                    method: 'GET',
+                    path: '/api/items/non-existent-record',
+                    expectStatus: 404,
+                    note: '不存在的资源返回 404',
+                  },
+                ],
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n'
       )
     );
 

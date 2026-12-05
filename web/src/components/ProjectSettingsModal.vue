@@ -37,6 +37,8 @@ const mobileDeviceEndpoint = ref('');
 const mobileStrictRealDevice = ref(false);
 const deployTarget = ref<DeployTarget>('local-sandbox');
 const deployEndpoint = ref('');
+const appStartCommand = ref('');
+const appHealthPath = ref('');
 const productionUrl = ref('');
 const autoRollbackOnIncident = ref(true);
 const autoHotfixOnIncident = ref(false);
@@ -67,6 +69,8 @@ function syncFromProject(p: ProjectRecord | null) {
   mobileStrictRealDevice.value = Boolean(p.mobileStrictRealDevice);
   deployTarget.value = p.deployTarget ?? 'local-sandbox';
   deployEndpoint.value = p.deployEndpoint ?? '';
+  appStartCommand.value = p.appStartCommand ?? '';
+  appHealthPath.value = p.appHealthPath ?? '';
   productionUrl.value = p.productionUrl ?? '';
   autoRollbackOnIncident.value = p.autoRollbackOnIncident ?? true;
   autoHotfixOnIncident.value = Boolean(p.autoHotfixOnIncident);
@@ -123,6 +127,8 @@ function handleSubmit() {
     mobileStrictRealDevice: mobileStrictRealDevice.value,
     deployTarget: deployTarget.value,
     deployEndpoint: deployEndpoint.value.trim() || null,
+    appStartCommand: appStartCommand.value.trim() || null,
+    appHealthPath: appHealthPath.value.trim() || null,
     productionUrl: productionUrl.value.trim() || null,
     autoRollbackOnIncident: autoRollbackOnIncident.value,
     autoHotfixOnIncident: autoHotfixOnIncident.value,
@@ -225,6 +231,29 @@ function handleSubmit() {
           placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
           class="ff-input text-xs font-mono"
         />
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="edit-start-cmd" class="block text-sm font-medium mb-1">自定义验收启动命令（可选）</label>
+          <input
+            id="edit-start-cmd"
+            v-model="appStartCommand"
+            type="text"
+            placeholder="npm run start 或 node server.js"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
+        <div>
+          <label for="edit-health-path" class="block text-sm font-medium mb-1">验收健康探针路径（可选）</label>
+          <input
+            id="edit-health-path"
+            v-model="appHealthPath"
+            type="text"
+            placeholder="/api/health"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
       </div>
 
       <div class="surface-subtle rounded-2xl p-4 space-y-3">

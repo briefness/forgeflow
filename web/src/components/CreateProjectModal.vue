@@ -40,6 +40,8 @@ const mobileDeviceEndpoint = ref('');
 const mobileStrictRealDevice = ref(false);
 const deployTarget = ref<DeployTarget>('local-sandbox');
 const deployEndpoint = ref('');
+const appStartCommand = ref('');
+const appHealthPath = ref('');
 const maxRepairAttempts = ref(3);
 const maxBudgetUsd = ref(5);
 const requireGate1 = ref(true);
@@ -117,6 +119,8 @@ function handleSubmit() {
     mobileStrictRealDevice: mobileStrictRealDevice.value,
     deployTarget: deployTarget.value,
     deployEndpoint: deployEndpoint.value.trim() || null,
+    appStartCommand: appStartCommand.value.trim() || null,
+    appHealthPath: appHealthPath.value.trim() || null,
     maxRepairAttempts: maxRepairAttempts.value,
     maxBudgetUsd: maxBudgetUsd.value,
     requireGate1: requireGate1.value,
@@ -280,6 +284,41 @@ function handleSubmit() {
             type="text"
             placeholder="https://github.com/org/repo.git 或 git@..."
             aria-describedby="repo-hint"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="app-start-cmd" class="block text-sm font-medium mb-1">
+            自定义验收启动命令（可选，兼容公司已有仓库）
+          </label>
+          <span id="app-start-hint" class="block text-xs text-[var(--text-muted)] mb-1.5">
+            留空自动识别内置模板；导入自定义技术栈仓库可填如 <code>npm run start</code>
+          </span>
+          <input
+            id="app-start-cmd"
+            v-model="appStartCommand"
+            type="text"
+            placeholder="npm run start 或 node server.js"
+            aria-describedby="app-start-hint"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
+        <div>
+          <label for="app-health-path" class="block text-sm font-medium mb-1">
+            验收健康探针路径（可选）
+          </label>
+          <span id="app-health-hint" class="block text-xs text-[var(--text-muted)] mb-1.5">
+            S5 启动服务后等待就绪的 HTTP 路径，默认 <code>/api/health</code>
+          </span>
+          <input
+            id="app-health-path"
+            v-model="appHealthPath"
+            type="text"
+            placeholder="/api/health 或 /healthz"
+            aria-describedby="app-health-hint"
             class="ff-input text-xs font-mono"
           />
         </div>

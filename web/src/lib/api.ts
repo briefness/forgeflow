@@ -252,6 +252,10 @@ export const api = {
     return request(`/api/runs/${encodeURIComponent(runId)}/logs`);
   },
 
+  getLogsDownloadUrl(runId: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/logs/download`;
+  },
+
   getWorkspaceFile(runId: string, relPath: string): Promise<{ path: string; content: string }> {
     return request(
       `/api/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(relPath)}`

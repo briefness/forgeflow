@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ACCEPTANCE_SCENARIOS_FILE } from './acceptance-runner.js';
 import {
   computeWorkspaceStateHash,
   isLikelyTransientFlake,
@@ -187,6 +188,8 @@ export class PipelineOrchestrator extends EventEmitter {
       mobileStrictRealDevice: Boolean(input.mobileStrictRealDevice),
       deployTarget,
       deployEndpoint,
+      appStartCommand: input.appStartCommand?.trim() ? sanitizeStartCommand(input.appStartCommand) : null,
+      appHealthPath: input.appHealthPath?.trim() ? sanitizeHealthPath(input.appHealthPath) : null,
       productionUrl,
       autoRollbackOnIncident: input.autoRollbackOnIncident ?? true,
       autoHotfixOnIncident: Boolean(input.autoHotfixOnIncident),
@@ -260,6 +263,18 @@ export class PipelineOrchestrator extends EventEmitter {
     if (cleanProductionUrl && !/^https?:\/\/[^\s]+$/i.test(cleanProductionUrl)) {
       throw new Error('线上探测地址 (productionUrl) 必须以 http:// 或 https:// 开头');
     }
+    const cleanStartCmd =
+      input.appStartCommand !== undefined
+        ? input.appStartCommand?.trim()
+          ? sanitizeStartCommand(input.appStartCommand)
+          : null
+        : undefined;
+    const cleanHealthPath =
+      input.appHealthPath !== undefined
+        ? input.appHealthPath?.trim()
+          ? sanitizeHealthPath(input.appHealthPath)
+          : null
+        : undefined;
 
     const updated = this.db.updateProjectSettings(projectId, {
       name: cleanName,
@@ -278,6 +293,8 @@ export class PipelineOrchestrator extends EventEmitter {
       mobileStrictRealDevice: input.mobileStrictRealDevice,
       deployTarget: input.deployTarget !== undefined ? nextDeployTarget : undefined,
       deployEndpoint: cleanDeployEndpoint,
+      appStartCommand: cleanStartCmd,
+      appHealthPath: cleanHealthPath,
       productionUrl: cleanProductionUrl,
       autoRollbackOnIncident: input.autoRollbackOnIncident,
       autoHotfixOnIncident: input.autoHotfixOnIncident,
@@ -345,7 +362,62 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   getRunLogs(runId: string): LiveLogEntry[] {
-    return this.liveLogs.get(runId) ?? [];
+    const cached = this.liveLogs.get(runId);
+    if (cached && cached.length > 0) return cached;
+    const run = this.db.getRun(runId);
+    if (!run) return [];
+    const project = this.db.getProject(run.projectId);
+    if (!project) return [];
+    const logPath = this.getRunLogFilePath(project.workspacePath, runId);
+    if (!fs.existsSync(logPath)) return [];
+    try {
+      const lines = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
+      const parsed: LiveLogEntry[] = [];
+      for (const line of lines.slice(-600)) {
+        try {
+          parsed.push(JSON.parse(line) as LiveLogEntry);
+        } catch {
+          // skip malformed line
+        }
+      }
+      return parsed;
+    } catch {
+      return [];
+    }
+  }
+
+  exportRunLogsText(runId: string): string {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const logPath = this.getRunLogFilePath(project.workspacePath, runId);
+    let entries: LiveLogEntry[] = [];
+    if (fs.existsSync(logPath)) {
+      const lines = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
+      for (const line of lines) {
+        try {
+          entries.push(JSON.parse(line) as LiveLogEntry);
+        } catch {
+          // ignore corrupted line
+        }
+      }
+    } else {
+      entries = this.liveLogs.get(runId) ?? [];
+    }
+    if (entries.length === 0) {
+      return `# ForgeFlow Run Log (${runId}) — 暂无原始终端日志输出\n`;
+    }
+    return (
+      entries
+        .map((e) => `[${e.timestamp}] [${e.stageId}] [${e.source}:${e.stream}] ${e.text.replace(/\r?\n$/, '')}`)
+        .join('\n') + '\n'
+    );
+  }
+
+  private getRunLogFilePath(workspacePath: string, runId: string): string {
+    const safeRunId = path.basename(runId).replace(/[^a-zA-Z0-9_-]/g, '');
+    return path.join(workspacePath, '.pipeline/logs', `${safeRunId}.jsonl`);
   }
 
   /**
@@ -906,13 +978,8 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   readScreenshotBuffer(runId: string, filename: string): Buffer {
-    const allowed = new Set([
-      'web-desktop-screenshot.png',
-      'web-mobile-screenshot.png',
-      'mobile-device-screenshot.png',
-    ]);
     const safeName = path.basename(filename);
-    if (!allowed.has(safeName)) {
+    if (!isAllowedScreenshotName(safeName)) {
       throw new Error(`Unsupported screenshot artifact: ${safeName}`);
     }
     const run = this.db.getRun(runId);
@@ -1006,6 +1073,22 @@ export class PipelineOrchestrator extends EventEmitter {
       }
       for (const c of v.checks) {
         lines.push(`  - [${c.passed ? 'PASS' : 'FAIL'}] \`${c.id}\` ${c.title} (${c.durationMs}ms): ${c.detail}`);
+      }
+      if (Array.isArray(v.scenarioResults) && v.scenarioResults.length > 0) {
+        lines.push('', '### 业务验收剧本逐步留痕');
+        for (const sc of v.scenarioResults) {
+          lines.push(`- **${sc.title}** (\`${sc.kind}\` · ${sc.passed ? 'PASSED' : 'FAILED'} · ${sc.durationMs}ms)`);
+          for (const st of sc.steps) {
+            lines.push(
+              `  - Step ${st.index} [${st.passed ? 'OK' : 'FAIL'}] \`${st.action}\` ${st.summary} (${st.durationMs}ms)${st.error ? ` — ${st.error}` : ''}`
+            );
+          }
+          if (sc.forensics) {
+            lines.push(
+              `  - 现场取证: URL=\`${sc.forensics.currentUrl ?? '—'}\` · ConsoleErrors=${sc.forensics.consoleErrors.length} · FailedAPI=${sc.forensics.failedNetworkRequests.length}${sc.forensics.failureScreenshot ? ` · 截图=\`${sc.forensics.failureScreenshot}\`` : ''}`
+            );
+          }
+        }
       }
     }
 
@@ -1348,7 +1431,11 @@ export class PipelineOrchestrator extends EventEmitter {
 
       this.assertRequiredFiles(project.workspacePath, ['.pipeline/03-tasks.json']);
       const tasks = this.loadTaskSlices(project.workspacePath);
-      const lockedFiles = [...new Set(tasks.flatMap((t) => t.testFiles))];
+      const lockedSet = new Set(tasks.flatMap((t) => t.testFiles));
+      if (fs.existsSync(path.join(project.workspacePath, ACCEPTANCE_SCENARIOS_FILE))) {
+        lockedSet.add(ACCEPTANCE_SCENARIOS_FILE);
+      }
+      const lockedFiles = [...lockedSet];
       const manifest = computeTestLock(project.workspacePath, lockedFiles);
       const lockRel = '.pipeline/test-lock.json';
       fs.writeFileSync(
@@ -1397,12 +1484,16 @@ export class PipelineOrchestrator extends EventEmitter {
       const e2eRes = await this.runProfileCommand(project, run, stageId, 'e2e', profile.commands.e2e, signal);
       if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
 
-      // 4-Dimensional Runtime Verification (UI DOM + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
+      // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
       const verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
         mobile: {
           target: project.mobileTestTarget,
           endpoint: project.mobileDeviceEndpoint,
           strictRealDevice: project.mobileStrictRealDevice,
+        },
+        boot: {
+          startCommand: project.appStartCommand,
+          healthPath: project.appHealthPath,
         },
       });
       const verifyReportRel = '.pipeline/verification-report.json';
@@ -2087,10 +2178,27 @@ export class PipelineOrchestrator extends EventEmitter {
     };
     const bucket = this.liveLogs.get(run.id) ?? [];
     bucket.push(entry);
-    if (bucket.length > 300) {
-      bucket.splice(0, bucket.length - 300);
+    if (bucket.length > 400) {
+      bucket.splice(0, bucket.length - 400);
     }
     this.liveLogs.set(run.id, bucket);
+
+    // Persist raw log line to disk (.pipeline/logs/<runId>.jsonl) so logs survive server restarts
+    const project = this.db.getProject(run.projectId);
+    if (project && fs.existsSync(project.workspacePath)) {
+      try {
+        const logPath = this.getRunLogFilePath(project.workspacePath, run.id);
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        const maxBytes = 2 * 1024 * 1024;
+        const currentSize = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+        if (currentSize < maxBytes) {
+          fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+        }
+      } catch {
+        // Non-fatal disk write error should not crash pipeline execution
+      }
+    }
+
     this.emitStream('log_chunk', run.projectId, run.id, { entry });
   }
 
@@ -2167,12 +2275,10 @@ export class PipelineOrchestrator extends EventEmitter {
   private listScreenshots(workspacePath: string): string[] {
     const dir = path.join(workspacePath, '.pipeline');
     if (!fs.existsSync(dir)) return [];
-    const allowed = [
-      'web-desktop-screenshot.png',
-      'web-mobile-screenshot.png',
-      'mobile-device-screenshot.png',
-    ];
-    return allowed.filter((name) => fs.existsSync(path.join(dir, name)));
+    return fs
+      .readdirSync(dir)
+      .filter((name) => isAllowedScreenshotName(name))
+      .sort((a, b) => a.localeCompare(b));
   }
 
   private listPipelineArtifacts(workspacePath: string): {
@@ -2284,4 +2390,27 @@ function normalizeIncidentPayload(raw: Record<string, unknown>): {
     errorDetail: errorDetail || title,
     reportedBy: String(raw.reportedBy ?? 'human-operator'),
   };
+}
+
+function sanitizeStartCommand(raw: string): string {
+  const clean = raw.trim();
+  if (/[\r\n\0]/.test(clean) || clean.length > 400) {
+    throw new Error('自定义启动命令 (appStartCommand) 不合法（禁止换行/空字节且长度 <= 400）');
+  }
+  return clean;
+}
+
+function sanitizeHealthPath(raw: string): string {
+  const clean = raw.trim();
+  if (!clean.startsWith('/') || /[\s\r\n\0]/.test(clean) || clean.includes('..')) {
+    throw new Error('自定义健康检查路径 (appHealthPath) 必须以 "/" 开头且不含空白或路径穿越');
+  }
+  return clean;
+}
+
+const ALLOWED_SCREENSHOT_RE =
+  /^(?:web-desktop-screenshot|web-mobile-screenshot|mobile-device-screenshot|(?:scenario|failure)-[a-zA-Z0-9_-]{1,64})\.png$/;
+
+function isAllowedScreenshotName(name: string): boolean {
+  return ALLOWED_SCREENSHOT_RE.test(name);
 }

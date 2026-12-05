@@ -24,7 +24,7 @@ let cachedBrowser: { status: BrowserToolchainStatus; checkedAt: number } | null 
 let browserRefreshInFlight = false;
 let browserQueueTail: Promise<void> = Promise.resolve();
 
-function withBrowserSlot<T>(fn: () => Promise<T>): Promise<T> {
+export function withBrowserSlot<T>(fn: () => Promise<T>): Promise<T> {
   const prev = browserQueueTail;
   let release!: () => void;
   browserQueueTail = new Promise<void>((resolve) => {
@@ -133,7 +133,7 @@ export function detectBrowserToolchain(forceRefresh = false): BrowserToolchainSt
   return status;
 }
 
-class MinimalCdpClient {
+export class MinimalCdpClient {
   private ws: WebSocket;
   private nextId = 1;
   private readonly pending = new Map<
@@ -240,7 +240,7 @@ class MinimalCdpClient {
   }
 }
 
-async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
+export async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
   port: number;
   close: () => Promise<void>;
 }> {
@@ -323,7 +323,7 @@ async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
  *  5) Emulates real Browser Offline mode via CDP Network.emulateNetworkConditions and verifies graceful offline handling
  * Automatically degrades to deterministic fallback when Chrome/Chromium is absent on the host.
  */
-async function waitForDebuggablePageTarget(port: number, timeoutMs = 5000): Promise<string> {
+export async function waitForDebuggablePageTarget(port: number, timeoutMs = 5000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
