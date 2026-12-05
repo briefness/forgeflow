@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
+import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
+import { buildRepoMap } from '../repo-map.js';
 import { redactSecrets } from '../security.js';
 
 export interface CliRunnerOptions {
@@ -162,7 +164,12 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
 
   if (allFiles.length === 0) return '';
 
-  const lines: string[] = ['\nWorkspace File Tree:', ...allFiles.map((f) => `- ${f}`)];
+  const repoMap = buildRepoMap(workspacePath, Math.min(8000, Math.floor(maxChars * 0.3)));
+  const lines: string[] = [];
+  if (repoMap) {
+    lines.push(`\n${repoMap}`);
+  }
+  lines.push('\nWorkspace File Tree:', ...allFiles.map((f) => `- ${f}`));
   let budget = maxChars - lines.join('\n').length;
 
   const prioritized: string[] = [];
@@ -241,6 +248,8 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
       ctx.repairContext.previousAttemptsDigest ? `\n${ctx.repairContext.previousAttemptsDigest}` : '',
       '\nDiagnose root cause, keep blast radius minimal, fix source code cleanly (no TODO/placeholders, no empty catch, no band-aid hacks), and start your final summary with "ROOT_CAUSE: <one line>".'
     );
+  } else if (ctx.role === 'code-reviewer') {
+    return buildAdversarialReviewPrompt(ctx.workspacePath);
   } else if (ctx.stageId === 'S5_STAGE_VERIFY') {
     lines.push('\nWrite .pipeline/04-verify.md summarizing staging verification and release readiness.');
   } else if (ctx.stageId === 'S6_DEPLOY_VERIFY') {

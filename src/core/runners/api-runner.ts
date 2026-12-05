@@ -8,6 +8,11 @@ import type {
   RunnerInfo,
 } from './types.js';
 import { buildStagePrompt } from './cli-runner.js';
+import {
+  applySearchReplacePatches,
+  parseSearchReplaceBlocks,
+  type FilePatchOperation,
+} from '../repo-map.js';
 import { redactSecrets } from '../security.js';
 
 export interface ApiRunnerConfig {
@@ -23,6 +28,7 @@ export interface StructuredFileResponse {
   summary: string;
   rootCause?: string;
   files: { path: string; content: string }[];
+  patches: FilePatchOperation[];
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -140,11 +146,28 @@ export class DirectApiAgentRunner implements AgentRunner {
       throw new Error('RUN_CANCELLED');
     }
 
+    if (ctx.role === 'code-reviewer') {
+      const reviewPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: false });
+      const { text: rawReview, usage } = await this.callProvider(
+        apiKey,
+        'You are an independent read-only adversarial code reviewer. Output valid JSON only.',
+        reviewPrompt,
+        ctx.signal,
+        ctx.onLog
+      );
+      return {
+        summary: `[${this.info.id}] 独立对抗式代码审查完成`,
+        filesWritten: [],
+        rawOutput: redactSecrets(rawReview).slice(0, 8000),
+        usage,
+      };
+    }
+
     const systemPrompt = [
       'You are an autonomous software engineering agent inside ForgeFlow.',
       'Respond ONLY with a valid JSON object matching this exact schema:',
-      '{ "summary": "string", "rootCause": "optional string", "files": [{ "path": "relative/file/path", "content": "full file content" }] }',
-      'Only include files you are creating or modifying. Never use placeholders like "// TODO" or "// rest unchanged". Output complete runnable file contents.',
+      '{ "summary": "string", "rootCause": "optional string", "patches": [{ "path": "existing/file.ts", "edits": [{ "search": "exact existing snippet", "replace": "new snippet" }] }], "files": [{ "path": "new/file.ts", "content": "full file content" }] }',
+      'Prefer "patches" (Aider-style exact SEARCH/REPLACE edits) when modifying existing files to minimize tokens and avoid accidental truncation. Use "files" for newly created files. Never use placeholders like "// TODO" or "// rest unchanged".',
     ].join('\n');
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
@@ -169,6 +192,10 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const written: string[] = [];
     const lockedSet = new Set(ctx.repairContext?.lockedTestFiles ?? []);
+    if (parsed.patches.length > 0) {
+      const patched = applySearchReplacePatches(ctx.workspacePath, parsed.patches, lockedSet);
+      written.push(...patched);
+    }
     for (const file of parsed.files) {
       const normalized = path.normalize(file.path).replace(/^(\.\.[/\\])+/, '');
       if (lockedSet.has(normalized)) {
@@ -180,7 +207,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, file.content, 'utf8');
-      written.push(normalized);
+      if (!written.includes(normalized)) written.push(normalized);
     }
 
     if (written.length > 0) {
@@ -328,11 +355,37 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<StructuredFileResponse>;
+      try {
+        parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<StructuredFileResponse>;
+      } catch {
+        const blockPatches = parseSearchReplaceBlocks(raw);
+        if (blockPatches.length > 0) {
+          return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
+        }
+        throw new Error('LLM API returned non-JSON structured output');
+      }
     } else {
+      const blockPatches = parseSearchReplaceBlocks(raw);
+      if (blockPatches.length > 0) {
+        return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
+      }
       throw new Error('LLM API returned non-JSON structured output');
     }
   }
+
+  const patches: FilePatchOperation[] = Array.isArray(parsed.patches)
+    ? parsed.patches.filter(
+        (p): p is FilePatchOperation =>
+          Boolean(
+            p &&
+              typeof p.path === 'string' &&
+              Array.isArray(p.edits) &&
+              p.edits.every(
+                (e) => e && typeof e.search === 'string' && typeof e.replace === 'string'
+              )
+          )
+      )
+    : [];
 
   return {
     summary: String(parsed.summary ?? ''),
@@ -343,5 +396,6 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
             Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
         )
       : [],
+    patches,
   };
 }

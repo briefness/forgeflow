@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { VerificationCheckItem } from './runtime-verifier.js';
+import { redactSecrets } from './security.js';
 import {
   detectBrowserToolchain,
   launchIsolatedHeadlessChrome,
@@ -60,7 +61,77 @@ export interface FailedNetworkRecord {
   method: string;
   url: string;
   status: number;
+  requestBody?: string | null;
+  responseBody?: string | null;
 }
+
+/**
+ * In-page Playwright-style locator resolver supporting:
+ *  - testid=foo -> [data-testid="foo"]
+ *  - role=button[name="标记完成"] / role=link[name="返回列表"] / role=textbox[name="标题"]
+ *  - text=提交 -> visible leaf/interactive element containing text
+ *  - Standard CSS selectors (#id, .cls, etc.)
+ * Also provides isActionable(el) checking visibility & enabled state.
+ */
+const PLAYWRIGHT_LOCATOR_JS = `
+function ffResolve(sel) {
+  if (!sel) return null;
+  if (sel.startsWith('testid=')) {
+    return document.querySelector('[data-testid="' + sel.slice(7).replace(/"/g, '\\\\"') + '"]');
+  }
+  if (sel.startsWith('role=')) {
+    const m = sel.match(/^role=([a-z]+)(?:\\[name=(?:"([^"]+)"|'([^']+)'|([^\\]]+))\\])?$/i);
+    if (m) {
+      const role = m[1].toLowerCase();
+      const wanted = (m[2] || m[3] || m[4] || '').trim();
+      const tagMap = {
+        button: 'button, [role="button"], input[type="submit"], input[type="button"]',
+        link: 'a[href], [role="link"]',
+        textbox: 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]), textarea, [role="textbox"]',
+        heading: 'h1, h2, h3, h4, h5, h6, [role="heading"]',
+        checkbox: 'input[type="checkbox"], [role="checkbox"]',
+        combobox: 'select, [role="combobox"]',
+      };
+      const nodes = Array.from(document.querySelectorAll(tagMap[role] || ('[role="' + role + '"]')));
+      for (const node of nodes) {
+        if (!wanted) return node;
+        let label = node.getAttribute('aria-label') || node.textContent || '';
+        if (!label.trim() && node.id) {
+          const lbl = document.querySelector('label[for="' + node.id.replace(/"/g, '\\\\"') + '"]');
+          if (lbl) label = lbl.textContent || '';
+        }
+        if (!label.trim() && 'placeholder' in node && node.placeholder) {
+          label = String(node.placeholder);
+        }
+        if (label.trim().includes(wanted)) return node;
+      }
+      return null;
+    }
+  }
+  if (sel.startsWith('text=')) {
+    const wanted = sel.slice(5).trim();
+    const candidates = Array.from(document.querySelectorAll('button, a, label, li, span, p, h1, h2, h3, div'));
+    for (const el of candidates) {
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt.includes(wanted) && el.children.length === 0) return el;
+    }
+    for (const el of candidates) {
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt.includes(wanted)) return el;
+    }
+    return null;
+  }
+  return document.querySelector(sel);
+}
+function ffIsActionable(el) {
+  if (!el) return false;
+  if ('disabled' in el && el.disabled) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+`;
 
 export interface ScenarioForensics {
   failedStepIndex: number;
@@ -356,8 +427,10 @@ async function runBrowserScenario(
 
   const consoleErrors: string[] = [];
   const pageExceptions: string[] = [];
-  const pendingRequests = new Map<string, { method: string; url: string }>();
+  const pendingRequests = new Map<string, { method: string; url: string; postData?: string | null }>();
   const failedNetworkRequests: FailedNetworkRecord[] = [];
+  const failedRequestMap = new Map<string, FailedNetworkRecord>();
+  const bodyFetchPromises: Promise<void>[] = [];
   let active = true;
   const origin = new URL(baseUrl).origin;
 
@@ -376,9 +449,13 @@ async function runBrowserScenario(
   cdp.on('Network.requestWillBeSent', (params) => {
     if (!active) return;
     const reqId = String(params.requestId ?? '');
-    const req = params.request as { method?: string; url?: string } | undefined;
+    const req = params.request as { method?: string; url?: string; postData?: string } | undefined;
     if (reqId && req?.url) {
-      pendingRequests.set(reqId, { method: req.method ?? 'GET', url: req.url });
+      pendingRequests.set(reqId, {
+        method: req.method ?? 'GET',
+        url: req.url,
+        postData: req.postData ? redactSecrets(req.postData).slice(0, 600) : null,
+      });
     }
   });
   cdp.on('Network.responseReceived', (params) => {
@@ -389,11 +466,55 @@ async function runBrowserScenario(
     const meta = pendingRequests.get(reqId);
     const url = resp?.url ?? meta?.url ?? '';
     if (status >= 400 && url.startsWith(`${origin}/api/`)) {
-      failedNetworkRequests.push({ method: meta?.method ?? 'GET', url, status });
+      const record: FailedNetworkRecord = {
+        method: meta?.method ?? 'GET',
+        url,
+        status,
+        requestBody: meta?.postData ?? null,
+        responseBody: null,
+      };
+      failedNetworkRequests.push(record);
+      failedRequestMap.set(reqId, record);
     }
   });
+  cdp.on('Network.loadingFinished', (params) => {
+    if (!active) return;
+    const reqId = String(params.requestId ?? '');
+    const record = failedRequestMap.get(reqId);
+    if (!record) return;
+    const p = cdp
+      .send('Network.getResponseBody', { requestId: reqId }, 1500)
+      .then((res) => {
+        const body = (res as { body?: string }).body;
+        if (typeof body === 'string') {
+          record.responseBody = redactSecrets(body).slice(0, 800);
+        }
+      })
+      .catch(() => {});
+    bodyFetchPromises.push(p);
+  });
+
+  const enrichFailedResponseBodies = async () => {
+    if (bodyFetchPromises.length > 0) {
+      await Promise.allSettled(bodyFetchPromises);
+    }
+    for (const [reqId, record] of failedRequestMap.entries()) {
+      if (record.responseBody !== null) continue;
+      try {
+        const res = (await cdp.send('Network.getResponseBody', { requestId: reqId }, 1500)) as {
+          body?: string;
+        };
+        if (typeof res.body === 'string') {
+          record.responseBody = redactSecrets(res.body).slice(0, 800);
+        }
+      } catch {
+        // Response body may already be evicted
+      }
+    }
+  };
 
   const captureFailure = async (failedStepIndex: number): Promise<ScenarioForensics> => {
+    await enrichFailedResponseBodies();
     let currentUrl: string | null = null;
     try {
       currentUrl = await cdp.evaluate<string>('window.location.href');
@@ -454,10 +575,11 @@ async function runBrowserScenario(
             const sel = interpolateString(step.selector, vars);
             const val = interpolateString(step.value, vars);
             const ok = await cdp.evaluate<boolean>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + 4000;
               while (Date.now() < deadline) {
-                const el = document.querySelector(${JSON.stringify(sel)});
-                if (el && ('value' in el)) {
+                const el = ffResolve(${JSON.stringify(sel)});
+                if (el && ('value' in el) && ffIsActionable(el)) {
                   el.focus();
                   el.value = ${JSON.stringify(val)};
                   el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -468,17 +590,18 @@ async function runBrowserScenario(
               }
               return false;
             })()`);
-            if (!ok) throw new Error(`未找到可输入元素：${sel}`);
+            if (!ok) throw new Error(`未找到可见且可输入元素：${sel}`);
             break;
           }
           case 'select': {
             const sel = interpolateString(step.selector, vars);
             const val = interpolateString(step.value, vars);
             const ok = await cdp.evaluate<boolean>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + 4000;
               while (Date.now() < deadline) {
-                const el = document.querySelector(${JSON.stringify(sel)});
-                if (el && el.tagName === 'SELECT') {
+                const el = ffResolve(${JSON.stringify(sel)});
+                if (el && el.tagName === 'SELECT' && ffIsActionable(el)) {
                   el.value = ${JSON.stringify(val)};
                   el.dispatchEvent(new Event('change', { bubbles: true }));
                   return true;
@@ -493,10 +616,11 @@ async function runBrowserScenario(
           case 'click': {
             const sel = interpolateString(step.selector, vars);
             const ok = await cdp.evaluate<boolean>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + 5000;
               while (Date.now() < deadline) {
-                const el = document.querySelector(${JSON.stringify(sel)});
-                if (el) {
+                const el = ffResolve(${JSON.stringify(sel)});
+                if (el && ffIsActionable(el)) {
                   el.click();
                   return true;
                 }
@@ -504,7 +628,7 @@ async function runBrowserScenario(
               }
               return false;
             })()`);
-            if (!ok) throw new Error(`未找到可点击元素：${sel}`);
+            if (!ok) throw new Error(`未找到可见且可点击元素：${sel}`);
             break;
           }
           case 'wait_for': {
@@ -512,11 +636,12 @@ async function runBrowserScenario(
             const txt = step.text ? interpolateString(step.text, vars) : null;
             const timeoutMs = Math.min(12_000, Math.max(500, step.timeoutMs ?? 5000));
             const ok = await cdp.evaluate<boolean>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + ${timeoutMs};
               const sel = ${JSON.stringify(sel)};
               const txt = ${JSON.stringify(txt)};
               while (Date.now() < deadline) {
-                const node = sel ? document.querySelector(sel) : document.body;
+                const node = sel ? ffResolve(sel) : document.body;
                 if (node) {
                   if (!txt || (node.innerText || node.textContent || '').includes(txt)) {
                     return true;
@@ -551,16 +676,17 @@ async function runBrowserScenario(
             const sel = step.selector ? interpolateString(step.selector, vars) : null;
             const expected = interpolateString(step.text, vars);
             const res = await cdp.evaluate<{ ok: boolean; snippet: string }>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + 5000;
               const sel = ${JSON.stringify(sel)};
               const exp = ${JSON.stringify(expected)};
               while (Date.now() < deadline) {
-                const node = sel ? document.querySelector(sel) : document.body;
+                const node = sel ? ffResolve(sel) : document.body;
                 const txt = node ? (node.innerText || node.textContent || '') : '';
                 if (txt.includes(exp)) return { ok: true, snippet: txt.slice(0, 160) };
                 await new Promise((r) => setTimeout(r, 50));
               }
-              const node = sel ? document.querySelector(sel) : document.body;
+              const node = sel ? ffResolve(sel) : document.body;
               const txt = node ? (node.innerText || node.textContent || '') : '';
               return { ok: false, snippet: txt.slice(0, 160) };
             })()`);
@@ -573,11 +699,12 @@ async function runBrowserScenario(
             const sel = step.selector ? interpolateString(step.selector, vars) : null;
             const txt = step.text ? interpolateString(step.text, vars) : null;
             const absent = await cdp.evaluate<boolean>(`(async () => {
+              ${PLAYWRIGHT_LOCATOR_JS}
               const deadline = Date.now() + 3000;
               const sel = ${JSON.stringify(sel)};
               const txt = ${JSON.stringify(txt)};
               while (Date.now() < deadline) {
-                const node = sel ? document.querySelector(sel) : document.body;
+                const node = sel ? ffResolve(sel) : document.body;
                 if (sel && !txt && !node) return true;
                 if (txt && !(node?.innerText || node?.textContent || '').includes(txt)) return true;
                 await new Promise((r) => setTimeout(r, 50));
@@ -593,7 +720,8 @@ async function runBrowserScenario(
             const sel = interpolateString(step.selector, vars);
             const expected = interpolateString(step.equals, vars);
             const actual = await cdp.evaluate<string | null>(`(() => {
-              const el = document.querySelector(${JSON.stringify(sel)});
+              ${PLAYWRIGHT_LOCATOR_JS}
+              const el = ffResolve(${JSON.stringify(sel)});
               return el && ('value' in el) ? String(el.value) : null;
             })()`);
             if (actual !== expected) {
@@ -804,6 +932,18 @@ export async function runAcceptanceScenarios(
         : `第 ${failedStep?.index ?? '?'} 步失败（${failedStep?.summary ?? ''}）：${failedStep?.error ?? '未知错误'}${r.forensics?.currentUrl ? ` · URL=${r.forensics.currentUrl}` : ''}${r.forensics?.failureScreenshot ? ` · 现场截图=${r.forensics.failureScreenshot}` : ''}`,
     };
   });
+
+  try {
+    const traceDir = path.join(workspacePath, '.pipeline');
+    fs.mkdirSync(traceDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(traceDir, 'acceptance-trace.json'),
+      `${JSON.stringify({ generatedAt: new Date().toISOString(), results }, null, 2)}\n`,
+      'utf8'
+    );
+  } catch {
+    // non-fatal trace persistence error
+  }
 
   return { checks, results };
 }

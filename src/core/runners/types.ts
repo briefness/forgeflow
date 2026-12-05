@@ -7,6 +7,7 @@ export type AgentRole =
   | 'qa-engineer'
   | 'fullstack-coder'
   | 'repair-engineer'
+  | 'code-reviewer'
   | 'release-verifier';
 
 export interface AgentTaskContext {

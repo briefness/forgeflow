@@ -77,6 +77,8 @@ export class ForgeFlowDB {
         sandbox_mode TEXT NOT NULL DEFAULT 'host',
         webhook_url TEXT,
         repo_url TEXT,
+        git_delivery_mode TEXT NOT NULL DEFAULT 'direct-push',
+        canary_enabled INTEGER NOT NULL DEFAULT 0,
         mobile_test_target TEXT NOT NULL DEFAULT 'auto',
         mobile_device_endpoint TEXT,
         mobile_strict_real_device INTEGER NOT NULL DEFAULT 0,
@@ -113,6 +115,8 @@ export class ForgeFlowDB {
         estimated_cost_usd REAL NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         release_tag TEXT,
+        branch_name TEXT,
+        pr_url TEXT,
         error_message TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT
@@ -200,6 +204,8 @@ export class ForgeFlowDB {
     this.ensureColumn('projects', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'host'");
     this.ensureColumn('projects', 'webhook_url', 'TEXT');
     this.ensureColumn('projects', 'repo_url', 'TEXT');
+    this.ensureColumn('projects', 'git_delivery_mode', "TEXT NOT NULL DEFAULT 'direct-push'");
+    this.ensureColumn('projects', 'canary_enabled', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('projects', 'mobile_test_target', "TEXT NOT NULL DEFAULT 'auto'");
     this.ensureColumn('projects', 'mobile_device_endpoint', 'TEXT');
     this.ensureColumn('projects', 'mobile_strict_real_device', 'INTEGER NOT NULL DEFAULT 0');
@@ -221,6 +227,8 @@ export class ForgeFlowDB {
     this.ensureColumn('runs', 'estimated_cost_usd', 'REAL NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'duration_ms', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'release_tag', 'TEXT');
+    this.ensureColumn('runs', 'branch_name', 'TEXT');
+    this.ensureColumn('runs', 'pr_url', 'TEXT');
     this.ensureColumn('gates', 'resolved_by', 'TEXT');
     this.ensureColumn('repair_attempts', 'error_fingerprint', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('repair_attempts', 'loop_verdict', "TEXT NOT NULL DEFAULT 'continue'");
@@ -409,12 +417,13 @@ export class ForgeFlowDB {
         `INSERT INTO projects (
           id, name, slug, requirement, requested_profile_id, resolved_profile_id,
           workspace_path, runner_id, sandbox_mode, webhook_url, repo_url,
+          git_delivery_mode, canary_enabled,
           mobile_test_target, mobile_device_endpoint, mobile_strict_real_device,
           deploy_target, deploy_endpoint, app_start_command, app_health_path,
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
           require_gate_1, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -428,6 +437,8 @@ export class ForgeFlowDB {
         project.sandboxMode,
         project.webhookUrl,
         project.repoUrl,
+        project.gitDeliveryMode,
+        project.canaryEnabled ? 1 : 0,
         project.mobileTestTarget,
         project.mobileDeviceEndpoint,
         project.mobileStrictRealDevice ? 1 : 0,
@@ -500,6 +511,8 @@ export class ForgeFlowDB {
         | 'sandboxMode'
         | 'webhookUrl'
         | 'repoUrl'
+        | 'gitDeliveryMode'
+        | 'canaryEnabled'
         | 'mobileTestTarget'
         | 'mobileDeviceEndpoint'
         | 'mobileStrictRealDevice'
@@ -523,7 +536,8 @@ export class ForgeFlowDB {
       .prepare(
         `UPDATE projects
          SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, webhook_url = ?,
-             repo_url = ?, mobile_test_target = ?, mobile_device_endpoint = ?,
+             repo_url = ?, git_delivery_mode = ?, canary_enabled = ?,
+             mobile_test_target = ?, mobile_device_endpoint = ?,
              mobile_strict_real_device = ?, deploy_target = ?, deploy_endpoint = ?,
              app_start_command = ?, app_health_path = ?,
              production_url = ?, auto_rollback_on_incident = ?, auto_hotfix_on_incident = ?,
@@ -538,6 +552,8 @@ export class ForgeFlowDB {
         patch.sandboxMode ?? current.sandboxMode,
         patch.webhookUrl !== undefined ? patch.webhookUrl : current.webhookUrl,
         patch.repoUrl !== undefined ? patch.repoUrl : current.repoUrl,
+        patch.gitDeliveryMode ?? current.gitDeliveryMode,
+        (patch.canaryEnabled ?? current.canaryEnabled) ? 1 : 0,
         patch.mobileTestTarget ?? current.mobileTestTarget,
         patch.mobileDeviceEndpoint !== undefined
           ? patch.mobileDeviceEndpoint
@@ -572,8 +588,8 @@ export class ForgeFlowDB {
         `INSERT INTO runs (
           id, project_id, iteration_no, change_request, triggered_by, status, current_stage,
           max_repair_attempts, max_budget_usd, input_tokens, output_tokens,
-          estimated_cost_usd, duration_ms, release_tag, error_message, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          estimated_cost_usd, duration_ms, release_tag, branch_name, pr_url, error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
@@ -590,6 +606,8 @@ export class ForgeFlowDB {
         run.estimatedCostUsd,
         run.durationMs,
         run.releaseTag,
+        run.branchName ?? null,
+        run.prUrl ?? null,
         run.errorMessage,
         run.startedAt,
         run.finishedAt
@@ -631,6 +649,8 @@ export class ForgeFlowDB {
         | 'estimatedCostUsd'
         | 'durationMs'
         | 'releaseTag'
+        | 'branchName'
+        | 'prUrl'
       >
     >
   ): void {
@@ -641,7 +661,7 @@ export class ForgeFlowDB {
         `UPDATE runs
          SET status = ?, current_stage = ?, error_message = ?, finished_at = ?,
              input_tokens = ?, output_tokens = ?, estimated_cost_usd = ?,
-             duration_ms = ?, release_tag = ?
+             duration_ms = ?, release_tag = ?, branch_name = ?, pr_url = ?
          WHERE id = ?`
       )
       .run(
@@ -654,6 +674,8 @@ export class ForgeFlowDB {
         patch.estimatedCostUsd ?? current.estimatedCostUsd,
         patch.durationMs ?? current.durationMs,
         patch.releaseTag !== undefined ? patch.releaseTag : current.releaseTag,
+        (patch.branchName !== undefined ? patch.branchName : current.branchName) ?? null,
+        (patch.prUrl !== undefined ? patch.prUrl : current.prUrl) ?? null,
         id
       );
   }
@@ -919,6 +941,8 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     sandboxMode: (String(r.sandbox_mode || 'host') as SandboxMode),
     webhookUrl: r.webhook_url ? String(r.webhook_url) : null,
     repoUrl: r.repo_url ? String(r.repo_url) : null,
+    gitDeliveryMode: r.git_delivery_mode === 'pull-request' ? 'pull-request' : 'direct-push',
+    canaryEnabled: Number(r.canary_enabled ?? 0) === 1,
     mobileTestTarget: (String(r.mobile_test_target || 'auto') as MobileTestTarget),
     mobileDeviceEndpoint: r.mobile_device_endpoint ? String(r.mobile_device_endpoint) : null,
     mobileStrictRealDevice: Number(r.mobile_strict_real_device ?? 0) === 1,
@@ -957,6 +981,8 @@ function mapRunRow(r: Record<string, unknown>): RunRecord {
     estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
     durationMs: Number(r.duration_ms ?? 0),
     releaseTag: r.release_tag ? String(r.release_tag) : null,
+    branchName: r.branch_name ? String(r.branch_name) : null,
+    prUrl: r.pr_url ? String(r.pr_url) : null,
     errorMessage: r.error_message ? String(r.error_message) : null,
     startedAt: String(r.started_at),
     finishedAt: r.finished_at ? String(r.finished_at) : null,

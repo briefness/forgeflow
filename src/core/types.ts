@@ -1,7 +1,10 @@
 import type { LoopGuardVerdict } from './anti-loop.js';
+import type { CodeReviewReport } from './code-reviewer.js';
 import type { QualityScorecard } from './quality-gate.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
 import type { SandboxMode } from './sandbox.js';
+
+export type GitDeliveryMode = 'direct-push' | 'pull-request';
 
 export type StageId =
   | 'S1_PRD_STACK'
@@ -215,6 +218,8 @@ export interface ProjectRecord {
   sandboxMode: SandboxMode;
   webhookUrl: string | null;
   repoUrl: string | null;
+  gitDeliveryMode: GitDeliveryMode;
+  canaryEnabled: boolean;
   mobileTestTarget: MobileTestTarget;
   mobileDeviceEndpoint: string | null;
   mobileStrictRealDevice: boolean;
@@ -251,6 +256,8 @@ export interface RunRecord {
   estimatedCostUsd: number;
   durationMs: number;
   releaseTag: string | null;
+  branchName?: string | null;
+  prUrl?: string | null;
   errorMessage: string | null;
   startedAt: string;
   finishedAt: string | null;
@@ -373,6 +380,8 @@ export interface CreateProjectInput {
   sandboxMode?: SandboxMode;
   webhookUrl?: string | null;
   repoUrl?: string | null;
+  gitDeliveryMode?: GitDeliveryMode;
+  canaryEnabled?: boolean;
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
@@ -397,6 +406,8 @@ export interface UpdateProjectInput {
   sandboxMode?: SandboxMode;
   webhookUrl?: string | null;
   repoUrl?: string | null;
+  gitDeliveryMode?: GitDeliveryMode;
+  canaryEnabled?: boolean;
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
@@ -436,6 +447,7 @@ export interface RunDetail {
   workspaceFiles: WorkspaceFileEntry[];
   secretKeys: string[];
   qualityScorecard: QualityScorecard | null;
+  codeReviewReport: CodeReviewReport | null;
   verificationReport: RuntimeVerificationReport | null;
   screenshots: string[];
   releaseTags: string[];

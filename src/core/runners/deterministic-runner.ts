@@ -333,6 +333,15 @@ test('AC-3: rejects empty title and enforces max length <= 120', () => {
       }
     }
 
+    if (ctx.role === 'code-reviewer') {
+      return {
+        summary: '独立对抗式审查就绪（规则引擎全量扫描）',
+        filesWritten: [],
+        rawOutput: JSON.stringify({ approved: true, summary: '未发现额外语义级高危漏洞', findings: [] }),
+        usage: zeroUsage,
+      };
+    }
+
     if (ctx.stageId === 'S5_STAGE_VERIFY') {
       const verifyMd = `# 预发环境自动验收报告 — ${ctx.projectName} (v${ctx.iterationNo})
 

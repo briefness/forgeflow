@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ACCEPTANCE_SCENARIOS_FILE } from './acceptance-runner.js';
+import { buildCodeReviewReport, type CodeReviewReport } from './code-reviewer.js';
 import {
   computeWorkspaceStateHash,
   isLikelyTransientFlake,
@@ -26,6 +27,7 @@ import {
   getGitLog,
   getWorkingDiff,
   listReleaseTags,
+  pushBranchAndCreatePr,
   pushReleaseToRemote,
   restoreFilesFromHead,
   rollbackToTag,
@@ -208,6 +210,8 @@ export class PipelineOrchestrator extends EventEmitter {
       sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
       webhookUrl: input.webhookUrl?.trim() || null,
       repoUrl,
+      gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
+      canaryEnabled: Boolean(input.canaryEnabled),
       mobileTestTarget,
       mobileDeviceEndpoint,
       mobileStrictRealDevice: Boolean(input.mobileStrictRealDevice),
@@ -313,6 +317,13 @@ export class PipelineOrchestrator extends EventEmitter {
           : undefined,
       webhookUrl: cleanWebhook,
       repoUrl: cleanRepoUrl,
+      gitDeliveryMode:
+        input.gitDeliveryMode !== undefined
+          ? input.gitDeliveryMode === 'pull-request'
+            ? 'pull-request'
+            : 'direct-push'
+          : undefined,
+      canaryEnabled: input.canaryEnabled,
       mobileTestTarget: input.mobileTestTarget !== undefined ? nextMobileTarget : undefined,
       mobileDeviceEndpoint: cleanMobileEndpoint,
       mobileStrictRealDevice: input.mobileStrictRealDevice,
@@ -516,6 +527,8 @@ export class PipelineOrchestrator extends EventEmitter {
       estimatedCostUsd: 0,
       durationMs: 0,
       releaseTag: targetTag,
+      branchName: null,
+      prUrl: null,
       errorMessage: null,
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -829,6 +842,8 @@ export class PipelineOrchestrator extends EventEmitter {
       estimatedCostUsd: 0,
       durationMs: 0,
       releaseTag: null,
+      branchName: null,
+      prUrl: null,
       errorMessage: null,
       startedAt: now,
       finishedAt: null,
@@ -1024,6 +1039,7 @@ export class PipelineOrchestrator extends EventEmitter {
     const workspaceFiles = this.listWorkspaceFiles(project.workspacePath);
     const secretKeys = listProjectSecretKeys(project.workspacePath);
     const qualityScorecard = this.loadQualityScorecard(project.workspacePath);
+    const codeReviewReport = this.loadCodeReviewReport(project.workspacePath);
     const verificationReport = this.loadVerificationReport(project.workspacePath);
     const screenshots = this.listScreenshots(project.workspacePath);
     const releaseTags = listReleaseTags(project.workspacePath);
@@ -1043,6 +1059,7 @@ export class PipelineOrchestrator extends EventEmitter {
       workspaceFiles,
       secretKeys,
       qualityScorecard,
+      codeReviewReport,
       verificationReport,
       screenshots,
       releaseTags,
@@ -1103,6 +1120,9 @@ export class PipelineOrchestrator extends EventEmitter {
       `- **Runner**: \`${detail.project.runnerId}\``,
       `- **最终状态**: \`${detail.run.status}\``,
       `- **Release Tag**: \`${detail.run.releaseTag ?? '—'}\``,
+      ...(detail.run.branchName
+        ? [`- **隔离分支 / PR**: \`${detail.run.branchName}\`${detail.run.prUrl ? ` (${detail.run.prUrl})` : ''}`]
+        : []),
       `- **总耗时**: ${(detail.run.durationMs / 1000).toFixed(2)}s`,
       `- **Token / 估算成本**: ${detail.run.inputTokens} in / ${detail.run.outputTokens} out ($${detail.run.estimatedCostUsd.toFixed(4)})`,
       '',
@@ -1130,6 +1150,18 @@ export class PipelineOrchestrator extends EventEmitter {
         `- **代码质量**: ${q.codeQualityScore}/100 · **需求 AC 覆盖率**: ${q.acCoveragePercent}% (${q.coveredAcIds.length}/${q.specAcIds.length}) · **产品就绪度**: ${q.productReadinessScore}/100`,
         `- **阻塞项**: ${q.blockers.length} · **警告项**: ${q.warnings.length}`
       );
+    }
+
+    if (detail.codeReviewReport) {
+      const cr = detail.codeReviewReport;
+      lines.push(
+        '',
+        '## 2.55 独立对抗式代码审查报告',
+        `- **审查结论**: ${cr.approved ? 'APPROVED' : 'BLOCKED'} (${cr.reviewer}) — ${cr.summary}`
+      );
+      for (const f of cr.findings) {
+        lines.push(`  - [${f.severity.toUpperCase()} / ${f.category}] \`${f.file}\` ${f.title}: ${f.detail}`);
+      }
     }
 
     if (detail.verificationReport) {
@@ -1562,8 +1594,10 @@ export class PipelineOrchestrator extends EventEmitter {
 
       const verifyReportRel = '.pipeline/verification-report.json';
       const reportRel = '.pipeline/quality-report.json';
+      const reviewReportRel = '.pipeline/code-review.json';
       let verification: RuntimeVerificationReport | null = null;
       let scorecard: QualityScorecard | null = null;
+      let codeReview: CodeReviewReport | null = null;
 
       for (let s5Attempt = 0; s5Attempt <= maxS5Repairs; s5Attempt += 1) {
         const buildRes = await this.runProfileCommand(project, run, stageId, 'build', profile.commands.build, signal);
@@ -1623,11 +1657,53 @@ export class PipelineOrchestrator extends EventEmitter {
           }
         );
 
-        if (verification.passed && scorecard.passed) {
+        // Independent Adversarial Code Review Agent (read-only diff + spec security/logic audit)
+        const reviewRes = await this.invokeRunner(project, run, {
+          role: 'code-reviewer',
+          stageId,
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          signal,
+        });
+        codeReview = buildCodeReviewReport({
+          workspacePath: project.workspacePath,
+          reviewerName: `adversarial-reviewer(${project.runnerId})`,
+          aiReviewRaw: reviewRes.rawOutput,
+        });
+        fs.writeFileSync(
+          path.join(project.workspacePath, reviewReportRel),
+          `${JSON.stringify(codeReview, null, 2)}\n`,
+          'utf8'
+        );
+        this.recordAudit(
+          run,
+          codeReview.approved ? 'code_review_passed' : 'code_review_blocked',
+          stageId,
+          'code-reviewer',
+          codeReview.summary,
+          {
+            approved: codeReview.approved,
+            findings: codeReview.findings.length,
+            critical: codeReview.findings.filter((f) => f.severity === 'critical').length,
+            s5Attempt,
+          }
+        );
+
+        if (verification.passed && scorecard.passed && codeReview.approved) {
           break;
         }
 
         const failureParts: string[] = [];
+        if (!codeReview.approved) {
+          const critText = codeReview.findings
+            .filter((f) => f.severity === 'critical')
+            .map((f) => `[${f.category}] ${f.file}: ${f.title} — ${f.detail}`)
+            .join('; ');
+          failureParts.push(`独立对抗式代码审查拦截高危问题：${critText || codeReview.summary}`);
+        }
         if (!verification.passed) {
           const failedChecks = verification.checks
             .filter((c) => !c.passed)
@@ -1791,8 +1867,8 @@ export class PipelineOrchestrator extends EventEmitter {
         signal,
       });
       return {
-        summary: `${res.summary} (质量 ${scorecard?.overallScore ?? 0}/100 · 四维验证 ${verification?.overallScore ?? 0}/100)`,
-        artifacts: [...res.filesWritten, reportRel, verifyReportRel],
+        summary: `${res.summary} (质量 ${scorecard?.overallScore ?? 0}/100 · 审查 ${codeReview?.approved ? '通过' : '拦截'} · 四维验证 ${verification?.overallScore ?? 0}/100)`,
+        artifacts: [...res.filesWritten, reportRel, reviewReportRel, verifyReportRel],
       };
     }
 
@@ -1850,15 +1926,41 @@ export class PipelineOrchestrator extends EventEmitter {
     );
 
     if (project.repoUrl) {
-      const pushRes = pushReleaseToRemote(project.workspacePath, project.repoUrl, tagName);
-      this.recordAudit(
-        run,
-        pushRes.pushed ? 'release_pushed' : 'release_push_skipped',
-        stageId,
-        'git-remote',
-        pushRes.detail,
-        { tagName, pushed: pushRes.pushed }
-      );
+      if (project.gitDeliveryMode === 'pull-request') {
+        const branchName = `forgeflow/v${run.iterationNo}-${run.id.slice(0, 6)}`;
+        const projEnv = loadProjectEnv(project.workspacePath);
+        const prBody = this.exportRunReportMarkdown(run.id);
+        const prRes = await pushBranchAndCreatePr({
+          workspacePath: project.workspacePath,
+          repoUrl: project.repoUrl,
+          branchName,
+          title: `[ForgeFlow v${run.iterationNo}] ${project.name}${run.changeRequest ? `: ${run.changeRequest.slice(0, 60)}` : ''}`,
+          body: prBody,
+          githubToken: projEnv.GITHUB_TOKEN || process.env.GITHUB_TOKEN || null,
+        });
+        this.db.updateRun(run.id, {
+          branchName: prRes.branchName,
+          prUrl: prRes.prUrl,
+        });
+        this.recordAudit(
+          run,
+          prRes.pushed ? 'pr_created' : 'pr_push_skipped',
+          stageId,
+          'git-remote',
+          prRes.detail,
+          { branchName: prRes.branchName, prUrl: prRes.prUrl, pushed: prRes.pushed }
+        );
+      } else {
+        const pushRes = pushReleaseToRemote(project.workspacePath, project.repoUrl, tagName);
+        this.recordAudit(
+          run,
+          pushRes.pushed ? 'release_pushed' : 'release_push_skipped',
+          stageId,
+          'git-remote',
+          pushRes.detail,
+          { tagName, pushed: pushRes.pushed }
+        );
+      }
     }
 
     const prodDeploy = await executeDeployAdapter({
@@ -2479,6 +2581,16 @@ export class PipelineOrchestrator extends EventEmitter {
     if (!fs.existsSync(file)) return null;
     try {
       return JSON.parse(fs.readFileSync(file, 'utf8')) as QualityScorecard;
+    } catch {
+      return null;
+    }
+  }
+
+  private loadCodeReviewReport(workspacePath: string): CodeReviewReport | null {
+    const file = path.join(workspacePath, '.pipeline/code-review.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8')) as CodeReviewReport;
     } catch {
       return null;
     }

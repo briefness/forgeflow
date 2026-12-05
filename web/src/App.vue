@@ -1358,6 +1358,45 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
+              <!-- Independent Adversarial Code Review Report -->
+              <div
+                v-if="runDetail.codeReviewReport"
+                class="surface-subtle rounded-2xl p-4 space-y-2 text-xs"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold">独立对抗式代码审查</span>
+                    <span class="font-mono text-[10px] text-[var(--text-muted)]">
+                      {{ runDetail.codeReviewReport.reviewer }}
+                    </span>
+                  </div>
+                  <span
+                    class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                    :class="
+                      runDetail.codeReviewReport.approved
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    "
+                  >
+                    {{ runDetail.codeReviewReport.approved ? 'APPROVED' : 'BLOCKED' }}
+                  </span>
+                </div>
+                <div class="text-[var(--text-muted)]">{{ runDetail.codeReviewReport.summary }}</div>
+                <ul v-if="runDetail.codeReviewReport.findings.length > 0" class="space-y-1.5 pt-1">
+                  <li
+                    v-for="(f, idx) in runDetail.codeReviewReport.findings"
+                    :key="idx"
+                    class="rounded-xl p-2.5"
+                    :class="f.severity === 'critical' ? 'bg-rose-500/15' : 'bg-amber-500/10'"
+                  >
+                    <span class="font-mono font-semibold uppercase">[{{ f.severity }} · {{ f.category }}]</span>
+                    <span class="font-mono text-[var(--text-muted)] ml-1">{{ f.file }}</span>
+                    <div class="font-medium mt-0.5">{{ f.title }}</div>
+                    <div class="text-[var(--text-muted)]">{{ f.detail }}</div>
+                  </li>
+                </ul>
+              </div>
+
               <!-- 4-Dimensional Runtime Verification Suite -->
               <div v-if="runDetail.verificationReport" class="pt-3 border-t border-slate-500/15 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1489,13 +1528,21 @@ onBeforeUnmount(() => {
 
                       <div
                         v-if="sc.forensics"
-                        class="rounded-xl p-2.5 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 space-y-0.5 font-mono"
+                        class="rounded-xl p-2.5 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 space-y-1 font-mono"
                       >
                         <div>
                           失败现场：Step #{{ sc.forensics.failedStepIndex }} · URL={{ sc.forensics.currentUrl || '—' }}
                         </div>
                         <div>
                           Console 报错：{{ sc.forensics.consoleErrors.length }} · 未捕获异常：{{ sc.forensics.pageExceptions.length }} · 异常 API：{{ sc.forensics.failedNetworkRequests.length }}
+                        </div>
+                        <div
+                          v-for="(nr, nIdx) in sc.forensics.failedNetworkRequests"
+                          :key="nIdx"
+                          class="rounded-lg bg-rose-500/10 p-1.5 text-[10px] break-all"
+                        >
+                          {{ nr.method }} {{ nr.url }} → HTTP {{ nr.status }}
+                          <span v-if="nr.responseBody"> · 响应：{{ nr.responseBody }}</span>
                         </div>
                       </div>
                     </div>

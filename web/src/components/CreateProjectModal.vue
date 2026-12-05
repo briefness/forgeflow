@@ -35,6 +35,8 @@ const runnerId = ref('builtin-sandbox');
 const sandboxMode = ref<SandboxMode>('host');
 const webhookUrl = ref('');
 const repoUrl = ref('');
+const gitDeliveryMode = ref<'direct-push' | 'pull-request'>('direct-push');
+const canaryEnabled = ref(false);
 const mobileTestTarget = ref<MobileTestTarget>('auto');
 const mobileDeviceEndpoint = ref('');
 const mobileStrictRealDevice = ref(false);
@@ -114,6 +116,8 @@ function handleSubmit() {
     sandboxMode: sandboxMode.value,
     webhookUrl: webhookUrl.value.trim() || null,
     repoUrl: repoUrl.value.trim() || null,
+    gitDeliveryMode: gitDeliveryMode.value,
+    canaryEnabled: canaryEnabled.value,
     mobileTestTarget: mobileTestTarget.value,
     mobileDeviceEndpoint: mobileDeviceEndpoint.value.trim() || null,
     mobileStrictRealDevice: mobileStrictRealDevice.value,
@@ -352,6 +356,19 @@ function handleSubmit() {
             :placeholder="selectedDeployTargetMeta.endpointPlaceholder"
             class="ff-input text-xs font-mono"
           />
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
+          <div>
+            <label for="git-delivery-mode" class="block text-xs font-medium mb-1">Git 远端交付方式</label>
+            <select id="git-delivery-mode" v-model="gitDeliveryMode" class="ff-input text-xs">
+              <option value="direct-push">直接推送 Release Tag</option>
+              <option value="pull-request">隔离分支 + 自动提 GitHub PR（兼容 main 保护）</option>
+            </select>
+          </div>
+          <label v-if="deployTarget === 'webhook-cd'" class="flex items-center gap-2 cursor-pointer pt-5">
+            <input v-model="canaryEnabled" type="checkbox" class="h-4 w-4" />
+            <span>启用金丝雀灰度发布（10% 观测 → 100% 全量 / 异常撤回）</span>
+          </label>
         </div>
       </div>
 

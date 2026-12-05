@@ -172,6 +172,142 @@ export function getGitLog(workspacePath: string, limit = 30): GitCommitSummary[]
   }
 }
 
+export function parseGitHubRepoSlug(repoUrl: string): { owner: string; repo: string } | null {
+  const clean = repoUrl.trim();
+  const httpsMatch = clean.match(/^https?:\/\/[^/]+\/([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i);
+  if (httpsMatch?.[1] && httpsMatch[2]) {
+    return { owner: httpsMatch[1], repo: httpsMatch[2] };
+  }
+  const sshMatch = clean.match(/^git@[^:]+:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i);
+  if (sshMatch?.[1] && sshMatch[2]) {
+    return { owner: sshMatch[1], repo: sshMatch[2] };
+  }
+  return null;
+}
+
+/**
+ * Provisions an isolated git worktree on a dedicated branch (OpenHands / OpenCode pattern)
+ * so concurrent iterations or urgent hotfixes never pollute the shared `main` checkout.
+ */
+export function createIsolatedWorktree(
+  baseRepoPath: string,
+  branchName: string,
+  worktreePath: string
+): { branchName: string; worktreePath: string } {
+  ensureGitRepo(baseRepoPath);
+  const safeBranch = branchName.replace(/[^a-zA-Z0-9/_-]/g, '-').slice(0, 80);
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  if (fs.existsSync(worktreePath)) {
+    removeIsolatedWorktree(baseRepoPath, worktreePath);
+  }
+  runGit(baseRepoPath, ['worktree', 'add', '-B', safeBranch, worktreePath, 'HEAD']);
+  runGit(worktreePath, ['config', 'user.name', 'ForgeFlow Pipeline']);
+  runGit(worktreePath, ['config', 'user.email', 'pipeline@forgeflow.local']);
+  return { branchName: safeBranch, worktreePath };
+}
+
+export function removeIsolatedWorktree(baseRepoPath: string, worktreePath: string): void {
+  try {
+    runGit(baseRepoPath, ['worktree', 'remove', '--force', worktreePath]);
+  } catch {
+    fs.rmSync(worktreePath, { recursive: true, force: true });
+    try {
+      runGit(baseRepoPath, ['worktree', 'prune']);
+    } catch {
+      // ignore prune error
+    }
+  }
+}
+
+/**
+ * Pushes the current HEAD to a dedicated feature/hotfix branch (respecting protected `main`)
+ * and opens a GitHub Pull Request via the GitHub REST API when GITHUB_TOKEN is available.
+ */
+export async function pushBranchAndCreatePr(params: {
+  workspacePath: string;
+  repoUrl: string;
+  branchName: string;
+  baseBranch?: string;
+  title: string;
+  body: string;
+  githubToken?: string | null;
+  githubApiBaseUrl?: string;
+}): Promise<{ pushed: boolean; prUrl: string | null; branchName: string; detail: string }> {
+  const safeBranch = params.branchName.replace(/[^a-zA-Z0-9/_-]/g, '-').slice(0, 80);
+  try {
+    const safeUrl = validateRepoUrl(params.repoUrl);
+    if (!safeUrl) {
+      return { pushed: false, prUrl: null, branchName: safeBranch, detail: '未配置远程仓库地址' };
+    }
+    ensureGitRepo(params.workspacePath);
+    const remotes = runGit(params.workspacePath, ['remote']).split('\n').filter(Boolean);
+    if (remotes.includes('origin')) {
+      runGit(params.workspacePath, ['remote', 'set-url', 'origin', safeUrl]);
+    } else {
+      runGit(params.workspacePath, ['remote', 'add', 'origin', safeUrl]);
+    }
+    runGit(params.workspacePath, ['push', '-u', 'origin', `HEAD:refs/heads/${safeBranch}`], 45_000);
+
+    const slug = parseGitHubRepoSlug(safeUrl);
+    const token = params.githubToken?.trim() || process.env.GITHUB_TOKEN?.trim() || '';
+    const apiBase = (
+      params.githubApiBaseUrl ||
+      process.env.FORGEFLOW_GITHUB_API_URL ||
+      'https://api.github.com'
+    ).replace(/\/$/, '');
+
+    if (slug && token) {
+      const res = await fetch(`${apiBase}/repos/${slug.owner}/${slug.repo}/pulls`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/vnd.github+json',
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'user-agent': 'ForgeFlow-SDLC',
+        },
+        body: JSON.stringify({
+          title: params.title.slice(0, 180),
+          head: safeBranch,
+          base: params.baseBranch || 'main',
+          body: params.body.slice(0, 30_000),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { html_url?: string };
+        return {
+          pushed: true,
+          prUrl: json.html_url ?? null,
+          branchName: safeBranch,
+          detail: `已推送分支 ${safeBranch} 并自动创建 Pull Request${json.html_url ? ` (${json.html_url})` : ''}`,
+        };
+      }
+      const errText = redactSecrets(await res.text()).slice(0, 180);
+      return {
+        pushed: true,
+        prUrl: null,
+        branchName: safeBranch,
+        detail: `分支 ${safeBranch} 已推送，但创建 PR 返回 HTTP ${res.status}：${errText}`,
+      };
+    }
+
+    return {
+      pushed: true,
+      prUrl: null,
+      branchName: safeBranch,
+      detail: `已推送隔离分支 ${safeBranch} 至远端（配置 GITHUB_TOKEN 后可自动在 GitHub 创建 PR）`,
+    };
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+    return {
+      pushed: false,
+      prUrl: null,
+      branchName: safeBranch,
+      detail: `PR 分支推送跳过或鉴权未配置：${msg.slice(0, 220)}`,
+    };
+  }
+}
+
 export interface TestLockManifest {
   lockedAt: string;
   algorithm: 'sha256';

@@ -1,0 +1,412 @@
+import { execFileSync } from 'node:child_process';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildCodeReviewReport } from '../src/core/code-reviewer.js';
+import { executeDeployAdapter } from '../src/core/deploy-adapter.js';
+import {
+  createIsolatedWorktree,
+  parseGitHubRepoSlug,
+  pushBranchAndCreatePr,
+  removeIsolatedWorktree,
+} from '../src/core/git.js';
+import {
+  applySearchReplacePatches,
+  buildRepoMap,
+  parseSearchReplaceBlocks,
+} from '../src/core/repo-map.js';
+import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
+import type { ProjectRecord, RunRecord } from '../src/core/types.js';
+import { detectBrowserToolchain } from '../src/core/web-browser-verifier.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('GitHub OSS Best Practices: Aider Patches/RepoMap, Worktree+PR, Adversarial Review, Playwright Locators/Trace & Canary Rollout', () => {
+  it('builds Repo Map with AGENTS.md harness and applies exact Aider SEARCH/REPLACE patches safely', () => {
+    const ws = makeTempDir('ff-aider-');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'migrations'), { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'AGENTS.md'), '# Team Rules\nAlways use integer cents for money.\n');
+    fs.writeFileSync(
+      path.join(ws, 'migrations/001.sql'),
+      'CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, total_cents INTEGER NOT NULL);\n'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'src/billing.ts'),
+      `export function calculateTotal(price: number, qty: number): number {\n  return price * qty;\n}\n\nexport const TAX_RATE = 0.08;\n`
+    );
+
+    const map = buildRepoMap(ws);
+    expect(map).toContain('AGENTS.md');
+    expect(map).toContain('Always use integer cents');
+    expect(map).toContain('export function calculateTotal');
+    expect(map).toContain('TABLE orders');
+
+    // Parse fenced Aider SEARCH/REPLACE blocks & apply
+    const llmRaw = `Here is the minimal fix:
+src/billing.ts
+<<<<<<< SEARCH
+export function calculateTotal(price: number, qty: number): number {
+  return price * qty;
+}
+=======
+export function calculateTotal(price: number, qty: number): number {
+  return Math.round(price * qty);
+}
+>>>>>>> REPLACE`;
+
+    const parsed = parseStructuredJson(llmRaw);
+    expect(parsed.patches).toHaveLength(1);
+    const blockPatches = parseSearchReplaceBlocks(llmRaw);
+    expect(blockPatches).toHaveLength(1);
+
+    const modified = applySearchReplacePatches(ws, parsed.patches, new Set(['tests/locked.test.ts']));
+    expect(modified).toEqual(['src/billing.ts']);
+    const updated = fs.readFileSync(path.join(ws, 'src/billing.ts'), 'utf8');
+    expect(updated).toContain('Math.round(price * qty)');
+    expect(updated).toContain('export const TAX_RATE = 0.08;');
+
+    // Locked file & non-matching search must be strictly rejected
+    expect(() =>
+      applySearchReplacePatches(
+        ws,
+        [{ path: 'tests/locked.test.ts', edits: [{ search: 'a', replace: 'b' }] }],
+        new Set(['tests/locked.test.ts'])
+      )
+    ).toThrow(/SECURITY_VIOLATION/);
+
+    expect(() =>
+      applySearchReplacePatches(ws, [
+        { path: 'src/billing.ts', edits: [{ search: 'non_existent_snippet', replace: 'x' }] },
+      ])
+    ).toThrow(/PATCH_SEARCH_NOT_FOUND/);
+  });
+
+  it('isolates edits in git worktrees and pushes feature branch + opens PR via GitHub REST API', async () => {
+    const root = makeTempDir('ff-wt-pr-');
+    const bareRepo = path.join(root, 'remote.git');
+    const localRepo = path.join(root, 'repo');
+    const wtDir = path.join(root, 'worktree-hotfix');
+
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepo], { stdio: 'ignore' });
+    execFileSync('git', ['init', '-b', 'main', localRepo], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: localRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: localRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(localRepo, 'index.js'), 'console.log("v1");\n');
+    execFileSync('git', ['add', '-A'], { cwd: localRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: localRepo, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', bareRepo], { cwd: localRepo, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, stdio: 'ignore' });
+
+    // Create isolated worktree on hotfix branch without touching main checkout
+    const wt = createIsolatedWorktree(localRepo, 'forgeflow/v2-hotfix', wtDir);
+    fs.writeFileSync(path.join(wt.worktreePath, 'index.js'), 'console.log("v2-hotfix");\n');
+    execFileSync('git', ['add', '-A'], { cwd: wt.worktreePath, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'fix: hotfix'], { cwd: wt.worktreePath, stdio: 'ignore' });
+
+    // Main checkout remains completely untouched
+    expect(fs.readFileSync(path.join(localRepo, 'index.js'), 'utf8')).toContain('v1');
+
+    // Push feature branch to bare remote (main untouched)
+    const prRes = await pushBranchAndCreatePr({
+      workspacePath: wt.worktreePath,
+      repoUrl: `file://${bareRepo}`,
+      branchName: 'forgeflow/v2-hotfix',
+      title: '[ForgeFlow v2] Hotfix',
+      body: 'Audit summary',
+    });
+    expect(prRes.pushed).toBe(true);
+    const remoteBranches = execFileSync('git', ['branch', '--list'], {
+      cwd: bareRepo,
+      encoding: 'utf8',
+    });
+    expect(remoteBranches).toContain('forgeflow/v2-hotfix');
+
+    removeIsolatedWorktree(localRepo, wt.worktreePath);
+    expect(fs.existsSync(wt.worktreePath)).toBe(false);
+
+    // Verify GitHub repo slug parsing for both HTTPS & SSH URLs
+    expect(parseGitHubRepoSlug('https://github.com/briefness/forgeflow.git')).toEqual({
+      owner: 'briefness',
+      repo: 'forgeflow',
+    });
+    expect(parseGitHubRepoSlug('git@github.com:briefness/forgeflow.git')).toEqual({
+      owner: 'briefness',
+      repo: 'forgeflow',
+    });
+  });
+
+  it('blocks critical SQL interpolation, shell injection, and DOM XSS via independent Adversarial Code Reviewer', () => {
+    const ws = makeTempDir('ff-review-');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'src/unsafe.mjs'),
+      `import { execSync } from 'node:child_process';
+export function badQuery(db, id, cmd, el, html) {
+  db.prepare(\`SELECT * FROM items WHERE id = '\${id}'\`).get();
+  execSync(\`ls \${cmd}\`);
+  el.innerHTML = html;
+}
+`
+    );
+
+    const blocked = buildCodeReviewReport({
+      workspacePath: ws,
+      reviewerName: 'adversarial-reviewer',
+      aiReviewRaw: JSON.stringify({
+        approved: false,
+        summary: 'Found missing idempotency key on payment handler',
+        findings: [
+          {
+            severity: 'critical',
+            category: 'idempotency',
+            file: 'src/unsafe.mjs',
+            title: '支付接口缺少幂等键校验',
+            detail: '重复重试请求会导致重复扣款',
+          },
+        ],
+      }),
+    });
+
+    expect(blocked.approved).toBe(false);
+    expect(blocked.findings.filter((f) => f.severity === 'critical').length).toBeGreaterThanOrEqual(4);
+    expect(blocked.findings.some((f) => f.category === 'idempotency')).toBe(true);
+    expect(blocked.findings.some((f) => f.title.includes('SQL'))).toBe(true);
+    expect(blocked.findings.some((f) => f.title.includes('命令注入'))).toBe(true);
+    expect(blocked.findings.some((f) => f.title.includes('XSS'))).toBe(true);
+  });
+
+  it('resolves Playwright-style semantic locators (role/text/testid) and captures API responseBody in failure trace', async () => {
+    if (!detectBrowserToolchain(true).available) return;
+
+    const ws = makeTempDir('ff-pw-loc-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'app.mjs'),
+      `import http from 'node:http';
+const port = Number(process.env.PORT || 3000);
+const server = http.createServer((req, res) => {
+  const rawUrl = req.url || '/';
+  if (rawUrl.includes('..') || /%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    res.writeHead(400, { 'x-content-type-options': 'nosniff' });
+    return res.end('bad');
+  }
+  const url = new URL(rawUrl, 'http://127.0.0.1');
+  if (url.pathname === '/healthz') {
+    res.writeHead(200, { 'x-content-type-options': 'nosniff', 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+  if (url.pathname === '/api/order' && req.method === 'POST') {
+    res.writeHead(500, { 'x-content-type-options': 'nosniff', 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'INVENTORY_LOCK_TIMEOUT' }));
+  }
+  res.writeHead(200, { 'x-content-type-options': 'nosniff', 'content-type': 'text/html; charset=utf-8' });
+  res.end(\`<!doctype html><html><body><main>
+    <h1>语义定位测试</h1>
+    <div id="net-status" role="status"></div>
+    <form><label for="q">搜索框</label><input id="q" data-testid="order-input" type="text" /><button type="submit">创建</button></form>
+    <button type="button" id="btn-order">确认下单</button>
+    <ul id="items"></ul>
+    <script type="module">
+      const f = document.querySelector('form');
+      const inp = document.getElementById('q');
+      const btn = f.querySelector('button');
+      const st = document.getElementById('net-status');
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        btn.disabled = true;
+        try {
+          await fetch('/healthz');
+          const li = document.createElement('li');
+          li.textContent = inp.value;
+          document.getElementById('items').appendChild(li);
+        } catch { st.textContent = 'offline'; }
+        finally { btn.disabled = false; }
+      });
+      document.getElementById('btn-order').addEventListener('click', async () => {
+        const r = await fetch('/api/order', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sku: 'SKU-1' }) });
+        await r.text();
+        st.textContent = '已发起下单';
+      });
+    </script>
+  </main></body></html>\`);
+});
+server.listen(port, '127.0.0.1');
+`
+    );
+
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/acceptance-scenarios.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          scenarios: [
+            {
+              id: 'semantic-trace-check',
+              title: '使用 testid 与 role 语义定位并捕获 500 响应体 Trace',
+              kind: 'browser',
+              steps: [
+                { action: 'goto', path: '/' },
+                { action: 'fill', selector: 'testid=order-input', value: '语义测试商品' },
+                { action: 'click', selector: 'role=button[name="确认下单"]' },
+                { action: 'assert_text', text: '已发起下单' },
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const report = await runRuntimeVerification(ws, 'web', {
+      boot: { startCommand: 'node app.mjs', healthPath: '/healthz' },
+    });
+    expect(report.passed).toBe(false);
+    const sc = report.scenarioResults[0]!;
+    expect(sc.forensics?.failedNetworkRequests[0]?.status).toBe(500);
+    expect(sc.forensics?.failedNetworkRequests[0]?.responseBody).toContain('INVENTORY_LOCK_TIMEOUT');
+    expect(fs.existsSync(path.join(ws, '.pipeline/acceptance-trace.json'))).toBe(true);
+  });
+
+  it('executes Argo-Rollouts-style Canary 10% -> promote 100% when healthy, and aborts to 0% when Canary fails', async () => {
+    const phases: { phase?: string; trafficPercent?: number }[] = [];
+    let canaryHealthy = true;
+
+    const canaryTarget = http.createServer((_req, res) => {
+      res.writeHead(canaryHealthy ? 200 : 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: canaryHealthy }));
+    });
+    await new Promise<void>((resolve) => canaryTarget.listen(0, '127.0.0.1', resolve));
+    const canaryPort = (canaryTarget.address() as { port: number }).port;
+
+    const cdHook = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          phase?: string;
+          trafficPercent?: number;
+        };
+        phases.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            canaryUrl: `http://127.0.0.1:${canaryPort}/health`,
+            deployedUrl: `http://127.0.0.1:${canaryPort}/health`,
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => cdHook.listen(0, '127.0.0.1', resolve));
+    const cdPort = (cdHook.address() as { port: number }).port;
+
+    const baseProject: ProjectRecord = {
+      id: 'p-canary',
+      name: 'Canary Demo',
+      slug: 'canary-demo',
+      requirement: 'canary test',
+      requestedProfileId: 'api-service',
+      resolvedProfileId: 'api-service',
+      workspacePath: makeTempDir('ff-canary-'),
+      runnerId: 'builtin-sandbox',
+      sandboxMode: 'host',
+      webhookUrl: null,
+      repoUrl: null,
+      gitDeliveryMode: 'direct-push',
+      canaryEnabled: true,
+      mobileTestTarget: 'auto',
+      mobileDeviceEndpoint: null,
+      mobileStrictRealDevice: false,
+      deployTarget: 'webhook-cd',
+      deployEndpoint: `http://127.0.0.1:${cdPort}/deploy`,
+      appStartCommand: null,
+      appHealthPath: null,
+      productionUrl: null,
+      autoRollbackOnIncident: true,
+      autoHotfixOnIncident: false,
+      createdBy: 'ops',
+      maxRepairAttempts: 3,
+      maxBudgetUsd: 5,
+      requireGate1: false,
+      requireGate2: false,
+      status: 'running',
+      latestRunId: 'r-1',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const baseRun: RunRecord = {
+      id: 'r-1',
+      projectId: 'p-canary',
+      iterationNo: 1,
+      changeRequest: null,
+      triggeredBy: 'ops',
+      status: 'running',
+      currentStage: 'S6_DEPLOY_VERIFY',
+      maxRepairAttempts: 3,
+      maxBudgetUsd: 5,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      durationMs: 0,
+      releaseTag: 'release/v1-canary',
+      branchName: null,
+      prUrl: null,
+      errorMessage: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+
+    try {
+      // 1. Healthy canary: 10% canary -> 2 probes OK -> 100% promote
+      const promoted = await executeDeployAdapter({
+        project: baseProject,
+        run: baseRun,
+        environment: 'production',
+        releaseTag: 'release/v1-canary',
+      });
+      expect(promoted.ok).toBe(true);
+      expect(phases.map((p) => `${p.phase}:${p.trafficPercent}`)).toEqual([
+        'canary:10',
+        'promote:100',
+      ]);
+
+      // 2. Unhealthy canary: 10% canary -> 500 detected -> abort:0 (never promotes!)
+      phases.length = 0;
+      canaryHealthy = false;
+      const aborted = await executeDeployAdapter({
+        project: baseProject,
+        run: baseRun,
+        environment: 'production',
+        releaseTag: 'release/v2-bad',
+      });
+      expect(aborted.ok).toBe(false);
+      expect(aborted.detail).toContain('自动中止灰度');
+      expect(phases.map((p) => `${p.phase}:${p.trafficPercent}`)).toEqual([
+        'canary:10',
+        'abort:0',
+      ]);
+    } finally {
+      canaryTarget.close();
+      cdHook.close();
+    }
+  });
+});

@@ -90,30 +90,31 @@ export async function executeDeployAdapter(params: {
     }
 
     const token = env.DEPLOY_TOKEN || process.env.FORGEFLOW_DEPLOY_TOKEN || '';
-    const payload = JSON.stringify({
-      projectId: project.id,
-      projectName: project.name,
-      slug: project.slug,
-      runId: run.id,
-      iterationNo: run.iterationNo,
-      environment,
-      releaseTag: releaseTag ?? null,
-      repoUrl: project.repoUrl,
-      timestamp: new Date().toISOString(),
-    });
+    const postWebhook = async (extra: Record<string, unknown>) => {
+      const payload = JSON.stringify({
+        projectId: project.id,
+        projectName: project.name,
+        slug: project.slug,
+        runId: run.id,
+        iterationNo: run.iterationNo,
+        environment,
+        releaseTag: releaseTag ?? null,
+        repoUrl: project.repoUrl,
+        timestamp: new Date().toISOString(),
+        ...extra,
+      });
 
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      'user-agent': 'ForgeFlow-Deployer/1.0',
-    };
-    if (token) headers.authorization = `Bearer ${token}`;
-    const secret = process.env.FORGEFLOW_WEBHOOK_SECRET;
-    if (secret) {
-      const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
-      headers['x-forgeflow-signature'] = `sha256=${sig}`;
-    }
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'user-agent': 'ForgeFlow-Deployer/1.0',
+      };
+      if (token) headers.authorization = `Bearer ${token}`;
+      const secret = process.env.FORGEFLOW_WEBHOOK_SECRET;
+      if (secret) {
+        const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+        headers['x-forgeflow-signature'] = `sha256=${sig}`;
+      }
 
-    try {
       const res = await fetch(url, {
         method: 'POST',
         headers,
@@ -123,19 +124,112 @@ export async function executeDeployAdapter(params: {
       if (!res.ok) {
         const bodyErr = redactSecrets(await res.text().catch(() => ''));
         return {
-          ok: false,
-          target,
-          deployedUrl: null,
-          detail: `云端 CD 发布接口返回 HTTP ${res.status}：${bodyErr.slice(0, 240)}`,
+          httpOk: false as const,
+          status: res.status,
+          error: bodyErr.slice(0, 240),
+          data: {} as Record<string, unknown>,
         };
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         deployedUrl?: string;
+        canaryUrl?: string;
         url?: string;
         status?: string;
         message?: string;
       };
+      return { httpOk: true as const, status: res.status, error: '', data };
+    };
+
+    try {
+      // Argo-Rollouts-style Progressive Canary Release (10% traffic -> health observation window -> 100% promote / 0% abort)
+      if (environment === 'production' && project.canaryEnabled) {
+        const canaryRes = await postWebhook({ phase: 'canary', trafficPercent: 10 });
+        if (!canaryRes.httpOk || canaryRes.data.ok === false) {
+          return {
+            ok: false,
+            target,
+            deployedUrl: null,
+            detail: `金丝雀灰度 10% 触发失败：${canaryRes.httpOk ? String(canaryRes.data.message ?? 'unknown') : `HTTP ${canaryRes.status} ${canaryRes.error}`}`,
+          };
+        }
+
+        const canaryProbeUrl =
+          canaryRes.data.canaryUrl ||
+          canaryRes.data.deployedUrl ||
+          canaryRes.data.url ||
+          project.productionUrl ||
+          null;
+        const canaryChecks = Math.max(1, Number(process.env.FORGEFLOW_CANARY_CHECKS ?? 2) || 2);
+        const canaryIntervalMs = Math.max(
+          50,
+          Number(process.env.FORGEFLOW_CANARY_INTERVAL_MS ?? 300) || 300
+        );
+
+        if (canaryProbeUrl) {
+          for (let idx = 0; idx < canaryChecks; idx += 1) {
+            if (idx > 0) {
+              await new Promise((r) => setTimeout(r, canaryIntervalMs));
+            }
+            let probeHealthy = false;
+            let probeErr = '';
+            try {
+              const pr = await fetch(canaryProbeUrl, { signal: AbortSignal.timeout(8000) });
+              probeHealthy = pr.status >= 200 && pr.status < 500;
+              if (!probeHealthy) probeErr = `HTTP ${pr.status}`;
+            } catch (e) {
+              probeErr = e instanceof Error ? e.message : String(e);
+            }
+            if (!probeHealthy) {
+              await postWebhook({
+                phase: 'abort',
+                trafficPercent: 0,
+                reason: `Canary probe #${idx + 1} failed: ${probeErr}`,
+              }).catch(() => {});
+              return {
+                ok: false,
+                target,
+                deployedUrl: null,
+                detail: `金丝雀 10% 观测探针第 ${idx + 1}/${canaryChecks} 次异常 (${probeErr})，已自动中止灰度并撤回流量（90% 线上用户未受影响）`,
+              };
+            }
+          }
+        }
+
+        const promoteRes = await postWebhook({ phase: 'promote', trafficPercent: 100 });
+        if (!promoteRes.httpOk || promoteRes.data.ok === false) {
+          return {
+            ok: false,
+            target,
+            deployedUrl: null,
+            detail: `金丝雀全量放量 (100%) 失败：${promoteRes.httpOk ? String(promoteRes.data.message ?? 'unknown') : `HTTP ${promoteRes.status}`}`,
+          };
+        }
+        const finalUrl =
+          promoteRes.data.deployedUrl ||
+          promoteRes.data.url ||
+          canaryRes.data.deployedUrl ||
+          canaryRes.data.url ||
+          project.productionUrl ||
+          null;
+        return {
+          ok: true,
+          target,
+          deployedUrl: finalUrl,
+          detail: `金丝雀 10% 灰度观测 ${canaryChecks} 轮全部健康，已自动放量 100% 全量上线${finalUrl ? ` → ${finalUrl}` : ''}`,
+        };
+      }
+
+      const fullRes = await postWebhook({ phase: 'full', trafficPercent: 100 });
+      if (!fullRes.httpOk) {
+        return {
+          ok: false,
+          target,
+          deployedUrl: null,
+          detail: `云端 CD 发布接口返回 HTTP ${fullRes.status}：${fullRes.error}`,
+        };
+      }
+      const data = fullRes.data;
       const deployedUrl = data.deployedUrl || data.url || project.productionUrl || null;
       const ok = data.ok !== false && String(data.status ?? 'ok').toLowerCase() !== 'failed';
       return {

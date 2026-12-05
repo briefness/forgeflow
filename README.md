@@ -31,8 +31,9 @@ flowchart LR
 ### 1. S1–S6 全流程编排与防死循环自愈
 - **6 层防死循环引擎**（`src/core/anti-loop.ts`）：爆炸半径拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改。
 - **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`。
-- **多模型 / CLI Runner 接入**（`src/core/runners/`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码（自动附带脱敏工作区上下文与实时日志流）。
-- **Git 仓库导入与推送**（`src/core/git.ts`）：支持导入已有 Git 仓库二次迭代、阶段自动提交、自动打 `release/v*` Tag 并推送远端。
+- **多模型 / CLI Runner 接入**（`src/core/runners/`, `src/core/repo-map.ts`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码——支持 **Aider 式 `SEARCH/REPLACE` 精准局部补丁**、**结构化 Repo Map 符号索引**、自动读取仓库内 `AGENTS.md` / `CLAUDE.md`，并内置 `429`/`5xx` 指数退避重试与超时保护。
+- **Git 仓库导入、Worktree 隔离与自动 PR 交付**（`src/core/git.ts`）：支持导入已有 Git 仓库二次迭代、阶段自动提交；交付支持「直接推送 Release Tag」或 **「隔离分支 + 自动创建 GitHub PR（`gitDeliveryMode: pull-request`）」**，无缝兼容公司 `main` 分支保护规范。
+- **独立对抗式 Code Review Agent**（`src/core/code-reviewer.ts`）：在 S5 验收阶段以完全独立的只读上下文审查 `git diff` 与规范（拦截 SQL 拼接、命令注入、DOM XSS、无条件全表删库及 AI 发现的越权/幂等/竞态高危问题），发现 Critical 漏洞直接自动回流 S4 修复重验。
 
 ### 2. 多端真实验收门禁（S5）
 - **需求驱动的锁定式业务验收剧本引擎**（`src/core/acceptance-runner.ts`）：S3 自动生成并 **SHA-256 锁死** `.pipeline/acceptance-scenarios.json`（禁止 AI 偷改用例），S5 由真实无头 Chrome CDP 与接口引擎逐步执行 `goto` 路由跳转、`fill`/`select`/`click` 真实交互、`assert_url`/`assert_text`/`assert_absent`、`reload` 强制刷新验持久化、`api_assert` 业务规则与状态机流转，并实时拦截交互过程中任何非预期 API `4xx/5xx`；任何一步失败自动留存当前 URL、Console/网络异常列表与失败现场 PNG 截图。
@@ -45,7 +46,7 @@ flowchart LR
 
 ### 3. 本地 & 云端多目标发布（S6）
 - **平台自身**：支持本地单机零登录模式（`local`）与云端团队多人 RBAC 模式（`team`，`admin` / `developer` / `viewer` + Personal API Token `ff_pat_*` + 登录限流 `429` + 包体上限 `413` + 完整 CSP/安全头）。
-- **产物发布适配器**（`src/core/deploy-adapter.ts`）：自由选择 `local-sandbox`（默认兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD，支持 Bearer + HMAC-SHA256 签名并自动回填 `productionUrl`）、`ssh-docker`（远程 Linux SSH + Docker Compose）、`docker-local`（本机容器构建）、`eas-build`（Expo EAS 双端云打包）。
+- **产物发布适配器与金丝雀灰度**（`src/core/deploy-adapter.ts`）：自由选择 `local-sandbox`（默认兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD，支持 Bearer + HMAC-SHA256 签名、自动回填 `productionUrl` 与 **Argo Rollouts 式 10% 金丝雀灰度观测 → 100% 全量放量 / 异常 0% 自动撤回**）、`ssh-docker`（远程 Linux SSH + Docker Compose）、`docker-local`（本机容器构建）、`eas-build`（Expo EAS 双端云打包）。回滚操作自动联动触发目标发布适配器把线上切回稳定版。
 
 ### 4. Day-2 线上巡检、止损回滚与 AI 自动热修
 - **Production Watchdog**（`src/core/watchdog.ts`）：配置 `productionUrl` 后后台持续合成探活，连续失败达阈值后防风暴抑制并自动建单，可按项目开关自动回滚或自动热修。
