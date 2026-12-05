@@ -65,6 +65,12 @@ const incidentSeverity = ref<IncidentSeverity>('critical');
 const incidentDetail = ref('');
 const incidentAutoRollback = ref(true);
 
+const previewBusy = ref(false);
+const newFlagKey = ref('');
+const newFlagDesc = ref('');
+const newLessonTitle = ref('');
+const newLessonRule = ref('');
+
 let unsubscribeSse: (() => void) | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -445,6 +451,117 @@ async function handleResolveIncident(incidentId: string) {
     showToast(err instanceof Error ? err.message : '关闭事故失败');
   } finally {
     actionBusy.value = false;
+  }
+}
+
+async function handleStartPreview() {
+  if (!runDetail.value || previewBusy.value) return;
+  previewBusy.value = true;
+  try {
+    const { preview } = await api.startPreview(runDetail.value.run.id);
+    await refreshSelectedRun();
+    showToast(`临时实时预览已就绪：${preview.previewUrl}`);
+    window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '启动预览失败');
+  } finally {
+    previewBusy.value = false;
+  }
+}
+
+async function handleStopPreview() {
+  if (!runDetail.value || previewBusy.value) return;
+  previewBusy.value = true;
+  try {
+    await api.stopPreview(runDetail.value.run.id);
+    await refreshSelectedRun();
+    showToast('已回收临时预览进程');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '关闭预览失败');
+  } finally {
+    previewBusy.value = false;
+  }
+}
+
+async function handleAddFlag() {
+  if (!selectedProject.value || !newFlagKey.value.trim()) return;
+  actionBusy.value = true;
+  try {
+    await api.upsertFlag(selectedProject.value.id, {
+      key: newFlagKey.value.trim(),
+      enabled: true,
+      rolloutPercent: 100,
+      description: newFlagDesc.value.trim(),
+    });
+    newFlagKey.value = '';
+    newFlagDesc.value = '';
+    await refreshSelectedRun();
+    showToast('特性开关已保存（自动注入构建与发布环境）');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '保存特性开关失败');
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+async function handleToggleFlag(key: string, nextEnabled: boolean, description: string) {
+  if (!selectedProject.value) return;
+  actionBusy.value = true;
+  try {
+    await api.upsertFlag(selectedProject.value.id, {
+      key,
+      enabled: nextEnabled,
+      rolloutPercent: nextEnabled ? 100 : 0,
+      description,
+    });
+    await refreshSelectedRun();
+    showToast(`特性开关 ${key} 已${nextEnabled ? '开启' : '秒级熔断关闭'}`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '切换开关失败');
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+async function handleDeleteFlag(key: string) {
+  if (!selectedProject.value) return;
+  try {
+    await api.deleteFlag(selectedProject.value.id, key);
+    await refreshSelectedRun();
+    showToast(`已移除特性开关 ${key}`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '删除开关失败');
+  }
+}
+
+async function handleAddLesson() {
+  if (!selectedProject.value || !newLessonTitle.value.trim() || !newLessonRule.value.trim()) return;
+  actionBusy.value = true;
+  try {
+    await api.addLesson(selectedProject.value.id, {
+      category: 'manual',
+      title: newLessonTitle.value.trim(),
+      rule: newLessonRule.value.trim(),
+    });
+    newLessonTitle.value = '';
+    newLessonRule.value = '';
+    await refreshSelectedRun();
+    showToast('已写入项目踩坑免疫记忆库，后续所有迭代自动注入 AI 提示词');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '写入经验失败');
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+async function handleDeleteLesson(lessonId: string) {
+  if (!selectedProject.value) return;
+  try {
+    await api.deleteLesson(selectedProject.value.id, lessonId);
+    await refreshSelectedRun();
+    showToast('已移除该条免疫记忆');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '移除记忆失败');
   }
 }
 
@@ -940,6 +1057,36 @@ onBeforeUnmount(() => {
               >
                 项目设置
               </button>
+
+              <template v-if="runDetail && canWrite">
+                <a
+                  v-if="runDetail.livePreview?.active"
+                  :href="runDetail.livePreview.previewUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center h-10 px-4 rounded-xl text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 active:scale-[0.96] transition-[transform,background-color]"
+                >
+                  打开实时预览 ↗
+                </a>
+                <button
+                  v-if="runDetail.livePreview?.active"
+                  type="button"
+                  :disabled="previewBusy"
+                  class="h-10 px-3 rounded-xl text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20"
+                  @click="handleStopPreview"
+                >
+                  回收预览
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  :disabled="previewBusy"
+                  class="h-10 px-4 rounded-xl text-sm font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 active:scale-[0.96] transition-[transform,background-color]"
+                  @click="handleStartPreview"
+                >
+                  {{ previewBusy ? '启动预览中...' : '启动在线预览' }}
+                </button>
+              </template>
 
               <a
                 v-if="runDetail"
@@ -1439,6 +1586,56 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
+                <!-- Advanced Reliability Gates Strip (Mutation Testing + Argos Pixel Diff + Shadow Replay) -->
+                <div
+                  v-if="runDetail.verificationReport.mutationTest || runDetail.verificationReport.visualDiff || runDetail.verificationReport.shadowReplay"
+                  class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs tabular-nums"
+                >
+                  <div v-if="runDetail.verificationReport.mutationTest" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div class="text-[11px] text-[var(--text-muted)]">增量变异测试（防 AI 写水测试）</div>
+                      <div class="font-semibold mt-0.5">
+                        得分 {{ runDetail.verificationReport.mutationTest.scorePercent }}%
+                        （击杀 {{ runDetail.verificationReport.mutationTest.killed }}/{{ runDetail.verificationReport.mutationTest.totalMutants }}）
+                      </div>
+                    </div>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                      :class="runDetail.verificationReport.mutationTest.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
+                    >
+                      {{ runDetail.verificationReport.mutationTest.passed ? 'PASS' : 'FAIL' }}
+                    </span>
+                  </div>
+                  <div v-if="runDetail.verificationReport.visualDiff" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div class="text-[11px] text-[var(--text-muted)]">Argos 像素级基线对比</div>
+                      <div class="font-semibold mt-0.5">
+                        最大像素变化 {{ runDetail.verificationReport.visualDiff.maxDiffPercent }}%
+                      </div>
+                    </div>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                      :class="runDetail.verificationReport.visualDiff.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
+                    >
+                      {{ runDetail.verificationReport.visualDiff.passed ? 'PASS' : 'FAIL' }}
+                    </span>
+                  </div>
+                  <div v-if="runDetail.verificationReport.shadowReplay" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div class="text-[11px] text-[var(--text-muted)]">影子流量回放（生产 vs 预发）</div>
+                      <div class="font-semibold mt-0.5">
+                        {{ runDetail.verificationReport.shadowReplay.endpoints.length }} 条契约比对
+                      </div>
+                    </div>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                      :class="runDetail.verificationReport.shadowReplay.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
+                    >
+                      {{ runDetail.verificationReport.shadowReplay.passed ? 'PASS' : 'FAIL' }}
+                    </span>
+                  </div>
+                </div>
+
                 <ul class="space-y-1.5 text-xs">
                   <li
                     v-for="chk in runDetail.verificationReport.checks"
@@ -1731,13 +1928,146 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Incident Reporting & External Monitoring Webhook Hint -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <!-- OpenFeature-Style Feature Flags (Instant Kill-Switch) -->
+              <div class="surface-subtle rounded-2xl p-4 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 class="text-sm font-semibold">特性开关（Feature Flags 秒级开关止血）</h3>
+                    <p class="text-xs text-[var(--text-muted)]">
+                      发布与功能解耦，自动以 <code class="font-mono text-[11px]">FF_FLAG_*</code> 与 <code class="font-mono text-[11px]">FORGEFLOW_FLAGS_JSON</code> 注入运行与 CD 环境
+                    </p>
+                  </div>
+                </div>
+
+                <form v-if="canWrite" class="flex flex-wrap gap-2" @submit.prevent="handleAddFlag">
+                  <input
+                    v-model="newFlagKey"
+                    required
+                    placeholder="开关 Key（如 new_checkout）"
+                    class="ff-input text-xs font-mono flex-1 min-w-[140px]"
+                  />
+                  <input
+                    v-model="newFlagDesc"
+                    placeholder="用途说明（可选）"
+                    class="ff-input text-xs flex-1 min-w-[140px]"
+                  />
+                  <button
+                    type="submit"
+                    :disabled="actionBusy"
+                    class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    + 添加开关
+                  </button>
+                </form>
+
+                <ul v-if="runDetail?.featureFlags.length" class="space-y-1.5 text-xs">
+                  <li
+                    v-for="fl in runDetail.featureFlags"
+                    :key="fl.key"
+                    class="surface-card rounded-xl px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div class="min-w-0">
+                      <div class="font-mono font-semibold truncate">{{ fl.key }}</div>
+                      <div v-if="fl.description" class="text-[11px] text-[var(--text-muted)] truncate">{{ fl.description }}</div>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button
+                        v-if="canWrite"
+                        type="button"
+                        class="h-7 px-2.5 rounded-lg text-[11px] font-semibold"
+                        :class="fl.enabled ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
+                        @click="handleToggleFlag(fl.key, !fl.enabled, fl.description)"
+                      >
+                        {{ fl.enabled ? 'ON · 点击关停' : 'OFF · 已熔断' }}
+                      </button>
+                      <button
+                        v-if="canWrite"
+                        type="button"
+                        class="h-7 px-2 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-rose-500"
+                        @click="handleDeleteFlag(fl.key)"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </li>
+                </ul>
+                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)]">
+                  尚未创建特性开关。上线高风险功能前可配置开关实现无需重新发版的秒级关停。
+                </div>
+              </div>
+
+              <!-- Cross-Iteration Lessons-Learned Immunity Memory -->
+              <div class="surface-subtle rounded-2xl p-4 space-y-3">
+                <div>
+                  <h3 class="text-sm font-semibold">跨迭代踩坑免疫记忆库（Lessons Learned）</h3>
+                  <p class="text-xs text-[var(--text-muted)]">
+                    每次线上事故与人工卡点退回自动沉淀至 <code class="font-mono text-[11px]">.pipeline/lessons-learned.md</code>，自动注入后续所有迭代，避免 AI 再踩同一坑
+                  </p>
+                </div>
+
+                <form v-if="canWrite" class="space-y-2" @submit.prevent="handleAddLesson">
+                  <div class="flex flex-wrap gap-2">
+                    <input
+                      v-model="newLessonTitle"
+                      required
+                      placeholder="铁律标题（如：禁止裸写金额浮点运算）"
+                      class="ff-input text-xs flex-1 min-w-[160px]"
+                    />
+                    <button
+                      type="submit"
+                      :disabled="actionBusy"
+                      class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      + 沉淀铁律
+                    </button>
+                  </div>
+                  <input
+                    v-model="newLessonRule"
+                    required
+                    placeholder="具体约束（如：所有金额必须以整数分存储，前端展示时再格式化）"
+                    class="ff-input text-xs"
+                  />
+                </form>
+
+                <ul v-if="runDetail?.lessons.length" class="space-y-1.5 text-xs max-h-48 overflow-y-auto scroller pr-0.5">
+                  <li
+                    v-for="ls in runDetail.lessons"
+                    :key="ls.id"
+                    class="surface-card rounded-xl px-3 py-2 flex items-start justify-between gap-2"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5">
+                        <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 uppercase">
+                          {{ ls.category }}
+                        </span>
+                        <span class="font-semibold truncate">{{ ls.title }}</span>
+                      </div>
+                      <div class="text-[11px] text-[var(--text-muted)] mt-0.5">{{ ls.rule }}</div>
+                    </div>
+                    <button
+                      v-if="canWrite"
+                      type="button"
+                      class="h-6 px-1.5 rounded text-[11px] text-[var(--text-muted)] hover:text-rose-500 shrink-0"
+                      @click="handleDeleteLesson(ls.id)"
+                    >
+                      ✕
+                    </button>
+                  </li>
+                </ul>
+                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)]">
+                  暂无历史踩坑记忆；触发线上事故或退回人工卡点时会自动沉淀。
+                </div>
+              </div>
+            </div>
+
             <div v-if="canWrite" class="surface-subtle rounded-2xl p-4 space-y-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 class="text-sm font-semibold">线上事故接警与 AI 热修入口</h3>
+                  <h3 class="text-sm font-semibold">线上事故接警、ChatOps 群聊指令与 AI 热修入口</h3>
                   <p class="text-xs text-[var(--text-muted)]">
-                    手工报障或直接把 Sentry / Prometheus Alertmanager Webhook 指向
-                    <code class="font-mono text-[11px]">POST /api/projects/{{ selectedProject?.id }}/incidents</code>
+                    Sentry / Alertmanager 告警指向 <code class="font-mono text-[11px]">POST /api/projects/{{ selectedProject?.id }}/incidents</code>
+                    · 飞书 / Slack 群聊机器人指令指向 <code class="font-mono text-[11px]">POST /api/chatops/webhook</code>（支持 <code>/build</code>、<code>/approve</code>、<code>/status</code>、<code>/rollback</code>）
                   </p>
                 </div>
               </div>

@@ -337,6 +337,7 @@ server.listen(port, '127.0.0.1');
       repoUrl: null,
       gitDeliveryMode: 'direct-push',
       canaryEnabled: true,
+      freezeWindows: null,
       mobileTestTarget: 'auto',
       mobileDeviceEndpoint: null,
       mobileStrictRealDevice: false,

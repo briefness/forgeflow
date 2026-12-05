@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import { isDockerAvailable } from './sandbox.js';
 import { loadProjectEnv, redactSecrets } from './security.js';
 import type { DeployTarget, ProjectRecord, RunRecord } from './types.js';
@@ -67,7 +68,11 @@ export async function executeDeployAdapter(params: {
 }): Promise<DeployExecutionResult> {
   const { project, run, environment, releaseTag } = params;
   const target = normalizeDeployTarget(project.deployTarget);
-  const env = loadProjectEnv(project.workspacePath);
+  const env = {
+    ...loadProjectEnv(project.workspacePath),
+    ...buildFeatureFlagEnv(project.workspacePath),
+  };
+  const featureFlags = listFeatureFlags(project.workspacePath);
 
   if (target === 'local-sandbox') {
     return {
@@ -100,6 +105,7 @@ export async function executeDeployAdapter(params: {
         environment,
         releaseTag: releaseTag ?? null,
         repoUrl: project.repoUrl,
+        featureFlags,
         timestamp: new Date().toISOString(),
         ...extra,
       });

@@ -17,6 +17,7 @@ export interface CliRunnerOptions {
 
 const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
 const PRIORITY_CONTEXT_FILES = [
+  '.pipeline/lessons-learned.md',
   '.pipeline/01-prd.md',
   '.pipeline/02-spec.md',
   '.pipeline/schema.sql',

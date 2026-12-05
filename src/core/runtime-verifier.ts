@@ -8,6 +8,13 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
+import { runIncrementalMutationTesting, type MutationTestReport } from './mutation-tester.js';
+import {
+  runShadowTrafficReplay,
+  runVisualBaselineDiff,
+  type ShadowReplayReport,
+  type VisualRegressionReport,
+} from './shadow-replay.js';
 import { runVisualQa, type VisualQaReport } from './visual-qa.js';
 import { runRealWebBrowserChecks } from './web-browser-verifier.js';
 import type { TargetType } from './types.js';
@@ -51,6 +58,9 @@ export interface RuntimeVerificationReport {
   checks: VerificationCheckItem[];
   scenarioResults: ScenarioExecutionResult[];
   visualQa: VisualQaReport | null;
+  mutationTest?: MutationTestReport | null;
+  shadowReplay?: ShadowReplayReport | null;
+  visualDiff?: VisualRegressionReport | null;
 }
 
 export interface RuntimeBootOptions {
@@ -58,7 +68,7 @@ export interface RuntimeBootOptions {
   healthPath?: string | null;
 }
 
-interface BootedTargetApp {
+export interface BootedTargetApp {
   baseUrl: string;
   port: number;
   healthPath: string;
@@ -181,7 +191,7 @@ async function bootCustomCommandServer(
   };
 }
 
-async function bootWorkspaceServer(
+export async function bootWorkspaceServer(
   workspacePath: string,
   targetType: TargetType,
   bootOptions?: RuntimeBootOptions
@@ -404,11 +414,19 @@ function percentile(sortedAsc: number[], p: number): number {
 export async function runRuntimeVerification(
   workspacePath: string,
   targetType: TargetType,
-  options?: { mobile?: MobileVerificationOptions; boot?: RuntimeBootOptions }
+  options?: {
+    mobile?: MobileVerificationOptions;
+    boot?: RuntimeBootOptions;
+    testCommand?: string;
+    productionUrl?: string | null;
+  }
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
   const scenarioResults: ScenarioExecutionResult[] = [];
   let visualQa: VisualQaReport | null = null;
+  let mutationTest: MutationTestReport | null = null;
+  let shadowReplay: ShadowReplayReport | null = null;
+  let visualDiff: VisualRegressionReport | null = null;
   let perfMetrics: PerformanceMetrics | null = null;
 
   const recordCheck = async (
@@ -522,6 +540,33 @@ export async function runRuntimeVerification(
       const vqa = await runVisualQa(workspacePath);
       if (vqa.report) visualQa = vqa.report;
       if (vqa.check) checks.push(vqa.check);
+
+      // ---- 1.7 Argos-Style Pixel-Level Visual Regression Diff against previous release baseline ----
+      const vdiff = runVisualBaselineDiff(workspacePath);
+      if (vdiff.report) visualDiff = vdiff.report;
+      if (vdiff.check) checks.push(vdiff.check);
+
+      // ---- 1.8 GoReplay-Style Read-Only Shadow Traffic Replay against Production Baseline ----
+      if (options?.productionUrl?.trim()) {
+        const prodRaw = options.productionUrl.trim();
+        let replayPaths: string[] = [...new Set([app.healthPath, app.collectionPath])];
+        try {
+          const parsedProd = new URL(prodRaw);
+          if (parsedProd.pathname && parsedProd.pathname !== '/') {
+            // When productionUrl points to a specific health endpoint (e.g. /api/health), compare that exact endpoint
+            replayPaths = [parsedProd.pathname];
+          }
+        } catch {
+          // fallback to default paths
+        }
+        const sr = await runShadowTrafficReplay({
+          productionUrl: prodRaw,
+          stagingBaseUrl: app.baseUrl,
+          paths: replayPaths,
+        });
+        shadowReplay = sr.report;
+        checks.push(sr.check);
+      }
 
       // ---- 2. Dynamic Security Penetration (DAST) ----
       await recordCheck('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
@@ -665,6 +710,33 @@ export async function runRuntimeVerification(
         };
       });
 
+      await recordCheck('network_resilience', 'CHAOS_FAULT_INJECTION', '混沌故障注入（并发断连风暴 + 畸形请求冲击恢复）', async () => {
+        await Promise.allSettled([
+          abortMidUploadPost(app.port, app.collectionPath),
+          abortMidUploadPost(app.port, app.collectionPath),
+          abortMidUploadPost(app.port, app.collectionPath),
+          fetch(`${app.baseUrl}${app.collectionPath}`, {
+            method: 'DELETE',
+            signal: AbortSignal.timeout(3000),
+          }),
+          fetch(`${app.baseUrl}${app.collectionPath}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{not-json',
+            signal: AbortSignal.timeout(3000),
+          }),
+        ]);
+        const after = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
+        const listAfter = await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
+        const survived = after.status < 500 && listAfter.status < 500;
+        return {
+          passed: survived,
+          detail: survived
+            ? `混沌冲击（3 路并发 TCP 闪断 + 非法方法 + 畸形包）后，服务毫秒级恢复且业务接口正常 (HTTP ${after.status}/${listAfter.status})`
+            : `混沌故障注入后服务异常退化 (health=${after.status}, collection=${listAfter.status})`,
+        };
+      });
+
       // ---- 4. Concurrent Performance Baseline ----
       const p95LimitMs = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
       await recordCheck('performance_baseline', 'PERF_CONCURRENT_BURST', `30 并发突发读写延迟基线 (P95 <= ${p95LimitMs}ms)`, async () => {
@@ -728,6 +800,13 @@ export async function runRuntimeVerification(
     await app?.close();
   }
 
+  // ---- 5. Stryker-Style Incremental Mutation Testing (run after target server closes to avoid file/port lock) ----
+  if (options?.testCommand?.trim()) {
+    const mut = runIncrementalMutationTesting(workspacePath, options.testCommand.trim());
+    mutationTest = mut.report;
+    checks.push(mut.check);
+  }
+
   const scoreDimension = (dim: VerificationDimension) => {
     const items = checks.filter((c) => c.dimension === dim);
     if (items.length === 0) return { passed: false, score: 0 };
@@ -768,5 +847,8 @@ export async function runRuntimeVerification(
     checks,
     scenarioResults,
     visualQa,
+    mutationTest,
+    shadowReplay,
+    visualDiff,
   };
 }

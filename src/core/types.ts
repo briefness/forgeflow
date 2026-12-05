@@ -1,6 +1,9 @@
 import type { LoopGuardVerdict } from './anti-loop.js';
 import type { CodeReviewReport } from './code-reviewer.js';
+import type { LessonRecord } from './lessons-memory.js';
+import type { LivePreviewInfo } from './preview-manager.js';
 import type { QualityScorecard } from './quality-gate.js';
+import type { FeatureFlagRecord } from './release-policy.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
 import type { SandboxMode } from './sandbox.js';
 
@@ -220,6 +223,7 @@ export interface ProjectRecord {
   repoUrl: string | null;
   gitDeliveryMode: GitDeliveryMode;
   canaryEnabled: boolean;
+  freezeWindows: string | null;
   mobileTestTarget: MobileTestTarget;
   mobileDeviceEndpoint: string | null;
   mobileStrictRealDevice: boolean;
@@ -382,6 +386,7 @@ export interface CreateProjectInput {
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;
   canaryEnabled?: boolean;
+  freezeWindows?: string | null;
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
@@ -408,6 +413,7 @@ export interface UpdateProjectInput {
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;
   canaryEnabled?: boolean;
+  freezeWindows?: string | null;
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
@@ -453,6 +459,9 @@ export interface RunDetail {
   releaseTags: string[];
   incidents: IncidentRecord[];
   watchdogStatus: WatchdogProjectStatus | null;
+  lessons: LessonRecord[];
+  featureFlags: FeatureFlagRecord[];
+  livePreview: LivePreviewInfo | null;
 }
 
 export interface PipelineStreamEvent {

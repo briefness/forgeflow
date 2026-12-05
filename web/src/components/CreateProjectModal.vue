@@ -37,6 +37,7 @@ const webhookUrl = ref('');
 const repoUrl = ref('');
 const gitDeliveryMode = ref<'direct-push' | 'pull-request'>('direct-push');
 const canaryEnabled = ref(false);
+const freezeWindows = ref('');
 const mobileTestTarget = ref<MobileTestTarget>('auto');
 const mobileDeviceEndpoint = ref('');
 const mobileStrictRealDevice = ref(false);
@@ -118,6 +119,7 @@ function handleSubmit() {
     repoUrl: repoUrl.value.trim() || null,
     gitDeliveryMode: gitDeliveryMode.value,
     canaryEnabled: canaryEnabled.value,
+    freezeWindows: freezeWindows.value.trim() || null,
     mobileTestTarget: mobileTestTarget.value,
     mobileDeviceEndpoint: mobileDeviceEndpoint.value.trim() || null,
     mobileStrictRealDevice: mobileStrictRealDevice.value,
@@ -369,6 +371,18 @@ function handleSubmit() {
             <input v-model="canaryEnabled" type="checkbox" class="h-4 w-4" />
             <span>启用金丝雀灰度发布（10% 观测 → 100% 全量 / 异常撤回）</span>
           </label>
+        </div>
+        <div class="pt-1">
+          <label for="freeze-windows-input" class="block text-xs font-medium mb-1">
+            发布冻结窗规则（可选，如周五晚与周末禁止普通上线，P0 事故热修自动破窗）
+          </label>
+          <input
+            id="freeze-windows-input"
+            v-model="freezeWindows"
+            type="text"
+            placeholder="Fri 17:00-23:59,Sat 00:00-23:59,Sun 00:00-23:59"
+            class="ff-input text-xs font-mono"
+          />
         </div>
       </div>
 

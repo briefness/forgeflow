@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,12 +9,27 @@ import {
   TeamAuthService,
   type UserRole,
 } from '../core/auth.js';
+import { handleChatOpsWebhook } from '../core/chatops.js';
 import { ForgeFlowDB } from '../core/db.js';
 import { listReleaseTags } from '../core/git.js';
+import {
+  deleteProjectLesson,
+  listProjectLessons,
+  recordProjectLesson,
+  type LessonCategory,
+} from '../core/lessons-memory.js';
 import { detectMobileToolchain } from '../core/mobile-verifier.js';
 import { PipelineOrchestrator } from '../core/orchestrator.js';
+import { LivePreviewManager } from '../core/preview-manager.js';
+import {
+  deleteFeatureFlag,
+  listFeatureFlags,
+  upsertFeatureFlag,
+} from '../core/release-policy.js';
+import { bootWorkspaceServer } from '../core/runtime-verifier.js';
+import { runShadowTrafficReplay } from '../core/shadow-replay.js';
 import { ProductionWatchdog } from '../core/watchdog.js';
-import { listProfiles } from '../core/profiles/registry.js';
+import { getProfileById, listProfiles, recommendProfile } from '../core/profiles/registry.js';
 import { RunnerRegistry } from '../core/runners/registry.js';
 import { isDockerAvailable } from '../core/sandbox.js';
 import {
@@ -37,6 +53,7 @@ export interface ServerApp {
   db: ForgeFlowDB;
   orchestrator: PipelineOrchestrator;
   watchdog: ProductionWatchdog;
+  previewManager: LivePreviewManager;
   runners: RunnerRegistry;
   auth: TeamAuthService;
   gracefulShutdown: (signalName?: string) => Promise<void>;
@@ -183,7 +200,9 @@ export function createForgeFlowServer(options?: {
     maxConcurrency: options?.maxConcurrency,
   });
   const watchdog = new ProductionWatchdog(db, orchestrator);
+  const previewManager = new LivePreviewManager();
   orchestrator.setWatchdogStatusProvider((projectId) => watchdog.getStatus(projectId));
+  orchestrator.setPreviewManager(previewManager);
   watchdog.start();
   const loginLimiter = new LoginRateLimiter();
   orchestrator.recoverInterruptedRuns();
@@ -295,6 +314,41 @@ export function createForgeFlowServer(options?: {
             'clear-site-data': '"cookies", "storage"',
           }
         );
+      }
+
+      // ---- Inbound ChatOps Command Gateway (Feishu Bot / Slack / Generic Webhook) ----
+      if (method === 'POST' && pathname === '/api/chatops/webhook') {
+        const body = await readJsonBody<Record<string, unknown>>(req, maxBodyBytes);
+        if (body.type === 'url_verification' && typeof body.challenge === 'string') {
+          return sendJson(res, 200, { challenge: body.challenge });
+        }
+
+        const expectedToken = process.env.FORGEFLOW_CHATOPS_TOKEN?.trim() || '';
+        const providedHeader = String(req.headers['x-chatops-token'] ?? '').trim();
+        const providedBearer = extractRequestToken(req) ?? '';
+        const candidate = providedHeader || providedBearer;
+        const tokenMatched =
+          Boolean(expectedToken) &&
+          candidate.length === expectedToken.length &&
+          crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(expectedToken));
+
+        if (!tokenMatched) {
+          if (expectedToken) {
+            return sendJson(res, 401, { error: 'ChatOps Webhook 鉴权失败（无效或缺失 x-chatops-token）' });
+          }
+          if (auth.isTeamAuthActive()) {
+            const actor = auth.authenticate(req);
+            if (!actor) {
+              return sendJson(res, 401, { error: '未登录或未配置 FORGEFLOW_CHATOPS_TOKEN' });
+            }
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可执行 ChatOps 指令' });
+            }
+          }
+        }
+
+        const result = await handleChatOpsWebhook(body, db, orchestrator);
+        return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       // ---- Protected API Boundary ----
@@ -491,6 +545,149 @@ export function createForgeFlowServer(options?: {
           return sendJson(res, 200, { keys });
         }
 
+        // ---- Cross-Iteration Lessons-Learned Immunity Memory ----
+        const lessonsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/lessons$/);
+        if (lessonsMatch) {
+          const projectId = decodeURIComponent(lessonsMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          if (method === 'GET') {
+            return sendJson(res, 200, { lessons: listProjectLessons(project.workspacePath) });
+          }
+          if (method === 'POST') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可写入免疫记忆库' });
+            }
+            const body = await readJsonBody<{
+              category?: LessonCategory;
+              title?: string;
+              rule?: string;
+            }>(req, maxBodyBytes);
+            const category: LessonCategory =
+              body.category && ['incident', 'gate_feedback', 'repair_pattern', 'manual'].includes(body.category)
+                ? body.category
+                : 'manual';
+            const lesson = recordProjectLesson(project.workspacePath, {
+              category,
+              title: body.title ?? '',
+              rule: body.rule ?? '',
+              source: actorTag,
+            });
+            return sendJson(res, 201, {
+              lesson,
+              lessons: listProjectLessons(project.workspacePath),
+            });
+          }
+        }
+
+        const deleteLessonMatch = pathname.match(/^\/api\/projects\/([^/]+)\/lessons\/([^/]+)$/);
+        if (deleteLessonMatch && method === 'DELETE') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可删除免疫记忆' });
+          }
+          const projectId = decodeURIComponent(deleteLessonMatch[1]!);
+          const lessonId = decodeURIComponent(deleteLessonMatch[2]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          const deleted = deleteProjectLesson(project.workspacePath, lessonId);
+          return sendJson(res, deleted ? 200 : 404, {
+            deleted,
+            lessons: listProjectLessons(project.workspacePath),
+          });
+        }
+
+        // ---- OpenFeature-Style Project Feature Flags (instant kill-switch) ----
+        const flagsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/flags$/);
+        if (flagsMatch) {
+          const projectId = decodeURIComponent(flagsMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          if (method === 'GET') {
+            return sendJson(res, 200, { flags: listFeatureFlags(project.workspacePath) });
+          }
+          if (method === 'POST') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可修改特性开关' });
+            }
+            const body = await readJsonBody<{
+              key?: string;
+              enabled?: boolean;
+              rolloutPercent?: number;
+              description?: string;
+            }>(req, maxBodyBytes);
+            const flags = upsertFeatureFlag(project.workspacePath, {
+              key: body.key ?? '',
+              enabled: Boolean(body.enabled),
+              rolloutPercent: body.rolloutPercent,
+              description: body.description,
+              actor: actorTag,
+            });
+            return sendJson(res, 200, { flags });
+          }
+        }
+
+        const deleteFlagMatch = pathname.match(/^\/api\/projects\/([^/]+)\/flags\/([^/]+)$/);
+        if (deleteFlagMatch && method === 'DELETE') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可删除特性开关' });
+          }
+          const projectId = decodeURIComponent(deleteFlagMatch[1]!);
+          const key = decodeURIComponent(deleteFlagMatch[2]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          const flags = deleteFeatureFlag(project.workspacePath, key);
+          return sendJson(res, 200, { flags });
+        }
+
+        // ---- On-Demand GoReplay-Style Shadow Traffic Replay ----
+        const shadowReplayMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shadow-replay$/);
+        if (shadowReplayMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可触发影子流量回放' });
+          }
+          const projectId = decodeURIComponent(shadowReplayMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          const body = await readJsonBody<{
+            productionUrl?: string;
+            stagingBaseUrl?: string;
+            paths?: string[];
+          }>(req, maxBodyBytes);
+          const prodUrl = body.productionUrl?.trim() || project.productionUrl;
+          if (!prodUrl) {
+            return sendJson(res, 400, { error: '请先配置项目 productionUrl 或在请求中传入 productionUrl' });
+          }
+          if (body.stagingBaseUrl?.trim()) {
+            const result = await runShadowTrafficReplay({
+              productionUrl: prodUrl,
+              stagingBaseUrl: body.stagingBaseUrl.trim(),
+              paths: body.paths,
+            });
+            return sendJson(res, 200, result);
+          }
+          const profile = project.resolvedProfileId
+            ? (getProfileById(project.resolvedProfileId) ??
+              recommendProfile(project.requirement, project.requestedProfileId).profile)
+            : recommendProfile(project.requirement, project.requestedProfileId).profile;
+          const booted = await bootWorkspaceServer(project.workspacePath, profile.targetType, {
+            startCommand: project.appStartCommand,
+            healthPath: project.appHealthPath,
+          });
+          if (!booted) {
+            return sendJson(res, 400, { error: '当前项目工作区无法启动临时预发实例进行影子回放' });
+          }
+          try {
+            const result = await runShadowTrafficReplay({
+              productionUrl: prodUrl,
+              stagingBaseUrl: booted.baseUrl,
+              paths: body.paths ?? [...new Set([booted.healthPath, booted.collectionPath])],
+            });
+            return sendJson(res, 200, result);
+          } finally {
+            await booted.close();
+          }
+        }
+
         // ---- Day-2 Production Operations: Incidents, Instant Rollback, Watchdog Probe, Auto-Hotfix ----
         const incidentsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/incidents$/);
         if (incidentsMatch) {
@@ -581,6 +778,33 @@ export function createForgeFlowServer(options?: {
             triggeredBy: actorTag,
           });
           return sendJson(res, 201, { run });
+        }
+
+        // ---- Ephemeral Live Preview Controls (Gate 2 Click-Through) ----
+        const previewStatusMatch = pathname.match(/^\/api\/runs\/([^/]+)\/preview\/status$/);
+        if (previewStatusMatch && method === 'GET') {
+          const runId = decodeURIComponent(previewStatusMatch[1]!);
+          return sendJson(res, 200, { preview: previewManager.getStatus(runId) });
+        }
+
+        const previewStartMatch = pathname.match(/^\/api\/runs\/([^/]+)\/preview\/start$/);
+        if (previewStartMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可启动临时预览环境' });
+          }
+          const runId = decodeURIComponent(previewStartMatch[1]!);
+          const preview = await orchestrator.startPreviewForRun(runId);
+          return sendJson(res, 200, { preview });
+        }
+
+        const previewStopMatch = pathname.match(/^\/api\/runs\/([^/]+)\/preview\/stop$/);
+        if (previewStopMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可停止临时预览环境' });
+          }
+          const runId = decodeURIComponent(previewStopMatch[1]!);
+          const stopped = await orchestrator.stopPreviewForRun(runId);
+          return sendJson(res, 200, { stopped });
         }
 
         // ---- Runs ----
@@ -714,6 +938,23 @@ export function createForgeFlowServer(options?: {
         return sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
       }
 
+      // ---- Ephemeral Live Preview Reverse Proxy (/preview/:runId/*) ----
+      const previewProxyMatch = pathname.match(/^\/preview\/([^/]+)(\/.*)?$/);
+      if (previewProxyMatch) {
+        if (auth.isTeamAuthActive() && !auth.authenticate(req)) {
+          return sendJson(res, 401, { error: '请先登录团队账号后再访问实时预览环境' });
+        }
+        const runId = decodeURIComponent(previewProxyMatch[1]!);
+        const subPath = previewProxyMatch[2];
+        if (!subPath) {
+          res.writeHead(302, { location: `/preview/${encodeURIComponent(runId)}/` });
+          res.end();
+          return;
+        }
+        previewManager.proxyHttpRequest(runId, `${subPath}${url.search}`, req, res);
+        return;
+      }
+
       // ---- Static Web UI in production ----
       if (fs.existsSync(staticDir)) {
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -753,6 +994,7 @@ export function createForgeFlowServer(options?: {
   server.on('close', () => {
     clearInterval(sseHeartbeat);
     watchdog.stop();
+    void previewManager.stopAll();
     orchestrator.off('stream', onStream);
     for (const client of sseClients) {
       client.end();
@@ -762,6 +1004,7 @@ export function createForgeFlowServer(options?: {
 
   const gracefulShutdown = async (signalName = 'SIGTERM'): Promise<void> => {
     watchdog.stop();
+    await previewManager.stopAll();
     await orchestrator.shutdown(signalName);
     await new Promise<void>((resolve) => {
       if (!server.listening) {
@@ -782,7 +1025,7 @@ export function createForgeFlowServer(options?: {
     }
   };
 
-  return { server, db, orchestrator, watchdog, runners, auth, gracefulShutdown };
+  return { server, db, orchestrator, watchdog, previewManager, runners, auth, gracefulShutdown };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -22,8 +22,11 @@ import type {
   UserRole,
 } from '../../../src/core/auth.js';
 import type { MobileToolchainStatus } from '../../../src/core/mobile-verifier.js';
+import type { LessonCategory, LessonRecord } from '../../../src/core/lessons-memory.js';
+import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
 import type { ProfileMeta } from '../../../src/core/profiles/types.js';
 import type { QueueStatus } from '../../../src/core/queue.js';
+import type { FeatureFlagRecord } from '../../../src/core/release-policy.js';
 import type { RunnerInfo } from '../../../src/core/runners/types.js';
 import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
 
@@ -348,6 +351,55 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     });
+  },
+
+  startPreview(runId: string): Promise<{ preview: LivePreviewInfo }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/preview/start`, {
+      method: 'POST',
+    });
+  },
+
+  stopPreview(runId: string): Promise<{ stopped: boolean }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/preview/stop`, {
+      method: 'POST',
+    });
+  },
+
+  addLesson(
+    projectId: string,
+    payload: { category?: LessonCategory; title: string; rule: string }
+  ): Promise<{ lesson: LessonRecord; lessons: LessonRecord[] }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/lessons`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteLesson(
+    projectId: string,
+    lessonId: string
+  ): Promise<{ deleted: boolean; lessons: LessonRecord[] }> {
+    return request(
+      `/api/projects/${encodeURIComponent(projectId)}/lessons/${encodeURIComponent(lessonId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  upsertFlag(
+    projectId: string,
+    payload: { key: string; enabled: boolean; rolloutPercent?: number; description?: string }
+  ): Promise<{ flags: FeatureFlagRecord[] }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/flags`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFlag(projectId: string, key: string): Promise<{ flags: FeatureFlagRecord[] }> {
+    return request(
+      `/api/projects/${encodeURIComponent(projectId)}/flags/${encodeURIComponent(key)}`,
+      { method: 'DELETE' }
+    );
   },
 
   subscribeEvents(

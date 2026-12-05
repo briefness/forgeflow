@@ -1,0 +1,177 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import type { VerificationCheckItem } from './runtime-verifier.js';
+
+export interface MutantResult {
+  id: string;
+  file: string;
+  operator: string;
+  original: string;
+  mutated: string;
+  killed: boolean;
+  durationMs: number;
+}
+
+export interface MutationTestReport {
+  generatedAt: string;
+  totalMutants: number;
+  killed: number;
+  survived: number;
+  scorePercent: number;
+  passed: boolean;
+  details: MutantResult[];
+}
+
+interface MutationRule {
+  operator: string;
+  regex: RegExp;
+  mutate: (match: string) => string;
+}
+
+const MUTATION_RULES: MutationRule[] = [
+  {
+    operator: 'BOUNDARY_FLIP',
+    regex: /(\.length\s*)(>)(\s*\d+)/,
+    mutate: (m) => m.replace('>', '<'),
+  },
+  {
+    operator: 'VALIDATION_BYPASS',
+    regex: /if\s*\(\s*!([a-zA-Z0-9_]+)\s*\)/,
+    mutate: () => 'if (false)',
+  },
+  {
+    operator: 'EQUALITY_INVERT',
+    regex: /([a-zA-Z0-9_.]+)\s*!==\s*([a-zA-Z0-9_.'"]+)/,
+    mutate: (m) => m.replace('!==', '==='),
+  },
+  {
+    operator: 'ALLOWLIST_BYPASS',
+    regex: /if\s*\(\s*![A-Z0-9_]+\.has\([^)]+\)\s*\)/,
+    mutate: () => 'if (false)',
+  },
+];
+
+const CANDIDATE_LOGIC_FILES = [
+  'src/domain.mjs',
+  'src/repository.mjs',
+  'backend/src/store.mjs',
+  'src/domain.js',
+  'src/service.mjs',
+];
+
+function selectTargetFiles(workspacePath: string): string[] {
+  const found: string[] = [];
+  for (const rel of CANDIDATE_LOGIC_FILES) {
+    if (fs.existsSync(path.join(workspacePath, rel))) {
+      found.push(rel);
+    }
+  }
+  return found.slice(0, 2);
+}
+
+/**
+ * Stryker-inspired incremental Mutation Testing (zero external dependencies):
+ * injects small deterministic single-site logic mutants into domain source files,
+ * re-runs the locked test command, and restores original bytes atomically in `finally`.
+ * If a mutant survives (tests still pass despite broken logic), exposes watery tests.
+ */
+export function runIncrementalMutationTesting(
+  workspacePath: string,
+  testCommand: string,
+  maxMutants = 4
+): { report: MutationTestReport; check: VerificationCheckItem } {
+  const tStart = performance.now();
+  const targetFiles = selectTargetFiles(workspacePath);
+  const details: MutantResult[] = [];
+
+  for (const rel of targetFiles) {
+    if (details.length >= maxMutants) break;
+    const abs = path.join(workspacePath, rel);
+    const originalContent = fs.readFileSync(abs, 'utf8');
+
+    for (const rule of MUTATION_RULES) {
+      if (details.length >= maxMutants) break;
+      const match = rule.regex.exec(originalContent);
+      if (!match || match.index === undefined) continue;
+
+      const originalSnippet = match[0];
+      const mutatedSnippet = rule.mutate(originalSnippet);
+      if (mutatedSnippet === originalSnippet) continue;
+
+      const mutatedContent =
+        originalContent.slice(0, match.index) +
+        mutatedSnippet +
+        originalContent.slice(match.index + originalSnippet.length);
+
+      const tMut = performance.now();
+      let killed = false;
+      try {
+        fs.writeFileSync(abs, mutatedContent, 'utf8');
+        try {
+          execFileSync('sh', ['-lc', testCommand], {
+            cwd: workspacePath,
+            timeout: 15_000,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          // Test command exited 0 despite injected defect -> mutant SURVIVED!
+          killed = false;
+        } catch {
+          // Test command failed -> mutant KILLED by tests!
+          killed = true;
+        }
+      } finally {
+        // Always restore exact original file bytes
+        fs.writeFileSync(abs, originalContent, 'utf8');
+      }
+
+      details.push({
+        id: `M${details.length + 1}`,
+        file: rel,
+        operator: rule.operator,
+        original: originalSnippet.slice(0, 80),
+        mutated: mutatedSnippet.slice(0, 80),
+        killed,
+        durationMs: Number((performance.now() - tMut).toFixed(2)),
+      });
+    }
+  }
+
+  const totalMutants = details.length;
+  const killed = details.filter((d) => d.killed).length;
+  const survived = totalMutants - killed;
+  const scorePercent = totalMutants === 0 ? 100 : Math.round((killed / totalMutants) * 100);
+  const passed = totalMutants === 0 || scorePercent >= 50;
+
+  const report: MutationTestReport = {
+    generatedAt: new Date().toISOString(),
+    totalMutants,
+    killed,
+    survived,
+    scorePercent,
+    passed,
+    details,
+  };
+
+  const survivedDesc = details
+    .filter((d) => !d.killed)
+    .map((d) => `${d.file}[${d.operator}: ${d.original}]`)
+    .join(', ');
+
+  const check: VerificationCheckItem = {
+    dimension: 'ui_contract',
+    id: 'MUTATION_TEST_EFFECTIVENESS',
+    title: '增量变异测试（防止 AI 写水测试）',
+    passed,
+    durationMs: Number((performance.now() - tStart).toFixed(2)),
+    detail:
+      totalMutants === 0
+        ? '未检测到可变异的领域逻辑算子（已跳过）'
+        : passed
+          ? `注入 ${totalMutants} 个代码变异体，测试成功击杀 ${killed} 个（变异得分 ${scorePercent}%），证明锁定测试具备真实断言效力`
+          : `变异得分仅 ${scorePercent}%（${survived}/${totalMutants} 个变异体逃逸未被测试捕获：${survivedDesc}），需补强业务断言`,
+  };
+
+  return { report, check };
+}

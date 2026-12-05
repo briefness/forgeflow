@@ -79,6 +79,7 @@ export class ForgeFlowDB {
         repo_url TEXT,
         git_delivery_mode TEXT NOT NULL DEFAULT 'direct-push',
         canary_enabled INTEGER NOT NULL DEFAULT 0,
+        freeze_windows TEXT,
         mobile_test_target TEXT NOT NULL DEFAULT 'auto',
         mobile_device_endpoint TEXT,
         mobile_strict_real_device INTEGER NOT NULL DEFAULT 0,
@@ -206,6 +207,7 @@ export class ForgeFlowDB {
     this.ensureColumn('projects', 'repo_url', 'TEXT');
     this.ensureColumn('projects', 'git_delivery_mode', "TEXT NOT NULL DEFAULT 'direct-push'");
     this.ensureColumn('projects', 'canary_enabled', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('projects', 'freeze_windows', 'TEXT');
     this.ensureColumn('projects', 'mobile_test_target', "TEXT NOT NULL DEFAULT 'auto'");
     this.ensureColumn('projects', 'mobile_device_endpoint', 'TEXT');
     this.ensureColumn('projects', 'mobile_strict_real_device', 'INTEGER NOT NULL DEFAULT 0');
@@ -417,13 +419,13 @@ export class ForgeFlowDB {
         `INSERT INTO projects (
           id, name, slug, requirement, requested_profile_id, resolved_profile_id,
           workspace_path, runner_id, sandbox_mode, webhook_url, repo_url,
-          git_delivery_mode, canary_enabled,
+          git_delivery_mode, canary_enabled, freeze_windows,
           mobile_test_target, mobile_device_endpoint, mobile_strict_real_device,
           deploy_target, deploy_endpoint, app_start_command, app_health_path,
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
           require_gate_1, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -439,6 +441,7 @@ export class ForgeFlowDB {
         project.repoUrl,
         project.gitDeliveryMode,
         project.canaryEnabled ? 1 : 0,
+        project.freezeWindows,
         project.mobileTestTarget,
         project.mobileDeviceEndpoint,
         project.mobileStrictRealDevice ? 1 : 0,
@@ -513,6 +516,7 @@ export class ForgeFlowDB {
         | 'repoUrl'
         | 'gitDeliveryMode'
         | 'canaryEnabled'
+        | 'freezeWindows'
         | 'mobileTestTarget'
         | 'mobileDeviceEndpoint'
         | 'mobileStrictRealDevice'
@@ -536,7 +540,7 @@ export class ForgeFlowDB {
       .prepare(
         `UPDATE projects
          SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, webhook_url = ?,
-             repo_url = ?, git_delivery_mode = ?, canary_enabled = ?,
+             repo_url = ?, git_delivery_mode = ?, canary_enabled = ?, freeze_windows = ?,
              mobile_test_target = ?, mobile_device_endpoint = ?,
              mobile_strict_real_device = ?, deploy_target = ?, deploy_endpoint = ?,
              app_start_command = ?, app_health_path = ?,
@@ -554,6 +558,7 @@ export class ForgeFlowDB {
         patch.repoUrl !== undefined ? patch.repoUrl : current.repoUrl,
         patch.gitDeliveryMode ?? current.gitDeliveryMode,
         (patch.canaryEnabled ?? current.canaryEnabled) ? 1 : 0,
+        patch.freezeWindows !== undefined ? patch.freezeWindows : current.freezeWindows,
         patch.mobileTestTarget ?? current.mobileTestTarget,
         patch.mobileDeviceEndpoint !== undefined
           ? patch.mobileDeviceEndpoint
@@ -943,6 +948,7 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     repoUrl: r.repo_url ? String(r.repo_url) : null,
     gitDeliveryMode: r.git_delivery_mode === 'pull-request' ? 'pull-request' : 'direct-push',
     canaryEnabled: Number(r.canary_enabled ?? 0) === 1,
+    freezeWindows: r.freeze_windows ? String(r.freeze_windows) : null,
     mobileTestTarget: (String(r.mobile_test_target || 'auto') as MobileTestTarget),
     mobileDeviceEndpoint: r.mobile_device_endpoint ? String(r.mobile_device_endpoint) : null,
     mobileStrictRealDevice: Number(r.mobile_strict_real_device ?? 0) === 1,

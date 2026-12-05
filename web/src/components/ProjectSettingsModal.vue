@@ -34,6 +34,7 @@ const webhookUrl = ref('');
 const repoUrl = ref('');
 const gitDeliveryMode = ref<'direct-push' | 'pull-request'>('direct-push');
 const canaryEnabled = ref(false);
+const freezeWindows = ref('');
 const mobileTestTarget = ref<MobileTestTarget>('auto');
 const mobileDeviceEndpoint = ref('');
 const mobileStrictRealDevice = ref(false);
@@ -68,6 +69,7 @@ function syncFromProject(p: ProjectRecord | null) {
   repoUrl.value = p.repoUrl ?? '';
   gitDeliveryMode.value = p.gitDeliveryMode ?? 'direct-push';
   canaryEnabled.value = Boolean(p.canaryEnabled);
+  freezeWindows.value = p.freezeWindows ?? '';
   mobileTestTarget.value = p.mobileTestTarget ?? 'auto';
   mobileDeviceEndpoint.value = p.mobileDeviceEndpoint ?? '';
   mobileStrictRealDevice.value = Boolean(p.mobileStrictRealDevice);
@@ -128,6 +130,7 @@ function handleSubmit() {
     repoUrl: repoUrl.value.trim() || null,
     gitDeliveryMode: gitDeliveryMode.value,
     canaryEnabled: canaryEnabled.value,
+    freezeWindows: freezeWindows.value.trim() || null,
     mobileTestTarget: mobileTestTarget.value,
     mobileDeviceEndpoint: mobileDeviceEndpoint.value.trim() || null,
     mobileStrictRealDevice: mobileStrictRealDevice.value,
@@ -329,6 +332,18 @@ function handleSubmit() {
             <input v-model="canaryEnabled" type="checkbox" class="h-4 w-4" />
             <span>金丝雀灰度 10%→100% 发布</span>
           </label>
+        </div>
+        <div class="pt-1">
+          <label for="edit-freeze-windows" class="block text-xs font-medium mb-1">
+            发布冻结窗规则（可选，P0 事故热修自动破窗）
+          </label>
+          <input
+            id="edit-freeze-windows"
+            v-model="freezeWindows"
+            type="text"
+            placeholder="Fri 17:00-23:59,Sat 00:00-23:59,Sun 00:00-23:59"
+            class="ff-input text-xs font-mono"
+          />
         </div>
       </div>
 

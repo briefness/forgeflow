@@ -42,10 +42,18 @@ flowchart LR
 - **移动端 7 种真机池策略（支持自选 + 自动兜底）**（`src/core/mobile-verifier.ts`）：
   - `auto`（真机优先自动降级兜底）、`local-usb`（本机 USB 真机 / iOS 模拟器）、`remote-adb`（GADS / Sonic / STF 远程 ADB 隧道 + logcat）、`appium-farm`（Appium Device Farm / Sonic / GADS HTTP API）、`cloud-farm`（BrowserStack / Firebase / Maestro Cloud）、`redroid-docker`（开源云手机容器）、`contract-only`（纯云端契约兜底），另支持 `mobileStrictRealDevice` 强制真机门禁开关。
   - 静态与运行时同步校验 Store 配置（`app.json` / `eas.json`）、Maestro 与 `testID` 100% 交叉匹配、SafeArea / `>=44pt` 触控热区、离线重试与明文密钥禁令。
-- **API / 安全 / 弱网 / 性能四维实测**（`src/core/runtime-verifier.ts`）：子进程隔离起服，动态执行 SQLi / XSS / 路径穿越 / 畸形与超大包 DoS / 安全响应头检测（DAST）、Slow-3G 慢分片与半途断连恢复探针、30 并发混合读写 P95 延迟与吞吐基线。
+- **API / 安全 / 弱网 / 混沌 / 性能 / 变异测试与像素对比全维实测**（`src/core/runtime-verifier.ts`, `src/core/mutation-tester.ts`, `src/core/shadow-replay.ts`）：
+  - 子进程隔离起服，动态执行 SQLi / XSS / 路径穿越 / 畸形与超大包 DoS / 安全响应头检测（DAST）、Slow-3G 慢分片、半途断连与 **混沌故障注入（并发 TCP 闪断风暴 + 畸形冲击恢复）**、30 并发混合读写 P95 延迟与吞吐基线。
+  - **Stryker 式增量变异测试**：自动向核心业务逻辑注入单点变异体并重跑锁定测试（`finally` 原子恢复原字节），测试无法击杀变异体直接暴露并拦截「AI 写水测试」。
+  - **Argos 式版本间像素基线回归对比**：纯 Node 解码 PNG 逐像素对比上个稳定版截图基线（S6 发布后自动存档基线），精准拦截意外样式崩坏与分辨率突变。
+  - **GoReplay 式只读影子流量回放**：当配置了 `productionUrl` 时，自动将只读请求同时回放至生产基线与预发候选实例，提前拦截状态码退化与 JSON 破坏性字段缺失。
+- **Gate 2 临时在线实时预览环境**（`src/core/preview-manager.ts`）：类似 Vercel Preview / Uffizzi，在审批前一键拉起当前版本的隔离预览服务并通过 `/preview/:runId/` 反向代理直接点击体验真机效果，审批完成或空闲 15 分钟自动回收释放端口。
 
-### 3. 本地 & 云端多目标发布（S6）
+### 3. 本地 & 云端多目标发布与安全护栏（S6）
 - **平台自身**：支持本地单机零登录模式（`local`）与云端团队多人 RBAC 模式（`team`，`admin` / `developer` / `viewer` + Personal API Token `ff_pat_*` + 登录限流 `429` + 包体上限 `413` + 完整 CSP/安全头）。
+- **发布冻结窗 & OpenFeature 式特性开关**（`src/core/release-policy.ts`）：支持配置如 `Fri 17:00-23:59,Sat 00:00-23:59,Sun 00:00-23:59` 发布冻结窗（普通发布自动停在 `GATE_FREEZE_WINDOW` 等待管理员破窗，P0 事故热修自动放行）；内置项目级特性开关（`FF_FLAG_*` / `FORGEFLOW_FLAGS_JSON`），将「代码部署」与「功能放量」解耦，支持免发版秒级开关止血。
+- **跨迭代踩坑免疫记忆库**（`src/core/lessons-memory.ts`）：借鉴航空黑匣子与 Mem0，自动把历史线上事故、人工卡点打回批注与团队铁律（带密钥脱敏与提示词注入准入拦截）沉淀至 `.pipeline/lessons-learned.md`，并在每次后续迭代自动注入 AI 提示词上下文，防止重蹈覆辙。
+- **双向 ChatOps 群聊指令网关**（`src/core/chatops.ts`）：提供 `POST /api/chatops/webhook`（支持飞书 `url_verification` 握手、飞书机器人事件与 Slack/通用 Webhook），在群聊直接发送 `/build`、`/status`、`/approve`、`/incident`、`/rollback` 驱动全流程。
 - **产物发布适配器与金丝雀灰度**（`src/core/deploy-adapter.ts`）：自由选择 `local-sandbox`（默认兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD，支持 Bearer + HMAC-SHA256 签名、自动回填 `productionUrl` 与 **Argo Rollouts 式 10% 金丝雀灰度观测 → 100% 全量放量 / 异常 0% 自动撤回**）、`ssh-docker`（远程 Linux SSH + Docker Compose）、`docker-local`（本机容器构建）、`eas-build`（Expo EAS 双端云打包）。回滚操作自动联动触发目标发布适配器把线上切回稳定版。
 
 ### 4. Day-2 线上巡检、止损回滚与 AI 自动热修

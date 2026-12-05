@@ -35,15 +35,23 @@ import {
   verifyTestLock,
   type TestLockManifest,
 } from './git.js';
+import { listProjectLessons, recordProjectLesson } from './lessons-memory.js';
 import { scanDestructiveMigrations } from './migration-guard.js';
 import {
   normalizeMobileTestTarget,
   validateMobileDeviceEndpoint,
 } from './mobile-verifier.js';
 import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
+import type { LivePreviewInfo, LivePreviewManager } from './preview-manager.js';
 import { getProfileById, recommendProfile } from './profiles/registry.js';
 import type { StackProfile } from './profiles/types.js';
 import { evaluateWorkspaceQuality, type QualityScorecard } from './quality-gate.js';
+import {
+  buildFeatureFlagEnv,
+  evaluateFreezeWindow,
+  listFeatureFlags,
+} from './release-policy.js';
+import { saveVisualBaselines } from './shadow-replay.js';
 import {
   runRuntimeVerification,
   type RuntimeVerificationReport,
@@ -101,6 +109,7 @@ export class PipelineOrchestrator extends EventEmitter {
   private readonly queue: RunConcurrencyQueue;
   private watchdogStatusProvider: ((projectId: string) => WatchdogProjectStatus | null) | null =
     null;
+  private previewManager: LivePreviewManager | null = null;
 
   constructor(
     private readonly db: ForgeFlowDB,
@@ -115,6 +124,44 @@ export class PipelineOrchestrator extends EventEmitter {
 
   setWatchdogStatusProvider(fn: (projectId: string) => WatchdogProjectStatus | null): void {
     this.watchdogStatusProvider = fn;
+  }
+
+  setPreviewManager(pm: LivePreviewManager): void {
+    this.previewManager = pm;
+  }
+
+  async startPreviewForRun(runId: string): Promise<LivePreviewInfo> {
+    if (!this.previewManager) {
+      throw new Error('实时预览管理器未初始化');
+    }
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error(`Project not found: ${run.projectId}`);
+    const profile = this.resolveProjectProfile(project);
+    const info = await this.previewManager.startPreview({
+      runId,
+      workspacePath: project.workspacePath,
+      targetType: profile.targetType,
+      boot: {
+        startCommand: project.appStartCommand,
+        healthPath: project.appHealthPath,
+      },
+    });
+    this.recordAudit(
+      run,
+      'live_preview_started',
+      run.currentStage,
+      'preview-manager',
+      `已启动临时在线实时预览环境：${info.previewUrl}（有效期至 ${info.expiresAt}）`,
+      { previewUrl: info.previewUrl, port: info.port }
+    );
+    return info;
+  }
+
+  async stopPreviewForRun(runId: string): Promise<boolean> {
+    if (!this.previewManager) return false;
+    return this.previewManager.stopPreview(runId);
   }
 
   getQueueStatus(): QueueStatus {
@@ -144,6 +191,7 @@ export class PipelineOrchestrator extends EventEmitter {
         new Promise((resolve) => setTimeout(resolve, 4000)),
       ]);
     }
+    await this.previewManager?.stopAll();
   }
 
   recoverInterruptedRuns(): RunRecord[] {
@@ -212,6 +260,7 @@ export class PipelineOrchestrator extends EventEmitter {
       repoUrl,
       gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
       canaryEnabled: Boolean(input.canaryEnabled),
+      freezeWindows: input.freezeWindows?.trim() || null,
       mobileTestTarget,
       mobileDeviceEndpoint,
       mobileStrictRealDevice: Boolean(input.mobileStrictRealDevice),
@@ -324,6 +373,8 @@ export class PipelineOrchestrator extends EventEmitter {
             : 'direct-push'
           : undefined,
       canaryEnabled: input.canaryEnabled,
+      freezeWindows:
+        input.freezeWindows !== undefined ? input.freezeWindows?.trim() || null : undefined,
       mobileTestTarget: input.mobileTestTarget !== undefined ? nextMobileTarget : undefined,
       mobileDeviceEndpoint: cleanMobileEndpoint,
       mobileStrictRealDevice: input.mobileStrictRealDevice,
@@ -379,6 +430,7 @@ export class PipelineOrchestrator extends EventEmitter {
         this.queue.removeQueued(run.id);
         this.abortControllers.get(run.id)?.abort();
       }
+      void this.previewManager?.stopPreview(run.id);
       this.liveLogs.delete(run.id);
     }
 
@@ -627,6 +679,18 @@ export class PipelineOrchestrator extends EventEmitter {
     };
 
     this.db.insertIncident(incident);
+
+    // Cross-iteration immunity memory: record production incident into .pipeline/lessons-learned.md
+    try {
+      recordProjectLesson(project.workspacePath, {
+        category: 'incident',
+        title: `线上事故：${incident.title}`,
+        rule: `严防复发（来源 ${incident.source}/${incident.severity}）：${incident.errorDetail.slice(0, 260)}`,
+        source: incident.reportedBy,
+      });
+    } catch {
+      // Non-fatal if workspace not initialized or blocked by admission control
+    }
 
     const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
     if (latestRun) {
@@ -951,6 +1015,7 @@ export class PipelineOrchestrator extends EventEmitter {
           : 'rejected';
 
     const updatedGate = this.db.resolveGate(gateId, targetStatus, cleanNote, actor)!;
+    void this.previewManager?.stopPreview(run.id);
     this.recordAudit(
       run,
       'gate_resolved',
@@ -979,6 +1044,19 @@ export class PipelineOrchestrator extends EventEmitter {
       const entry = `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`;
       fs.appendFileSync(feedbackPath, entry, 'utf8');
 
+      if (cleanNote) {
+        try {
+          recordProjectLesson(project.workspacePath, {
+            category: 'gate_feedback',
+            title: `人工卡点退回规范 (${gate.gateKey})`,
+            rule: cleanNote,
+            source: actor,
+          });
+        } catch {
+          // Non-fatal if blocked by admission control
+        }
+      }
+
       const rewindStage: StageId =
         gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : gate.stageId;
       this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });
@@ -994,7 +1072,8 @@ export class PipelineOrchestrator extends EventEmitter {
     const resumeSameStage =
       gate.gateKey === 'GATE_CIRCUIT_BREAKER' ||
       gate.gateKey === 'GATE_LOOP_GUARD' ||
-      gate.gateKey === 'GATE_BUDGET_EXCEEDED';
+      gate.gateKey === 'GATE_BUDGET_EXCEEDED' ||
+      gate.gateKey === 'GATE_FREEZE_WINDOW';
 
     if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') {
       this.db.updateRun(run.id, { errorMessage: null });
@@ -1045,6 +1124,9 @@ export class PipelineOrchestrator extends EventEmitter {
     const releaseTags = listReleaseTags(project.workspacePath);
     const incidents = this.db.listIncidentsForProject(project.id);
     const watchdogStatus = this.watchdogStatusProvider?.(project.id) ?? null;
+    const lessons = listProjectLessons(project.workspacePath);
+    const featureFlags = listFeatureFlags(project.workspacePath);
+    const livePreview = this.previewManager?.getStatus(runId) ?? null;
 
     return {
       project,
@@ -1065,6 +1147,9 @@ export class PipelineOrchestrator extends EventEmitter {
       releaseTags,
       incidents,
       watchdogStatus,
+      lessons,
+      featureFlags,
+      livePreview,
     };
   }
 
@@ -1175,6 +1260,21 @@ export class PipelineOrchestrator extends EventEmitter {
       if (v.performance) {
         lines.push(
           `- **并发压测基线**: ${v.performance.concurrency} 并发 · 错误率 ${v.performance.errorRatePercent}% · P50=${v.performance.p50Ms}ms · P95=${v.performance.p95Ms}ms · 吞吐 ${v.performance.rps} req/s`
+        );
+      }
+      if (v.mutationTest) {
+        lines.push(
+          `- **增量变异测试（防 AI 写水测试）**: 得分 ${v.mutationTest.scorePercent}%（击杀 ${v.mutationTest.killed}/${v.mutationTest.totalMutants} 个变异体 · ${v.mutationTest.passed ? 'PASSED' : 'FAILED'}）`
+        );
+      }
+      if (v.visualDiff) {
+        lines.push(
+          `- **Argos 像素基线回归对比**: 最大像素变化 ${v.visualDiff.maxDiffPercent}%（${v.visualDiff.passed ? 'PASSED' : 'FAILED'}）`
+        );
+      }
+      if (v.shadowReplay) {
+        lines.push(
+          `- **影子流量回放（生产 vs 预发）**: ${v.shadowReplay.endpoints.length} 条只读契约比对（${v.shadowReplay.passed ? 'PASSED' : 'FAILED'}）`
         );
       }
       for (const c of v.checks) {
@@ -1627,6 +1727,8 @@ export class PipelineOrchestrator extends EventEmitter {
             startCommand: project.appStartCommand,
             healthPath: project.appHealthPath,
           },
+          testCommand: profile.commands.test,
+          productionUrl: project.productionUrl,
         });
         fs.writeFileSync(
           path.join(project.workspacePath, verifyReportRel),
@@ -1883,7 +1985,42 @@ export class PipelineOrchestrator extends EventEmitter {
       };
     }
 
-    // S6_DEPLOY_VERIFY with Release Tag & Auto-Rollback
+    // S6_DEPLOY_VERIFY with Release Freeze Windows, Release Tag, Visual Baseline & Auto-Rollback
+    const freezeEval = evaluateFreezeWindow(project.freezeWindows);
+    const isEmergencyHotfix = Boolean(run.changeRequest?.startsWith('[HOTFIX'));
+    const freezeBreakGlassApproved = this.db
+      .listGates(run.id)
+      .some((g) => g.gateKey === 'GATE_FREEZE_WINDOW' && g.status === 'approved');
+
+    if (freezeEval.frozen && !isEmergencyHotfix && !freezeBreakGlassApproved) {
+      this.recordAudit(
+        run,
+        'freeze_window_blocked',
+        stageId,
+        'release-policy',
+        freezeEval.reason,
+        { matchedRule: freezeEval.matchedRule }
+      );
+      this.pauseAtGate(
+        run,
+        stageId,
+        'GATE_FREEZE_WINDOW',
+        `发布冻结窗拦截（${freezeEval.matchedRule ?? 'policy'}）`,
+        freezeEval.reason
+      );
+      return { summary: freezeEval.reason, artifacts: [], pausedForGate: true };
+    }
+    if (freezeEval.frozen && isEmergencyHotfix) {
+      this.recordAudit(
+        run,
+        'freeze_window_hotfix_bypass',
+        stageId,
+        'release-policy',
+        `检测到 P0 线上事故热修，已按破窗策略绕过冻结窗（${freezeEval.matchedRule ?? 'policy'}）继续发布`,
+        { matchedRule: freezeEval.matchedRule }
+      );
+    }
+
     const previousTags = listReleaseTags(project.workspacePath);
     const health = await this.runProfileCommand(
       project,
@@ -1994,6 +2131,9 @@ export class PipelineOrchestrator extends EventEmitter {
     if (prodDeploy.deployedUrl && !project.productionUrl) {
       this.db.updateProjectSettings(project.id, { productionUrl: prodDeploy.deployedUrl });
     }
+
+    // Save verified screenshots as Argos-style pixel regression baselines for future iterations
+    saveVisualBaselines(project.workspacePath);
 
     return { summary: `${res.summary} (Tag: ${tagName})`, artifacts: res.filesWritten };
   }
@@ -2340,7 +2480,10 @@ export class PipelineOrchestrator extends EventEmitter {
     command: string,
     signal?: AbortSignal
   ): Promise<{ ok: boolean; output: string }> {
-    const projectEnv = loadProjectEnv(project.workspacePath);
+    const projectEnv = {
+      ...loadProjectEnv(project.workspacePath),
+      ...buildFeatureFlagEnv(project.workspacePath),
+    };
     const onLog = (chunk: string, stream: 'stdout' | 'stderr') => {
       this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk);
     };
