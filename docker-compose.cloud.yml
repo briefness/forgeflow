@@ -1,0 +1,61 @@
+services:
+  forgeflow:
+    build:
+      context: .
+      args:
+        # Set FORGEFLOW_INSTALL_VERIFICATION_TOOLS=false for a slim image without Chromium/ADB
+        INSTALL_VERIFICATION_TOOLS: "${FORGEFLOW_INSTALL_VERIFICATION_TOOLS:-true}"
+    container_name: forgeflow-cloud
+    restart: unless-stopped
+    shm_size: "512m"
+    ports:
+      - "4318:4318"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4318/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    environment:
+      PORT: "4318"
+      FORGEFLOW_AUTH_MODE: "team"
+      FORGEFLOW_MAX_CONCURRENCY: "3"
+      FORGEFLOW_SANDBOX_IMAGE: "node:22-alpine"
+      # Maps container /app/data/workspaces back to host path for sibling Docker sandbox containers
+      FORGEFLOW_CONTAINER_DATA_DIR: "/app/data"
+      FORGEFLOW_HOST_DATA_DIR: "${FORGEFLOW_HOST_DATA_DIR:-}"
+      # Alternatively uncomment below to share volumes directly from this container:
+      # FORGEFLOW_SANDBOX_VOLUMES_FROM: "forgeflow-cloud"
+      # FORGEFLOW_COOKIE_SECURE: "true"
+      # Optional: connect remote real mobile devices (GADS / Sonic / Appium Device Farm / BrowserStack / ReDroid)
+      # FORGEFLOW_ADB_REMOTE_HOST: "192.168.1.50:5555"
+      # FORGEFLOW_APPIUM_FARM_URL: "http://192.168.1.60:4723"
+      # FORGEFLOW_CLOUD_DEVICE_FARM_URL: "https://api.device-farm.example.com/v1/runs"
+      # FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN: ""
+      # FORGEFLOW_REDROID_ADDR: "redroid:5555"
+      # Optional: configure unattended alerts & direct LLM API keys
+      # FORGEFLOW_DEFAULT_WEBHOOK_URL: "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+      # FORGEFLOW_WEBHOOK_SECRET: "change_me"
+      # OPENAI_API_KEY: ""
+      # ANTHROPIC_API_KEY: ""
+      # GEMINI_API_KEY: ""
+    volumes:
+      # Use a host bind mount (or set FORGEFLOW_HOST_DATA_DIR to an absolute host path)
+      - ${FORGEFLOW_HOST_DATA_DIR:-./data}:/app/data
+      # Mount Docker socket to enable container-level sandbox execution for generated projects
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Optional: mount host SSH keys read-only when using ssh-docker deploy target
+      # - ~/.ssh:/root/.ssh:ro
+
+  # Opt-in Open-Source Cloud Android Container (ReDroid) for Linux servers without physical USB phones
+  # Start with: docker compose -f docker-compose.cloud.yml --profile mobile-redroid up -d --build
+  redroid:
+    image: redroid/redroid:13.0.0-latest
+    container_name: forgeflow-redroid
+    profiles:
+      - mobile-redroid
+    privileged: true
+    ports:
+      - "5555:5555"
+    command:
+      - androidboot.redroid_gpu_mode=guest

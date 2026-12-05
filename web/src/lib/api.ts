@@ -1,0 +1,379 @@
+import type {
+  CreateProjectInput,
+  DeployTarget,
+  GateAction,
+  GateRecord,
+  IncidentRecord,
+  IncidentSeverity,
+  LiveLogEntry,
+  MobileTestTarget,
+  PipelineStreamEvent,
+  ProjectRecord,
+  RunDetail,
+  RunRecord,
+  StageId,
+  UpdateProjectInput,
+  WatchdogProjectStatus,
+} from '../../../src/core/types.js';
+import type {
+  ApiTokenSummary,
+  AuthenticatedActor,
+  UserRecord,
+  UserRole,
+} from '../../../src/core/auth.js';
+import type { MobileToolchainStatus } from '../../../src/core/mobile-verifier.js';
+import type { ProfileMeta } from '../../../src/core/profiles/types.js';
+import type { QueueStatus } from '../../../src/core/queue.js';
+import type { RunnerInfo } from '../../../src/core/runners/types.js';
+import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
+
+export interface MobileTestTargetMeta {
+  id: MobileTestTarget;
+  label: string;
+  description: string;
+  needsEndpoint: boolean;
+  endpointPlaceholder?: string;
+}
+
+export interface DeployTargetMeta {
+  id: DeployTarget;
+  label: string;
+  description: string;
+  needsEndpoint: boolean;
+  endpointPlaceholder?: string;
+}
+
+export interface MetaPayload {
+  stages: {
+    id: StageId;
+    order: number;
+    label: string;
+    description: string;
+  }[];
+  profiles: ProfileMeta[];
+  runners: RunnerInfo[];
+  dockerAvailable: boolean;
+  browserToolchain: BrowserToolchainStatus;
+  mobileToolchain: MobileToolchainStatus;
+  mobileTestTargets: MobileTestTargetMeta[];
+  deployTargets: DeployTargetMeta[];
+  queue: QueueStatus;
+  teamAuthActive: boolean;
+  currentUser: AuthenticatedActor;
+}
+
+export interface AuthStatePayload {
+  teamAuthActive: boolean;
+  hasUsers: boolean;
+  user: AuthenticatedActor | null;
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('当前处于离线断网状态，请恢复网络连接后重试');
+  }
+
+  const timeoutMs = init?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, timeoutSignal])
+    : timeoutSignal;
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+      ...init,
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new Error(`网络请求超时（>${Math.round(timeoutMs / 1000)}s），弱网环境下请稍后重试`, {
+        cause: err,
+      });
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('网络连接已中断，请检查网络后重试', { cause: err });
+    }
+    throw new Error(
+      err instanceof Error ? `网络异常：${err.message}` : '网络请求失败，请检查服务连接',
+      { cause: err }
+    );
+  }
+
+  let data: (T & { error?: string }) | null = null;
+  try {
+    data = (await res.json()) as T & { error?: string };
+  } catch {
+    if (!res.ok) {
+      throw new Error(`服务响应异常 (${res.status})`);
+    }
+    return {} as T;
+  }
+
+  if (!res.ok) {
+    throw new Error(data.error ?? `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  getAuthMe(): Promise<AuthStatePayload> {
+    return request<AuthStatePayload>('/api/auth/me');
+  },
+
+  bootstrapAdmin(payload: {
+    username: string;
+    displayName: string;
+    password: string;
+  }): Promise<{ user: UserRecord; token: string }> {
+    return request('/api/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  login(username: string, password: string): Promise<{ user: UserRecord; token: string }> {
+    return request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return request('/api/auth/logout', { method: 'POST' });
+  },
+
+  listUsers(): Promise<{ users: UserRecord[] }> {
+    return request('/api/users');
+  },
+
+  createUser(payload: {
+    username: string;
+    displayName: string;
+    password: string;
+    role: UserRole;
+  }): Promise<{ user: UserRecord }> {
+    return request('/api/users', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  updateUser(
+    userId: string,
+    payload: { role?: UserRole; password?: string }
+  ): Promise<{ user: UserRecord }> {
+    return request(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteUser(userId: string): Promise<{ deleted: boolean }> {
+    return request(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listApiTokens(): Promise<{ tokens: ApiTokenSummary[] }> {
+    return request('/api/auth/tokens');
+  },
+
+  createApiToken(name: string): Promise<{ token: string; summary: ApiTokenSummary }> {
+    return request('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  revokeApiToken(tokenId: string): Promise<{ revoked: boolean }> {
+    return request(`/api/auth/tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getMeta(): Promise<MetaPayload> {
+    return request<MetaPayload>('/api/meta');
+  },
+
+  listProjects(): Promise<{ projects: ProjectRecord[] }> {
+    return request<{ projects: ProjectRecord[] }>('/api/projects');
+  },
+
+  createProject(
+    input: CreateProjectInput & { autoStart?: boolean }
+  ): Promise<{ project: ProjectRecord; run: RunRecord | null }> {
+    return request('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      timeoutMs: 30_000,
+    });
+  },
+
+  updateProject(
+    projectId: string,
+    patch: UpdateProjectInput
+  ): Promise<{ project: ProjectRecord }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteProject(projectId: string): Promise<{ deleted: boolean }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  startRun(projectId: string, changeRequest?: string): Promise<{ run: RunRecord }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/runs`, {
+      method: 'POST',
+      body: JSON.stringify({ changeRequest }),
+    });
+  },
+
+  resumeRun(runId: string): Promise<{ run: RunRecord }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: 'POST',
+    });
+  },
+
+  cancelRun(runId: string, reason?: string): Promise<{ run: RunRecord }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+
+  getRunDetail(runId: string): Promise<RunDetail> {
+    return request<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`);
+  },
+
+  getRunLogs(runId: string): Promise<{ logs: LiveLogEntry[] }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/logs`);
+  },
+
+  getWorkspaceFile(runId: string, relPath: string): Promise<{ path: string; content: string }> {
+    return request(
+      `/api/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(relPath)}`
+    );
+  },
+
+  getExportUrl(runId: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/export`;
+  },
+
+  getDownloadUrl(runId: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/download`;
+  },
+
+  getScreenshotUrl(runId: string, filename: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/screenshots/${encodeURIComponent(filename)}`;
+  },
+
+  saveSecret(projectId: string, key: string, value: string): Promise<{ keys: string[] }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/secrets`, {
+      method: 'POST',
+      body: JSON.stringify({ key, value }),
+    });
+  },
+
+  deleteSecret(projectId: string, key: string): Promise<{ keys: string[] }> {
+    return request(
+      `/api/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(key)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  resolveGate(
+    gateId: string,
+    action: GateAction,
+    note?: string
+  ): Promise<{ gate: GateRecord }> {
+    return request(`/api/gates/${encodeURIComponent(gateId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ action, note }),
+    });
+  },
+
+  rollbackProject(
+    projectId: string,
+    payload: { targetTag?: string; reason?: string; incidentId?: string }
+  ): Promise<{ rolledBackTo: string; commitSha: string | null; pushed: boolean }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  probeProduction(projectId: string): Promise<{ watchdogStatus: WatchdogProjectStatus }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/probe`, {
+      method: 'POST',
+    });
+  },
+
+  reportIncident(
+    projectId: string,
+    payload: {
+      title: string;
+      errorDetail: string;
+      severity: IncidentSeverity;
+      autoRollback?: boolean;
+      autoHotfix?: boolean;
+    }
+  ): Promise<{ incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/incidents`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  startHotfix(incidentId: string): Promise<{ incident: IncidentRecord; run: RunRecord }> {
+    return request(`/api/incidents/${encodeURIComponent(incidentId)}/hotfix`, {
+      method: 'POST',
+    });
+  },
+
+  resolveIncident(incidentId: string, note?: string): Promise<{ incident: IncidentRecord }> {
+    return request(`/api/incidents/${encodeURIComponent(incidentId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    });
+  },
+
+  subscribeEvents(
+    onEvent: (event: PipelineStreamEvent) => void,
+    onConnectionChange?: (connected: boolean, reconnected: boolean) => void
+  ): () => void {
+    const es = new EventSource('/api/events', { withCredentials: true });
+    let hadDisconnect = false;
+
+    const pipelineListener = (ev: MessageEvent) => {
+      try {
+        onEvent(JSON.parse(ev.data) as PipelineStreamEvent);
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const connectedListener = () => {
+      onConnectionChange?.(true, hadDisconnect);
+      hadDisconnect = false;
+    };
+
+    const errorListener = () => {
+      hadDisconnect = true;
+      onConnectionChange?.(false, false);
+    };
+
+    es.addEventListener('pipeline', pipelineListener);
+    es.addEventListener('connected', connectedListener);
+    es.addEventListener('error', errorListener);
+
+    return () => {
+      es.removeEventListener('pipeline', pipelineListener);
+      es.removeEventListener('connected', connectedListener);
+      es.removeEventListener('error', errorListener);
+      es.close();
+    };
+  },
+};

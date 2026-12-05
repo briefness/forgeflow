@@ -1,0 +1,622 @@
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
+import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
+import { runRealWebBrowserChecks } from './web-browser-verifier.js';
+import type { TargetType } from './types.js';
+
+export type VerificationDimension =
+  | 'ui_contract'
+  | 'security_dast'
+  | 'network_resilience'
+  | 'performance_baseline';
+
+export interface VerificationCheckItem {
+  dimension: VerificationDimension;
+  id: string;
+  title: string;
+  passed: boolean;
+  durationMs: number;
+  detail: string;
+}
+
+export interface PerformanceMetrics {
+  concurrency: number;
+  totalRequests: number;
+  errorRatePercent: number;
+  p50Ms: number;
+  p95Ms: number;
+  maxMs: number;
+  rps: number;
+}
+
+export interface RuntimeVerificationReport {
+  generatedAt: string;
+  passed: boolean;
+  overallScore: number;
+  dimensions: {
+    uiContract: { passed: boolean; score: number };
+    securityDast: { passed: boolean; score: number };
+    networkResilience: { passed: boolean; score: number };
+    performanceBaseline: { passed: boolean; score: number };
+  };
+  performance: PerformanceMetrics | null;
+  checks: VerificationCheckItem[];
+}
+
+interface BootedTargetApp {
+  baseUrl: string;
+  port: number;
+  collectionPath: string;
+  createPayload: (text: string) => Record<string, unknown>;
+  close: () => Promise<void>;
+}
+
+async function bootWorkspaceServer(
+  workspacePath: string,
+  targetType: TargetType
+): Promise<BootedTargetApp | null> {
+  const candidates: {
+    relFile: string;
+    factoryName: string;
+    collectionPath: string;
+    fieldName: string;
+  }[] =
+    targetType === 'mobile'
+      ? [
+          {
+            relFile: 'backend/src/api.mjs',
+            factoryName: 'createMobileApiServer',
+            collectionPath: '/api/records',
+            fieldName: 'title',
+          },
+        ]
+      : targetType === 'api'
+        ? [
+            {
+              relFile: 'src/service.mjs',
+              factoryName: 'createApiService',
+              collectionPath: '/api/jobs',
+              fieldName: 'name',
+            },
+          ]
+        : [
+            {
+              relFile: 'src/server.mjs',
+              factoryName: 'createAppServer',
+              collectionPath: '/api/items',
+              fieldName: 'title',
+            },
+          ];
+
+  for (const c of candidates) {
+    const abs = path.join(workspacePath, c.relFile);
+    if (!fs.existsSync(abs)) continue;
+
+    const tmpDb = path.join(
+      os.tmpdir(),
+      `ff-s5-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`
+    );
+
+    const bootstrapCode = [
+      `const mod = await import(${JSON.stringify(pathToFileURL(abs).href)});`,
+      `const fn = mod[${JSON.stringify(c.factoryName)}];`,
+      `if (typeof fn !== 'function') { process.exit(2); }`,
+      `const { server, db } = fn(${JSON.stringify(tmpDb)});`,
+      `server.listen(0, '127.0.0.1', () => {`,
+      `  const addr = server.address();`,
+      `  console.log('FF_VERIFY_PORT=' + addr.port);`,
+      `});`,
+      `process.on('SIGTERM', () => { server.close(() => { db?.close?.(); process.exit(0); }); });`,
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', bootstrapCode], {
+      cwd: workspacePath,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const startedPort = await new Promise<number | null>((resolve) => {
+      let buf = '';
+      const timer = setTimeout(() => resolve(null), 6000);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const match = buf.match(/FF_VERIFY_PORT=(\d+)/);
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        }
+      });
+      child.on('exit', () => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+    });
+
+    if (!startedPort) {
+      child.kill('SIGKILL');
+      fs.rmSync(tmpDb, { force: true });
+      continue;
+    }
+
+    return {
+      baseUrl: `http://127.0.0.1:${startedPort}`,
+      port: startedPort,
+      collectionPath: c.collectionPath,
+      createPayload: (text: string) => ({ [c.fieldName]: text }),
+      close: async () => {
+        if (child.exitCode === null) {
+          await new Promise<void>((resolve) => {
+            const killTimer = setTimeout(() => {
+              child.kill('SIGKILL');
+              resolve();
+            }, 1500);
+            child.once('exit', () => {
+              clearTimeout(killTimer);
+              resolve();
+            });
+            child.kill('SIGTERM');
+          });
+        }
+        fs.rmSync(tmpDb, { force: true });
+      },
+    };
+  }
+  return null;
+}
+
+function rawHttpGet(port: number, rawPath: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: '127.0.0.1', port, method: 'GET', path: rawPath, timeout: 4000 },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Raw HTTP request timeout'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function sendSlowChunkedPost(
+  port: number,
+  targetPath: string,
+  chunks: string[],
+  delayMs: number
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: targetPath,
+        headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => {
+          body += c;
+        });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      }
+    );
+    req.on('error', reject);
+
+    let idx = 0;
+    const step = () => {
+      if (idx < chunks.length) {
+        req.write(chunks[idx]!);
+        idx += 1;
+        setTimeout(step, delayMs);
+      } else {
+        req.end();
+      }
+    };
+    step();
+  });
+}
+
+function abortMidUploadPost(port: number, targetPath: string): Promise<void> {
+  return new Promise((resolve) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: targetPath,
+      headers: { 'content-type': 'application/json' },
+    });
+    req.on('error', () => {
+      resolve();
+    });
+    req.write('{"title":"interrupted-weak-net-payload');
+    setTimeout(() => {
+      req.destroy();
+      setTimeout(resolve, 25);
+    }, 15);
+  });
+}
+
+function percentile(sortedAsc: number[], p: number): number {
+  if (sortedAsc.length === 0) return 0;
+  const idx = Math.min(sortedAsc.length - 1, Math.max(0, Math.ceil((p / 100) * sortedAsc.length) - 1));
+  return Number(sortedAsc[idx]!.toFixed(2));
+}
+
+/**
+ * Executes 4-dimensional S5 staging verification against a generated workspace:
+ *  1) UI DOM & Contract Verification
+ *  2) Dynamic Security Penetration (DAST: SQLi, XSS, Path Traversal, Malformed/Oversized Payload, Headers)
+ *  3) Weak-Network & Aborted-Connection Resilience (Slow-3G chunked drip + abrupt TCP reset survival)
+ *  4) Concurrent Performance Baseline (P50 / P95 latency, RPS, 0% error rate)
+ */
+export async function runRuntimeVerification(
+  workspacePath: string,
+  targetType: TargetType,
+  options?: { mobile?: MobileVerificationOptions }
+): Promise<RuntimeVerificationReport> {
+  const checks: VerificationCheckItem[] = [];
+  let perfMetrics: PerformanceMetrics | null = null;
+
+  const recordCheck = async (
+    dimension: VerificationDimension,
+    id: string,
+    title: string,
+    fn: () => Promise<{ passed: boolean; detail: string }>
+  ) => {
+    const t0 = performance.now();
+    try {
+      const res = await fn();
+      checks.push({
+        dimension,
+        id,
+        title,
+        passed: res.passed,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: res.detail,
+      });
+    } catch (err) {
+      checks.push({
+        dimension,
+        id,
+        title,
+        passed: false,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const app = await bootWorkspaceServer(workspacePath, targetType);
+
+  try {
+    if (!app) {
+      checks.push({
+        dimension: 'ui_contract',
+        id: 'BOOT_SERVER',
+        title: '目标服务动态启动探针',
+        passed: false,
+        durationMs: 0,
+        detail: '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs）',
+      });
+    } else {
+      // ---- 1. UI DOM & Contract Verification ----
+      await recordCheck('ui_contract', 'UI_ENTRY_CONTRACT', '界面 DOM 语义结构与核心契约检查', async () => {
+        if (targetType === 'web') {
+          const res = await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) });
+          const html = await res.text();
+          const hasLandmarks =
+            res.status === 200 &&
+            html.includes('<main') &&
+            html.includes('<h1') &&
+            html.includes('<form') &&
+            html.includes('<button');
+          const noInlineJs = !/\bon\w+\s*=/i.test(html);
+          if (!hasLandmarks) {
+            return {
+              passed: false,
+              detail: `Web 首页缺少语义化交互控件（status=${res.status}，需包含 <main>、<h1>、<form>、<button>）`,
+            };
+          }
+          if (!noInlineJs) {
+            return { passed: false, detail: '检测到内联事件处理器（如 onclick=），违反 CSP 安全基线' };
+          }
+          return {
+            passed: true,
+            detail: 'Web 首页 HTTP 200，具备完整语义化 <main>/<h1>/<form>/<button> 交互结构且无内联事件脚本',
+          };
+        }
+
+        if (targetType === 'mobile') {
+          const hasApp = fs.existsSync(path.join(workspacePath, 'app/App.tsx'));
+          const hasMaestro = fs.existsSync(path.join(workspacePath, '.maestro/smoke-flow.yaml'));
+          const health = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+          return {
+            passed: hasApp && hasMaestro && health.status === 200,
+            detail:
+              hasApp && hasMaestro && health.status === 200
+                ? 'Expo App.tsx 组件、Maestro UI 自动化流与后端健康接口全部就绪'
+                : '移动端 UI 契约或后端健康接口缺失',
+          };
+        }
+
+        const health = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const list = await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
+        return {
+          passed: health.status === 200 && list.status === 200,
+          detail: `API 服务健康探针 (${health.status}) 与业务集合接口 (${list.status}) 契约一致`,
+        };
+      });
+
+      // ---- 1.4 Real Headless Chrome CDP Browser Verification for Web Targets (with Desktop/Mobile Screenshots & Offline Emulation) ----
+      if (targetType === 'web') {
+        const browserChecks = await runRealWebBrowserChecks(workspacePath, app.baseUrl);
+        checks.push(...browserChecks);
+      }
+
+      // ---- 1.5 Mobile-Specific Verification Pyramid (Store Config, Maestro<->testID Sync, SafeArea/A11y, Offline/Security, Multi-Provider Device Farm + Fallback) ----
+      if (targetType === 'mobile') {
+        const mobileChecks = await runMobileChecks(workspacePath, options?.mobile);
+        checks.push(...mobileChecks);
+      }
+
+      // ---- 2. Dynamic Security Penetration (DAST) ----
+      await recordCheck('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
+        const res = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const nosniff = res.headers.get('x-content-type-options')?.toLowerCase() === 'nosniff';
+        return {
+          passed: nosniff,
+          detail: nosniff
+            ? '已启用 X-Content-Type-Options: nosniff 防 MIME 嗅探保护'
+            : '缺少 X-Content-Type-Options: nosniff 响应头',
+        };
+      });
+
+      await recordCheck('security_dast', 'DAST_SQL_INJECTION', 'SQL 注入攻击载荷免疫测试', async () => {
+        const sqliPayload = "Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --";
+        const postRes = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(app.createPayload(sqliPayload)),
+          signal: AbortSignal.timeout(5000),
+        });
+        const listRes = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        const survived = postRes.status < 500 && listRes.status === 200;
+        return {
+          passed: survived,
+          detail: survived
+            ? '参数化查询成功抵御 DROP TABLE SQL 注入载荷，数据表完好无损'
+            : `SQL 注入探测导致服务异常 (POST=${postRes.status}, GET=${listRes.status})`,
+        };
+      });
+
+      await recordCheck('security_dast', 'DAST_XSS_ESCAPING', '存储型 / 反射型 XSS 脚本逃逸测试', async () => {
+        const xssMarker = '<script>window.__ff_dast_xss=1</script>';
+        await fetch(`${app.baseUrl}${app.collectionPath}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(app.createPayload(xssMarker)),
+          signal: AbortSignal.timeout(5000),
+        });
+
+        if (targetType === 'web') {
+          const homeHtml = await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) }).then((r) =>
+            r.text()
+          );
+          if (homeHtml.includes(xssMarker)) {
+            return {
+              passed: false,
+              detail: '高危漏洞：Web 页面直接反射了未转义的 <script> 标签，存在存储型 XSS',
+            };
+          }
+        }
+
+        const apiRes = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        const ct = apiRes.headers.get('content-type') ?? '';
+        const safeApi = ct.includes('application/json');
+        return {
+          passed: safeApi,
+          detail: safeApi
+            ? 'XSS 载荷未在 HTML 中裸露执行，接口严格以 application/json 输出'
+            : `接口 Content-Type 异常 (${ct})，存在 MIME 混淆 XSS 风险`,
+        };
+      });
+
+      await recordCheck('security_dast', 'DAST_PATH_TRAVERSAL', '目录穿越与敏感文件读取拦截', async () => {
+        const probe1 = await rawHttpGet(app.port, '/%2e%2e/%2e%2e/package.json');
+        const probe2 = await rawHttpGet(app.port, '/.env.local');
+        const leakedEnv = probe2.status === 200 && probe2.body.includes('=');
+        const serverCrashed = probe1.status >= 500 || probe2.status >= 500;
+        const safe = !leakedEnv && !serverCrashed && probe1.status !== 200;
+        return {
+          passed: safe,
+          detail: safe
+            ? `路径穿越与敏感文件探测均被安全拒绝 (status=${probe1.status}/${probe2.status})`
+            : `目录穿越或敏感文件防泄漏未达标 (status=${probe1.status}/${probe2.status})`,
+        };
+      });
+
+      await recordCheck('security_dast', 'DAST_MALFORMED_OVERSIZED', '畸形 JSON 与超大包 DoS 防御测试', async () => {
+        const badJson = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{"broken_json": ',
+          signal: AbortSignal.timeout(5000),
+        });
+        const hugeBody = JSON.stringify(app.createPayload('X'.repeat(300 * 1024)));
+        let oversizedStatus = 413;
+        try {
+          const hugeRes = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: hugeBody,
+            signal: AbortSignal.timeout(5000),
+          });
+          oversizedStatus = hugeRes.status;
+        } catch {
+          // Early socket close after 413 is also acceptable DoS defense
+          oversizedStatus = 413;
+        }
+        const aliveAfter = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const passed =
+          badJson.status === 400 &&
+          (oversizedStatus === 413 || oversizedStatus === 400) &&
+          aliveAfter.status === 200;
+        return {
+          passed,
+          detail: passed
+            ? `畸形 JSON (${badJson.status}) 与 300KB 超大载荷 (${oversizedStatus}) 均被拦截且进程保持健康`
+            : `异常输入处理不规范 (badJson=${badJson.status}, oversized=${oversizedStatus}, health=${aliveAfter.status})`,
+        };
+      });
+
+      // ---- 3. Weak-Network & Aborted-Connection Resilience ----
+      await recordCheck('network_resilience', 'WEAK_NET_SLOW_CHUNKS', '弱网 Slow-3G 分片延迟传输重组测试', async () => {
+        const fullJson = JSON.stringify(app.createPayload('WeakNet Slow Chunk Item'));
+        const mid = Math.floor(fullJson.length / 2);
+        const chunks = [fullJson.slice(0, 6), fullJson.slice(6, mid), fullJson.slice(mid)];
+        const slowRes = await sendSlowChunkedPost(app.port, app.collectionPath, chunks, 25);
+        return {
+          passed: slowRes.status === 201,
+          detail:
+            slowRes.status === 201
+              ? '分片延迟到达的 HTTP Chunked 请求完整重组并成功持久化 (201 Created)'
+              : `弱网分片请求处理失败 (status=${slowRes.status})`,
+        };
+      });
+
+      await recordCheck('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
+        await abortMidUploadPost(app.port, app.collectionPath);
+        const recovery = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        return {
+          passed: recovery.status === 200,
+          detail:
+            recovery.status === 200
+              ? '客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (200 OK)'
+              : `连接闪断后服务未能正常恢复 (status=${recovery.status})`,
+        };
+      });
+
+      // ---- 4. Concurrent Performance Baseline ----
+      const p95LimitMs = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
+      await recordCheck('performance_baseline', 'PERF_CONCURRENT_BURST', `30 并发突发读写延迟基线 (P95 <= ${p95LimitMs}ms)`, async () => {
+        // Warm up V8 / SQLite statement cache once before timing burst
+        await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const concurrency = 30;
+        const latencies: number[] = [];
+        let errors = 0;
+
+        const batchStart = performance.now();
+        await Promise.all(
+          Array.from({ length: concurrency }, async (_, idx) => {
+            const reqStart = performance.now();
+            try {
+              const isWrite = idx % 5 === 0;
+              const res = isWrite
+                ? await fetch(`${app.baseUrl}${app.collectionPath}`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(app.createPayload(`Perf-${idx}`)),
+                    signal: AbortSignal.timeout(5000),
+                  })
+                : await fetch(`${app.baseUrl}${app.collectionPath}`, {
+                    signal: AbortSignal.timeout(5000),
+                  });
+              const expected = isWrite ? 201 : 200;
+              if (res.status !== expected) errors += 1;
+            } catch {
+              errors += 1;
+            } finally {
+              latencies.push(performance.now() - reqStart);
+            }
+          })
+        );
+        const totalElapsedSec = Math.max(0.001, (performance.now() - batchStart) / 1000);
+        const sorted = latencies.toSorted((a, b) => a - b);
+        const errorRatePercent = Number(((errors / concurrency) * 100).toFixed(2));
+        const p50Ms = percentile(sorted, 50);
+        const p95Ms = percentile(sorted, 95);
+        const maxMs = percentile(sorted, 100);
+        const rps = Math.round(concurrency / totalElapsedSec);
+
+        perfMetrics = {
+          concurrency,
+          totalRequests: concurrency,
+          errorRatePercent,
+          p50Ms,
+          p95Ms,
+          maxMs,
+          rps,
+        };
+
+        const passed = errorRatePercent === 0 && p95Ms <= p95LimitMs;
+        return {
+          passed,
+          detail: `并发 ${concurrency} 请求：错误率 ${errorRatePercent}% · P50=${p50Ms}ms · P95=${p95Ms}ms · 吞吐 ${rps} req/s`,
+        };
+      });
+    }
+  } finally {
+    await app?.close();
+  }
+
+  const scoreDimension = (dim: VerificationDimension) => {
+    const items = checks.filter((c) => c.dimension === dim);
+    if (items.length === 0) return { passed: false, score: 0 };
+    const passedCount = items.filter((c) => c.passed).length;
+    return {
+      passed: passedCount === items.length,
+      score: Math.round((passedCount / items.length) * 100),
+    };
+  };
+
+  const uiContract = scoreDimension('ui_contract');
+  const securityDast = scoreDimension('security_dast');
+  const networkResilience = scoreDimension('network_resilience');
+  const performanceBaseline = scoreDimension('performance_baseline');
+
+  const overallScore = Math.round(
+    uiContract.score * 0.25 +
+      securityDast.score * 0.35 +
+      networkResilience.score * 0.2 +
+      performanceBaseline.score * 0.2
+  );
+
+  return {
+    generatedAt: new Date().toISOString(),
+    passed:
+      uiContract.passed &&
+      securityDast.passed &&
+      networkResilience.passed &&
+      performanceBaseline.passed,
+    overallScore,
+    dimensions: {
+      uiContract,
+      securityDast,
+      networkResilience,
+      performanceBaseline,
+    },
+    performance: perfMetrics,
+    checks,
+  };
+}

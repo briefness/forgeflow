@@ -1,0 +1,19 @@
+name: Feature Request
+description: 提出新的能力建议、适配器支持或工作流优化
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你想解决的问题或场景。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 描述你期望的交互、配置或接口形态。
+    validations:
+      required: true

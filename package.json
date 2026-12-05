@@ -1,0 +1,41 @@
+{
+  "name": "forgeflow",
+  "version": "1.0.0",
+  "description": "Local & cloud team autonomous SDLC orchestration platform with multi-device verification, deploy adapters, and Day-2 incident ops",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.12.2",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/briefness/forgeflow.git"
+  },
+  "homepage": "https://github.com/briefness/forgeflow#readme",
+  "bugs": {
+    "url": "https://github.com/briefness/forgeflow/issues"
+  },
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"pnpm dev:server\" \"pnpm dev:web\"",
+    "dev:server": "tsx watch src/server/index.ts",
+    "dev:web": "vite --config vite.config.ts",
+    "build": "pnpm build:web && pnpm typecheck",
+    "build:web": "vite build --config vite.config.ts",
+    "start": "tsx src/server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.4",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "concurrently": "^9.1.2",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1",
+    "vitest": "^3.0.7"
+  }
+}

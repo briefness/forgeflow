@@ -1,0 +1,758 @@
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  canManageUsers,
+  canWriteProjects,
+  extractRequestToken,
+  TeamAuthService,
+  type UserRole,
+} from '../core/auth.js';
+import { ForgeFlowDB } from '../core/db.js';
+import { listReleaseTags } from '../core/git.js';
+import { detectMobileToolchain } from '../core/mobile-verifier.js';
+import { PipelineOrchestrator } from '../core/orchestrator.js';
+import { ProductionWatchdog } from '../core/watchdog.js';
+import { listProfiles } from '../core/profiles/registry.js';
+import { RunnerRegistry } from '../core/runners/registry.js';
+import { isDockerAvailable } from '../core/sandbox.js';
+import {
+  deleteProjectSecret,
+  listProjectSecretKeys,
+  saveProjectSecret,
+} from '../core/security.js';
+import {
+  DEPLOY_TARGETS,
+  MOBILE_TEST_TARGETS,
+  PIPELINE_STAGES,
+  type CreateProjectInput,
+  type GateAction,
+  type PipelineStreamEvent,
+  type UpdateProjectInput,
+} from '../core/types.js';
+import { detectBrowserToolchain } from '../core/web-browser-verifier.js';
+
+export interface ServerApp {
+  server: http.Server;
+  db: ForgeFlowDB;
+  orchestrator: PipelineOrchestrator;
+  watchdog: ProductionWatchdog;
+  runners: RunnerRegistry;
+  auth: TeamAuthService;
+}
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+const LOGIN_WINDOW_MS = 5 * 60_000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+class LoginRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  check(key: string): void {
+    const now = Date.now();
+    const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (recent.length >= LOGIN_MAX_ATTEMPTS) {
+      throw new HttpError(429, '登录尝试过于频繁，请 5 分钟后再试');
+    }
+    this.buckets.set(key, recent);
+  }
+
+  recordFailure(key: string): void {
+    const now = Date.now();
+    const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    recent.push(now);
+    this.buckets.set(key, recent);
+  }
+
+  reset(key: string): void {
+    this.buckets.delete(key);
+  }
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'permissions-policy': 'camera=(), geolocation=(), microphone=()',
+  'cross-origin-opener-policy': 'same-origin-allow-popups',
+  'cross-origin-resource-policy': 'same-origin',
+};
+
+const HTML_CSP_HEADER = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+};
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>
+): void {
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...(extraHeaders ?? {}),
+  });
+  res.end(JSON.stringify(body));
+}
+
+function buildSessionCookie(req: IncomingMessage, value: string, maxAgeSeconds: number): string {
+  const isHttps =
+    process.env.FORGEFLOW_COOKIE_SECURE === 'true' ||
+    String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
+  const securePart = isHttps ? '; Secure' : '';
+  return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${securePart}`;
+}
+
+function getClientIp(req: IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0]!.trim();
+  }
+  return req.socket.remoteAddress ?? 'unknown';
+}
+
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<T> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      throw new HttpError(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new HttpError(400, '请求体不是合法的 JSON 格式');
+  }
+}
+
+export function createForgeFlowServer(options?: {
+  dbPath?: string;
+  workspacesRoot?: string;
+  staticDir?: string;
+  enforceTeamAuth?: boolean;
+  maxConcurrency?: number;
+  maxBodyBytes?: number;
+}): ServerApp {
+  const rootDir = path.resolve(import.meta.dirname, '../..');
+  const dbPath = options?.dbPath ?? path.join(rootDir, 'data/forgeflow.sqlite');
+  const workspacesRoot = options?.workspacesRoot ?? path.join(rootDir, 'data/workspaces');
+  const staticDir = options?.staticDir ?? path.join(rootDir, 'dist/web');
+  const enforceTeamAuth =
+    options?.enforceTeamAuth ?? process.env.FORGEFLOW_AUTH_MODE === 'team';
+  const maxBodyBytes = options?.maxBodyBytes ?? MAX_JSON_BODY_BYTES;
+
+  const db = new ForgeFlowDB(dbPath);
+  const auth = new TeamAuthService(db, enforceTeamAuth);
+  const runners = new RunnerRegistry();
+  const orchestrator = new PipelineOrchestrator(db, runners, workspacesRoot, {
+    maxConcurrency: options?.maxConcurrency,
+  });
+  const watchdog = new ProductionWatchdog(db, orchestrator);
+  orchestrator.setWatchdogStatusProvider((projectId) => watchdog.getStatus(projectId));
+  watchdog.start();
+  const loginLimiter = new LoginRateLimiter();
+  orchestrator.recoverInterruptedRuns();
+
+  const sseClients = new Set<ServerResponse>();
+  const onStream = (event: PipelineStreamEvent) => {
+    const payload = `event: pipeline\ndata: ${JSON.stringify(event)}\n\n`;
+    for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      client.write(payload);
+    }
+  };
+  orchestrator.on('stream', onStream);
+
+  const sseHeartbeat = setInterval(() => {
+    for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      client.write(': ping\n\n');
+    }
+  }, 20_000);
+  sseHeartbeat.unref();
+
+  const server = http.createServer(async (req, res) => {
+    const rawUrl = req.url ?? '/';
+    if (rawUrl.includes('\0') || /(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e/i.test(rawUrl)) {
+      return sendJson(res, 400, { error: 'PATH_TRAVERSAL_BLOCKED: 非法请求路径' });
+    }
+    const url = new URL(rawUrl, 'http://127.0.0.1');
+    const method = req.method ?? 'GET';
+    const pathname = url.pathname;
+
+    try {
+      // ---- Public Health & Auth Endpoints ----
+      if (method === 'GET' && pathname === '/api/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'forgeflow',
+          authMode: auth.isTeamAuthActive() ? 'team' : 'local',
+          queue: orchestrator.getQueueStatus(),
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/me') {
+        const actor = auth.authenticate(req);
+        return sendJson(res, 200, {
+          teamAuthActive: auth.isTeamAuthActive(),
+          hasUsers: db.countUsers() > 0,
+          user: actor,
+        });
+      }
+
+      // First-time Team Admin bootstrap (only allowed when 0 users exist)
+      if (method === 'POST' && pathname === '/api/auth/bootstrap') {
+        if (db.countUsers() > 0) {
+          return sendJson(res, 403, { error: '团队管理员已初始化，请使用管理员账号登录添加成员' });
+        }
+        const body = await readJsonBody<{ username?: string; displayName?: string; password?: string }>(
+          req,
+          maxBodyBytes
+        );
+        const user = auth.registerUser({
+          username: body.username ?? 'admin',
+          displayName: body.displayName ?? '团队管理员',
+          password: body.password ?? '',
+          role: 'admin',
+        });
+        const { token } = auth.login(user.username, body.password ?? '');
+        return sendJson(
+          res,
+          201,
+          { user, token },
+          { 'set-cookie': buildSessionCookie(req, token, 604800) }
+        );
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readJsonBody<{ username?: string; password?: string }>(req, maxBodyBytes);
+        const rateKey = `${getClientIp(req)}::${(body.username ?? '').trim().toLowerCase()}`;
+        loginLimiter.check(rateKey);
+        try {
+          const { user, token } = auth.login(body.username ?? '', body.password ?? '');
+          loginLimiter.reset(rateKey);
+          return sendJson(
+            res,
+            200,
+            { user, token },
+            { 'set-cookie': buildSessionCookie(req, token, 604800) }
+          );
+        } catch (err) {
+          loginLimiter.recordFailure(rateKey);
+          throw err;
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/logout') {
+        auth.logout(extractRequestToken(req));
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          {
+            'set-cookie': buildSessionCookie(req, '', 0),
+            'clear-site-data': '"cookies", "storage"',
+          }
+        );
+      }
+
+      // ---- Protected API Boundary ----
+      if (pathname.startsWith('/api/')) {
+        const actor = auth.authenticate(req);
+        if (!actor) {
+          return sendJson(res, 401, { error: '未登录或会话已过期，请先登录团队账号' });
+        }
+        const actorTag = `${actor.username} (${actor.role})`;
+
+        // ---- SSE Live Stream ----
+        if (method === 'GET' && pathname === '/api/events') {
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+          });
+          res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, actor: actorTag })}\n\n`);
+          sseClients.add(res);
+          const cleanupClient = () => {
+            sseClients.delete(res);
+          };
+          req.on('close', cleanupClient);
+          req.on('error', cleanupClient);
+          res.on('error', cleanupClient);
+          return;
+        }
+
+        // ---- System Metadata ----
+        if (method === 'GET' && pathname === '/api/meta') {
+          return sendJson(res, 200, {
+            stages: PIPELINE_STAGES,
+            profiles: listProfiles(),
+            runners: runners.listInfo(),
+            dockerAvailable: isDockerAvailable(),
+            browserToolchain: detectBrowserToolchain(),
+            mobileToolchain: detectMobileToolchain(),
+            mobileTestTargets: MOBILE_TEST_TARGETS,
+            deployTargets: DEPLOY_TARGETS,
+            queue: orchestrator.getQueueStatus(),
+            teamAuthActive: auth.isTeamAuthActive(),
+            currentUser: actor,
+          });
+        }
+
+        // ---- Personal API Tokens ----
+        if (pathname === '/api/auth/tokens') {
+          if (method === 'GET') {
+            return sendJson(res, 200, { tokens: auth.listApiTokens(actor.id) });
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody<{ name?: string }>(req, maxBodyBytes);
+            const created = auth.createApiToken(actor.id, body.name ?? '');
+            return sendJson(res, 201, created);
+          }
+        }
+
+        const deleteTokenMatch = pathname.match(/^\/api\/auth\/tokens\/([^/]+)$/);
+        if (deleteTokenMatch && method === 'DELETE') {
+          const tokenId = decodeURIComponent(deleteTokenMatch[1]!);
+          const revoked = auth.revokeApiToken(tokenId, actor.id);
+          return sendJson(res, revoked ? 200 : 404, { revoked });
+        }
+
+        // ---- Team User Management (Admin only for write) ----
+        if (pathname === '/api/users') {
+          if (method === 'GET') {
+            return sendJson(res, 200, { users: db.listUsers() });
+          }
+          if (method === 'POST') {
+            if (!canManageUsers(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：仅 admin 角色可添加团队成员' });
+            }
+            const body = await readJsonBody<{
+              username?: string;
+              displayName?: string;
+              password?: string;
+              role?: UserRole;
+            }>(req, maxBodyBytes);
+            const role: UserRole =
+              body.role && ['admin', 'developer', 'viewer'].includes(body.role)
+                ? body.role
+                : 'developer';
+            const user = auth.registerUser({
+              username: body.username ?? '',
+              displayName: body.displayName ?? '',
+              password: body.password ?? '',
+              role,
+            });
+            return sendJson(res, 201, { user });
+          }
+        }
+
+        const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+        if (userMatch) {
+          const targetUserId = decodeURIComponent(userMatch[1]!);
+          if (method === 'PATCH') {
+            if (!canManageUsers(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：仅 admin 角色可修改成员权限或重置密码' });
+            }
+            const body = await readJsonBody<{ role?: UserRole; password?: string }>(req, maxBodyBytes);
+            const user = auth.updateUser(targetUserId, body);
+            return sendJson(res, 200, { user });
+          }
+          if (method === 'DELETE') {
+            if (!canManageUsers(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：仅 admin 角色可移除团队成员' });
+            }
+            const deleted = auth.deleteUser(targetUserId, actor.id);
+            return sendJson(res, deleted ? 200 : 404, { deleted });
+          }
+        }
+
+        // ---- Projects ----
+        if (method === 'GET' && pathname === '/api/projects') {
+          return sendJson(res, 200, { projects: db.listProjects() });
+        }
+
+        if (method === 'POST' && pathname === '/api/projects') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色仅支持只读审阅' });
+          }
+          const body = await readJsonBody<CreateProjectInput & { autoStart?: boolean }>(
+            req,
+            maxBodyBytes
+          );
+          const project = orchestrator.createProject({ ...body, createdBy: actorTag });
+          const run =
+            body.autoStart !== false
+              ? orchestrator.startRun(project.id, { triggeredBy: actorTag })
+              : null;
+          return sendJson(res, 201, { project: db.getProject(project.id), run });
+        }
+
+        const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+        if (projectMatch) {
+          const projectId = decodeURIComponent(projectMatch[1]!);
+          if (method === 'GET') {
+            const project = db.getProject(projectId);
+            if (!project) return sendJson(res, 404, { error: 'Project not found' });
+            const runs = db.listRunsForProject(projectId);
+            return sendJson(res, 200, { project, runs });
+          }
+          if (method === 'PATCH') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可修改项目配置' });
+            }
+            const body = await readJsonBody<UpdateProjectInput>(req, maxBodyBytes);
+            const project = orchestrator.updateProjectSettings(projectId, body, actorTag);
+            return sendJson(res, 200, { project });
+          }
+          if (method === 'DELETE') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可删除项目' });
+            }
+            const deleted = orchestrator.deleteProject(projectId, actorTag);
+            return sendJson(res, deleted ? 200 : 404, { deleted });
+          }
+        }
+
+        // ---- Project Secrets (.env.local) ----
+        const secretsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/secrets$/);
+        if (secretsMatch) {
+          const projectId = decodeURIComponent(secretsMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          if (method === 'GET') {
+            return sendJson(res, 200, { keys: listProjectSecretKeys(project.workspacePath) });
+          }
+          if (method === 'POST') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可修改项目密钥' });
+            }
+            const body = await readJsonBody<{ key?: string; value?: string }>(req, maxBodyBytes);
+            if (!body.key || typeof body.value !== 'string') {
+              return sendJson(res, 400, { error: '请提供合法的 key 与 value' });
+            }
+            const keys = saveProjectSecret(project.workspacePath, body.key, body.value);
+            return sendJson(res, 200, { keys });
+          }
+        }
+
+        const deleteSecretMatch = pathname.match(/^\/api\/projects\/([^/]+)\/secrets\/([^/]+)$/);
+        if (deleteSecretMatch && method === 'DELETE') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可删除项目密钥' });
+          }
+          const projectId = decodeURIComponent(deleteSecretMatch[1]!);
+          const key = decodeURIComponent(deleteSecretMatch[2]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          const keys = deleteProjectSecret(project.workspacePath, key);
+          return sendJson(res, 200, { keys });
+        }
+
+        // ---- Day-2 Production Operations: Incidents, Instant Rollback, Watchdog Probe, Auto-Hotfix ----
+        const incidentsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/incidents$/);
+        if (incidentsMatch) {
+          const projectId = decodeURIComponent(incidentsMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          if (method === 'GET') {
+            return sendJson(res, 200, {
+              incidents: db.listIncidentsForProject(projectId),
+              releaseTags: listReleaseTags(project.workspacePath),
+              watchdogStatus: watchdog.getStatus(projectId),
+            });
+          }
+          if (method === 'POST') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可上报线上事故' });
+            }
+            const body = await readJsonBody<Record<string, unknown>>(req, maxBodyBytes);
+            const result = orchestrator.reportIncident(projectId, {
+              ...body,
+              reportedBy: String(body.reportedBy ?? actorTag),
+            });
+            return sendJson(res, 201, result);
+          }
+        }
+
+        const rollbackMatch = pathname.match(/^\/api\/projects\/([^/]+)\/rollback$/);
+        if (rollbackMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可执行生产回滚' });
+          }
+          const projectId = decodeURIComponent(rollbackMatch[1]!);
+          const body = await readJsonBody<{
+            targetTag?: string;
+            reason?: string;
+            incidentId?: string;
+          }>(req, maxBodyBytes);
+          const result = orchestrator.rollbackProject(projectId, {
+            targetTag: body.targetTag,
+            reason: body.reason,
+            incidentId: body.incidentId,
+            actor: actorTag,
+          });
+          return sendJson(res, 200, result);
+        }
+
+        const probeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/probe$/);
+        if (probeMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可触发线上探测' });
+          }
+          const projectId = decodeURIComponent(probeMatch[1]!);
+          const status = await watchdog.probeProjectNow(projectId);
+          return sendJson(res, 200, { watchdogStatus: status });
+        }
+
+        const hotfixMatch = pathname.match(/^\/api\/incidents\/([^/]+)\/hotfix$/);
+        if (hotfixMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可发起 AI 热修' });
+          }
+          const incidentId = decodeURIComponent(hotfixMatch[1]!);
+          const result = orchestrator.startHotfixForIncident(incidentId, actorTag);
+          return sendJson(res, 201, result);
+        }
+
+        const resolveIncidentMatch = pathname.match(/^\/api\/incidents\/([^/]+)\/resolve$/);
+        if (resolveIncidentMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可关闭事故' });
+          }
+          const incidentId = decodeURIComponent(resolveIncidentMatch[1]!);
+          const body = await readJsonBody<{ note?: string }>(req, maxBodyBytes);
+          const incident = orchestrator.resolveIncident(incidentId, body.note, actorTag);
+          return sendJson(res, 200, { incident });
+        }
+
+        // ---- Start Run / Incremental Iteration ----
+        const startRunMatch = pathname.match(/^\/api\/projects\/([^/]+)\/runs$/);
+        if (startRunMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可发起运行' });
+          }
+          const projectId = decodeURIComponent(startRunMatch[1]!);
+          const body = await readJsonBody<{ changeRequest?: string }>(req, maxBodyBytes);
+          const run = orchestrator.startRun(projectId, {
+            changeRequest: body.changeRequest,
+            triggeredBy: actorTag,
+          });
+          return sendJson(res, 201, { run });
+        }
+
+        // ---- Runs ----
+        const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+        if (runMatch && method === 'GET') {
+          const runId = decodeURIComponent(runMatch[1]!);
+          const detail = orchestrator.getRunDetail(runId);
+          if (!detail) return sendJson(res, 404, { error: 'Run not found' });
+          return sendJson(res, 200, detail);
+        }
+
+        const logsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/logs$/);
+        if (logsMatch && method === 'GET') {
+          const runId = decodeURIComponent(logsMatch[1]!);
+          const run = db.getRun(runId);
+          if (!run) return sendJson(res, 404, { error: 'Run not found' });
+          return sendJson(res, 200, { logs: orchestrator.getRunLogs(runId) });
+        }
+
+        const resumeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/resume$/);
+        if (resumeMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可断点续跑' });
+          }
+          const runId = decodeURIComponent(resumeMatch[1]!);
+          const run = orchestrator.resumeRun(runId, actorTag);
+          return sendJson(res, 200, { run });
+        }
+
+        const cancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+        if (cancelMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可中止运行' });
+          }
+          const runId = decodeURIComponent(cancelMatch[1]!);
+          const body = await readJsonBody<{ reason?: string }>(req, maxBodyBytes);
+          const run = orchestrator.cancelRun(runId, body.reason, actorTag);
+          return sendJson(res, 200, { run });
+        }
+
+        const fileMatch = pathname.match(/^\/api\/runs\/([^/]+)\/file$/);
+        if (fileMatch && method === 'GET') {
+          const runId = decodeURIComponent(fileMatch[1]!);
+          const relPath = url.searchParams.get('path') ?? '';
+          if (!relPath) return sendJson(res, 400, { error: 'Missing query parameter: path' });
+          const content = orchestrator.readWorkspaceFile(runId, relPath);
+          return sendJson(res, 200, { path: relPath, content });
+        }
+
+        const artifactMatch = pathname.match(/^\/api\/runs\/([^/]+)\/artifacts\/([^/]+)$/);
+        if (artifactMatch && method === 'GET') {
+          const runId = decodeURIComponent(artifactMatch[1]!);
+          const filename = decodeURIComponent(artifactMatch[2]!);
+          const content = orchestrator.readArtifact(runId, filename);
+          return sendJson(res, 200, { filename, content });
+        }
+
+        const screenshotMatch = pathname.match(/^\/api\/runs\/([^/]+)\/screenshots\/([^/]+)$/);
+        if (screenshotMatch && method === 'GET') {
+          const runId = decodeURIComponent(screenshotMatch[1]!);
+          const filename = decodeURIComponent(screenshotMatch[2]!);
+          const png = orchestrator.readScreenshotBuffer(runId, filename);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'image/png',
+            'cache-control': 'no-store',
+            'content-length': String(png.length),
+          });
+          res.end(png);
+          return;
+        }
+
+        const exportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/export$/);
+        if (exportMatch && method === 'GET') {
+          const runId = decodeURIComponent(exportMatch[1]!);
+          const markdown = orchestrator.exportRunReportMarkdown(runId);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'text/markdown; charset=utf-8',
+            'content-disposition': `attachment; filename="forgeflow-audit-${runId.slice(0, 8)}.md"`,
+          });
+          res.end(markdown);
+          return;
+        }
+
+        const downloadMatch = pathname.match(/^\/api\/runs\/([^/]+)\/download$/);
+        if (downloadMatch && method === 'GET') {
+          const runId = decodeURIComponent(downloadMatch[1]!);
+          const { filename, buffer } = orchestrator.createWorkspaceArchive(runId);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'application/gzip',
+            'content-disposition': `attachment; filename="${filename}"`,
+            'content-length': String(buffer.length),
+          });
+          res.end(buffer);
+          return;
+        }
+
+        // ---- Human Approval Gates ----
+        const gateMatch = pathname.match(/^\/api\/gates\/([^/]+)\/resolve$/);
+        if (gateMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可审批卡点' });
+          }
+          const gateId = decodeURIComponent(gateMatch[1]!);
+          const body = await readJsonBody<{ action?: GateAction; note?: string }>(
+            req,
+            maxBodyBytes
+          );
+          if (!body.action || !['approve', 'changes_requested', 'reject'].includes(body.action)) {
+            return sendJson(res, 400, { error: 'Invalid gate action' });
+          }
+          const gate = orchestrator.resolveGate(gateId, body.action, body.note, actorTag);
+          return sendJson(res, 200, { gate });
+        }
+
+        return sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+      }
+
+      // ---- Static Web UI in production ----
+      if (fs.existsSync(staticDir)) {
+        const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+        const candidate = path.resolve(staticDir, rel);
+        const targetFile =
+          candidate.startsWith(staticDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+            ? candidate
+            : path.join(staticDir, 'index.html');
+        if (fs.existsSync(targetFile)) {
+          const ext = path.extname(targetFile);
+          const headers: Record<string, string> = {
+            ...SECURITY_HEADERS,
+            'content-type': MIME_TYPES[ext] ?? 'application/octet-stream',
+          };
+          if (ext === '.html') {
+            headers['content-security-policy'] = HTML_CSP_HEADER;
+          }
+          res.writeHead(200, headers);
+          fs.createReadStream(targetFile).pipe(res);
+          return;
+        }
+      }
+
+      sendJson(res, 200, {
+        name: 'ForgeFlow Cloud & Team API Server',
+        hint: 'Run `pnpm dev` for Vite UI at http://127.0.0.1:5178 or `pnpm build && pnpm start` to serve built UI.',
+      });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return sendJson(res, err.status, { error: err.message });
+      }
+      const msg = err instanceof Error ? err.message : 'Internal server error';
+      sendJson(res, 400, { error: msg });
+    }
+  });
+
+  server.on('close', () => {
+    clearInterval(sseHeartbeat);
+    watchdog.stop();
+    orchestrator.off('stream', onStream);
+    for (const client of sseClients) {
+      client.end();
+    }
+    sseClients.clear();
+  });
+
+  return { server, db, orchestrator, watchdog, runners, auth };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const port = Number(process.env.PORT ?? 4318);
+  const { server } = createForgeFlowServer();
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`[forgeflow] Cloud & Team Server listening on http://0.0.0.0:${port}`);
+  });
+}

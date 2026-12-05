@@ -1,0 +1,388 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type { RunnerInfo } from '../../../src/core/runners/types.js';
+import type { SandboxMode } from '../../../src/core/sandbox.js';
+import type { DeployTarget, MobileTestTarget, ProjectRecord, UpdateProjectInput } from '../../../src/core/types.js';
+import type { DeployTargetMeta, MobileTestTargetMeta } from '../lib/api.js';
+import {
+  attachAccessibleFormValidation,
+  attachDialogLightDismissFallback,
+} from '../lib/form-a11y.js';
+
+const props = defineProps<{
+  open: boolean;
+  project: ProjectRecord | null;
+  runners: RunnerInfo[];
+  mobileTestTargets: MobileTestTargetMeta[];
+  deployTargets: DeployTargetMeta[];
+  dockerAvailable: boolean;
+  saving: boolean;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  save: [patch: UpdateProjectInput];
+}>();
+
+const dialogRef = ref<HTMLDialogElement | null>(null);
+const formRef = ref<HTMLFormElement | null>(null);
+
+const name = ref('');
+const runnerId = ref('builtin-sandbox');
+const sandboxMode = ref<SandboxMode>('host');
+const webhookUrl = ref('');
+const repoUrl = ref('');
+const mobileTestTarget = ref<MobileTestTarget>('auto');
+const mobileDeviceEndpoint = ref('');
+const mobileStrictRealDevice = ref(false);
+const deployTarget = ref<DeployTarget>('local-sandbox');
+const deployEndpoint = ref('');
+const productionUrl = ref('');
+const autoRollbackOnIncident = ref(true);
+const autoHotfixOnIncident = ref(false);
+const maxRepairAttempts = ref(3);
+const maxBudgetUsd = ref(5);
+const requireGate1 = ref(true);
+const requireGate2 = ref(true);
+
+const selectedMobileTargetMeta = computed(
+  () => props.mobileTestTargets.find((t) => t.id === mobileTestTarget.value) ?? null
+);
+const selectedDeployTargetMeta = computed(
+  () => props.deployTargets.find((t) => t.id === deployTarget.value) ?? null
+);
+
+let cleanupValidation: (() => void) | null = null;
+let cleanupDismiss: (() => void) | null = null;
+
+function syncFromProject(p: ProjectRecord | null) {
+  if (!p) return;
+  name.value = p.name;
+  runnerId.value = p.runnerId;
+  sandboxMode.value = p.sandboxMode;
+  webhookUrl.value = p.webhookUrl ?? '';
+  repoUrl.value = p.repoUrl ?? '';
+  mobileTestTarget.value = p.mobileTestTarget ?? 'auto';
+  mobileDeviceEndpoint.value = p.mobileDeviceEndpoint ?? '';
+  mobileStrictRealDevice.value = Boolean(p.mobileStrictRealDevice);
+  deployTarget.value = p.deployTarget ?? 'local-sandbox';
+  deployEndpoint.value = p.deployEndpoint ?? '';
+  productionUrl.value = p.productionUrl ?? '';
+  autoRollbackOnIncident.value = p.autoRollbackOnIncident ?? true;
+  autoHotfixOnIncident.value = Boolean(p.autoHotfixOnIncident);
+  maxRepairAttempts.value = p.maxRepairAttempts;
+  maxBudgetUsd.value = p.maxBudgetUsd;
+  requireGate1.value = p.requireGate1;
+  requireGate2.value = p.requireGate2;
+}
+
+onMounted(() => {
+  if (formRef.value) {
+    cleanupValidation = attachAccessibleFormValidation(formRef.value);
+  }
+  if (dialogRef.value) {
+    cleanupDismiss = attachDialogLightDismissFallback(dialogRef.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  cleanupValidation?.();
+  cleanupDismiss?.();
+});
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    const dialog = dialogRef.value;
+    if (!dialog) return;
+    if (isOpen && !dialog.open) {
+      syncFromProject(props.project);
+      dialog.showModal();
+    } else if (!isOpen && dialog.open) {
+      dialog.close();
+    }
+  }
+);
+
+function handleClose() {
+  if (dialogRef.value) dialogRef.value.returnValue = '';
+  emit('close');
+}
+
+function handleSubmit() {
+  const form = formRef.value;
+  if (!form || !form.reportValidity()) return;
+  emit('save', {
+    name: name.value.trim(),
+    runnerId: runnerId.value,
+    sandboxMode: sandboxMode.value,
+    webhookUrl: webhookUrl.value.trim() || null,
+    repoUrl: repoUrl.value.trim() || null,
+    mobileTestTarget: mobileTestTarget.value,
+    mobileDeviceEndpoint: mobileDeviceEndpoint.value.trim() || null,
+    mobileStrictRealDevice: mobileStrictRealDevice.value,
+    deployTarget: deployTarget.value,
+    deployEndpoint: deployEndpoint.value.trim() || null,
+    productionUrl: productionUrl.value.trim() || null,
+    autoRollbackOnIncident: autoRollbackOnIncident.value,
+    autoHotfixOnIncident: autoHotfixOnIncident.value,
+    maxRepairAttempts: maxRepairAttempts.value,
+    maxBudgetUsd: maxBudgetUsd.value,
+    requireGate1: requireGate1.value,
+    requireGate2: requireGate2.value,
+  });
+}
+</script>
+
+<template>
+  <dialog
+    ref="dialogRef"
+    class="ff-modal"
+    closedby="any"
+    aria-labelledby="project-settings-title"
+    @close="handleClose"
+  >
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+      <div>
+        <h1 id="project-settings-title" class="text-lg font-semibold tracking-tight">
+          项目运行配置与策略
+        </h1>
+        <p class="text-xs text-[var(--text-muted)] mt-0.5">
+          调整执行引擎、容器沙箱、Git 远程仓库、Webhook 告警与预算/卡点护栏，下一次运行即时生效
+        </p>
+      </div>
+      <button
+        type="button"
+        aria-label="关闭弹窗"
+        class="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-slate-500/10"
+        @click="dialogRef?.close()"
+      >
+        ✕
+      </button>
+    </div>
+
+    <form
+      ref="formRef"
+      class="scroller overflow-y-auto px-6 py-5 space-y-4"
+      @submit.prevent="handleSubmit"
+    >
+      <div>
+        <label for="edit-project-name" class="block text-sm font-medium mb-1">项目名称</label>
+        <input
+          id="edit-project-name"
+          v-model="name"
+          type="text"
+          required
+          minlength="2"
+          maxlength="40"
+          class="ff-input text-sm"
+        />
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="edit-runner" class="block text-sm font-medium mb-1">AI 执行引擎</label>
+          <select id="edit-runner" v-model="runnerId" class="ff-input text-xs">
+            <option
+              v-for="r in runners"
+              :key="r.id"
+              :value="r.id"
+              :disabled="!r.available"
+            >
+              {{ r.name }} {{ r.available ? '· 就绪' : '· 未配置' }}
+            </option>
+          </select>
+        </div>
+
+        <div>
+          <label for="edit-sandbox" class="block text-sm font-medium mb-1">执行沙箱隔离</label>
+          <select id="edit-sandbox" v-model="sandboxMode" class="ff-input text-xs">
+            <option value="host">宿主机隔离目录 (Host)</option>
+            <option value="docker" :disabled="!dockerAvailable">
+              Docker 容器断网沙箱 {{ dockerAvailable ? '· 就绪' : '· 未启动' }}
+            </option>
+          </select>
+        </div>
+      </div>
+
+      <div>
+        <label for="edit-repo" class="block text-sm font-medium mb-1">远程 Git 仓库地址</label>
+        <input
+          id="edit-repo"
+          v-model="repoUrl"
+          type="text"
+          placeholder="https://github.com/org/repo.git 或 git@..."
+          class="ff-input text-xs font-mono"
+        />
+      </div>
+
+      <div>
+        <label for="edit-webhook" class="block text-sm font-medium mb-1">Webhook 通知地址</label>
+        <input
+          id="edit-webhook"
+          v-model="webhookUrl"
+          type="url"
+          placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+          class="ff-input text-xs font-mono"
+        />
+      </div>
+
+      <div class="surface-subtle rounded-2xl p-4 space-y-3">
+        <div>
+          <label for="edit-prod-url" class="block text-xs font-semibold mb-1">
+            上线后健康哨兵探测地址（可选）
+          </label>
+          <input
+            id="edit-prod-url"
+            v-model="productionUrl"
+            type="url"
+            placeholder="https://app.example.com/api/health"
+            class="ff-input text-xs font-mono"
+          />
+          <p class="text-[11px] text-[var(--text-muted)] mt-1">
+            配置后后台定时巡检线上存活；连续 3 次异常将自动建事故单并按策略止损回滚
+          </p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="autoRollbackOnIncident" type="checkbox" class="h-4 w-4" />
+            <span>严重事故自动止损回滚</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="autoHotfixOnIncident" type="checkbox" class="h-4 w-4" />
+            <span>事故后自动发起 AI 热修</span>
+          </label>
+        </div>
+      </div>
+
+      <div v-if="deployTargets.length > 0" class="surface-subtle rounded-2xl p-4 space-y-2.5">
+        <div>
+          <label for="edit-deploy-target" class="block text-xs font-semibold mb-1">
+            目标部署环境（Deploy Target）
+          </label>
+          <select id="edit-deploy-target" v-model="deployTarget" class="ff-input text-xs">
+            <option v-for="d in deployTargets" :key="d.id" :value="d.id">
+              {{ d.label }}
+            </option>
+          </select>
+          <p v-if="selectedDeployTargetMeta" class="text-[11px] text-[var(--text-muted)] mt-1">
+            {{ selectedDeployTargetMeta.description }}
+          </p>
+        </div>
+        <div v-if="selectedDeployTargetMeta?.needsEndpoint">
+          <label for="edit-deploy-endpoint" class="block text-xs font-medium mb-1">发布目标地址</label>
+          <input
+            id="edit-deploy-endpoint"
+            v-model="deployEndpoint"
+            type="text"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            :placeholder="selectedDeployTargetMeta.endpointPlaceholder"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
+      </div>
+
+      <div v-if="mobileTestTargets.length > 0" class="surface-subtle rounded-2xl p-4 space-y-3">
+        <div>
+          <label for="edit-mobile-target" class="block text-xs font-semibold mb-1">
+            移动端真机 / 真机池测试策略
+          </label>
+          <select id="edit-mobile-target" v-model="mobileTestTarget" class="ff-input text-xs">
+            <option v-for="t in mobileTestTargets" :key="t.id" :value="t.id">
+              {{ t.label }}
+            </option>
+          </select>
+          <p v-if="selectedMobileTargetMeta" class="text-[11px] text-[var(--text-muted)] mt-1">
+            {{ selectedMobileTargetMeta.description }}
+          </p>
+        </div>
+
+        <div v-if="selectedMobileTargetMeta?.needsEndpoint || mobileTestTarget === 'auto'">
+          <label for="edit-mobile-endpoint" class="block text-xs font-medium mb-1">
+            真机节点 / 真机池地址（可选）
+          </label>
+          <input
+            id="edit-mobile-endpoint"
+            v-model="mobileDeviceEndpoint"
+            type="text"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            :placeholder="selectedMobileTargetMeta?.endpointPlaceholder ?? '192.168.1.50:5555 或 http://192.168.1.60:4723'"
+            class="ff-input text-xs font-mono"
+          />
+        </div>
+
+        <label v-if="mobileTestTarget !== 'contract-only'" class="flex items-center gap-2 cursor-pointer text-xs">
+          <input v-model="mobileStrictRealDevice" type="checkbox" class="h-4 w-4" />
+          <span>强制真机门禁（真机不可用时拒绝自动兜底并阻断发布）</span>
+        </label>
+      </div>
+
+      <div class="surface-subtle rounded-2xl p-4 space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-medium">自动修复上限</span>
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model.number="maxRepairAttempts"
+                type="number"
+                min="1"
+                max="8"
+                aria-label="最大自动修复轮次"
+                class="ff-input !w-16 text-center tabular-nums text-sm"
+              />
+              <span class="text-xs text-[var(--text-muted)]">轮</span>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-medium">单次预算上限</span>
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs text-[var(--text-muted)]">$</span>
+              <input
+                v-model.number="maxBudgetUsd"
+                type="number"
+                min="0.5"
+                max="200"
+                step="0.5"
+                aria-label="最大预算美元"
+                class="ff-input !w-20 text-center tabular-nums text-sm"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-500/15">
+          <label class="flex items-center gap-2 cursor-pointer text-sm">
+            <input v-model="requireGate1" type="checkbox" class="h-4 w-4" />
+            <span>保留人工卡点 1（设计确认）</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-sm">
+            <input v-model="requireGate2" type="checkbox" class="h-4 w-4" />
+            <span>保留人工卡点 2（上线放行）</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-end gap-2.5 pt-2">
+        <button
+          type="button"
+          class="h-10 px-4 rounded-xl text-sm font-medium surface-subtle"
+          @click="dialogRef?.close()"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          :disabled="saving"
+          class="h-10 px-5 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color]"
+        >
+          {{ saving ? '保存中...' : '保存配置' }}
+        </button>
+      </div>
+    </form>
+  </dialog>
+</template>

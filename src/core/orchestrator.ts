@@ -1,0 +1,2287 @@
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  computeWorkspaceStateHash,
+  isLikelyTransientFlake,
+  normalizeErrorFingerprint,
+  RepairLoopGuard,
+  selectRepairStrategy,
+} from './anti-loop.js';
+import {
+  executeDeployAdapter,
+  normalizeDeployTarget,
+  validateDeployEndpoint,
+} from './deploy-adapter.js';
+import type { ForgeFlowDB } from './db.js';
+import {
+  cloneRepository,
+  commitAll,
+  computeTestLock,
+  createReleaseTag,
+  ensureGitRepo,
+  getGitLog,
+  getWorkingDiff,
+  listReleaseTags,
+  pushReleaseToRemote,
+  restoreFilesFromHead,
+  rollbackToTag,
+  validateRepoUrl,
+  verifyTestLock,
+  type TestLockManifest,
+} from './git.js';
+import { scanDestructiveMigrations } from './migration-guard.js';
+import {
+  normalizeMobileTestTarget,
+  validateMobileDeviceEndpoint,
+} from './mobile-verifier.js';
+import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
+import { getProfileById, recommendProfile } from './profiles/registry.js';
+import type { StackProfile } from './profiles/types.js';
+import { evaluateWorkspaceQuality, type QualityScorecard } from './quality-gate.js';
+import {
+  runRuntimeVerification,
+  type RuntimeVerificationReport,
+} from './runtime-verifier.js';
+import { RunConcurrencyQueue, type QueueStatus } from './queue.js';
+import type { RunnerRegistry } from './runners/registry.js';
+import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
+import { runInSandbox } from './sandbox.js';
+import {
+  listProjectSecretKeys,
+  loadProjectEnv,
+  redactObject,
+  redactSecrets,
+  scanWorkspaceSecurity,
+} from './security.js';
+import {
+  PIPELINE_STAGES,
+  type AuditEventRecord,
+  type CreateProjectInput,
+  type GateAction,
+  type GateLayer,
+  type GateRecord,
+  type IncidentRecord,
+  type IncidentSeverity,
+  type IncidentSource,
+  type LiveLogEntry,
+  type PipelineStreamEvent,
+  type ProjectRecord,
+  type RepairAttemptRecord,
+  type RunDetail,
+  type RunRecord,
+  type StageId,
+  type StageRunRecord,
+  type TaskSlice,
+  type UpdateProjectInput,
+  type WatchdogProjectStatus,
+  type WorkspaceFileEntry,
+} from './types.js';
+
+const IGNORED_TREE_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
+
+function slugify(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const suffix = crypto.randomBytes(2).toString('hex');
+  return ascii ? `${ascii}-${suffix}` : `app-${suffix}`;
+}
+
+export class PipelineOrchestrator extends EventEmitter {
+  private readonly activeExecutions = new Map<string, Promise<void>>();
+  private readonly abortControllers = new Map<string, AbortController>();
+  private readonly liveLogs = new Map<string, LiveLogEntry[]>();
+  private readonly queue: RunConcurrencyQueue;
+  private watchdogStatusProvider: ((projectId: string) => WatchdogProjectStatus | null) | null =
+    null;
+
+  constructor(
+    private readonly db: ForgeFlowDB,
+    private readonly runners: RunnerRegistry,
+    private readonly workspacesRoot: string,
+    options?: { maxConcurrency?: number }
+  ) {
+    super();
+    fs.mkdirSync(this.workspacesRoot, { recursive: true });
+    this.queue = new RunConcurrencyQueue(options?.maxConcurrency);
+  }
+
+  setWatchdogStatusProvider(fn: (projectId: string) => WatchdogProjectStatus | null): void {
+    this.watchdogStatusProvider = fn;
+  }
+
+  getQueueStatus(): QueueStatus {
+    return this.queue.getStatus();
+  }
+
+  recoverInterruptedRuns(): RunRecord[] {
+    const stale = this.db.listStaleRunningRuns();
+    for (const run of stale) {
+      if (this.activeExecutions.has(run.id)) continue;
+      this.db.updateRun(run.id, {
+        status: 'interrupted',
+        errorMessage: '服务曾重启或异常中断，可点击“断点续跑”从当前阶段安全恢复。',
+      });
+      this.db.updateProject(run.projectId, { status: 'interrupted' });
+      this.recordAudit(
+        run,
+        'run_interrupted',
+        run.currentStage,
+        'orchestrator',
+        `检测到未完成运行（停留在 ${run.currentStage}），已标记为可断点续跑状态`,
+        {}
+      );
+    }
+    return stale;
+  }
+
+  createProject(input: CreateProjectInput): ProjectRecord {
+    const cleanName = input.name.trim();
+    const cleanReq = input.requirement.trim();
+    if (!cleanName) throw new Error('项目名称不能为空');
+    if (!cleanReq) throw new Error('项目需求描述不能为空');
+
+    this.runners.get(input.runnerId);
+    const repoUrl = input.repoUrl?.trim() ? validateRepoUrl(input.repoUrl) : null;
+    const mobileTestTarget = normalizeMobileTestTarget(input.mobileTestTarget);
+    const mobileDeviceEndpoint = validateMobileDeviceEndpoint(
+      mobileTestTarget,
+      input.mobileDeviceEndpoint
+    );
+    const deployTarget = normalizeDeployTarget(input.deployTarget);
+    const deployEndpoint = validateDeployEndpoint(deployTarget, input.deployEndpoint);
+    const productionUrl = input.productionUrl?.trim() || null;
+    if (productionUrl && !/^https?:\/\/[^\s]+$/i.test(productionUrl)) {
+      throw new Error('线上探测地址 (productionUrl) 必须以 http:// 或 https:// 开头');
+    }
+
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const slug = slugify(cleanName);
+    const workspacePath = path.join(this.workspacesRoot, slug);
+    const maxRepairAttempts = Math.max(1, Math.min(8, Number(input.maxRepairAttempts ?? 3)));
+    const maxBudgetUsd = Math.max(0.1, Math.min(200, Number(input.maxBudgetUsd ?? 5.0)));
+
+    if (repoUrl) {
+      cloneRepository(repoUrl, workspacePath);
+    }
+
+    const project: ProjectRecord = {
+      id,
+      name: cleanName,
+      slug,
+      requirement: cleanReq,
+      requestedProfileId: input.requestedProfileId || 'auto',
+      resolvedProfileId: null,
+      workspacePath,
+      runnerId: input.runnerId,
+      sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
+      webhookUrl: input.webhookUrl?.trim() || null,
+      repoUrl,
+      mobileTestTarget,
+      mobileDeviceEndpoint,
+      mobileStrictRealDevice: Boolean(input.mobileStrictRealDevice),
+      deployTarget,
+      deployEndpoint,
+      productionUrl,
+      autoRollbackOnIncident: input.autoRollbackOnIncident ?? true,
+      autoHotfixOnIncident: Boolean(input.autoHotfixOnIncident),
+      createdBy: input.createdBy?.trim() || 'local',
+      maxRepairAttempts,
+      maxBudgetUsd,
+      requireGate1: input.requireGate1 ?? true,
+      requireGate2: input.requireGate2 ?? true,
+      status: 'idle',
+      latestRunId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.db.insertProject(project);
+    return project;
+  }
+
+  updateProjectSettings(
+    projectId: string,
+    input: UpdateProjectInput,
+    actor = 'human-operator'
+  ): ProjectRecord {
+    const existing = this.db.getProject(projectId);
+    if (!existing) throw new Error(`Project not found: ${projectId}`);
+
+    if (input.runnerId) {
+      this.runners.get(input.runnerId);
+    }
+    const cleanName = input.name !== undefined ? input.name.trim() : undefined;
+    if (cleanName !== undefined && !cleanName) {
+      throw new Error('项目名称不能为空');
+    }
+    const cleanReq = input.requirement !== undefined ? input.requirement.trim() : undefined;
+    if (cleanReq !== undefined && !cleanReq) {
+      throw new Error('项目需求描述不能为空');
+    }
+    const cleanWebhook =
+      input.webhookUrl !== undefined ? input.webhookUrl?.trim() || null : undefined;
+    if (cleanWebhook && !/^https?:\/\/[^\s]+$/i.test(cleanWebhook)) {
+      throw new Error('Webhook URL 必须以 http:// 或 https:// 开头');
+    }
+    const cleanRepoUrl =
+      input.repoUrl !== undefined
+        ? input.repoUrl?.trim()
+          ? validateRepoUrl(input.repoUrl)
+          : null
+        : undefined;
+    const nextMobileTarget =
+      input.mobileTestTarget !== undefined
+        ? normalizeMobileTestTarget(input.mobileTestTarget)
+        : existing.mobileTestTarget;
+    const cleanMobileEndpoint =
+      input.mobileDeviceEndpoint !== undefined
+        ? validateMobileDeviceEndpoint(nextMobileTarget, input.mobileDeviceEndpoint)
+        : input.mobileTestTarget !== undefined
+          ? validateMobileDeviceEndpoint(nextMobileTarget, existing.mobileDeviceEndpoint)
+          : undefined;
+    const nextDeployTarget =
+      input.deployTarget !== undefined
+        ? normalizeDeployTarget(input.deployTarget)
+        : existing.deployTarget;
+    const cleanDeployEndpoint =
+      input.deployEndpoint !== undefined
+        ? validateDeployEndpoint(nextDeployTarget, input.deployEndpoint)
+        : input.deployTarget !== undefined
+          ? validateDeployEndpoint(nextDeployTarget, existing.deployEndpoint)
+          : undefined;
+    const cleanProductionUrl =
+      input.productionUrl !== undefined ? input.productionUrl?.trim() || null : undefined;
+    if (cleanProductionUrl && !/^https?:\/\/[^\s]+$/i.test(cleanProductionUrl)) {
+      throw new Error('线上探测地址 (productionUrl) 必须以 http:// 或 https:// 开头');
+    }
+
+    const updated = this.db.updateProjectSettings(projectId, {
+      name: cleanName,
+      requirement: cleanReq,
+      runnerId: input.runnerId,
+      sandboxMode:
+        input.sandboxMode !== undefined
+          ? input.sandboxMode === 'docker'
+            ? 'docker'
+            : 'host'
+          : undefined,
+      webhookUrl: cleanWebhook,
+      repoUrl: cleanRepoUrl,
+      mobileTestTarget: input.mobileTestTarget !== undefined ? nextMobileTarget : undefined,
+      mobileDeviceEndpoint: cleanMobileEndpoint,
+      mobileStrictRealDevice: input.mobileStrictRealDevice,
+      deployTarget: input.deployTarget !== undefined ? nextDeployTarget : undefined,
+      deployEndpoint: cleanDeployEndpoint,
+      productionUrl: cleanProductionUrl,
+      autoRollbackOnIncident: input.autoRollbackOnIncident,
+      autoHotfixOnIncident: input.autoHotfixOnIncident,
+      maxRepairAttempts:
+        input.maxRepairAttempts !== undefined
+          ? Math.max(1, Math.min(8, Number(input.maxRepairAttempts)))
+          : undefined,
+      maxBudgetUsd:
+        input.maxBudgetUsd !== undefined
+          ? Math.max(0.1, Math.min(200, Number(input.maxBudgetUsd)))
+          : undefined,
+      requireGate1: input.requireGate1,
+      requireGate2: input.requireGate2,
+    })!;
+
+    if (updated.latestRunId) {
+      const latestRun = this.db.getRun(updated.latestRunId);
+      if (latestRun) {
+        this.recordAudit(
+          latestRun,
+          'project_settings_updated',
+          latestRun.currentStage,
+          actor,
+          `已更新项目配置（Runner: ${updated.runnerId} · Sandbox: ${updated.sandboxMode} · 预算上限 $${updated.maxBudgetUsd}）`,
+          {
+            runnerId: updated.runnerId,
+            sandboxMode: updated.sandboxMode,
+            maxRepairAttempts: updated.maxRepairAttempts,
+            maxBudgetUsd: updated.maxBudgetUsd,
+            requireGate1: updated.requireGate1,
+            requireGate2: updated.requireGate2,
+          }
+        );
+      }
+    }
+    return updated;
+  }
+
+  deleteProject(projectId: string, actor = 'human-operator'): boolean {
+    const project = this.db.getProject(projectId);
+    if (!project) return false;
+
+    const runs = this.db.listRunsForProject(projectId);
+    for (const run of runs) {
+      if (run.status === 'running' || run.status === 'queued' || this.activeExecutions.has(run.id)) {
+        this.queue.removeQueued(run.id);
+        this.abortControllers.get(run.id)?.abort();
+      }
+      this.liveLogs.delete(run.id);
+    }
+
+    const deleted = this.db.deleteProject(projectId);
+    if (deleted) {
+      const rootAbs = path.resolve(this.workspacesRoot);
+      const wsAbs = path.resolve(project.workspacePath);
+      if (wsAbs.startsWith(`${rootAbs}${path.sep}`) && fs.existsSync(wsAbs)) {
+        fs.rmSync(wsAbs, { recursive: true, force: true });
+      }
+      this.emitStream('run_updated', projectId, project.latestRunId ?? projectId, {
+        status: 'deleted',
+        actor,
+      });
+    }
+    return deleted;
+  }
+
+  getRunLogs(runId: string): LiveLogEntry[] {
+    return this.liveLogs.get(runId) ?? [];
+  }
+
+  /**
+   * Instant Production Rollback (Day-2 Ops): restores workspace to a specific or previous stable
+   * `release/v*` Git Tag, commits rollback snapshot, pushes to remote if configured, and notifies team.
+   */
+  rollbackProject(
+    projectId: string,
+    options?: {
+      targetTag?: string | null;
+      reason?: string | null;
+      incidentId?: string | null;
+      actor?: string;
+    }
+  ): { rolledBackTo: string; commitSha: string | null; pushed: boolean } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+
+    const tags = listReleaseTags(project.workspacePath);
+    if (tags.length === 0) {
+      throw new Error('当前项目尚无任何可回滚的历史 Release Tag（需至少完成过一次 S6 发布）');
+    }
+
+    const requested = options?.targetTag?.trim();
+    const targetTag = requested ? (tags.includes(requested) ? requested : null) : (tags[1] ?? tags[0]!);
+    if (!targetTag) {
+      throw new Error(`指定的 Release Tag 不存在：${requested}`);
+    }
+
+    const ok = rollbackToTag(project.workspacePath, targetTag);
+    if (!ok) {
+      throw new Error(`执行 Git 回滚至 ${targetTag} 失败`);
+    }
+
+    const actor = options?.actor?.trim() || 'human-operator';
+    const reason = redactSecrets(options?.reason?.trim() || '生产异常紧急止损回滚');
+    const commitSha = commitAll(
+      project.workspacePath,
+      `revert(ops): rollback to ${targetTag} — ${reason.slice(0, 64)}`
+    );
+
+    let pushed = false;
+    if (project.repoUrl) {
+      const rollbackRefTag = `rollback/${Date.now()}`;
+      createReleaseTag(project.workspacePath, rollbackRefTag);
+      pushed = pushReleaseToRemote(project.workspacePath, project.repoUrl, rollbackRefTag).pushed;
+    }
+
+    if (options?.incidentId) {
+      this.db.updateIncident(options.incidentId, {
+        status: 'rolled_back',
+        rollbackTag: targetTag,
+      });
+    }
+
+    const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
+    if (latestRun) {
+      this.recordAudit(
+        latestRun,
+        'production_rollback_executed',
+        'S6_DEPLOY_VERIFY',
+        actor,
+        `已一键回滚生产代码至稳定版本 ${targetTag}（原因：${reason}）`,
+        { targetTag, commitSha, pushed, incidentId: options?.incidentId ?? null }
+      );
+      void this.notify(
+        latestRun,
+        'rollback_executed',
+        `生产已止损回滚至 ${targetTag}`,
+        `操作人：${actor}；原因：${reason}`
+      );
+    }
+
+    this.emitStream('incident_updated', projectId, latestRun?.id ?? projectId, {
+      action: 'rollback',
+      targetTag,
+      incidentId: options?.incidentId ?? null,
+    });
+
+    return { rolledBackTo: targetTag, commitSha, pushed };
+  }
+
+  /**
+   * Production Incident Intake: accepts direct ForgeFlow reports, Sentry webhooks, or
+   * Prometheus Alertmanager alerts. Enforces "Rollback First -> Optional AI Auto-Hotfix".
+   */
+  reportIncident(
+    projectId: string,
+    rawInput: Record<string, unknown> & {
+      title?: string;
+      errorDetail?: string;
+      source?: IncidentSource;
+      severity?: IncidentSeverity;
+      reportedBy?: string;
+      autoRollback?: boolean;
+      autoHotfix?: boolean;
+    }
+  ): { incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+
+    const normalized = normalizeIncidentPayload(rawInput);
+    const tags = listReleaseTags(project.workspacePath);
+    const currentReleaseTag = tags[0] ?? null;
+
+    const incident: IncidentRecord = {
+      id: crypto.randomUUID(),
+      projectId,
+      releaseTag: currentReleaseTag,
+      source: normalized.source,
+      severity: normalized.severity,
+      title: redactSecrets(normalized.title).slice(0, 180),
+      errorDetail: redactSecrets(normalized.errorDetail).slice(0, 4000),
+      status: 'open',
+      rollbackTag: null,
+      hotfixRunId: null,
+      reportedBy: normalized.reportedBy,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    };
+
+    this.db.insertIncident(incident);
+
+    const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
+    if (latestRun) {
+      this.recordAudit(
+        latestRun,
+        'incident_reported',
+        'S6_DEPLOY_VERIFY',
+        incident.reportedBy,
+        `[${incident.severity.toUpperCase()} · ${incident.source}] 收到线上事故：${incident.title}`,
+        { incidentId: incident.id, releaseTag: currentReleaseTag }
+      );
+      void this.notify(
+        latestRun,
+        'incident_opened',
+        `线上事故告警 (${incident.severity.toUpperCase()})：${incident.title}`,
+        incident.errorDetail.slice(0, 320)
+      );
+    }
+
+    let rollbackTag: string | null = null;
+    const shouldRollback =
+      rawInput.autoRollback !== undefined
+        ? Boolean(rawInput.autoRollback)
+        : incident.severity === 'critical' && project.autoRollbackOnIncident;
+
+    if (shouldRollback && tags.length > 0) {
+      try {
+        const rb = this.rollbackProject(projectId, {
+          targetTag: tags[1] ?? tags[0],
+          reason: `事故 ${incident.id.slice(0, 8)} 自动止损：${incident.title}`,
+          incidentId: incident.id,
+          actor: 'incident-guard',
+        });
+        rollbackTag = rb.rolledBackTo;
+      } catch {
+        // Non-fatal if workspace lacks git tag
+      }
+    }
+
+    let hotfixRun: RunRecord | null = null;
+    const shouldHotfix =
+      rawInput.autoHotfix !== undefined ? Boolean(rawInput.autoHotfix) : project.autoHotfixOnIncident;
+
+    if (shouldHotfix) {
+      hotfixRun = this.startHotfixForIncident(incident.id, 'auto-hotfix').run;
+    }
+
+    const freshIncident = this.db.getIncident(incident.id)!;
+    this.emitStream('incident_updated', projectId, latestRun?.id ?? projectId, {
+      incident: freshIncident,
+    });
+    return { incident: freshIncident, rollbackTag, hotfixRun };
+  }
+
+  /**
+   * Launches an AI Auto-Hotfix pipeline run for a production incident, injecting full error context
+   * and instructing S3 to lock a regression test preventing the same outage from recurring.
+   */
+  startHotfixForIncident(
+    incidentId: string,
+    actor = 'human-operator'
+  ): { incident: IncidentRecord; run: RunRecord } {
+    const incident = this.db.getIncident(incidentId);
+    if (!incident) throw new Error(`Incident not found: ${incidentId}`);
+    const project = this.db.getProject(incident.projectId);
+    if (!project) throw new Error(`Project not found: ${incident.projectId}`);
+
+    const hotfixDocPath = path.join(project.workspacePath, '.pipeline/incident-hotfix.md');
+    fs.mkdirSync(path.dirname(hotfixDocPath), { recursive: true });
+    fs.writeFileSync(
+      hotfixDocPath,
+      [
+        `# 线上事故热修上下文 (Incident ${incident.id.slice(0, 8)})`,
+        `- **严重级别**: ${incident.severity}`,
+        `- **来源**: ${incident.source}`,
+        `- **受影响版本**: ${incident.releaseTag ?? 'unknown'}`,
+        `- **已回滚至**: ${incident.rollbackTag ?? '未回滚'}`,
+        `- **故障标题**: ${incident.title}`,
+        '',
+        '## 报错堆栈与现象',
+        incident.errorDetail,
+        '',
+        '## 热修强约束',
+        '1. S3 阶段必须补充复现本次线上事故的自动化回归用例并写入 SHA-256 锁定测试。',
+        '2. S4 阶段从根因修复，禁止临时打补丁或削弱验收测试。',
+        '3. 须通过 S5 四维验证（UI 契约 / DAST 安全 / 弱网韧性 / 并发压测）后方可重新放行。',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const changeRequest = `[HOTFIX Incident ${incident.id.slice(0, 8)}] 修复线上故障「${incident.title}」：${incident.errorDetail.slice(0, 400)}。要求补充复现回归测试并锁定，确保彻底根治不再复发。`;
+    const run = this.startRun(project.id, { changeRequest, triggeredBy: actor });
+    const updatedIncident = this.db.updateIncident(incident.id, {
+      status: 'hotfix_running',
+      hotfixRunId: run.id,
+    })!;
+
+    this.recordAudit(
+      run,
+      'hotfix_started',
+      'S1_PRD_STACK',
+      actor,
+      `已针对线上事故「${incident.title}」发起 AI 热修流水线 v${run.iterationNo}`,
+      { incidentId: incident.id, hotfixRunId: run.id }
+    );
+    void this.notify(
+      run,
+      'hotfix_started',
+      `已启动线上事故 AI 热修 (v${run.iterationNo})`,
+      `事故：${incident.title}；已注入报错上下文与回归测试锁要求`
+    );
+    this.emitStream('incident_updated', project.id, run.id, { incident: updatedIncident });
+    return { incident: updatedIncident, run };
+  }
+
+  resolveIncident(
+    incidentId: string,
+    note?: string,
+    actor = 'human-operator'
+  ): IncidentRecord {
+    const incident = this.db.getIncident(incidentId);
+    if (!incident) throw new Error(`Incident not found: ${incidentId}`);
+    const updated = this.db.updateIncident(incidentId, {
+      status: 'resolved',
+      resolvedAt: new Date().toISOString(),
+    })!;
+    const project = this.db.getProject(incident.projectId);
+    const latestRun = project?.latestRunId ? this.db.getRun(project.latestRunId) : null;
+    if (latestRun) {
+      this.recordAudit(
+        latestRun,
+        'incident_resolved',
+        'S6_DEPLOY_VERIFY',
+        actor,
+        `线上事故「${incident.title}」已闭环解决${note ? `（说明：${note}）` : ''}`,
+        { incidentId }
+      );
+    }
+    this.emitStream('incident_updated', incident.projectId, latestRun?.id ?? incident.projectId, {
+      incident: updated,
+    });
+    return updated;
+  }
+
+  createWorkspaceArchive(runId: string): { filename: string; buffer: Buffer } {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    if (!fs.existsSync(project.workspacePath)) {
+      throw new Error('Workspace directory does not exist yet');
+    }
+
+    const buffer = execFileSync(
+      'tar',
+      [
+        '-czf',
+        '-',
+        '--exclude=.git',
+        '--exclude=node_modules',
+        '--exclude=data',
+        '--exclude=.env',
+        '--exclude=.env.local',
+        '.',
+      ],
+      {
+        cwd: project.workspacePath,
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    return {
+      filename: `${project.slug}-v${run.iterationNo}.tar.gz`,
+      buffer,
+    };
+  }
+
+  startRun(
+    projectId: string,
+    options?: { changeRequest?: string | null; triggeredBy?: string }
+  ): RunRecord {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+
+    const previousRuns = this.db.listRunsForProject(projectId);
+    const iterationNo = (previousRuns[0]?.iterationNo ?? 0) + 1;
+    const changeRequest = options?.changeRequest?.trim() || null;
+    const triggeredBy = options?.triggeredBy?.trim() || 'local';
+
+    if (changeRequest) {
+      const logPath = path.join(project.workspacePath, '.pipeline/changelog-requests.md');
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.appendFileSync(
+        logPath,
+        `\n## Iteration v${iterationNo} by ${triggeredBy} (${new Date().toISOString()})\n${changeRequest}\n`,
+        'utf8'
+      );
+    }
+
+    const now = new Date().toISOString();
+    const run: RunRecord = {
+      id: crypto.randomUUID(),
+      projectId,
+      iterationNo,
+      changeRequest,
+      triggeredBy,
+      status: 'queued',
+      currentStage: 'S1_PRD_STACK',
+      maxRepairAttempts: project.maxRepairAttempts,
+      maxBudgetUsd: project.maxBudgetUsd,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      durationMs: 0,
+      releaseTag: null,
+      errorMessage: null,
+      startedAt: now,
+      finishedAt: null,
+    };
+
+    this.db.insertRun(run);
+    for (const stage of PIPELINE_STAGES) {
+      this.db.upsertStageRun({
+        id: crypto.randomUUID(),
+        runId: run.id,
+        stageId: stage.id,
+        status: 'pending',
+        summary: null,
+        commitSha: null,
+        artifactFiles: [],
+        startedAt: null,
+        finishedAt: null,
+      });
+    }
+
+    this.db.updateProject(projectId, {
+      status: 'queued',
+      latestRunId: run.id,
+      updatedAt: now,
+    });
+
+    this.recordAudit(
+      run,
+      'run_enqueued',
+      'S1_PRD_STACK',
+      triggeredBy,
+      `发起迭代 v${iterationNo}${changeRequest ? `（增量变更）` : ''}，已进入云端并发调度队列`,
+      { sandboxMode: project.sandboxMode }
+    );
+    this.emitStream('run_updated', projectId, run.id, { status: 'queued', iterationNo });
+    this.scheduleExecution(run.id, 'S1_PRD_STACK', null);
+    return this.db.getRun(run.id)!;
+  }
+
+  resumeRun(runId: string, actor = 'human-operator'): RunRecord {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (this.activeExecutions.has(runId)) return run;
+    if (!['interrupted', 'failed', 'cancelled'].includes(run.status)) {
+      throw new Error(`当前状态 (${run.status}) 不可断点续跑`);
+    }
+
+    this.db.updateRun(runId, { status: 'queued', errorMessage: null, finishedAt: null });
+    this.db.updateProject(run.projectId, { status: 'queued', latestRunId: runId });
+    this.recordAudit(
+      run,
+      'run_resumed',
+      run.currentStage,
+      actor,
+      `从断点阶段 ${run.currentStage} 恢复执行`,
+      {}
+    );
+    this.emitStream('run_updated', run.projectId, runId, {
+      status: 'queued',
+      currentStage: run.currentStage,
+    });
+    this.scheduleExecution(runId, run.currentStage, null);
+    return this.db.getRun(runId)!;
+  }
+
+  cancelRun(runId: string, reason?: string, actor = 'human-operator'): RunRecord {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+
+    this.queue.removeQueued(runId);
+    const controller = this.abortControllers.get(runId);
+    if (controller) {
+      controller.abort();
+    }
+
+    const msg = reason?.trim() || '用户手动中止运行';
+    const finishedAt = new Date().toISOString();
+    this.db.updateRun(runId, { status: 'cancelled', errorMessage: msg, finishedAt });
+    this.db.updateProject(run.projectId, { status: 'cancelled', updatedAt: finishedAt });
+    this.recordAudit(run, 'run_cancelled', run.currentStage, actor, msg, {});
+    this.emitStream('run_updated', run.projectId, runId, { status: 'cancelled', errorMessage: msg });
+    return this.db.getRun(runId)!;
+  }
+
+  resolveGate(
+    gateId: string,
+    action: GateAction,
+    note?: string,
+    actor = 'human-reviewer'
+  ): GateRecord {
+    const gate = this.db.getGate(gateId);
+    if (!gate) throw new Error(`Gate not found: ${gateId}`);
+    if (gate.status !== 'pending') {
+      throw new Error(`Gate ${gateId} already resolved (${gate.status})`);
+    }
+    const run = this.db.getRun(gate.runId);
+    if (!run) throw new Error(`Run not found: ${gate.runId}`);
+
+    const cleanNote = note?.trim() || null;
+    const targetStatus =
+      action === 'approve'
+        ? 'approved'
+        : action === 'changes_requested'
+          ? 'changes_requested'
+          : 'rejected';
+
+    const updatedGate = this.db.resolveGate(gateId, targetStatus, cleanNote, actor)!;
+    this.recordAudit(
+      run,
+      'gate_resolved',
+      gate.stageId,
+      actor,
+      `人工卡点「${gate.title}」决策：${targetStatus}${cleanNote ? ` — 批注：${cleanNote}` : ''}`,
+      { gateId, action, note: cleanNote }
+    );
+    this.emitStream('gate_resolved', run.projectId, run.id, { gate: updatedGate });
+
+    if (action === 'reject') {
+      this.db.updateRun(run.id, {
+        status: 'cancelled',
+        errorMessage: cleanNote ? `人工终止 (${actor})：${cleanNote}` : '人工卡点拒绝放行，流水线已终止',
+        finishedAt: new Date().toISOString(),
+      });
+      this.db.updateProject(run.projectId, { status: 'cancelled' });
+      this.emitStream('run_updated', run.projectId, run.id, { status: 'cancelled' });
+      return updatedGate;
+    }
+
+    if (action === 'changes_requested') {
+      const project = this.db.getProject(run.projectId)!;
+      const feedbackPath = path.join(project.workspacePath, '.pipeline/human-feedback.md');
+      fs.mkdirSync(path.dirname(feedbackPath), { recursive: true });
+      const entry = `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`;
+      fs.appendFileSync(feedbackPath, entry, 'utf8');
+
+      const rewindStage: StageId =
+        gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : gate.stageId;
+      this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });
+      this.db.updateProject(run.projectId, { status: 'queued' });
+      this.emitStream('run_updated', run.projectId, run.id, {
+        status: 'queued',
+        currentStage: rewindStage,
+      });
+      this.scheduleExecution(run.id, rewindStage, cleanNote);
+      return updatedGate;
+    }
+
+    const resumeSameStage =
+      gate.gateKey === 'GATE_CIRCUIT_BREAKER' ||
+      gate.gateKey === 'GATE_LOOP_GUARD' ||
+      gate.gateKey === 'GATE_BUDGET_EXCEEDED';
+
+    if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') {
+      this.db.updateRun(run.id, { errorMessage: null });
+    }
+    const nextStage = resumeSameStage ? gate.stageId : this.getNextStage(gate.stageId);
+
+    if (!nextStage) {
+      this.db.updateRun(run.id, { status: 'completed', finishedAt: new Date().toISOString() });
+      this.db.updateProject(run.projectId, { status: 'completed' });
+      this.emitStream('run_updated', run.projectId, run.id, { status: 'completed' });
+      return updatedGate;
+    }
+
+    this.db.updateRun(run.id, { status: 'queued', currentStage: nextStage, errorMessage: null });
+    this.db.updateProject(run.projectId, { status: 'queued' });
+    this.emitStream('run_updated', run.projectId, run.id, {
+      status: 'queued',
+      currentStage: nextStage,
+    });
+    this.scheduleExecution(run.id, nextStage, cleanNote);
+    return updatedGate;
+  }
+
+  async waitForRunIdle(runId: string): Promise<void> {
+    const active = this.activeExecutions.get(runId);
+    if (active) await active;
+  }
+
+  getRunDetail(runId: string): RunDetail | null {
+    const run = this.db.getRun(runId);
+    if (!run) return null;
+    const project = this.db.getProject(run.projectId);
+    if (!project) return null;
+
+    const runs = this.db.listRunsForProject(project.id);
+    const stages = this.db.listStageRuns(runId);
+    const gates = this.db.listGates(runId);
+    const repairs = this.db.listRepairAttempts(runId);
+    const events = this.db.listAuditEvents(runId);
+    const gitCommits = getGitLog(project.workspacePath);
+    const artifacts = this.listPipelineArtifacts(project.workspacePath);
+    const workspaceFiles = this.listWorkspaceFiles(project.workspacePath);
+    const secretKeys = listProjectSecretKeys(project.workspacePath);
+    const qualityScorecard = this.loadQualityScorecard(project.workspacePath);
+    const verificationReport = this.loadVerificationReport(project.workspacePath);
+    const screenshots = this.listScreenshots(project.workspacePath);
+    const releaseTags = listReleaseTags(project.workspacePath);
+    const incidents = this.db.listIncidentsForProject(project.id);
+    const watchdogStatus = this.watchdogStatusProvider?.(project.id) ?? null;
+
+    return {
+      project,
+      run,
+      runs,
+      stages,
+      gates,
+      repairs,
+      events,
+      gitCommits,
+      artifacts,
+      workspaceFiles,
+      secretKeys,
+      qualityScorecard,
+      verificationReport,
+      screenshots,
+      releaseTags,
+      incidents,
+      watchdogStatus,
+    };
+  }
+
+  readScreenshotBuffer(runId: string, filename: string): Buffer {
+    const allowed = new Set([
+      'web-desktop-screenshot.png',
+      'web-mobile-screenshot.png',
+      'mobile-device-screenshot.png',
+    ]);
+    const safeName = path.basename(filename);
+    if (!allowed.has(safeName)) {
+      throw new Error(`Unsupported screenshot artifact: ${safeName}`);
+    }
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const abs = path.join(project.workspacePath, '.pipeline', safeName);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Screenshot not found: ${safeName}`);
+    }
+    return fs.readFileSync(abs);
+  }
+
+  readArtifact(runId: string, filename: string): string {
+    const safeName = path.basename(filename);
+    return this.readWorkspaceFile(runId, path.join('.pipeline', safeName));
+  }
+
+  readWorkspaceFile(runId: string, relativePath: string): string {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+
+    const normalized = path.normalize(relativePath).replace(/^(\.\.[/\\])+/, '');
+    if (path.basename(normalized).startsWith('.env') && path.basename(normalized) !== '.env.example') {
+      throw new Error('SECURITY_BLOCKED: 不允许通过文件接口读取敏感 .env 文件');
+    }
+    const root = path.resolve(project.workspacePath);
+    const target = path.resolve(root, normalized);
+    if (!target.startsWith(root) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      throw new Error(`File not found: ${normalized}`);
+    }
+    return redactSecrets(fs.readFileSync(target, 'utf8'));
+  }
+
+  exportRunReportMarkdown(runId: string): string {
+    const detail = this.getRunDetail(runId);
+    if (!detail) throw new Error(`Run not found: ${runId}`);
+
+    const lines: string[] = [
+      `# ForgeFlow 交付与留痕审计报告 — ${detail.project.name} (v${detail.run.iterationNo})`,
+      '',
+      `- **Project ID**: \`${detail.project.id}\` (创建人: ${detail.project.createdBy})`,
+      `- **Run ID**: \`${detail.run.id}\` (触发人: ${detail.run.triggeredBy})`,
+      `- **Profile / Sandbox**: \`${detail.project.resolvedProfileId ?? detail.project.requestedProfileId}\` / \`${detail.project.sandboxMode}\``,
+      `- **Runner**: \`${detail.project.runnerId}\``,
+      `- **最终状态**: \`${detail.run.status}\``,
+      `- **Release Tag**: \`${detail.run.releaseTag ?? '—'}\``,
+      `- **总耗时**: ${(detail.run.durationMs / 1000).toFixed(2)}s`,
+      `- **Token / 估算成本**: ${detail.run.inputTokens} in / ${detail.run.outputTokens} out ($${detail.run.estimatedCostUsd.toFixed(4)})`,
+      '',
+      '## 1. 原始需求与迭代变更',
+      detail.project.requirement,
+    ];
+
+    if (detail.run.changeRequest) {
+      lines.push('', `### 本轮迭代需求 (v${detail.run.iterationNo})`, detail.run.changeRequest);
+    }
+
+    lines.push('', '## 2. 阶段执行与 Git 留痕', '| 阶段 | 状态 | Commit | 摘要 |', '|---|---|---|---|');
+    for (const s of detail.stages) {
+      lines.push(
+        `| ${s.stageId} | ${s.status} | \`${s.commitSha?.slice(0, 7) ?? '—'}\` | ${(s.summary ?? '—').replace(/\|/g, '\\|')} |`
+      );
+    }
+
+    if (detail.qualityScorecard) {
+      const q = detail.qualityScorecard;
+      lines.push(
+        '',
+        '## 2.5 代码与产品质量评分卡',
+        `- **综合评分**: ${q.overallScore}/100（${q.passed ? 'PASSED' : 'FAILED'}）`,
+        `- **代码质量**: ${q.codeQualityScore}/100 · **需求 AC 覆盖率**: ${q.acCoveragePercent}% (${q.coveredAcIds.length}/${q.specAcIds.length}) · **产品就绪度**: ${q.productReadinessScore}/100`,
+        `- **阻塞项**: ${q.blockers.length} · **警告项**: ${q.warnings.length}`
+      );
+    }
+
+    if (detail.verificationReport) {
+      const v = detail.verificationReport;
+      lines.push(
+        '',
+        '## 2.6 四维运行时验证报告（UI契约 · 动态安全DAST · 弱网断连韧性 · 并发性能基线）',
+        `- **验证结论**: ${v.overallScore}/100（${v.passed ? 'PASSED' : 'FAILED'}）`,
+        `- **分项得分**: UI契约 ${v.dimensions.uiContract.score} · 安全DAST ${v.dimensions.securityDast.score} · 弱网韧性 ${v.dimensions.networkResilience.score} · 性能基线 ${v.dimensions.performanceBaseline.score}`
+      );
+      if (v.performance) {
+        lines.push(
+          `- **并发压测基线**: ${v.performance.concurrency} 并发 · 错误率 ${v.performance.errorRatePercent}% · P50=${v.performance.p50Ms}ms · P95=${v.performance.p95Ms}ms · 吞吐 ${v.performance.rps} req/s`
+        );
+      }
+      for (const c of v.checks) {
+        lines.push(`  - [${c.passed ? 'PASS' : 'FAIL'}] \`${c.id}\` ${c.title} (${c.durationMs}ms): ${c.detail}`);
+      }
+    }
+
+    if (detail.incidents.length > 0 || detail.releaseTags.length > 0) {
+      lines.push('', '## 2.7 线上运维、历史版本与事故闭环记录');
+      lines.push(`- **可回滚历史 Release Tags**: ${detail.releaseTags.length > 0 ? detail.releaseTags.map((t) => `\`${t}\``).join(', ') : '暂无'}`);
+      for (const inc of detail.incidents) {
+        lines.push(
+          `- [${inc.status.toUpperCase()} / ${inc.severity.toUpperCase()}] **${inc.title}** (来源: ${inc.source}${inc.rollbackTag ? ` · 已回滚至 \`${inc.rollbackTag}\`` : ''}${inc.hotfixRunId ? ` · 热修 Run \`${inc.hotfixRunId.slice(0, 8)}\`` : ''})`
+        );
+      }
+    }
+
+    lines.push('', '## 3. 人工审批卡点记录');
+    if (detail.gates.length === 0) {
+      lines.push('- 本轮运行未配置人工卡点（无人值守模式）。');
+    } else {
+      for (const g of detail.gates) {
+        lines.push(
+          `- **${g.title}** (\`${g.gateKey}\`): \`${g.status}\`${g.resolvedBy ? ` by ${g.resolvedBy}` : ''}${g.reviewerNote ? ` — 批注：${g.reviewerNote}` : ''}`
+        );
+      }
+    }
+
+    lines.push('', '## 4. 自动修复闭环与防死循环记录');
+    if (detail.repairs.length === 0) {
+      lines.push('- 本轮运行未触发 Bug 自愈修复。');
+    } else {
+      for (const r of detail.repairs) {
+        lines.push(
+          `### ${r.sliceId} · 第 ${r.attemptNo} 轮 (${r.gateLayer}, fp=\`${r.errorFingerprint}\`, verdict=\`${r.loopVerdict}\`) — ${r.passed ? 'PASSED' : 'FAILED'}`,
+          `- **SHA-256 测试锁**: ${r.testLockValid ? '完整' : '被破坏'}`,
+          `- **根因**: ${r.rootCause}`,
+          '```diff',
+          r.gitDiff,
+          '```'
+        );
+      }
+    }
+
+    lines.push('', '## 5. 全程审计事件时间轴');
+    for (const ev of detail.events) {
+      lines.push(`- \`${ev.createdAt}\` [${ev.stageId ?? 'SYSTEM'}] **${ev.actor}** (${ev.eventType}): ${ev.message}`);
+    }
+
+    return `${redactSecrets(lines.join('\n'))}\n`;
+  }
+
+  private scheduleExecution(runId: string, fromStage: StageId, feedback: string | null): void {
+    const controller = new AbortController();
+    this.abortControllers.set(runId, controller);
+
+    const { promise } = this.queue.enqueue(runId, async () => {
+      if (controller.signal.aborted) return;
+      try {
+        await this.executeFromStage(runId, fromStage, feedback, controller.signal);
+      } catch (err) {
+        const run = this.db.getRun(runId);
+        if (!run) return;
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+        if (controller.signal.aborted || msg === 'RUN_CANCELLED') {
+          return;
+        }
+        this.db.updateRun(runId, {
+          status: 'failed',
+          errorMessage: msg,
+          finishedAt: new Date().toISOString(),
+        });
+        this.db.updateProject(run.projectId, { status: 'failed' });
+        this.recordAudit(run, 'run_failed', run.currentStage, 'orchestrator', `流水线异常终止：${msg}`, {
+          error: msg,
+        });
+        this.emitStream('run_updated', run.projectId, runId, { status: 'failed', errorMessage: msg });
+        void this.notify(run, 'run_failed', '流水线执行失败', msg);
+      } finally {
+        this.activeExecutions.delete(runId);
+        this.abortControllers.delete(runId);
+      }
+    });
+
+    this.activeExecutions.set(runId, promise);
+  }
+
+  private async executeFromStage(
+    runId: string,
+    startStage: StageId,
+    initialFeedback: string | null,
+    signal: AbortSignal
+  ): Promise<void> {
+    const startIdx = PIPELINE_STAGES.findIndex((s) => s.id === startStage);
+    if (startIdx < 0) throw new Error(`Invalid stage: ${startStage}`);
+
+    let feedback = initialFeedback;
+
+    for (let i = startIdx; i < PIPELINE_STAGES.length; i += 1) {
+      if (signal.aborted) return;
+
+      const stageMeta = PIPELINE_STAGES[i]!;
+      const run = this.db.getRun(runId)!;
+      const project = this.db.getProject(run.projectId)!;
+
+      ensureGitRepo(project.workspacePath);
+      this.db.updateRun(runId, { currentStage: stageMeta.id, status: 'running' });
+      this.db.updateProject(project.id, { status: 'running' });
+      const stageStartMs = Date.now();
+      const stageStartIso = new Date(stageStartMs).toISOString();
+
+      this.upsertStage(run, {
+        stageId: stageMeta.id,
+        status: 'running',
+        summary: `正在执行 ${stageMeta.label}...`,
+        commitSha: null,
+        artifactFiles: [],
+        startedAt: stageStartIso,
+        finishedAt: null,
+      });
+
+      this.recordAudit(
+        run,
+        'stage_started',
+        stageMeta.id,
+        'orchestrator',
+        `进入阶段 ${stageMeta.order}/6：${stageMeta.label}`,
+        { runnerId: project.runnerId, sandboxMode: project.sandboxMode, iterationNo: run.iterationNo }
+      );
+
+      const outcome = await this.runSingleStage(project, run, stageMeta.id, feedback, signal);
+      feedback = null;
+
+      const elapsedMs = Date.now() - stageStartMs;
+      this.db.addRunUsage(runId, {
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+        durationMs: elapsedMs,
+      });
+
+      if (signal.aborted || outcome.pausedForGate) {
+        return;
+      }
+
+      const commitSha = commitAll(
+        project.workspacePath,
+        `chore(pipeline): v${run.iterationNo} ${stageMeta.id} — ${outcome.summary.slice(0, 68)}`
+      );
+
+      this.upsertStage(run, {
+        stageId: stageMeta.id,
+        status: 'completed',
+        summary: outcome.summary,
+        commitSha,
+        artifactFiles: outcome.artifacts,
+        startedAt: stageStartIso,
+        finishedAt: new Date().toISOString(),
+      });
+
+      this.recordAudit(
+        run,
+        'stage_completed',
+        stageMeta.id,
+        'orchestrator',
+        `完成阶段 ${stageMeta.label}（${(elapsedMs / 1000).toFixed(2)}s, Commit: ${commitSha?.slice(0, 7) ?? 'none'}）`,
+        { summary: outcome.summary, commitSha, elapsedMs, artifacts: outcome.artifacts }
+      );
+
+      const updatedRun = this.db.getRun(runId)!;
+      if (updatedRun.estimatedCostUsd > updatedRun.maxBudgetUsd) {
+        this.pauseAtGate(
+          updatedRun,
+          stageMeta.id,
+          'GATE_BUDGET_EXCEEDED',
+          `成本预算熔断：当前 $${updatedRun.estimatedCostUsd.toFixed(4)} 超出上限 $${updatedRun.maxBudgetUsd.toFixed(2)}`,
+          '为防止异常循环烧毁预算，流水线已自动暂停。确认可继续放行或直接终止。'
+        );
+        return;
+      }
+
+      const gateSpec = stageMeta.gateAfter;
+      const shouldPause =
+        gateSpec &&
+        ((gateSpec.id === 'GATE_1_SPEC' && project.requireGate1) ||
+          (gateSpec.id === 'GATE_2_RELEASE' && project.requireGate2));
+
+      if (gateSpec && shouldPause) {
+        this.pauseAtGate(updatedRun, stageMeta.id, gateSpec.id, gateSpec.title, gateSpec.description);
+        return;
+      }
+    }
+
+    const doneRun = this.db.getRun(runId)!;
+    const finishedAt = new Date().toISOString();
+    this.db.updateRun(runId, { status: 'completed', finishedAt });
+    this.db.updateProject(doneRun.projectId, { status: 'completed', updatedAt: finishedAt });
+
+    // Auto-resolve any production incident linked to this Hotfix run!
+    const linkedIncident = this.db.findIncidentByHotfixRunId(runId);
+    if (linkedIncident && linkedIncident.status !== 'resolved') {
+      const resolved = this.db.updateIncident(linkedIncident.id, {
+        status: 'resolved',
+        resolvedAt: finishedAt,
+      })!;
+      this.recordAudit(
+        doneRun,
+        'incident_resolved',
+        'S6_DEPLOY_VERIFY',
+        'auto-hotfix',
+        `热修版本 ${doneRun.releaseTag ?? `v${doneRun.iterationNo}`} 验证上线，线上事故「${linkedIncident.title}」已自动闭环`,
+        { incidentId: linkedIncident.id, releaseTag: doneRun.releaseTag }
+      );
+      this.emitStream('incident_updated', doneRun.projectId, runId, { incident: resolved });
+    }
+
+    this.recordAudit(
+      doneRun,
+      'run_completed',
+      'S6_DEPLOY_VERIFY',
+      'orchestrator',
+      `迭代 v${doneRun.iterationNo} 全部 6 个阶段完成，已发布、验证并留痕。`,
+      { releaseTag: doneRun.releaseTag }
+    );
+    this.emitStream('run_updated', doneRun.projectId, runId, { status: 'completed', finishedAt });
+    void this.notify(
+      doneRun,
+      'run_completed',
+      '软件交付完成',
+      `迭代 v${doneRun.iterationNo} 全部门禁通过，Release Tag: ${doneRun.releaseTag ?? 'none'}`
+    );
+  }
+
+  private async invokeRunner(
+    project: ProjectRecord,
+    run: RunRecord,
+    ctx: Omit<AgentTaskContext, 'iterationNo' | 'changeRequest' | 'onLog'>
+  ): Promise<AgentTaskResult> {
+    const runner = this.runners.get(project.runnerId);
+    const res = await runner.runTask({
+      ...ctx,
+      iterationNo: run.iterationNo,
+      changeRequest: run.changeRequest,
+      onLog: (chunk, stream) => {
+        this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, stream, chunk);
+      },
+    });
+    if (res.rawOutput) {
+      this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`);
+    }
+    if (res.usage) {
+      this.db.addRunUsage(run.id, {
+        inputTokens: res.usage.inputTokens,
+        outputTokens: res.usage.outputTokens,
+        estimatedCostUsd: res.usage.estimatedCostUsd,
+        durationMs: 0,
+      });
+    }
+    return res;
+  }
+
+  private async runSingleStage(
+    project: ProjectRecord,
+    run: RunRecord,
+    stageId: StageId,
+    humanFeedback: string | null,
+    signal: AbortSignal
+  ): Promise<{ summary: string; artifacts: string[]; pausedForGate?: boolean }> {
+    const profile = this.resolveProjectProfile(project);
+
+    if (stageId === 'S1_PRD_STACK') {
+      const { profile: selected, reason } = recommendProfile(
+        `${project.requirement}\n${run.changeRequest ?? ''}`,
+        project.resolvedProfileId ?? project.requestedProfileId
+      );
+      this.db.updateProject(project.id, { resolvedProfileId: selected.id });
+      this.recordAudit(run, 'profile_selected', stageId, 'product-analyst', reason, {
+        profileId: selected.id,
+        targetType: selected.targetType,
+      });
+
+      const res = await this.invokeRunner(project, run, {
+        role: 'product-analyst',
+        stageId,
+        projectName: project.name,
+        slug: project.slug,
+        requirement: project.requirement,
+        profile: selected,
+        workspacePath: project.workspacePath,
+        humanFeedback,
+        signal,
+      });
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/01-prd.md']);
+      return { summary: res.summary, artifacts: res.filesWritten };
+    }
+
+    if (stageId === 'S2_ARCH_DB') {
+      const res = await this.invokeRunner(project, run, {
+        role: 'solution-architect',
+        stageId,
+        projectName: project.name,
+        slug: project.slug,
+        requirement: project.requirement,
+        profile,
+        workspacePath: project.workspacePath,
+        humanFeedback,
+        signal,
+      });
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
+      return { summary: res.summary, artifacts: res.filesWritten };
+    }
+
+    if (stageId === 'S3_TASKS_TESTS') {
+      const scaffoldFiles: string[] = [];
+      if (!fs.existsSync(path.join(project.workspacePath, 'package.json'))) {
+        scaffoldFiles.push(
+          ...profile.scaffold(project.workspacePath, {
+            projectName: project.name,
+            slug: project.slug,
+            requirement: project.requirement,
+          })
+        );
+        this.recordAudit(
+          run,
+          'profile_scaffolded',
+          stageId,
+          'orchestrator',
+          `已初始化 ${profile.id} 基础契约骨架（${scaffoldFiles.length} 个文件）`,
+          { profileId: profile.id, files: scaffoldFiles }
+        );
+      }
+
+      const res = await this.invokeRunner(project, run, {
+        role: 'qa-engineer',
+        stageId,
+        projectName: project.name,
+        slug: project.slug,
+        requirement: project.requirement,
+        profile,
+        workspacePath: project.workspacePath,
+        humanFeedback,
+        signal,
+      });
+
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/03-tasks.json']);
+      const tasks = this.loadTaskSlices(project.workspacePath);
+      const lockedFiles = [...new Set(tasks.flatMap((t) => t.testFiles))];
+      const manifest = computeTestLock(project.workspacePath, lockedFiles);
+      const lockRel = '.pipeline/test-lock.json';
+      fs.writeFileSync(
+        path.join(project.workspacePath, lockRel),
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        'utf8'
+      );
+
+      this.recordAudit(
+        run,
+        'test_lock_created',
+        stageId,
+        'qa-engineer',
+        `已为 ${lockedFiles.length} 个验收测试文件建立 SHA-256 哈希锁`,
+        { lockedFiles }
+      );
+      return {
+        summary: res.summary,
+        artifacts: [...scaffoldFiles, ...res.filesWritten, lockRel],
+      };
+    }
+
+    if (stageId === 'S4_BUILD_HEAL') {
+      return this.runBuildAndSelfHealStage(project, run, profile, humanFeedback, signal);
+    }
+
+    if (stageId === 'S5_STAGE_VERIFY') {
+      const buildRes = await this.runProfileCommand(project, run, stageId, 'build', profile.commands.build, signal);
+      if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
+      const deployRes = await this.runProfileCommand(project, run, stageId, 'deploy', profile.commands.deploy, signal);
+      if (!deployRes.ok) throw new Error(`预发部署失败：${deployRes.output}`);
+      const stageDeploy = await executeDeployAdapter({
+        project,
+        run,
+        environment: 'staging',
+      });
+      this.recordAudit(
+        run,
+        stageDeploy.ok ? 'deploy_adapter_succeeded' : 'deploy_adapter_failed',
+        stageId,
+        `deploy(${stageDeploy.target})`,
+        stageDeploy.detail,
+        { environment: 'staging', deployedUrl: stageDeploy.deployedUrl }
+      );
+      if (!stageDeploy.ok) throw new Error(`外部预发部署失败：${stageDeploy.detail}`);
+      const e2eRes = await this.runProfileCommand(project, run, stageId, 'e2e', profile.commands.e2e, signal);
+      if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+
+      // 4-Dimensional Runtime Verification (UI DOM + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
+      const verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
+        mobile: {
+          target: project.mobileTestTarget,
+          endpoint: project.mobileDeviceEndpoint,
+          strictRealDevice: project.mobileStrictRealDevice,
+        },
+      });
+      const verifyReportRel = '.pipeline/verification-report.json';
+      fs.writeFileSync(
+        path.join(project.workspacePath, verifyReportRel),
+        `${JSON.stringify(verification, null, 2)}\n`,
+        'utf8'
+      );
+      this.recordAudit(
+        run,
+        verification.passed ? 'runtime_verification_passed' : 'runtime_verification_failed',
+        stageId,
+        'runtime-verifier',
+        `四维运行时验证：综合 ${verification.overallScore}/100（UI ${verification.dimensions.uiContract.score} · 安全DAST ${verification.dimensions.securityDast.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 性能P95=${verification.performance?.p95Ms ?? 0}ms）`,
+        {
+          overallScore: verification.overallScore,
+          passed: verification.passed,
+          performance: verification.performance,
+        }
+      );
+      if (!verification.passed) {
+        const failedChecks = verification.checks
+          .filter((c) => !c.passed)
+          .map((c) => `[${c.id}] ${c.detail}`)
+          .join('; ');
+        throw new Error(`四维运行时验证门禁未通过：${failedChecks}`);
+      }
+
+      // Independent Quality Scorecard Gate (Code Quality + 100% Spec-to-Test AC Traceability + Product Readiness)
+      const scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
+      const reportRel = '.pipeline/quality-report.json';
+      fs.writeFileSync(
+        path.join(project.workspacePath, reportRel),
+        `${JSON.stringify(scorecard, null, 2)}\n`,
+        'utf8'
+      );
+      this.recordAudit(
+        run,
+        scorecard.passed ? 'quality_gate_passed' : 'quality_gate_failed',
+        stageId,
+        'quality-gate',
+        `质量评分卡：综合 ${scorecard.overallScore}/100（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`,
+        {
+          overallScore: scorecard.overallScore,
+          acCoveragePercent: scorecard.acCoveragePercent,
+          blockers: scorecard.blockers.length,
+        }
+      );
+      if (!scorecard.passed) {
+        const blockerText = scorecard.blockers
+          .map((b) => `[${b.rule}] ${b.file}: ${b.detail}`)
+          .join('; ');
+        throw new Error(
+          `质量门禁未通过（评分 ${scorecard.overallScore}/100，阻塞项 ${scorecard.blockers.length}）：${blockerText}`
+        );
+      }
+
+      const res = await this.invokeRunner(project, run, {
+        role: 'release-verifier',
+        stageId,
+        projectName: project.name,
+        slug: project.slug,
+        requirement: project.requirement,
+        profile,
+        workspacePath: project.workspacePath,
+        humanFeedback,
+        signal,
+      });
+      return {
+        summary: `${res.summary} (质量 ${scorecard.overallScore}/100 · 四维验证 ${verification.overallScore}/100)`,
+        artifacts: [...res.filesWritten, reportRel, verifyReportRel],
+      };
+    }
+
+    // S6_DEPLOY_VERIFY with Release Tag & Auto-Rollback
+    const previousTags = listReleaseTags(project.workspacePath);
+    const health = await this.runProfileCommand(
+      project,
+      run,
+      stageId,
+      'healthcheck',
+      profile.commands.healthcheck,
+      signal
+    );
+
+    if (!health.ok) {
+      const rollbackTag = previousTags[0] ?? null;
+      if (rollbackTag) {
+        const ok = rollbackToTag(project.workspacePath, rollbackTag);
+        const msg = ok
+          ? `生产健康探针失败，已自动回滚工作区至上一个健康版本 ${rollbackTag}`
+          : `生产健康探针失败，自动回滚至 ${rollbackTag} 失败，需人工处理`;
+        this.recordAudit(run, 'rollback_executed', stageId, 'release-guard', msg, {
+          rollbackTag,
+          healthOutput: health.output.slice(0, 800),
+        });
+        void this.notify(run, 'rollback_executed', '生产探针失败已触发自动回滚', msg);
+      }
+      throw new Error(`生产健康探针失败（已触发回滚保护）：${health.output}`);
+    }
+
+    const res = await this.invokeRunner(project, run, {
+      role: 'release-verifier',
+      stageId,
+      projectName: project.name,
+      slug: project.slug,
+      requirement: project.requirement,
+      profile,
+      workspacePath: project.workspacePath,
+      humanFeedback,
+      signal,
+    });
+
+    const tagName = `release/v${run.iterationNo}-${run.id.slice(0, 6)}`;
+    commitAll(project.workspacePath, `release(pipeline): v${run.iterationNo} production verified`);
+    createReleaseTag(project.workspacePath, tagName);
+    this.db.updateRun(run.id, { releaseTag: tagName });
+
+    this.recordAudit(
+      run,
+      'release_tagged',
+      stageId,
+      'release-verifier',
+      `生产验证通过，已创建可回滚 Release Tag: ${tagName}`,
+      { tagName }
+    );
+
+    if (project.repoUrl) {
+      const pushRes = pushReleaseToRemote(project.workspacePath, project.repoUrl, tagName);
+      this.recordAudit(
+        run,
+        pushRes.pushed ? 'release_pushed' : 'release_push_skipped',
+        stageId,
+        'git-remote',
+        pushRes.detail,
+        { tagName, pushed: pushRes.pushed }
+      );
+    }
+
+    const prodDeploy = await executeDeployAdapter({
+      project,
+      run,
+      environment: 'production',
+      releaseTag: tagName,
+    });
+    this.recordAudit(
+      run,
+      prodDeploy.ok ? 'production_deployed' : 'production_deploy_failed',
+      stageId,
+      `deploy(${prodDeploy.target})`,
+      prodDeploy.detail,
+      { environment: 'production', tagName, deployedUrl: prodDeploy.deployedUrl }
+    );
+    if (!prodDeploy.ok) {
+      throw new Error(`生产环境外部发布失败：${prodDeploy.detail}`);
+    }
+    if (prodDeploy.deployedUrl && !project.productionUrl) {
+      this.db.updateProjectSettings(project.id, { productionUrl: prodDeploy.deployedUrl });
+    }
+
+    return { summary: `${res.summary} (Tag: ${tagName})`, artifacts: res.filesWritten };
+  }
+
+  private async runBuildAndSelfHealStage(
+    project: ProjectRecord,
+    run: RunRecord,
+    profile: StackProfile,
+    humanFeedback: string | null,
+    signal: AbortSignal
+  ): Promise<{ summary: string; artifacts: string[]; pausedForGate?: boolean }> {
+    const tasks = this.loadTaskSlices(project.workspacePath);
+    const lockManifest = this.loadTestLock(project.workspacePath);
+    const lockedTestFiles = Object.keys(lockManifest.files);
+    const allArtifacts: string[] = [];
+
+    for (const slice of tasks) {
+      if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
+
+      const buildRes = await this.invokeRunner(project, run, {
+        role: 'fullstack-coder',
+        stageId: 'S4_BUILD_HEAL',
+        projectName: project.name,
+        slug: project.slug,
+        requirement: project.requirement,
+        profile,
+        workspacePath: project.workspacePath,
+        humanFeedback,
+        slice,
+        signal,
+      });
+      allArtifacts.push(...buildRes.filesWritten);
+
+      const loopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
+      let attempt = 0;
+      let slicePassed = false;
+      let currentFailure: { layer: GateLayer; output: string } | null = null;
+
+      while (!slicePassed) {
+        if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
+
+        const lockCheck = verifyTestLock(project.workspacePath, lockManifest);
+        if (!lockCheck.valid) {
+          const tamperDiff = redactSecrets(getWorkingDiff(project.workspacePath));
+          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+          const msg = `检测到锁定测试文件被篡改（已自动从 Git 还原测试文件并熔断）：${lockCheck.tamperedFiles.join(', ')}`;
+          this.recordAudit(run, 'test_lock_violation', 'S4_BUILD_HEAL', 'guardrail', msg, {
+            tamperedFiles: lockCheck.tamperedFiles,
+            evidenceDiff: tamperDiff.slice(0, 1200),
+          });
+          this.pauseAtGate(
+            run,
+            'S4_BUILD_HEAL',
+            'GATE_CIRCUIT_BREAKER',
+            '安全熔断：锁定测试文件被篡改（已自动还原）',
+            msg
+          );
+          return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        const gateFailure: { layer: GateLayer; output: string } | null =
+          currentFailure ?? (await this.runVerificationGates(project, run, profile, signal));
+        if (!gateFailure) {
+          slicePassed = true;
+          this.recordAudit(
+            run,
+            'slice_verified',
+            'S4_BUILD_HEAL',
+            'verifier',
+            `切片 ${slice.id} 通过安全/迁移扫描、L1/L2/L3 门禁与测试锁校验`,
+            { sliceId: slice.id, repairRounds: attempt }
+          );
+          break;
+        }
+
+        const failureFp =
+          attempt === 0
+            ? loopGuard.recordInitialFailure(gateFailure.layer, gateFailure.output)
+            : normalizeErrorFingerprint(gateFailure.layer, gateFailure.output);
+
+        attempt += 1;
+        if (attempt > run.maxRepairAttempts) {
+          const msg = `切片 ${slice.id} 达到最大自动修复上限 (${run.maxRepairAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${failureFp}：${gateFailure.output.slice(0, 260)}`;
+          this.recordAudit(run, 'circuit_breaker_triggered', 'S4_BUILD_HEAL', 'orchestrator', msg, {
+            sliceId: slice.id,
+            gateLayer: gateFailure.layer,
+            errorFingerprint: failureFp,
+          });
+          this.pauseAtGate(
+            run,
+            'S4_BUILD_HEAL',
+            'GATE_CIRCUIT_BREAKER',
+            `自动修复熔断：切片 ${slice.id} 达到最大轮次上限`,
+            msg
+          );
+          return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        const currentRun = this.db.getRun(run.id)!;
+        if (currentRun.estimatedCostUsd > currentRun.maxBudgetUsd) {
+          this.pauseAtGate(
+            currentRun,
+            'S4_BUILD_HEAL',
+            'GATE_BUDGET_EXCEEDED',
+            `修复循环成本熔断：$${currentRun.estimatedCostUsd.toFixed(4)} / $${currentRun.maxBudgetUsd.toFixed(2)}`,
+            `切片 ${slice.id} 在第 ${attempt} 轮修复前超出成本预算，已暂停等待人工确认。`
+          );
+          return { summary: '超出预算已熔断', artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        const strategy = selectRepairStrategy(attempt);
+        this.recordAudit(
+          run,
+          'repair_started',
+          'S4_BUILD_HEAL',
+          'repair-engineer',
+          `[${gateFailure.layer} · fp=${failureFp} · ${strategy.strategy}] 启动第 ${attempt}/${run.maxRepairAttempts} 轮自动修复`,
+          { sliceId: slice.id, errorFingerprint: failureFp, strategy: strategy.strategy, error: gateFailure.output.slice(0, 600) }
+        );
+
+        const repairRes = await this.invokeRunner(project, run, {
+          role: 'repair-engineer',
+          stageId: 'S4_BUILD_HEAL',
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          slice,
+          signal,
+          repairContext: {
+            attemptNo: attempt,
+            gateLayer: gateFailure.layer,
+            errorFingerprint: failureFp,
+            errorOutput: gateFailure.output,
+            lockedTestFiles,
+            strategyInstruction: strategy.instruction,
+            previousAttemptsDigest: loopGuard.formatEpisodicMemory(),
+          },
+        });
+
+        const postLock = verifyTestLock(project.workspacePath, lockManifest);
+        const diff = redactSecrets(getWorkingDiff(project.workspacePath));
+        const postStateHash = computeWorkspaceStateHash(project.workspacePath);
+
+        if (!postLock.valid) {
+          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+        }
+
+        const recheck: { layer: GateLayer; output: string } | null = postLock.valid
+          ? await this.runVerificationGates(project, run, profile, signal)
+          : {
+              layer: gateFailure.layer,
+              output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}`,
+            };
+
+        const evaluation = loopGuard.evaluateAttempt({
+          attemptNo: attempt,
+          previousLayer: gateFailure.layer,
+          nextLayer: recheck ? recheck.layer : null,
+          nextError: recheck ? recheck.output : null,
+          rootCause: repairRes.rootCause ?? repairRes.summary,
+          gitDiff: diff,
+          postStateHash,
+        });
+
+        const attemptRecord: RepairAttemptRecord = {
+          id: crypto.randomUUID(),
+          runId: run.id,
+          sliceId: slice.id,
+          attemptNo: attempt,
+          gateLayer: gateFailure.layer,
+          testLockValid: postLock.valid,
+          errorFingerprint: failureFp,
+          loopVerdict: evaluation.verdict,
+          errorSummary: redactSecrets(gateFailure.output).slice(0, 1200),
+          rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary),
+          gitDiff: diff.slice(0, 4000) || '(no working diff captured)',
+          passed: postLock.valid && recheck === null && evaluation.verdict === 'continue',
+          createdAt: new Date().toISOString(),
+        };
+        this.db.insertRepairAttempt(attemptRecord);
+        this.emitStream('repair_recorded', project.id, run.id, { repair: attemptRecord });
+
+        if (attemptRecord.passed) {
+          slicePassed = true;
+          currentFailure = null;
+          this.recordAudit(
+            run,
+            'repair_succeeded',
+            'S4_BUILD_HEAL',
+            'repair-engineer',
+            `第 ${attempt} 轮自动修复成功，安全/迁移扫描与 L1/L2/L3 回归全部通过`,
+            { repairId: attemptRecord.id, rootCause: attemptRecord.rootCause }
+          );
+          break;
+        }
+
+        // Anti-Loop Structural Enforcement!
+        if (
+          evaluation.verdict === 'stop_no_op' ||
+          evaluation.verdict === 'stop_duplicate_error' ||
+          evaluation.verdict === 'stop_oscillation' ||
+          evaluation.verdict === 'stop_blast_radius'
+        ) {
+          if (evaluation.verdict === 'stop_blast_radius') {
+            restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          }
+          this.recordAudit(
+            run,
+            'loop_guard_stopped',
+            'S4_BUILD_HEAL',
+            'anti-loop-guard',
+            `[防死循环熔断 · ${evaluation.verdict}] ${evaluation.reason}`,
+            { sliceId: slice.id, attemptNo: attempt, verdict: evaluation.verdict, errorFingerprint: evaluation.errorFingerprint }
+          );
+          this.pauseAtGate(
+            run,
+            'S4_BUILD_HEAL',
+            'GATE_LOOP_GUARD',
+            `防死循环引擎已提前熔断 (${evaluation.verdict})`,
+            evaluation.reason
+          );
+          return { summary: evaluation.reason, artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        if (evaluation.verdict === 'revert_regression') {
+          // Revert bad patch back to HEAD so the next attempt doesn't compound syntax/security breakage
+          restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.recordAudit(
+            run,
+            'regression_reverted',
+            'S4_BUILD_HEAL',
+            'anti-loop-guard',
+            evaluation.reason,
+            { sliceId: slice.id, attemptNo: attempt }
+          );
+          currentFailure = gateFailure;
+        } else {
+          currentFailure = recheck;
+        }
+      }
+    }
+
+    return {
+      summary: `完成 ${tasks.length} 个切片开发，安全/迁移门禁与防死循环自愈回归全部通过`,
+      artifacts: allArtifacts,
+    };
+  }
+
+  private async runVerificationGates(
+    project: ProjectRecord,
+    run: RunRecord,
+    profile: StackProfile,
+    signal: AbortSignal
+  ): Promise<{ layer: GateLayer; output: string } | null> {
+    // 1. L1 Security Gate (secrets & dangerous code)
+    const sec = scanWorkspaceSecurity(project.workspacePath);
+    if (!sec.passed) {
+      const summary = sec.findings
+        .map((f) => `[${f.severity.toUpperCase()} ${f.rule}] ${f.file}: ${f.detail}`)
+        .join('\n');
+      this.recordAudit(
+        run,
+        'security_scan_failed',
+        'S4_BUILD_HEAL',
+        'security-gate',
+        `[FAIL] L1 安全扫描发现 ${sec.findings.length} 项高危风险`,
+        { findings: sec.findings }
+      );
+      return { layer: 'L1_SECURITY', output: summary };
+    }
+
+    // 2. L1 Destructive SQL Migration Guard
+    const mig = scanDestructiveMigrations(project.workspacePath);
+    if (!mig.passed) {
+      const summary = mig.findings
+        .map((f) => `[DESTRUCTIVE_SQL ${f.rule}] ${f.file}: ${f.detail}`)
+        .join('\n');
+      this.recordAudit(
+        run,
+        'migration_guard_failed',
+        'S4_BUILD_HEAL',
+        'migration-guard',
+        `[FAIL] 破坏性 SQL 迁移门禁拦截 ${mig.findings.length} 项危险 DDL`,
+        { findings: mig.findings }
+      );
+      return { layer: 'L1_SECURITY', output: summary };
+    }
+
+    this.recordAudit(
+      run,
+      'security_scan_passed',
+      'S4_BUILD_HEAL',
+      'security-gate',
+      '[PASS] L1 静态安全与破坏性 SQL 迁移双门禁通过',
+      {}
+    );
+
+    // 3. L1 Static Code Quality Blockers (no TODO/FIXME/placeholders, no empty catch, no .skip tests)
+    const qualityCheck = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
+    const codeBlockers = qualityCheck.blockers.filter((b) => b.category === 'code_quality');
+    if (codeBlockers.length > 0) {
+      const summary = codeBlockers.map((b) => `[${b.rule}] ${b.file}: ${b.detail}`).join('\n');
+      this.recordAudit(
+        run,
+        'code_quality_failed',
+        'S4_BUILD_HEAL',
+        'quality-gate',
+        `[FAIL] L1 代码质量门禁拦截 ${codeBlockers.length} 项阻塞问题`,
+        { blockers: codeBlockers }
+      );
+      return { layer: 'L1_STATIC', output: summary };
+    }
+
+    const checks: { layer: GateLayer; name: string; command: string }[] = [
+      { layer: 'L1_STATIC', name: 'typecheck', command: profile.commands.typecheck },
+      { layer: 'L2_TEST', name: 'migrate', command: profile.commands.migrate },
+      { layer: 'L2_TEST', name: 'acceptance-test', command: profile.commands.test },
+      { layer: 'L3_E2E', name: 'e2e-smoke', command: profile.commands.e2e },
+    ];
+
+    for (const check of checks) {
+      const res = await this.runProfileCommand(
+        project,
+        run,
+        'S4_BUILD_HEAL',
+        check.name,
+        check.command,
+        signal
+      );
+      if (!res.ok) {
+        return { layer: check.layer, output: res.output };
+      }
+    }
+    return null;
+  }
+
+  private async runProfileCommand(
+    project: ProjectRecord,
+    run: RunRecord,
+    stageId: StageId,
+    label: string,
+    command: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; output: string }> {
+    const projectEnv = loadProjectEnv(project.workspacePath);
+    const onLog = (chunk: string, stream: 'stdout' | 'stderr') => {
+      this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk);
+    };
+    this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`);
+    let result = await runInSandbox({
+      mode: project.sandboxMode,
+      cwd: project.workspacePath,
+      command,
+      env: projectEnv,
+      timeoutMs: 60_000,
+      signal,
+      onLog,
+    });
+
+    // Flaky environment guard: retry once on transient port/network flake before blaming source code
+    if (!result.ok && isLikelyTransientFlake(result.output) && !signal?.aborted) {
+      this.recordAudit(
+        run,
+        'flake_retry',
+        stageId,
+        'anti-loop-guard',
+        `检测到疑似环境瞬态抖动 (${label})，300ms 后自动重试一次以防假性修复循环`,
+        {}
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      result = await runInSandbox({
+        mode: project.sandboxMode,
+        cwd: project.workspacePath,
+        command,
+        env: projectEnv,
+        timeoutMs: 60_000,
+        signal,
+        onLog,
+      });
+    }
+
+    this.recordAudit(
+      run,
+      result.ok ? 'command_passed' : 'command_failed',
+      stageId,
+      `gate-runner(${result.modeUsed})`,
+      `[${result.ok ? 'PASS' : 'FAIL'}] ${label}: ${command}`,
+      { output: result.output.slice(0, 1200) }
+    );
+    return { ok: result.ok, output: result.output };
+  }
+
+  private assertRequiredFiles(workspacePath: string, relativePaths: string[]): void {
+    for (const rel of relativePaths) {
+      if (!fs.existsSync(path.join(workspacePath, rel))) {
+        throw new Error(`阶段契约缺失必要产物：${rel}`);
+      }
+    }
+  }
+
+  private pauseAtGate(
+    run: RunRecord,
+    stageId: StageId,
+    gateKey: string,
+    title: string,
+    description: string
+  ): void {
+    const gate: GateRecord = {
+      id: crypto.randomUUID(),
+      runId: run.id,
+      stageId,
+      gateKey,
+      title,
+      description: redactSecrets(description),
+      status: 'pending',
+      reviewerNote: null,
+      resolvedBy: null,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    };
+    this.db.insertGate(gate);
+    this.db.updateRun(run.id, { status: 'waiting_gate', currentStage: stageId });
+    this.db.updateProject(run.projectId, { status: 'waiting_gate' });
+    this.recordAudit(run, 'gate_paused', stageId, 'orchestrator', `流水线暂停，等待人工确认：${title}`, {
+      gateId: gate.id,
+      gateKey,
+    });
+    this.emitStream('gate_created', run.projectId, run.id, { gate });
+    this.emitStream('run_updated', run.projectId, run.id, { status: 'waiting_gate', currentStage: stageId });
+    void this.notify(
+      run,
+      gateKey === 'GATE_LOOP_GUARD' ? 'loop_stopped' : 'gate_paused',
+      title,
+      description
+    );
+  }
+
+  private async notify(
+    run: RunRecord,
+    event: NotificationPayload['event'],
+    title: string,
+    summary: string
+  ): Promise<void> {
+    const project = this.db.getProject(run.projectId);
+    if (!project) return;
+    const res = await sendWebhookNotification(project.webhookUrl, {
+      event,
+      projectName: project.name,
+      projectId: project.id,
+      runId: run.id,
+      iterationNo: run.iterationNo,
+      title,
+      summary,
+      timestamp: new Date().toISOString(),
+    });
+    if (res.sent) {
+      this.recordAudit(run, 'webhook_notified', run.currentStage, 'notifier', `已发送无人值守告警通知：${title}`, {
+        event,
+        status: res.status,
+      });
+    }
+  }
+
+  private upsertStage(run: RunRecord, stage: Omit<StageRunRecord, 'id' | 'runId'>): void {
+    this.db.upsertStageRun({
+      id: crypto.randomUUID(),
+      runId: run.id,
+      ...stage,
+    });
+    this.emitStream('stage_updated', run.projectId, run.id, { stage });
+  }
+
+  private recordAudit(
+    run: RunRecord,
+    eventType: string,
+    stageId: StageId | null,
+    actor: string,
+    message: string,
+    payload: Record<string, unknown>
+  ): void {
+    const event: AuditEventRecord = {
+      id: crypto.randomUUID(),
+      runId: run.id,
+      projectId: run.projectId,
+      eventType,
+      stageId,
+      actor,
+      message: redactSecrets(message),
+      payload: redactObject(payload),
+      createdAt: new Date().toISOString(),
+    };
+    this.db.insertAuditEvent(event);
+
+    const project = this.db.getProject(run.projectId);
+    if (project) {
+      const logPath = path.join(project.workspacePath, '.pipeline/run-log.jsonl');
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.appendFileSync(logPath, `${JSON.stringify(event)}\n`, 'utf8');
+    }
+
+    this.emitStream('audit_event', run.projectId, run.id, { event });
+  }
+
+  private appendLiveLog(
+    run: RunRecord,
+    stageId: StageId,
+    source: string,
+    stream: 'stdout' | 'stderr',
+    rawText: string
+  ): void {
+    const text = redactSecrets(rawText);
+    if (!text) return;
+    const entry: LiveLogEntry = {
+      id: crypto.randomUUID(),
+      runId: run.id,
+      stageId,
+      source,
+      stream,
+      text: text.slice(0, 4000),
+      timestamp: new Date().toISOString(),
+    };
+    const bucket = this.liveLogs.get(run.id) ?? [];
+    bucket.push(entry);
+    if (bucket.length > 300) {
+      bucket.splice(0, bucket.length - 300);
+    }
+    this.liveLogs.set(run.id, bucket);
+    this.emitStream('log_chunk', run.projectId, run.id, { entry });
+  }
+
+  private emitStream(
+    type: PipelineStreamEvent['type'],
+    projectId: string,
+    runId: string,
+    data: Record<string, unknown>
+  ): void {
+    const payload: PipelineStreamEvent = {
+      type,
+      projectId,
+      runId,
+      timestamp: new Date().toISOString(),
+      data,
+    };
+    this.emit('stream', payload);
+  }
+
+  private resolveProjectProfile(project: ProjectRecord): StackProfile {
+    if (project.resolvedProfileId) {
+      const resolved = getProfileById(project.resolvedProfileId);
+      if (resolved) return resolved;
+    }
+    return recommendProfile(project.requirement, project.requestedProfileId).profile;
+  }
+
+  private loadTaskSlices(workspacePath: string): TaskSlice[] {
+    const file = path.join(workspacePath, '.pipeline/03-tasks.json');
+    if (!fs.existsSync(file)) {
+      throw new Error('Missing .pipeline/03-tasks.json from S3_TASKS_TESTS');
+    }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { tasks?: TaskSlice[] };
+    if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+      throw new Error('.pipeline/03-tasks.json contains no task slices');
+    }
+    return parsed.tasks;
+  }
+
+  private loadTestLock(workspacePath: string): TestLockManifest {
+    const file = path.join(workspacePath, '.pipeline/test-lock.json');
+    if (!fs.existsSync(file)) {
+      throw new Error('Missing .pipeline/test-lock.json from S3_TASKS_TESTS');
+    }
+    return JSON.parse(fs.readFileSync(file, 'utf8')) as TestLockManifest;
+  }
+
+  private loadQualityScorecard(workspacePath: string): QualityScorecard | null {
+    const file = path.join(workspacePath, '.pipeline/quality-report.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8')) as QualityScorecard;
+    } catch {
+      return null;
+    }
+  }
+
+  private loadVerificationReport(workspacePath: string): RuntimeVerificationReport | null {
+    const file = path.join(workspacePath, '.pipeline/verification-report.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8')) as RuntimeVerificationReport;
+    } catch {
+      return null;
+    }
+  }
+
+  private getNextStage(current: StageId): StageId | null {
+    const idx = PIPELINE_STAGES.findIndex((s) => s.id === current);
+    if (idx < 0 || idx + 1 >= PIPELINE_STAGES.length) return null;
+    return PIPELINE_STAGES[idx + 1]!.id;
+  }
+
+  private listScreenshots(workspacePath: string): string[] {
+    const dir = path.join(workspacePath, '.pipeline');
+    if (!fs.existsSync(dir)) return [];
+    const allowed = [
+      'web-desktop-screenshot.png',
+      'web-mobile-screenshot.png',
+      'mobile-device-screenshot.png',
+    ];
+    return allowed.filter((name) => fs.existsSync(path.join(dir, name)));
+  }
+
+  private listPipelineArtifacts(workspacePath: string): {
+    name: string;
+    size: number;
+    updatedAt: string;
+  }[] {
+    const dir = path.join(workspacePath, '.pipeline');
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((name) => !name.startsWith('.'))
+      .map((name) => {
+        const stat = fs.statSync(path.join(dir, name));
+        return { name, size: stat.size, updatedAt: stat.mtime.toISOString() };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  private listWorkspaceFiles(workspacePath: string): WorkspaceFileEntry[] {
+    if (!fs.existsSync(workspacePath)) return [];
+    const results: WorkspaceFileEntry[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (IGNORED_TREE_DIRS.has(entry.name)) continue;
+        if (entry.name === '.env' || entry.name === '.env.local') continue;
+        const abs = path.join(dir, entry.name);
+        const rel = path.relative(workspacePath, abs);
+        if (entry.isDirectory()) {
+          walk(abs);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(abs);
+          results.push({
+            path: rel,
+            size: stat.size,
+            category: rel.startsWith('.pipeline/') ? 'pipeline' : 'source',
+          });
+        }
+      }
+    };
+    walk(workspacePath);
+    return results.sort((a, b) => {
+      if (a.category !== b.category) return a.category === 'pipeline' ? -1 : 1;
+      return a.path.localeCompare(b.path);
+    });
+  }
+}
+
+function normalizeIncidentPayload(raw: Record<string, unknown>): {
+  source: IncidentSource;
+  severity: IncidentSeverity;
+  title: string;
+  errorDetail: string;
+  reportedBy: string;
+} {
+  // 1. Prometheus Alertmanager Webhook format
+  if (Array.isArray(raw.alerts) && raw.alerts.length > 0) {
+    const first = raw.alerts[0] as {
+      labels?: Record<string, string>;
+      annotations?: Record<string, string>;
+    };
+    const sev = String(first.labels?.severity ?? 'critical').toLowerCase();
+    return {
+      source: 'alertmanager',
+      severity: sev === 'warning' || sev === 'medium' ? 'medium' : sev === 'high' ? 'high' : 'critical',
+      title:
+        first.annotations?.summary ||
+        first.labels?.alertname ||
+        'Prometheus Alertmanager 生产告警',
+      errorDetail:
+        first.annotations?.description || JSON.stringify(first.labels ?? raw.alerts[0]),
+      reportedBy: 'alertmanager-webhook',
+    };
+  }
+
+  // 2. Sentry Webhook format
+  if (raw.data && typeof raw.data === 'object' && 'issue' in (raw.data as Record<string, unknown>)) {
+    const issue = (raw.data as { issue?: Record<string, unknown> }).issue ?? {};
+    const level = String(issue.level ?? 'error').toLowerCase();
+    return {
+      source: 'sentry',
+      severity: level === 'fatal' ? 'critical' : level === 'warning' ? 'medium' : 'high',
+      title: String(issue.title ?? 'Sentry 线上异常事件'),
+      errorDetail: String(issue.culprit ?? issue.permalink ?? JSON.stringify(issue).slice(0, 800)),
+      reportedBy: 'sentry-webhook',
+    };
+  }
+
+  // 3. Direct ForgeFlow / Manual / Generic Webhook format
+  const rawSource = String(raw.source ?? 'manual');
+  const source: IncidentSource = ['watchdog', 'sentry', 'alertmanager', 'webhook', 'manual'].includes(
+    rawSource
+  )
+    ? (rawSource as IncidentSource)
+    : 'webhook';
+  const rawSev = String(raw.severity ?? 'high').toLowerCase();
+  const severity: IncidentSeverity = ['critical', 'high', 'medium'].includes(rawSev)
+    ? (rawSev as IncidentSeverity)
+    : 'high';
+  const title = String(raw.title ?? '').trim();
+  const errorDetail = String(raw.errorDetail ?? raw.message ?? '').trim();
+  if (!title) {
+    throw new Error('事故标题不能为空');
+  }
+  return {
+    source,
+    severity,
+    title,
+    errorDetail: errorDetail || title,
+    reportedBy: String(raw.reportedBy ?? 'human-operator'),
+  };
+}

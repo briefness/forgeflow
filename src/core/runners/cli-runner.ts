@@ -1,0 +1,264 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
+import { redactSecrets } from '../security.js';
+
+export interface CliRunnerOptions {
+  id: string;
+  name: string;
+  binary: string;
+  available: boolean;
+  buildArgs: (prompt: string) => string[];
+  timeoutMs?: number;
+}
+
+const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
+const PRIORITY_CONTEXT_FILES = [
+  '.pipeline/01-prd.md',
+  '.pipeline/02-spec.md',
+  '.pipeline/schema.sql',
+  '.pipeline/03-tasks.json',
+  '.pipeline/human-feedback.md',
+  '.pipeline/changelog-requests.md',
+  'package.json',
+];
+
+export class CliAgentRunner implements AgentRunner {
+  readonly info: RunnerInfo;
+  private readonly binary: string;
+  private readonly buildArgs: (prompt: string) => string[];
+  private readonly timeoutMs: number;
+
+  constructor(opts: CliRunnerOptions) {
+    this.binary = opts.binary;
+    this.buildArgs = opts.buildArgs;
+    this.timeoutMs = opts.timeoutMs ?? 180_000;
+    this.info = {
+      id: opts.id,
+      name: opts.name,
+      kind: 'cli',
+      available: opts.available,
+      description: `调用本地 Coding Agent CLI (${opts.binary}) 在隔离项目目录中直接读写文件并执行任务`,
+      detail: opts.available ? `检测到本地可执行文件：${opts.binary}` : `未检测到本地命令：${opts.binary}`,
+    };
+  }
+
+  async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+    if (!this.info.available) {
+      throw new Error(`CLI Runner "${this.info.id}" 不可用：未找到 ${this.binary}`);
+    }
+    if (ctx.signal?.aborted) {
+      throw new Error('RUN_CANCELLED');
+    }
+
+    const prompt = buildStagePrompt(ctx);
+    const args = this.buildArgs(prompt);
+    const combined = await new Promise<string>((resolve, reject) => {
+      const child = spawn(this.binary, args, {
+        cwd: ctx.workspacePath,
+        env: { ...process.env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const MAX_CAPTURE = 512 * 1024;
+      let output = '';
+      let settled = false;
+
+      const onData = (buf: Buffer, stream: 'stdout' | 'stderr') => {
+        const text = redactSecrets(buf.toString('utf8'));
+        if (output.length < MAX_CAPTURE) {
+          output += text.slice(0, MAX_CAPTURE - output.length);
+        }
+        if (text) ctx.onLog?.(text, stream);
+      };
+
+      child.stdout?.on('data', (c: Buffer) => onData(c, 'stdout'));
+      child.stderr?.on('data', (c: Buffer) => onData(c, 'stderr'));
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener('abort', onAbort);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        child.kill('SIGTERM');
+        reject(new Error('RUN_CANCELLED'));
+      };
+      ctx.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        child.kill('SIGKILL');
+        reject(new Error(`CLI Runner "${this.info.id}" timed out after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (code === 0) {
+          resolve(output.trim());
+        } else {
+          reject(new Error(`CLI Runner "${this.info.id}" exited with code ${code}: ${output.slice(-800)}`));
+        }
+      });
+    });
+
+    const approxInput = Math.ceil(prompt.length / 4);
+    const approxOutput = Math.ceil(combined.length / 4);
+    const estimatedCostUsd = Number(((approxInput * 3 + approxOutput * 15) / 1_000_000).toFixed(4));
+
+    return {
+      summary: `[${this.info.id}] 完成 ${ctx.stageId} (${ctx.role})`,
+      rootCause: ctx.role === 'repair-engineer' ? extractRootCause(combined) : undefined,
+      filesWritten: [],
+      rawOutput: combined.slice(0, 8000),
+      usage: {
+        inputTokens: approxInput,
+        outputTokens: approxOutput,
+        estimatedCostUsd,
+      },
+    };
+  }
+}
+
+/**
+ * Builds a bounded, secret-redacted workspace snapshot (file tree + key pipeline artifacts & source files)
+ * so stateless Direct API runners have full awareness of upstream specs and existing code.
+ */
+export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 28_000): string {
+  if (!fs.existsSync(workspacePath)) return '';
+
+  const allFiles: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (CONTEXT_IGNORED_DIRS.has(entry.name)) continue;
+      if (entry.name.startsWith('.env') && entry.name !== '.env.example') continue;
+      const abs = path.join(dir, entry.name);
+      const rel = path.relative(workspacePath, abs);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.isFile()) {
+        allFiles.push(rel);
+      }
+    }
+  };
+  walk(workspacePath);
+  allFiles.sort();
+
+  if (allFiles.length === 0) return '';
+
+  const lines: string[] = ['\nWorkspace File Tree:', ...allFiles.map((f) => `- ${f}`)];
+  let budget = maxChars - lines.join('\n').length;
+
+  const prioritized: string[] = [];
+  for (const pf of PRIORITY_CONTEXT_FILES) {
+    if (allFiles.includes(pf)) prioritized.push(pf);
+  }
+  const sourceExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.sql', '.json', '.yaml', '.yml']);
+  for (const f of allFiles) {
+    if (prioritized.includes(f)) continue;
+    if (f.startsWith('.pipeline/run-log')) continue;
+    if (sourceExts.has(path.extname(f).toLowerCase())) {
+      prioritized.push(f);
+    }
+  }
+
+  for (const rel of prioritized) {
+    if (budget <= 400) break;
+    const abs = path.join(workspacePath, rel);
+    const stat = fs.statSync(abs);
+    if (stat.size > 48 * 1024) continue;
+    const content = redactSecrets(fs.readFileSync(abs, 'utf8'));
+    const clipped = content.length > 6000 ? `${content.slice(0, 6000)}\n/* ...truncated... */` : content;
+    const block = `\n--- FILE: ${rel} ---\n${clipped}\n--- END FILE ---`;
+    if (block.length > budget) continue;
+    lines.push(block);
+    budget -= block.length;
+  }
+
+  return lines.join('\n');
+}
+
+export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorkspaceSnapshot?: boolean }): string {
+  const lines = [
+    `You are acting as role "${ctx.role}" inside ForgeFlow SDLC Pipeline stage "${ctx.stageId}" (Iteration v${ctx.iterationNo}).`,
+    `Project: ${ctx.projectName} (slug: ${ctx.slug})`,
+    `Target Profile: ${ctx.profile.id} (${ctx.profile.name}) — Stack: ${ctx.profile.stack.join(', ')} — DB: ${ctx.profile.database}`,
+    `Base Requirement:\n${ctx.requirement}`,
+  ];
+
+  if (ctx.changeRequest) {
+    lines.push(
+      `\nIncremental Change Request for v${ctx.iterationNo} (preserve existing working features & DB migrations; add new migrations rather than breaking old tables):\n${ctx.changeRequest}`
+    );
+  }
+
+  if (ctx.humanFeedback) {
+    lines.push(`\nHuman Reviewer Feedback (MUST address):\n${ctx.humanFeedback}`);
+  }
+
+  lines.push(
+    '\nSecurity rules: NEVER hardcode API keys/passwords/tokens in source files, NEVER create a tracked .env file (use process.env / .env.local), NEVER use eval() or new Function().'
+  );
+
+  if (ctx.stageId === 'S1_PRD_STACK') {
+    lines.push(
+      '\nWrite .pipeline/01-prd.md and .pipeline/stack.json detailing requirements, edge cases, and selected stack profile.'
+    );
+  } else if (ctx.stageId === 'S2_ARCH_DB') {
+    lines.push(
+      '\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).'
+    );
+  } else if (ctx.stageId === 'S3_TASKS_TESTS') {
+    lines.push(
+      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`) and create executable tests/acceptance.test.mjs covering all AC items.'
+    );
+  } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+    lines.push(
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/02-spec.md and keep profile scripts working. Do NOT modify locked acceptance test files.`
+    );
+  } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
+    lines.push(
+      `\nRepair Attempt #${ctx.repairContext.attemptNo} for gate ${ctx.repairContext.gateLayer} (fingerprint=${ctx.repairContext.errorFingerprint}).`,
+      ctx.repairContext.strategyInstruction ?? '',
+      `LOCKED TEST FILES (DO NOT EDIT): ${ctx.repairContext.lockedTestFiles.join(', ')}`,
+      `Error output:\n${ctx.repairContext.errorOutput}`,
+      ctx.repairContext.previousAttemptsDigest ? `\n${ctx.repairContext.previousAttemptsDigest}` : '',
+      '\nDiagnose root cause, keep blast radius minimal, fix source code cleanly (no TODO/placeholders, no empty catch, no band-aid hacks), and start your final summary with "ROOT_CAUSE: <one line>".'
+    );
+  } else if (ctx.stageId === 'S5_STAGE_VERIFY') {
+    lines.push('\nWrite .pipeline/04-verify.md summarizing staging verification and release readiness.');
+  } else if (ctx.stageId === 'S6_DEPLOY_VERIFY') {
+    lines.push('\nWrite .pipeline/05-production.md summarizing production deployment and healthcheck.');
+  }
+
+  if (options?.includeWorkspaceSnapshot) {
+    const snapshot = buildWorkspaceContextSnapshot(ctx.workspacePath);
+    if (snapshot) {
+      lines.push(snapshot);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function extractRootCause(output: string): string {
+  const match = output.match(/ROOT_CAUSE:\s*(.+)/i);
+  if (match?.[1]) return match[1].trim();
+  const firstLine = output.split('\n').find((l) => l.trim().length > 0);
+  return firstLine ? firstLine.slice(0, 240) : '已通过 CLI Agent 分析报错并应用源码补丁';
+}

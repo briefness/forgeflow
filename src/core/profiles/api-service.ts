@@ -1,0 +1,336 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ScaffoldContext, StackProfile } from './types.js';
+
+function writeFileEnsure(base: string, rel: string, content: string): string {
+  const abs = path.join(base, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, 'utf8');
+  return rel;
+}
+
+export const apiServiceProfile: StackProfile = {
+  id: 'api-service',
+  name: '独立后端微服务 + 数据库',
+  targetType: 'api',
+  tagline: '面向高可靠后端服务、OpenAPI 接口平台、Webhook/定时任务与数据库迁移的纯服务 Profile',
+  stack: ['TypeScript / Node.js', 'REST / OpenAPI 3.1', 'PostgreSQL / SQLite', 'Docker'],
+  database: 'PostgreSQL 16 (生产) / SQLite (沙箱测试)',
+  e2eTool: 'OpenAPI 契约断言 + HTTP 端到端集成探针',
+  deployTarget: 'Docker Container / Fly.io / Cloud Run',
+  matchKeywords: [
+    'api',
+    '后端',
+    '接口',
+    '微服务',
+    'webhook',
+    '定时任务',
+    '服务',
+    '网关',
+    '同步',
+    '爬虫',
+    'backend',
+    'service',
+  ],
+  commands: {
+    init: 'node -e "console.log(\'api-service-init-ready\')"',
+    migrate: 'node scripts/migrate.mjs',
+    typecheck: 'node --check src/service.mjs && node --check src/repository.mjs',
+    test: 'node --test tests/acceptance.test.mjs',
+    e2e: 'node tests/contract-e2e.mjs',
+    build: 'node scripts/build.mjs',
+    deploy: 'node scripts/deploy-stage.mjs',
+    healthcheck: 'node scripts/healthcheck.mjs',
+  },
+  scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
+    const written: string[] = [];
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'package.json',
+        JSON.stringify(
+          {
+            name: ctx.slug,
+            version: '0.1.0',
+            private: true,
+            type: 'module',
+            scripts: {
+              migrate: this.commands.migrate,
+              typecheck: this.commands.typecheck,
+              test: this.commands.test,
+              e2e: this.commands.e2e,
+              build: this.commands.build,
+              start: 'node src/service.mjs',
+            },
+          },
+          null,
+          2
+        ) + '\n'
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        '.env.example',
+        `PORT=4100
+DATABASE_URL=postgres://app:change_me@localhost:5432/${ctx.slug.replace(/-/g, '_')}
+API_AUTH_TOKEN=change_me_in_env_local
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'migrations/001_init.sql',
+        `CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/migrate.mjs',
+        `import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const dbPath = path.resolve(process.cwd(), 'data/service.sqlite');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const db = new DatabaseSync(dbPath);
+const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+db.exec(sql);
+db.close();
+console.log('[api-service] Applied 001_init.sql');
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'src/repository.mjs',
+        `import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function openServiceDb(dbPath = path.resolve(process.cwd(), 'data/service.sqlite')) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+  db.exec(sql);
+  return db;
+}
+
+export function createJob(db, name, payload = {}) {
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName) {
+    throw new Error('VALIDATION_ERROR: job name is required');
+  }
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  db.prepare('INSERT INTO jobs (id, name, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    id,
+    cleanName,
+    'queued',
+    JSON.stringify(payload),
+    createdAt
+  );
+  return { id, name: cleanName, status: 'queued', payload, createdAt };
+}
+
+export function listJobs(db) {
+  return db
+    .prepare('SELECT id, name, status, payload_json, created_at FROM jobs ORDER BY created_at DESC')
+    .all()
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      status: r.status,
+      payload: JSON.parse(r.payload_json || '{}'),
+      createdAt: r.created_at,
+    }));
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'src/service.mjs',
+        `import http from 'node:http';
+import { openServiceDb, createJob, listJobs } from './repository.mjs';
+
+const MAX_BODY_BYTES = 256 * 1024;
+const SEC_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+};
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+export function createApiService(dbPath) {
+  const db = openServiceDb(dbPath);
+  const server = http.createServer((req, res) => {
+    req.on('error', () => {});
+    const rawUrl = req.url || '/';
+    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+      return sendJson(res, 400, { error: 'Invalid request path' });
+    }
+    const url = new URL(rawUrl, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      return sendJson(res, 200, { ok: true, profile: 'api-service', service: '${ctx.slug}' });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/jobs') {
+      return sendJson(res, 200, { jobs: listJobs(db) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/jobs') {
+      const chunks = [];
+      let total = 0;
+      let aborted = false;
+      req.on('data', (c) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        total += buf.length;
+        if (total > MAX_BODY_BYTES) {
+          aborted = true;
+          sendJson(res, 413, { error: 'Payload too large' });
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on('end', () => {
+        if (aborted || res.writableEnded) return;
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const job = createJob(db, parsed.name, parsed.payload);
+          sendJson(res, 201, { job });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' });
+        }
+      });
+      return;
+    }
+    sendJson(res, 404, { error: 'Not found' });
+  });
+  return { server, db };
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'tests/contract-e2e.mjs',
+        `import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import { createApiService } from '../src/service.mjs';
+
+const tmpDb = path.join(os.tmpdir(), \`ff-api-e2e-\${Date.now()}.sqlite\`);
+const { server, db } = createApiService(tmpDb);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const base = \`http://127.0.0.1:\${port}\`;
+
+try {
+  const health = await fetch(\`\${base}/api/health\`).then((r) => r.json());
+  assert.equal(health.ok, true);
+  const res = await fetch(\`\${base}/api/jobs\`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'sync-billing', payload: { retry: 2 } }),
+  });
+  assert.equal(res.status, 201);
+  const list = await fetch(\`\${base}/api/jobs\`).then((r) => r.json());
+  assert.equal(list.jobs.length, 1);
+  console.log('[contract-e2e] PASSED api-service OpenAPI health & jobs persistence');
+} finally {
+  server.close();
+  db.close();
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/build.mjs',
+        `import fs from 'node:fs';
+import path from 'node:path';
+const out = path.resolve(process.cwd(), 'dist');
+fs.mkdirSync(out, { recursive: true });
+fs.writeFileSync(path.join(out, 'service-manifest.json'), JSON.stringify({ builtAt: new Date().toISOString(), profile: 'api-service' }, null, 2));
+console.log('[api-build] Generated dist/service-manifest.json');
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/deploy-stage.mjs',
+        `import fs from 'node:fs';
+import path from 'node:path';
+const out = path.resolve(process.cwd(), '.pipeline/staging-release.json');
+fs.mkdirSync(path.dirname(out), { recursive: true });
+fs.writeFileSync(out, JSON.stringify({ environment: 'staging-api', deployedAt: new Date().toISOString(), status: 'live' }, null, 2));
+console.log('[api-deploy-stage] Staged release artifact written');
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/healthcheck.mjs',
+        `import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApiService } from '../src/service.mjs';
+
+if (!fs.existsSync(path.resolve(process.cwd(), 'dist/service-manifest.json'))) {
+  console.error('[healthcheck] Missing service manifest');
+  process.exit(1);
+}
+
+const probeDb = path.join(os.tmpdir(), \`ff-api-health-\${Date.now()}.sqlite\`);
+const { server, db } = createApiService(probeDb);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+try {
+  const res = await fetch(\`http://127.0.0.1:\${port}/api/health\`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  console.log('[healthcheck] Live API /api/health probe PASSED (200 OK)');
+} finally {
+  server.close();
+  db.close();
+  fs.rmSync(probeDb, { force: true });
+}
+`
+      )
+    );
+
+    return written;
+  },
+};
