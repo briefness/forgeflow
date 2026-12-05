@@ -69,7 +69,9 @@ describe('Day-2 Production Operations: Watchdog, Instant Rollback, Sentry/Alertm
         run: { id: string };
       };
       await app.orchestrator.waitForRunIdle(created.run.id);
-      const v1Tag = app.orchestrator.getRunDetail(created.run.id)!.run.releaseTag!;
+      const v1Detail = app.orchestrator.getRunDetail(created.run.id)!;
+      expect(v1Detail.run.status, v1Detail.run.errorMessage ?? '').toBe('completed');
+      const v1Tag = v1Detail.run.releaseTag!;
       expect(v1Tag).toMatch(/^release\/v1-/);
 
       // Ship v2 iteration so we have 2 historical Release Tags (v1 stable + v2 latest)

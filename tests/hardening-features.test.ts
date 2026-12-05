@@ -65,7 +65,7 @@ describe('Hardening, Docker DinD Path Mapping, API Context, Git Import & RBAC Ma
     const bareRepo = path.join(root, 'remote.git');
     const seedDir = path.join(root, 'seed');
 
-    execFileSync('git', ['init', '--bare', bareRepo], { stdio: 'ignore' });
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepo], { stdio: 'ignore' });
     execFileSync('git', ['init', '-b', 'main', seedDir], { stdio: 'ignore' });
     execFileSync('git', ['config', 'user.name', 'Seed'], { cwd: seedDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'seed@example.com'], { cwd: seedDir, stdio: 'ignore' });

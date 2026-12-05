@@ -22,6 +22,16 @@ const BIN_CHROME_CANDIDATES = ['google-chrome', 'google-chrome-stable', 'chromiu
 const BROWSER_CACHE_TTL_MS = 60_000;
 let cachedBrowser: { status: BrowserToolchainStatus; checkedAt: number } | null = null;
 let browserRefreshInFlight = false;
+let browserQueueTail: Promise<void> = Promise.resolve();
+
+function withBrowserSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = browserQueueTail;
+  let release!: () => void;
+  browserQueueTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(() => release());
+}
 
 function findChromeBinarySync(): string | null {
   const envPath = process.env.FORGEFLOW_CHROME_PATH?.trim();
@@ -257,7 +267,7 @@ async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error('Headless Chrome startup timed out'));
-    }, 10_000);
+    }, 20_000);
 
     const onData = (chunk: Buffer) => {
       stderrBuf += chunk.toString('utf8');
@@ -309,6 +319,25 @@ async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
  *  5) Emulates real Browser Offline mode via CDP Network.emulateNetworkConditions and verifies graceful offline handling
  * Automatically degrades to deterministic fallback when Chrome/Chromium is absent on the host.
  */
+async function waitForDebuggablePageTarget(port: number, timeoutMs = 5000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const targets = (await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(2000),
+      }).then((r) => r.json())) as { type?: string; webSocketDebuggerUrl?: string }[];
+      const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      if (pageTarget?.webSocketDebuggerUrl) {
+        return pageTarget.webSocketDebuggerUrl;
+      }
+    } catch {
+      // DevTools HTTP endpoint may still be warming up on loaded Linux hosts
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('Headless Chrome did not expose a debuggable page target');
+}
+
 export async function runRealWebBrowserChecks(
   workspacePath: string,
   baseUrl: string
@@ -340,23 +369,18 @@ export async function runRealWebBrowserChecks(
     ];
   }
 
-  const checks: VerificationCheckItem[] = [];
-  const tStart = performance.now();
-  let chrome: { port: number; close: () => Promise<void> } | null = null;
-  let cdp: MinimalCdpClient | null = null;
+  const executablePath = browser.executablePath;
+  return withBrowserSlot(async () => {
+    const checks: VerificationCheckItem[] = [];
+    const tStart = performance.now();
+    let chrome: { port: number; close: () => Promise<void> } | null = null;
+    let cdp: MinimalCdpClient | null = null;
 
-  try {
-    chrome = await launchIsolatedHeadlessChrome(browser.executablePath);
-    const targets = (await fetch(`http://127.0.0.1:${chrome.port}/json/list`, {
-      signal: AbortSignal.timeout(4000),
-    }).then((r) => r.json())) as { type?: string; webSocketDebuggerUrl?: string }[];
+    try {
+      chrome = await launchIsolatedHeadlessChrome(executablePath);
+      const wsDebuggerUrl = await waitForDebuggablePageTarget(chrome.port);
 
-    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-    if (!pageTarget?.webSocketDebuggerUrl) {
-      throw new Error('Headless Chrome did not expose a debuggable page target');
-    }
-
-    cdp = await MinimalCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+      cdp = await MinimalCdpClient.connect(wsDebuggerUrl);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
@@ -378,50 +402,67 @@ export async function runRealWebBrowserChecks(
       pageExceptions.push(details?.exception?.description ?? details?.text ?? 'Uncaught exception');
     });
 
-    // 1. Desktop 1280x800 navigation + real interactive form submission
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
-    const loadDone = new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, 4000);
-      cdp!.on('Page.loadEventFired', () => {
-        clearTimeout(t);
-        resolve();
+      // 1. Desktop 1280x800 navigation + real interactive form submission
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
       });
-    });
-    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
-    await loadDone;
-    await new Promise((r) => setTimeout(r, 150));
 
-    const markerText = 'RealChromeCDP-Verified-Item';
-    const interactiveResult = await cdp.evaluate<{
-      submitted: boolean;
-      renderedInDom: boolean;
-      heading: string;
-    }>(`(async () => {
-      const heading = document.querySelector('h1')?.textContent?.trim() || '';
-      const form = document.querySelector('form');
-      const input = form?.querySelector('input[type="text"], input:not([type]), textarea');
-      const btn = form?.querySelector('button[type="submit"], button');
-      if (!form || !input || !btn) {
-        return { submitted: false, renderedInDom: false, heading };
-      }
-      input.value = ${JSON.stringify(markerText)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      btn.click();
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline) {
-        if (document.body.innerText.includes(${JSON.stringify(markerText)})) {
-          return { submitted: true, renderedInDom: true, heading };
+      let navigatedToTarget = false;
+      const loadDone = new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 10_000);
+        cdp!.on('Page.frameNavigated', (params) => {
+          const frame = params.frame as { url?: string; parentId?: string } | undefined;
+          if (!frame?.parentId && frame?.url?.startsWith(baseUrl)) {
+            navigatedToTarget = true;
+          }
+        });
+        cdp!.on('Page.loadEventFired', () => {
+          if (navigatedToTarget) {
+            clearTimeout(t);
+            resolve();
+          }
+        });
+      });
+      await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+      await loadDone;
+
+      const markerText = 'RealChromeCDP-Verified-Item';
+      const interactiveResult = await cdp.evaluate<{
+        submitted: boolean;
+        renderedInDom: boolean;
+        heading: string;
+      }>(`(async () => {
+        const waitReady = Date.now() + 6000;
+        while (
+          (!window.location.href.startsWith(${JSON.stringify(baseUrl)}) ||
+            document.readyState !== 'complete' ||
+            !document.querySelector('form')) &&
+          Date.now() < waitReady
+        ) {
+          await new Promise((r) => setTimeout(r, 40));
         }
-        await new Promise((r) => setTimeout(r, 60));
-      }
-      return { submitted: true, renderedInDom: false, heading };
-    })()`);
+        const heading = document.querySelector('h1')?.textContent?.trim() || '';
+        const form = document.querySelector('form');
+        const input = form?.querySelector('input[type="text"], input:not([type]), textarea');
+        const btn = form?.querySelector('button[type="submit"], button');
+        if (!form || !input || !btn) {
+          return { submitted: false, renderedInDom: false, heading };
+        }
+        input.value = ${JSON.stringify(markerText)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        btn.click();
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (document.body.innerText.includes(${JSON.stringify(markerText)})) {
+            return { submitted: true, renderedInDom: true, heading };
+          }
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return { submitted: true, renderedInDom: false, heading };
+      })()`);
 
     const pipelineDir = path.join(workspacePath, '.pipeline');
     fs.mkdirSync(pipelineDir, { recursive: true });
@@ -476,7 +517,7 @@ export async function runRealWebBrowserChecks(
       durationMs: Number((performance.now() - tStart).toFixed(2)),
       detail: browserPassed
         ? `真实 Chrome CDP 填表提交并验证 DOM 渲染成功，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图`
-        : `真浏览器验收异常：submitted=${interactiveResult.submitted}, rendered=${interactiveResult.renderedInDom}, consoleErrors=${consoleErrors.length}, exceptions=${pageExceptions.length}, mobileOverflow=${!mobileNoOverflow}`,
+        : `真浏览器验收异常：submitted=${interactiveResult.submitted}, rendered=${interactiveResult.renderedInDom}, consoleErrors=${consoleErrors.length}(${consoleErrors.join('; ')}), exceptions=${pageExceptions.length}(${pageExceptions.join('; ')}), mobileOverflow=${!mobileNoOverflow}`,
     });
 
     // 3. Real Browser Offline Network Emulation (CDP Network.emulateNetworkConditions)
@@ -496,7 +537,15 @@ export async function runRealWebBrowserChecks(
       if (input && btn) {
         input.value = 'Offline-Browser-Check';
         btn.click();
-        await new Promise((r) => setTimeout(r, 250));
+      }
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const statusText = document.querySelector('[role="status"]')?.textContent?.trim() || '';
+        const buttonReenabled = btn ? !btn.disabled : true;
+        if (statusText.length > 0 && buttonReenabled) {
+          return { statusText, buttonReenabled };
+        }
+        await new Promise((r) => setTimeout(r, 60));
       }
       const statusText = document.querySelector('[role="status"]')?.textContent?.trim() || '';
       const buttonReenabled = btn ? !btn.disabled : true;
@@ -523,19 +572,20 @@ export async function runRealWebBrowserChecks(
         ? `Chrome CDP 断网提交后友好提示「${offlineState.statusText.slice(0, 60)}」且提交按钮正常解锁恢复`
         : `断网状态下未展示错误提示或提交按钮卡死 (status="${offlineState.statusText}", reenabled=${offlineState.buttonReenabled})`,
     });
-  } catch (err) {
-    checks.push({
-      dimension: 'ui_contract',
-      id: 'WEB_REAL_BROWSER_E2E',
-      title: '真实 Chrome 无头浏览器交互点击、响应式布局与截图验收',
-      passed: false,
-      durationMs: Number((performance.now() - tStart).toFixed(2)),
-      detail: `无头 Chrome 执行失败：${err instanceof Error ? err.message : String(err)}`,
-    });
-  } finally {
-    cdp?.close();
-    await chrome?.close();
-  }
+    } catch (err) {
+      checks.push({
+        dimension: 'ui_contract',
+        id: 'WEB_REAL_BROWSER_E2E',
+        title: '真实 Chrome 无头浏览器交互点击、响应式布局与截图验收',
+        passed: false,
+        durationMs: Number((performance.now() - tStart).toFixed(2)),
+        detail: `无头 Chrome 执行失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      cdp?.close();
+      await chrome?.close();
+    }
 
-  return checks;
+    return checks;
+  });
 }

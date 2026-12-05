@@ -239,6 +239,12 @@ export function createAppServer(dbPath) {
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
 
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      res.writeHead(204, SEC_HEADERS);
+      res.end();
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return sendJson(res, 200, { ok: true, service: '${ctx.slug}' });
     }
@@ -302,9 +308,12 @@ export function createAppServer(dbPath) {
     const statusEl = document.getElementById('net-status');
     const listEl = document.getElementById('item-list');
 
+    let loadSeq = 0;
     async function loadItems() {
+      const seq = ++loadSeq;
       const res = await fetch('/api/items', { signal: AbortSignal.timeout(8000) });
       const data = await res.json();
+      if (seq !== loadSeq) return;
       const nodes = (data.items || []).map((it) => {
         const li = document.createElement('li');
         li.textContent = it.title;

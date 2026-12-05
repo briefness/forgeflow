@@ -1,56 +1,119 @@
-# ForgeFlow — 团队多人 · 云端无人值守全自动研发平台
+# ForgeFlow — 本地 & 云端全自动 SDLC 研发与线上止损平台
 
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-ForgeFlow 是一个可本地运行也可直接部署至云端服务器的 **团队多用户 + 无人值守 SDLC 编排平台**，内置多技术栈 Profile、6 层防死循环自愈引擎、Docker 断网沙箱、RBAC 权限与 Personal API Token、Git 仓库导入与远程 Tag 发布、Webhook 告警及完整 Vue 3 Web 控制台。
+ForgeFlow 是一个可本地单机运行、也可直接部署至云端服务器的 **团队多用户全生命周期（S1–S6 + Day-2 Ops）自主研发编排平台**。内置多技术栈 Profile、6 层防死循环自愈引擎、Web/Mobile/API 多端真实验收（含无头 Chrome CDP 双端截图与 7 种移动端真机池适配）、多目标发布适配器、上线后 Watchdog 巡检 + 一键回滚 + AI 自动热修，以及开箱即用的 Vue 3 Web 控制台。
+
+---
+
+## 全生命周期架构
+
+```mermaid
+flowchart LR
+  S1["S1 需求与栈识别"] --> S2["S2 架构规范与 Schema"]
+  S2 --> G1{"Gate 1 人工审阅（可选）"}
+  G1 -->|通过| S3["S3 任务拆解与测试锁定"]
+  G1 -->|退回修订| S2
+  S3 --> S4["S4 编码与 6 层防死循环自愈"]
+  S4 --> S5["S5 四维真实验收（Chrome CDP / 移动真机 / DAST / 弱网 / 压测）"]
+  S5 --> G2{"Gate 2 上线审批（可选）"}
+  G2 -->|准予发布| S6["S6 多目标部署与 Release Tag"]
+  S6 --> WD["Day-2 Watchdog 巡检 / Sentry & Alertmanager 接警"]
+  WD -->|线上异常| RB["秒级回滚历史 Release Tag"]
+  RB --> HF["一键 AI 热修 + 锁死回归测试 → 重走 S4-S6 自动结单"]
+```
+
+---
 
 ## 核心能力
 
-1. **团队多人、RBAC 鉴权与安全加固**（`src/core/auth.ts`, `src/server/index.ts`）
-   - Node 原生 `scrypt` 密码哈希 + HttpOnly/Secure Session Cookie + Bearer Personal API Token（`ff_pat_*`）
-   - 三级角色：`admin`（管理员 + 成员增删/角色调整/密码重置）、`developer`（建项目/调策略/迭代/审批/密钥）、`viewer`（只读审阅、下载源码包与审计报告）
-   - 内置登录滑动窗口限流（防爆破）、JSON 请求体上限拦截（防 OOM）与项目删除自动中止任务+磁盘清理
-2. **云端无人值守基础设施**
-   - **并发调度队列**（`src/core/queue.ts`）：按 `FORGEFLOW_MAX_CONCURRENCY` 控制并发执行
-   - **Docker 容器断网沙箱**（`src/core/sandbox.ts`）：支持 `--network=none --memory=512m --cpus=1 --pids-limit=128` 隔离执行，支持宿主机路径映射（`FORGEFLOW_HOST_DATA_DIR` / `FORGEFLOW_SANDBOX_VOLUMES_FROM`）与实时日志流
-   - **Git 仓库导入与发布推送**（`src/core/git.ts`）：支持克隆已有 Git 仓库二次开发、阶段自动提交、生产真实 HTTP `/api/health` 探针与自动推送 Release Tag
-   - **多目标真实发布适配器（Deploy Target）**（`src/core/deploy-adapter.ts`）：支持自由选择 `local-sandbox`（默认本地沙箱兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD 签名推送并自动回填线上巡检 URL）、`ssh-docker`（远程 Linux 主机 SSH + Docker Compose）、`docker-local`（本机容器构建）与 `eas-build`（Expo EAS 双端云打包）
-   - **Web 真实无头浏览器 CDP 验收**（`src/core/web-browser-verifier.ts`）：零额外依赖直连本机 Chrome/Chromium CDP，自动执行桌面（1280×800）+ 移动视口（390×844）真实填表点击、零 `console.error`/异常断言、CDP 真实断网 UI 测试，并归档双端 PNG 截图至控制台预览（无浏览器容器自动降级 HTTP DOM 契约兜底）
-   - **上线后运维止损与 AI 热修闭环（Day-2 Ops）**（`src/core/watchdog.ts`, `src/core/orchestrator.ts`）：支持配置生产探测地址 `productionUrl` 后台持续巡检（连续失败自动止损）、控制台一键秒级回滚任意历史 `release/v*` Tag、直接接收 Sentry / Prometheus Alertmanager / 人工报障 Webhook，以及「先回滚止损 → 一键拉起 AI 热修并锁死回归测试 → 验收重发后自动闭环销单」完整链路
-   - **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`
-   - **无人值守 Webhook 通知**（`src/core/notifier.ts`）：支持飞书机器人 / Slack / 自定义 JSON Webhook + HMAC-SHA256 签名推送
-   - **一键云端部署**：提供 [Dockerfile](./Dockerfile) 与 [docker-compose.cloud.yml](./docker-compose.cloud.yml)，默认内置 `git`、`docker-cli`、`openssh-client`、`chromium`（含中文字体与 512MB `/dev/shm`）、`android-tools (adb)` 及健康检查，容器内开箱即可执行 Web 真浏览器截图、`ssh-docker` 远程部署与 `remote-adb`/`redroid-docker` 移动端调试（如需精简镜像可传 `FORGEFLOW_INSTALL_VERIFICATION_TOOLS=false`）
-3. **6 层防死循环自愈引擎、质量评分卡 & S5 四维实战验证**（`src/core/anti-loop.ts`, `src/core/quality-gate.ts`, `src/core/runtime-verifier.ts`）
-   - 爆炸半径超标拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 状态哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改
-   - S5 预发阶段内置**四维动态实战门禁**：UI DOM 语义契约检查、动态安全渗透 DAST（SQLi / 存储型反射型 XSS / 路径穿越 / 畸形 JSON & 超大包 DoS / 安全响应头）、弱网慢分片与客户端半途断连自愈探针、30 并发读写 P95 延迟与吞吐压测基线
-   - **全兼容移动端真机池适配器（支持自选 + 自动兜底）**（`src/core/mobile-verifier.ts`）：
-     - 自动校验 `app.json`（iOS `bundleIdentifier` / Android `package` / `usesCleartextTraffic`）与 `eas.json`、Maestro UI 流与 React Native `testID` 100% 交叉匹配（含 `.maestro/offline-resilience.yaml` 飞行模式断网流）、安全区适配与 `>=44pt` 触控热区、弱网超时/防连点与 `AsyncStorage` 明文密钥禁令
-     - 支持 7 种真机/云真机测试方式自由选择：`auto`（真机优先自动降级兜底）、`local-usb`（本机 USB 真机/iOS 模拟器）、`remote-adb`（兼容 GADS / Sonic / STF 远程 ADB 隧道 + logcat 采集）、`appium-farm`（Appium Device Farm / Sonic / GADS HTTP API）、`cloud-farm`（BrowserStack / Firebase / Maestro Cloud HTTP 调度）、`redroid-docker`（开源 Docker 云手机，支持 `docker compose -f docker-compose.cloud.yml --profile mobile-redroid up -d` 一键拉起）、`contract-only`（纯云端零设备兜底）；同时支持 `mobileStrictRealDevice` 开关选择“默认自动兜底”或“强制真机通过才放行”
-4. **Vue 3 Web 控制台**（`web/`）
-   - 实时 SSE 6 阶段进度追踪（含离线/弱网断连感知与恢复自动补拉）、实时日志流终端、质量评分卡与四维实战验证看板、纯 AST 零 `v-html` Markdown 安全预览、项目策略在线编辑、一键打包下载工作区源码（`.tar.gz`）与审计报告导出
+### 1. S1–S6 全流程编排与防死循环自愈
+- **6 层防死循环引擎**（`src/core/anti-loop.ts`）：爆炸半径拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改。
+- **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`。
+- **多模型 / CLI Runner 接入**（`src/core/runners/`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码（自动附带脱敏工作区上下文与实时日志流）。
+- **Git 仓库导入与推送**（`src/core/git.ts`）：支持导入已有 Git 仓库二次迭代、阶段自动提交、自动打 `release/v*` Tag 并推送远端。
+
+### 2. 多端真实验收门禁（S5）
+- **Web 真无头浏览器 CDP 验收**（`src/core/web-browser-verifier.ts`）：零额外依赖直连 Chrome/Chromium CDP，自动执行 Desktop（1280×800）+ Mobile（390×844）真实填表点击、零 `console.error`/未捕获异常断言、CDP 真实断网 UI 提示与防卡死测试，并归档双端 PNG 截图至控制台预览（无浏览器环境自动降级为 HTTP DOM 契约兜底）。
+- **移动端 7 种真机池策略（支持自选 + 自动兜底）**（`src/core/mobile-verifier.ts`）：
+  - `auto`（真机优先自动降级兜底）、`local-usb`（本机 USB 真机 / iOS 模拟器）、`remote-adb`（GADS / Sonic / STF 远程 ADB 隧道 + logcat）、`appium-farm`（Appium Device Farm / Sonic / GADS HTTP API）、`cloud-farm`（BrowserStack / Firebase / Maestro Cloud）、`redroid-docker`（开源云手机容器）、`contract-only`（纯云端契约兜底），另支持 `mobileStrictRealDevice` 强制真机门禁开关。
+  - 静态与运行时同步校验 Store 配置（`app.json` / `eas.json`）、Maestro 与 `testID` 100% 交叉匹配、SafeArea / `>=44pt` 触控热区、离线重试与明文密钥禁令。
+- **API / 安全 / 弱网 / 性能四维实测**（`src/core/runtime-verifier.ts`）：子进程隔离起服，动态执行 SQLi / XSS / 路径穿越 / 畸形与超大包 DoS / 安全响应头检测（DAST）、Slow-3G 慢分片与半途断连恢复探针、30 并发混合读写 P95 延迟与吞吐基线。
+
+### 3. 本地 & 云端多目标发布（S6）
+- **平台自身**：支持本地单机零登录模式（`local`）与云端团队多人 RBAC 模式（`team`，`admin` / `developer` / `viewer` + Personal API Token `ff_pat_*` + 登录限流 `429` + 包体上限 `413` + 完整 CSP/安全头）。
+- **产物发布适配器**（`src/core/deploy-adapter.ts`）：自由选择 `local-sandbox`（默认兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD，支持 Bearer + HMAC-SHA256 签名并自动回填 `productionUrl`）、`ssh-docker`（远程 Linux SSH + Docker Compose）、`docker-local`（本机容器构建）、`eas-build`（Expo EAS 双端云打包）。
+
+### 4. Day-2 线上巡检、止损回滚与 AI 自动热修
+- **Production Watchdog**（`src/core/watchdog.ts`）：配置 `productionUrl` 后后台持续合成探活，连续失败达阈值后防风暴抑制并自动建单，可按项目开关自动回滚或自动热修。
+- **一键回滚与故障接警**（`src/core/orchestrator.ts`）：支持控制台秒级回滚至任意历史 `release/v*` Tag；原生兼容 **Sentry Alert Webhook**、**Prometheus Alertmanager Webhook** 与人工报障，一键拉起 AI 热修（强制锁定回归测试并在 S6 发布完成后自动结单）。
+
+### 5. Vue 3 Web 控制台（`web/`）
+- **项目管理**：新建项目（含 Git 导入、技术栈 Profile、部署目标、移动端真机策略、Watchdog 线上地址与止损策略）、在线修改项目配置、安全删除项目（中止运行中任务并清理磁盘）。
+- **流水线实时工作台**：SSE 6 阶段进度追踪（带断网/断线提示与恢复自动重同步）、Gate 1/Gate 2 审批与退回修订、纯 AST 零 `v-html` Markdown 安全产物预览、源码文件浏览器与一键 `.tar.gz` 源码归档下载。
+- **四大运行面板**：**实时日志流终端**、**质量评分卡与四维验证看板（含桌面/移动端真实 Chrome PNG 截图画廊）**、**线上运维与止损台（探活、一键回滚、故障上报、AI 热修）**、**团队成员 RBAC 与 Personal API Token 管理**。
+
+---
 
 ## 快速启动
+
+### 本地开发 / 自用
 
 ```bash
 pnpm install
 
-# 本地开发模式（API :4318 + Vite Web UI :5178）
+# 开发模式（后端 API :4318 + Vite Web UI :5178）
 pnpm dev
 
 # 生产构建并启动统一服务（http://127.0.0.1:4318）
 pnpm build && pnpm start
-
-# 云端容器一键部署（默认开启团队 RBAC 模式）
-# 如需在容器内开启 Docker 沙箱，请设置宿主机绝对路径：
-# FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml up -d --build
-docker compose -f docker-compose.cloud.yml up -d --build
 ```
 
-## 验证命令
+> 默认内置 `builtin-sandbox` 可零成本体验完整 S1–S6 + 真浏览器验收 + Day-2 运维闭环。如需真实 AI 编写业务代码，复制 `.env.example` 为 `.env` 并填入 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`（或在宿主机安装登录 `claude` / `codex` CLI）。
+
+### 云端 Docker 一键部署
+
+[Dockerfile](./Dockerfile) 默认内置 `git`、`docker-cli`、`openssh-client`、`chromium`（含中文字体与 512MB `/dev/shm`）与 `android-tools (adb)`，容器内开箱支持真实 Web 截图、`ssh-docker` 与 `remote-adb`/`redroid-docker`：
 
 ```bash
-pnpm typecheck
-pnpm test
-pnpm build
+# 默认完整版（团队 RBAC 模式，首次打开页面注册首个 admin 账号）
+FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml up -d --build
+
+# 同时拉起开源云手机容器（ReDroid，适合无物理 USB 真机的 Linux 服务器）
+FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml --profile mobile-redroid up -d --build
+
+# 极简小镜像（不安装 Chromium 与 ADB，保留 HTTP DOM 与契约兜底）
+FORGEFLOW_INSTALL_VERIFICATION_TOOLS=false docker compose -f docker-compose.cloud.yml up -d --build
+```
+
+---
+
+## 生产环境上线检查清单
+
+1. **开启团队认证与 HTTPS Cookie**：云端部署务必设置 `FORGEFLOW_AUTH_MODE=team`，并在 HTTPS 反向代理后开启 `FORGEFLOW_COOKIE_SECURE=true`。
+2. **反向代理关闭 SSE 缓冲**（Nginx 示例，保证实时日志流与状态推送不延迟）：
+   ```nginx
+   location / {
+     proxy_pass http://127.0.0.1:4318;
+     proxy_http_version 1.1;
+     proxy_set_header Host $host;
+     proxy_set_header X-Forwarded-Proto $scheme;
+     proxy_set_header Connection "";
+     proxy_buffering off;
+     proxy_read_timeout 3600s;
+   }
+   ```
+3. **接入真实 LLM Runner**：通过环境变量注入 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`（详见 [.env.example](./.env.example)），并在项目设置中切换目标 Runner 与单次成本预算上限。
+4. **对接线上告警 Webhook**：在 Sentry / Prometheus Alertmanager 中将告警推送指向 `POST /api/projects/:projectId/incidents`（请求头携带 `Authorization: Bearer ff_pat_...` Personal API Token）。
+5. **数据持久化与备份**：挂载并定期备份 `data/`（包含 SQLite 数据库 `forgeflow.sqlite` 与各项目工作区 Git 历史）。
+
+---
+
+## 本地验证命令
+
+```bash
+pnpm typecheck   # TypeScript 严格类型检查
+pnpm test        # 24 项全链路 / 防死循环 / 四维验收 / 真 Chrome CDP / Day-2 运维测试
+pnpm build       # 生产前端打包 + 类型校验
 ```
