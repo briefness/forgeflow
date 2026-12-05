@@ -305,7 +305,11 @@ async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
           child.kill('SIGTERM');
         });
       }
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+      } catch {
+        // Ignore residual OS temp-dir locks from Chrome helper subprocesses on Linux
+      }
     },
   };
 }
@@ -582,7 +586,10 @@ export async function runRealWebBrowserChecks(
         detail: `无头 Chrome 执行失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      cdp?.close();
+      if (cdp) {
+        await cdp.send('Browser.close', {}, 1500).catch(() => {});
+        cdp.close();
+      }
       await chrome?.close();
     }
 
