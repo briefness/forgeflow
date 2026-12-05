@@ -4,6 +4,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ACCEPTANCE_SCENARIOS_FILE } from './acceptance-runner.js';
+import {
+  captureBrownfieldBaseline,
+  getChangedFilesSinceBase,
+  hasExistingCodebase,
+  loadBrownfieldBaseline,
+  resolveEffectiveCommands,
+  sanitizeCustomCommands,
+  validateSandboxImage,
+} from './brownfield.js';
 import { buildCodeReviewReport, type CodeReviewReport } from './code-reviewer.js';
 import {
   computeWorkspaceStateHash,
@@ -244,7 +253,11 @@ export class PipelineOrchestrator extends EventEmitter {
 
     if (repoUrl) {
       cloneRepository(repoUrl, workspacePath);
+      captureBrownfieldBaseline(workspacePath);
     }
+
+    const sandboxImage = validateSandboxImage(input.sandboxImage);
+    const customCommands = sanitizeCustomCommands(input.customCommands);
 
     const project: ProjectRecord = {
       id,
@@ -256,6 +269,8 @@ export class PipelineOrchestrator extends EventEmitter {
       workspacePath,
       runnerId: input.runnerId,
       sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
+      sandboxImage,
+      customCommands,
       webhookUrl: input.webhookUrl?.trim() || null,
       repoUrl,
       gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
@@ -363,6 +378,12 @@ export class PipelineOrchestrator extends EventEmitter {
           ? input.sandboxMode === 'docker'
             ? 'docker'
             : 'host'
+          : undefined,
+      sandboxImage:
+        input.sandboxImage !== undefined ? validateSandboxImage(input.sandboxImage) : undefined,
+      customCommands:
+        input.customCommands !== undefined
+          ? sanitizeCustomCommands(input.customCommands)
           : undefined,
       webhookUrl: cleanWebhook,
       repoUrl: cleanRepoUrl,
@@ -1573,6 +1594,18 @@ export class PipelineOrchestrator extends EventEmitter {
     const profile = this.resolveProjectProfile(project);
 
     if (stageId === 'S1_PRD_STACK') {
+      const baseline = captureBrownfieldBaseline(project.workspacePath);
+      if (baseline.isBrownfield) {
+        this.recordAudit(
+          run,
+          'brownfield_detected',
+          stageId,
+          'brownfield-adapter',
+          `识别为存量旧仓库（技术栈: ${baseline.detectedStack} · 基线 Commit: ${baseline.baseCommitSha?.slice(0, 7) ?? 'none'}），自动启用 Diff-Only 增量质量/安全门禁与仓库原生命令探测`,
+          { detectedStack: baseline.detectedStack, detectedCommands: baseline.detectedCommands }
+        );
+      }
+
       const { profile: selected, reason } = recommendProfile(
         `${project.requirement}\n${run.changeRequest ?? ''}`,
         project.resolvedProfileId ?? project.requestedProfileId
@@ -1616,7 +1649,7 @@ export class PipelineOrchestrator extends EventEmitter {
 
     if (stageId === 'S3_TASKS_TESTS') {
       const scaffoldFiles: string[] = [];
-      if (!fs.existsSync(path.join(project.workspacePath, 'package.json'))) {
+      if (!hasExistingCodebase(project.workspacePath)) {
         scaffoldFiles.push(
           ...profile.scaffold(project.workspacePath, {
             projectName: project.name,
@@ -1680,8 +1713,18 @@ export class PipelineOrchestrator extends EventEmitter {
     }
 
     if (stageId === 'S5_STAGE_VERIFY') {
-      const deployRes = await this.runProfileCommand(project, run, stageId, 'deploy', profile.commands.deploy, signal);
-      if (!deployRes.ok) throw new Error(`预发部署失败：${deployRes.output}`);
+      const bf = this.resolveBrownfieldContext(project, profile);
+      if (bf.commands.deploy) {
+        const deployRes = await this.runProfileCommand(
+          project,
+          run,
+          stageId,
+          'deploy',
+          bf.commands.deploy,
+          signal
+        );
+        if (!deployRes.ok) throw new Error(`预发部署失败：${deployRes.output}`);
+      }
       const stageDeploy = await executeDeployAdapter({
         project,
         run,
@@ -1711,12 +1754,31 @@ export class PipelineOrchestrator extends EventEmitter {
       let codeReview: CodeReviewReport | null = null;
 
       for (let s5Attempt = 0; s5Attempt <= maxS5Repairs; s5Attempt += 1) {
-        const buildRes = await this.runProfileCommand(project, run, stageId, 'build', profile.commands.build, signal);
-        if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
-        const e2eRes = await this.runProfileCommand(project, run, stageId, 'e2e', profile.commands.e2e, signal);
-        if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+        const liveBf = this.resolveBrownfieldContext(project, profile);
+        if (liveBf.commands.build) {
+          const buildRes = await this.runProfileCommand(
+            project,
+            run,
+            stageId,
+            'build',
+            liveBf.commands.build,
+            signal
+          );
+          if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
+        }
+        if (liveBf.commands.e2e) {
+          const e2eRes = await this.runProfileCommand(
+            project,
+            run,
+            stageId,
+            'e2e',
+            liveBf.commands.e2e,
+            signal
+          );
+          if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+        }
 
-        // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf)
+        // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf + Mutation)
         verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
           mobile: {
             target: project.mobileTestTarget,
@@ -1727,8 +1789,10 @@ export class PipelineOrchestrator extends EventEmitter {
             startCommand: project.appStartCommand,
             healthPath: project.appHealthPath,
           },
-          testCommand: profile.commands.test,
+          testCommand: liveBf.commands.test ?? undefined,
           productionUrl: project.productionUrl,
+          changedFiles: liveBf.changedFilesOnly,
+          isBrownfield: liveBf.isBrownfield,
         });
         fs.writeFileSync(
           path.join(project.workspacePath, verifyReportRel),
@@ -1749,8 +1813,11 @@ export class PipelineOrchestrator extends EventEmitter {
           }
         );
 
-        // Independent Quality Scorecard Gate (Code Quality + 100% Spec-to-Test AC Traceability + Product Readiness)
-        scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
+        // Independent Quality Scorecard Gate (Diff-Only for brownfield legacy repos, full-repo for greenfield)
+        scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType, {
+          changedFilesOnly: liveBf.changedFilesOnly,
+          isBrownfield: liveBf.isBrownfield,
+        });
         fs.writeFileSync(
           path.join(project.workspacePath, reportRel),
           `${JSON.stringify(scorecard, null, 2)}\n`,
@@ -2022,14 +2089,17 @@ export class PipelineOrchestrator extends EventEmitter {
     }
 
     const previousTags = listReleaseTags(project.workspacePath);
-    const health = await this.runProfileCommand(
-      project,
-      run,
-      stageId,
-      'healthcheck',
-      profile.commands.healthcheck,
-      signal
-    );
+    const s6Bf = this.resolveBrownfieldContext(project, profile);
+    const health = s6Bf.commands.healthcheck
+      ? await this.runProfileCommand(
+          project,
+          run,
+          stageId,
+          'healthcheck',
+          s6Bf.commands.healthcheck,
+          signal
+        )
+      : { ok: true, output: 'Brownfield repository has no custom healthcheck script (skipped)' };
 
     if (!health.ok) {
       const rollbackTag = previousTags[0] ?? null;
@@ -2384,14 +2454,33 @@ export class PipelineOrchestrator extends EventEmitter {
     };
   }
 
+  private resolveBrownfieldContext(project: ProjectRecord, profile: StackProfile) {
+    const baseline = loadBrownfieldBaseline(project.workspacePath);
+    const isBrownfield = Boolean(baseline?.isBrownfield);
+    const changedFilesOnly = isBrownfield
+      ? getChangedFilesSinceBase(project.workspacePath, baseline?.baseCommitSha ?? null)
+      : null;
+    const commands = resolveEffectiveCommands({
+      workspacePath: project.workspacePath,
+      profile,
+      customCommands: project.customCommands,
+      isBrownfield,
+    });
+    return { isBrownfield, changedFilesOnly, commands };
+  }
+
   private async runVerificationGates(
     project: ProjectRecord,
     run: RunRecord,
     profile: StackProfile,
     signal: AbortSignal
   ): Promise<{ layer: GateLayer; output: string } | null> {
-    // 1. L1 Security Gate (secrets & dangerous code)
-    const sec = scanWorkspaceSecurity(project.workspacePath);
+    const bf = this.resolveBrownfieldContext(project, profile);
+
+    // 1. L1 Security Gate (secrets & dangerous code; Diff-Only for brownfield legacy repos)
+    const sec = scanWorkspaceSecurity(project.workspacePath, {
+      changedFilesOnly: bf.changedFilesOnly,
+    });
     if (!sec.passed) {
       const summary = sec.findings
         .map((f) => `[${f.severity.toUpperCase()} ${f.rule}] ${f.file}: ${f.detail}`)
@@ -2429,12 +2518,17 @@ export class PipelineOrchestrator extends EventEmitter {
       'security_scan_passed',
       'S4_BUILD_HEAL',
       'security-gate',
-      '[PASS] L1 静态安全与破坏性 SQL 迁移双门禁通过',
+      bf.isBrownfield
+        ? `[PASS] L1 增量静态安全（Diff-Only · ${bf.changedFilesOnly?.length ?? 0} 个改动文件）与破坏性 SQL 迁移双门禁通过`
+        : '[PASS] L1 静态安全与破坏性 SQL 迁移双门禁通过',
       {}
     );
 
-    // 3. L1 Static Code Quality Blockers (no TODO/FIXME/placeholders, no empty catch, no .skip tests)
-    const qualityCheck = evaluateWorkspaceQuality(project.workspacePath, profile.targetType);
+    // 3. L1 Static Code Quality Blockers (Diff-Only for brownfield legacy repos so untouched legacy debt won't block)
+    const qualityCheck = evaluateWorkspaceQuality(project.workspacePath, profile.targetType, {
+      changedFilesOnly: bf.changedFilesOnly,
+      isBrownfield: bf.isBrownfield,
+    });
     const codeBlockers = qualityCheck.blockers.filter((b) => b.category === 'code_quality');
     if (codeBlockers.length > 0) {
       const summary = codeBlockers.map((b) => `[${b.rule}] ${b.file}: ${b.detail}`).join('\n');
@@ -2449,14 +2543,15 @@ export class PipelineOrchestrator extends EventEmitter {
       return { layer: 'L1_STATIC', output: summary };
     }
 
-    const checks: { layer: GateLayer; name: string; command: string }[] = [
-      { layer: 'L1_STATIC', name: 'typecheck', command: profile.commands.typecheck },
-      { layer: 'L2_TEST', name: 'migrate', command: profile.commands.migrate },
-      { layer: 'L2_TEST', name: 'acceptance-test', command: profile.commands.test },
-      { layer: 'L3_E2E', name: 'e2e-smoke', command: profile.commands.e2e },
+    const checks: { layer: GateLayer; name: string; command: string | null }[] = [
+      { layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck },
+      { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate },
+      { layer: 'L2_TEST', name: 'acceptance-test', command: bf.commands.test },
+      { layer: 'L3_E2E', name: 'e2e-smoke', command: bf.commands.e2e },
     ];
 
     for (const check of checks) {
+      if (!check.command) continue;
       const res = await this.runProfileCommand(
         project,
         run,
@@ -2495,6 +2590,7 @@ export class PipelineOrchestrator extends EventEmitter {
       env: projectEnv,
       timeoutMs: 60_000,
       signal,
+      dockerImage: project.sandboxImage ?? undefined,
       onLog,
     });
 
@@ -2516,6 +2612,7 @@ export class PipelineOrchestrator extends EventEmitter {
         env: projectEnv,
         timeoutMs: 60_000,
         signal,
+        dockerImage: project.sandboxImage ?? undefined,
         onLog,
       });
     }

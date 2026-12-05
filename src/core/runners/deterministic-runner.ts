@@ -166,6 +166,50 @@ ${changeSection}${feedbackSection}`;
 
     if (ctx.stageId === 'S3_TASKS_TESTS') {
       const target = ctx.profile.targetType;
+      const starterEntry =
+        target === 'mobile'
+          ? 'backend/src/store.mjs'
+          : target === 'api'
+            ? 'src/repository.mjs'
+            : 'src/domain.mjs';
+
+      // Brownfield legacy repository: do NOT inject starter acceptance test referencing non-existent scaffold files
+      if (!fs.existsSync(path.join(ctx.workspacePath, starterEntry))) {
+        const discoveredTests: string[] = [];
+        for (const testDir of ['tests', 'test', '__tests__']) {
+          const absDir = path.join(ctx.workspacePath, testDir);
+          if (!fs.existsSync(absDir)) continue;
+          for (const entry of fs.readdirSync(absDir)) {
+            if (/\.(?:test|spec)\.[a-z]+$|_test\.go$|^test_.*\.py$/i.test(entry)) {
+              discoveredTests.push(`${testDir}/${entry}`);
+            }
+          }
+        }
+        const tasks: TaskSlice[] = [
+          {
+            id: `SLICE-V${ctx.iterationNo}-1`,
+            title: ctx.changeRequest ? `存量仓库迭代变更：${ctx.changeRequest.slice(0, 40)}` : '存量仓库需求验证与增量交付',
+            scope: target === 'mobile' ? 'mobile' : 'backend',
+            description: ctx.changeRequest || ctx.requirement,
+            acceptanceCriteria: ['AC-1', 'AC-2', 'AC-3', 'AC-4'],
+            testFiles: discoveredTests.slice(0, 10),
+          },
+        ];
+        const written = [
+          writeWorkspaceFile(
+            ctx.workspacePath,
+            '.pipeline/03-tasks.json',
+            `${JSON.stringify({ iterationNo: ctx.iterationNo, tasks }, null, 2)}\n`
+          ),
+        ];
+        return {
+          summary: `存量仓库模式：已生成 v${ctx.iterationNo} 任务切片并锁定 ${tasks[0]?.testFiles.length ?? 0} 个已有测试文件`,
+          filesWritten: written,
+          rawOutput: 'Brownfield task slice & test lock ready',
+          usage: zeroUsage,
+        };
+      }
+
       const acceptanceTest =
         target === 'mobile'
           ? `import test from 'node:test';
@@ -303,6 +347,15 @@ test('AC-3: rejects empty title and enforces max length <= 120', () => {
 
       if (ctx.role === 'repair-engineer') {
         const abs = path.join(ctx.workspacePath, targetFile);
+        if (!fs.existsSync(abs)) {
+          return {
+            summary: `存量仓库模式 (${targetFile} 不存在)：请切换真实 LLM/CLI Runner 执行业务代码修复`,
+            rootCause: 'Builtin deterministic sandbox 仅支持内置模板自动补丁，存量仓库修复需接入真实模型 Runner。',
+            filesWritten: [],
+            rawOutput: 'Skipped starter patch on brownfield repository',
+            usage: zeroUsage,
+          };
+        }
         const current = fs.readFileSync(abs, 'utf8');
         let patched = current;
         if (target === 'mobile' && !current.includes('clean.length > 120')) {

@@ -33,6 +33,10 @@ const requirement = ref('');
 const requestedProfileId = ref('auto');
 const runnerId = ref('builtin-sandbox');
 const sandboxMode = ref<SandboxMode>('host');
+const sandboxImage = ref('');
+const customTestCmd = ref('');
+const customTypecheckCmd = ref('');
+const customBuildCmd = ref('');
 const webhookUrl = ref('');
 const repoUrl = ref('');
 const gitDeliveryMode = ref<'direct-push' | 'pull-request'>('direct-push');
@@ -109,12 +113,18 @@ function handleDialogClose() {
 function handleSubmit() {
   const form = formRef.value;
   if (!form || !form.reportValidity()) return;
+  const customCommands: Record<string, string> = {};
+  if (customTestCmd.value.trim()) customCommands.test = customTestCmd.value.trim();
+  if (customTypecheckCmd.value.trim()) customCommands.typecheck = customTypecheckCmd.value.trim();
+  if (customBuildCmd.value.trim()) customCommands.build = customBuildCmd.value.trim();
   emit('submit', {
     name: name.value.trim(),
     requirement: requirement.value.trim(),
     requestedProfileId: requestedProfileId.value,
     runnerId: runnerId.value,
     sandboxMode: sandboxMode.value,
+    sandboxImage: sandboxImage.value.trim() || null,
+    customCommands: Object.keys(customCommands).length > 0 ? customCommands : null,
     webhookUrl: webhookUrl.value.trim() || null,
     repoUrl: repoUrl.value.trim() || null,
     gitDeliveryMode: gitDeliveryMode.value,
@@ -385,6 +395,54 @@ function handleSubmit() {
           />
         </div>
       </div>
+
+      <details class="surface-subtle rounded-2xl p-4 text-xs">
+        <summary class="cursor-pointer font-semibold select-none">
+          存量旧项目适配（可选：留空自动探测 Node / Python / Go / Rust / Java 原生命令，并启用 Diff-Only 增量门禁）
+        </summary>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3">
+          <div>
+            <label for="custom-test-cmd" class="block font-medium mb-1">自定义测试命令（test）</label>
+            <input
+              id="custom-test-cmd"
+              v-model="customTestCmd"
+              type="text"
+              placeholder="如 pnpm test / pytest / go test ./..."
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="custom-typecheck-cmd" class="block font-medium mb-1">自定义类型/Lint 命令（typecheck）</label>
+            <input
+              id="custom-typecheck-cmd"
+              v-model="customTypecheckCmd"
+              type="text"
+              placeholder="如 pnpm typecheck / go vet ./...（填 skip 跳过）"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="custom-build-cmd" class="block font-medium mb-1">自定义构建命令（build）</label>
+            <input
+              id="custom-build-cmd"
+              v-model="customBuildCmd"
+              type="text"
+              placeholder="如 pnpm build / cargo build"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="sandbox-image-input" class="block font-medium mb-1">自定义 Docker 沙箱镜像（docker 模式）</label>
+            <input
+              id="sandbox-image-input"
+              v-model="sandboxImage"
+              type="text"
+              placeholder="如 python:3.12-slim / golang:1.23-alpine"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+        </div>
+      </details>
 
       <div v-if="showMobileSection && mobileTestTargets.length > 0" class="surface-subtle rounded-2xl p-4 space-y-3">
         <div>

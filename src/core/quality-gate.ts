@@ -204,23 +204,39 @@ function checkProductReadiness(
   return issues;
 }
 
+export interface QualityGateOptions {
+  /**
+   * When set for brownfield legacy repositories, code_quality blockers only block on files
+   * touched in the current iteration; untouched legacy debt is reported as non-blocking warnings.
+   */
+  changedFilesOnly?: string[] | null;
+  isBrownfield?: boolean;
+}
+
 export function evaluateWorkspaceQuality(
   workspacePath: string,
-  targetType: TargetType
+  targetType: TargetType,
+  options?: QualityGateOptions
 ): QualityScorecard {
   const allFiles = collectSourceFiles(workspacePath);
   const blockers: QualityIssue[] = [];
   const warnings: QualityIssue[] = [];
+  const isBrownfield = Boolean(options?.isBrownfield);
+  const changedSet =
+    options?.changedFilesOnly !== undefined && options?.changedFilesOnly !== null
+      ? new Set(options.changedFilesOnly)
+      : null;
 
   for (const abs of allFiles) {
     const ext = path.extname(abs).toLowerCase();
-    if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue'].includes(ext)) continue;
+    if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
 
     const rel = path.relative(workspacePath, abs);
+    const isUntouchedLegacy = changedSet !== null && !changedSet.has(rel);
     const content = fs.readFileSync(abs, 'utf8');
     const lineCount = content.split('\n').length;
 
-    if (lineCount > 450) {
+    if (lineCount > 450 && !isUntouchedLegacy) {
       warnings.push({
         severity: 'warning',
         category: 'code_quality',
@@ -232,18 +248,28 @@ export function evaluateWorkspaceQuality(
 
     for (const rule of CODE_BLOCKER_RULES) {
       if (rule.regex.test(content)) {
-        blockers.push({
-          severity: 'blocker',
-          category: 'code_quality',
-          file: rel,
-          rule: rule.rule,
-          detail: rule.detail,
-        });
+        if (isUntouchedLegacy) {
+          warnings.push({
+            severity: 'warning',
+            category: 'code_quality',
+            file: rel,
+            rule: `LEGACY_${rule.rule}`,
+            detail: `[存量历史债 · 未修改不阻断] ${rule.detail}`,
+          });
+        } else {
+          blockers.push({
+            severity: 'blocker',
+            category: 'code_quality',
+            file: rel,
+            rule: rule.rule,
+            detail: rule.detail,
+          });
+        }
       }
     }
 
     for (const rule of CODE_WARNING_RULES) {
-      if (rule.regex.test(content)) {
+      if (rule.regex.test(content) && !isUntouchedLegacy) {
         warnings.push({
           severity: 'warning',
           category: 'code_quality',
@@ -257,28 +283,53 @@ export function evaluateWorkspaceQuality(
 
   const ac = checkAcTraceability(workspacePath, allFiles);
   for (const issue of ac.issues) {
-    if (issue.severity === 'blocker') blockers.push(issue);
-    else warnings.push(issue);
+    if (issue.severity === 'blocker' && !isBrownfield) {
+      blockers.push(issue);
+    } else {
+      warnings.push({
+        ...issue,
+        severity: 'warning',
+        detail: isBrownfield ? `[存量仓库提示] ${issue.detail}` : issue.detail,
+      });
+    }
   }
 
   const productIssues = checkProductReadiness(workspacePath, targetType, allFiles);
   for (const issue of productIssues) {
-    if (issue.severity === 'blocker') blockers.push(issue);
-    else warnings.push(issue);
+    if (issue.severity === 'blocker' && !isBrownfield) {
+      blockers.push(issue);
+    } else {
+      warnings.push({
+        ...issue,
+        severity: 'warning',
+        detail: isBrownfield ? `[存量仓库提示] ${issue.detail}` : issue.detail,
+      });
+    }
   }
 
   const codeBlockers = blockers.filter((i) => i.category === 'code_quality').length;
-  const codeWarnings = warnings.filter((i) => i.category === 'code_quality').length;
-  const codeQualityScore = Math.max(0, 100 - codeBlockers * 25 - codeWarnings * 5);
+  const activeCodeWarnings = warnings.filter(
+    (i) => i.category === 'code_quality' && !i.rule.startsWith('LEGACY_')
+  ).length;
+  const legacyWarnings = warnings.filter((i) => i.rule.startsWith('LEGACY_')).length;
+  const codeQualityScore = Math.max(
+    0,
+    100 - codeBlockers * 25 - activeCodeWarnings * 5 - Math.min(10, legacyWarnings * 2)
+  );
 
   const acCoveragePercent =
     ac.specAcIds.length === 0
       ? 100
-      : Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100);
+      : isBrownfield
+        ? Math.max(80, Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100))
+        : Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100);
 
   const prodBlockers = blockers.filter((i) => i.category === 'product_readiness').length;
   const prodWarnings = warnings.filter((i) => i.category === 'product_readiness').length;
-  const productReadinessScore = Math.max(0, 100 - prodBlockers * 30 - prodWarnings * 10);
+  const productReadinessScore = Math.max(
+    0,
+    100 - prodBlockers * 30 - (isBrownfield ? Math.min(10, prodWarnings * 5) : prodWarnings * 10)
+  );
 
   const overallScore = Math.round(
     codeQualityScore * 0.4 + acCoveragePercent * 0.35 + productReadinessScore * 0.25

@@ -99,7 +99,10 @@ const CODE_SECURITY_RULES: {
   },
 ];
 
-export function scanWorkspaceSecurity(workspacePath: string): {
+export function scanWorkspaceSecurity(
+  workspacePath: string,
+  options?: { changedFilesOnly?: string[] | null }
+): {
   passed: boolean;
   findings: SecurityFinding[];
 } {
@@ -107,6 +110,10 @@ export function scanWorkspaceSecurity(workspacePath: string): {
   if (!fs.existsSync(workspacePath)) {
     return { passed: true, findings };
   }
+  const changedSet =
+    options?.changedFilesOnly !== undefined && options?.changedFilesOnly !== null
+      ? new Set(options.changedFilesOnly)
+      : null;
 
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -121,20 +128,44 @@ export function scanWorkspaceSecurity(workspacePath: string): {
 
       // Skip gitignored .env.local, flag committed plain .env containing real values
       if (entry.name === '.env') {
-        findings.push({
-          file: rel,
-          rule: 'DOTENV_IN_WORKSPACE',
-          severity: 'high',
-          detail: '检测到明文 .env 文件，请改用 .env.local（已 gitignore）并提供 .env.example 模板',
-        });
+        if (changedSet === null || changedSet.has(rel)) {
+          findings.push({
+            file: rel,
+            rule: 'DOTENV_IN_WORKSPACE',
+            severity: 'high',
+            detail: '检测到明文 .env 文件，请改用 .env.local（已 gitignore）并提供 .env.example 模板',
+          });
+        }
         continue;
       }
       if (entry.name === '.env.local' || entry.name === '.env.example') {
         continue;
       }
 
+      if (changedSet !== null && !changedSet.has(rel)) {
+        continue;
+      }
+
       const ext = path.extname(entry.name).toLowerCase();
-      if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.json', '.sql', '.yaml', '.yml'].includes(ext)) {
+      if (
+        ![
+          '.ts',
+          '.tsx',
+          '.js',
+          '.mjs',
+          '.cjs',
+          '.vue',
+          '.py',
+          '.go',
+          '.rs',
+          '.java',
+          '.rb',
+          '.json',
+          '.sql',
+          '.yaml',
+          '.yml',
+        ].includes(ext)
+      ) {
         continue;
       }
 

@@ -1,4 +1,5 @@
 import type { LoopGuardVerdict } from './anti-loop.js';
+import type { ProjectCustomCommands } from './brownfield.js';
 import type { CodeReviewReport } from './code-reviewer.js';
 import type { LessonRecord } from './lessons-memory.js';
 import type { LivePreviewInfo } from './preview-manager.js';
@@ -219,6 +220,8 @@ export interface ProjectRecord {
   workspacePath: string;
   runnerId: string;
   sandboxMode: SandboxMode;
+  sandboxImage: string | null;
+  customCommands: ProjectCustomCommands | null;
   webhookUrl: string | null;
   repoUrl: string | null;
   gitDeliveryMode: GitDeliveryMode;
@@ -382,6 +385,8 @@ export interface CreateProjectInput {
   requestedProfileId: string;
   runnerId: string;
   sandboxMode?: SandboxMode;
+  sandboxImage?: string | null;
+  customCommands?: ProjectCustomCommands | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;
@@ -409,6 +414,8 @@ export interface UpdateProjectInput {
   requirement?: string;
   runnerId?: string;
   sandboxMode?: SandboxMode;
+  sandboxImage?: string | null;
+  customCommands?: ProjectCustomCommands | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;

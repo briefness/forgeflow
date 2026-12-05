@@ -51,6 +51,23 @@ const MUTATION_RULES: MutationRule[] = [
     regex: /if\s*\(\s*![A-Z0-9_]+\.has\([^)]+\)\s*\)/,
     mutate: () => 'if (false)',
   },
+  {
+    operator: 'RETURN_BOOL_FLIP',
+    regex: /\breturn\s+(true|false|True|False)\b/,
+    mutate: (m) =>
+      m.endsWith('true')
+        ? m.replace('true', 'false')
+        : m.endsWith('false')
+          ? m.replace('false', 'true')
+          : m.endsWith('True')
+            ? m.replace('True', 'False')
+            : m.replace('False', 'True'),
+  },
+  {
+    operator: 'COMPARE_SIGN_FLIP',
+    regex: /([a-zA-Z0-9_.]+)\s*(>=|<=)\s*(\d+)/,
+    mutate: (m) => (m.includes('>=') ? m.replace('>=', '<') : m.replace('<=', '>')),
+  },
 ];
 
 const CANDIDATE_LOGIC_FILES = [
@@ -61,8 +78,33 @@ const CANDIDATE_LOGIC_FILES = [
   'src/service.mjs',
 ];
 
-function selectTargetFiles(workspacePath: string): string[] {
+const MUTATABLE_SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.tsx', '.jsx', '.py', '.go']);
+
+function isMutatableSourcePath(rel: string): boolean {
+  const normalized = rel.replace(/\\/g, '/');
+  if (
+    normalized.startsWith('.pipeline/') ||
+    normalized.startsWith('tests/') ||
+    normalized.startsWith('test/') ||
+    normalized.startsWith('scripts/') ||
+    /(?:\.test|\.spec|_test)\.[a-z]+$/i.test(normalized) ||
+    /(?:config|vite\.config|vitest\.config)\.[a-z]+$/i.test(normalized)
+  ) {
+    return false;
+  }
+  return MUTATABLE_SOURCE_EXTS.has(path.extname(normalized).toLowerCase());
+}
+
+function selectTargetFiles(workspacePath: string, changedFiles?: string[] | null): string[] {
   const found: string[] = [];
+  if (Array.isArray(changedFiles) && changedFiles.length > 0) {
+    for (const rel of changedFiles) {
+      if (isMutatableSourcePath(rel) && fs.existsSync(path.join(workspacePath, rel))) {
+        found.push(rel);
+      }
+    }
+    if (found.length > 0) return found.slice(0, 3);
+  }
   for (const rel of CANDIDATE_LOGIC_FILES) {
     if (fs.existsSync(path.join(workspacePath, rel))) {
       found.push(rel);
@@ -73,17 +115,18 @@ function selectTargetFiles(workspacePath: string): string[] {
 
 /**
  * Stryker-inspired incremental Mutation Testing (zero external dependencies):
- * injects small deterministic single-site logic mutants into domain source files,
- * re-runs the locked test command, and restores original bytes atomically in `finally`.
+ * injects small deterministic single-site logic mutants into changed (or core domain) source files,
+ * re-runs the test command, and restores original bytes atomically in `finally`.
  * If a mutant survives (tests still pass despite broken logic), exposes watery tests.
  */
 export function runIncrementalMutationTesting(
   workspacePath: string,
   testCommand: string,
-  maxMutants = 4
+  maxMutants = 4,
+  options?: { changedFiles?: string[] | null }
 ): { report: MutationTestReport; check: VerificationCheckItem } {
   const tStart = performance.now();
-  const targetFiles = selectTargetFiles(workspacePath);
+  const targetFiles = selectTargetFiles(workspacePath, options?.changedFiles);
   const details: MutantResult[] = [];
 
   for (const rel of targetFiles) {

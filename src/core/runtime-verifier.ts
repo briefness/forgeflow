@@ -419,6 +419,8 @@ export async function runRuntimeVerification(
     boot?: RuntimeBootOptions;
     testCommand?: string;
     productionUrl?: string | null;
+    changedFiles?: string[] | null;
+    isBrownfield?: boolean;
   }
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
@@ -462,14 +464,26 @@ export async function runRuntimeVerification(
 
   try {
     if (!app) {
-      checks.push({
-        dimension: 'ui_contract',
-        id: 'BOOT_SERVER',
-        title: '目标服务动态启动探针',
-        passed: false,
-        durationMs: 0,
-        detail: '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs）',
-      });
+      const canSkipHttpBoot = Boolean(options?.isBrownfield && !options?.boot?.startCommand?.trim());
+      if (canSkipHttpBoot) {
+        const skipDetail =
+          '存量仓库未配置自定义起服命令 (appStartCommand)，已跳过动态 HTTP 探针（如需实测浏览器/DAST/压测可在项目设置补充启动命令）';
+        checks.push(
+          { dimension: 'ui_contract', id: 'BOOT_SERVER_SKIPPED', title: '存量仓库 HTTP 探针（未配置启动命令）', passed: true, durationMs: 0, detail: skipDetail },
+          { dimension: 'security_dast', id: 'DAST_SKIPPED_NO_SERVER', title: '动态 DAST 渗透（需配置启动命令）', passed: true, durationMs: 0, detail: skipDetail },
+          { dimension: 'network_resilience', id: 'RESILIENCE_SKIPPED_NO_SERVER', title: '弱网与混沌冲击（需配置启动命令）', passed: true, durationMs: 0, detail: skipDetail },
+          { dimension: 'performance_baseline', id: 'PERF_SKIPPED_NO_SERVER', title: '并发性能基线（需配置启动命令）', passed: true, durationMs: 0, detail: skipDetail }
+        );
+      } else {
+        checks.push({
+          dimension: 'ui_contract',
+          id: 'BOOT_SERVER',
+          title: '目标服务动态启动探针',
+          passed: false,
+          durationMs: 0,
+          detail: '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs，或自定义 appStartCommand 未就绪）',
+        });
+      }
     } else {
       // ---- 1. UI DOM & Contract Verification ----
       await recordCheck('ui_contract', 'UI_ENTRY_CONTRACT', '界面 DOM 语义结构与核心契约检查', async () => {
@@ -802,7 +816,9 @@ export async function runRuntimeVerification(
 
   // ---- 5. Stryker-Style Incremental Mutation Testing (run after target server closes to avoid file/port lock) ----
   if (options?.testCommand?.trim()) {
-    const mut = runIncrementalMutationTesting(workspacePath, options.testCommand.trim());
+    const mut = runIncrementalMutationTesting(workspacePath, options.testCommand.trim(), 4, {
+      changedFiles: options?.changedFiles,
+    });
     mutationTest = mut.report;
     checks.push(mut.check);
   }

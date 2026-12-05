@@ -333,6 +333,8 @@ server.listen(port, '127.0.0.1');
       workspacePath: makeTempDir('ff-canary-'),
       runnerId: 'builtin-sandbox',
       sandboxMode: 'host',
+      sandboxImage: null,
+      customCommands: null,
       webhookUrl: null,
       repoUrl: null,
       gitDeliveryMode: 'direct-push',

@@ -30,6 +30,10 @@ const formRef = ref<HTMLFormElement | null>(null);
 const name = ref('');
 const runnerId = ref('builtin-sandbox');
 const sandboxMode = ref<SandboxMode>('host');
+const sandboxImage = ref('');
+const customTestCmd = ref('');
+const customTypecheckCmd = ref('');
+const customBuildCmd = ref('');
 const webhookUrl = ref('');
 const repoUrl = ref('');
 const gitDeliveryMode = ref<'direct-push' | 'pull-request'>('direct-push');
@@ -65,6 +69,10 @@ function syncFromProject(p: ProjectRecord | null) {
   name.value = p.name;
   runnerId.value = p.runnerId;
   sandboxMode.value = p.sandboxMode;
+  sandboxImage.value = p.sandboxImage ?? '';
+  customTestCmd.value = p.customCommands?.test ?? '';
+  customTypecheckCmd.value = p.customCommands?.typecheck ?? '';
+  customBuildCmd.value = p.customCommands?.build ?? '';
   webhookUrl.value = p.webhookUrl ?? '';
   repoUrl.value = p.repoUrl ?? '';
   gitDeliveryMode.value = p.gitDeliveryMode ?? 'direct-push';
@@ -122,10 +130,16 @@ function handleClose() {
 function handleSubmit() {
   const form = formRef.value;
   if (!form || !form.reportValidity()) return;
+  const customCommands: Record<string, string> = {};
+  if (customTestCmd.value.trim()) customCommands.test = customTestCmd.value.trim();
+  if (customTypecheckCmd.value.trim()) customCommands.typecheck = customTypecheckCmd.value.trim();
+  if (customBuildCmd.value.trim()) customCommands.build = customBuildCmd.value.trim();
   emit('save', {
     name: name.value.trim(),
     runnerId: runnerId.value,
     sandboxMode: sandboxMode.value,
+    sandboxImage: sandboxImage.value.trim() || null,
+    customCommands: Object.keys(customCommands).length > 0 ? customCommands : null,
     webhookUrl: webhookUrl.value.trim() || null,
     repoUrl: repoUrl.value.trim() || null,
     gitDeliveryMode: gitDeliveryMode.value,
@@ -346,6 +360,54 @@ function handleSubmit() {
           />
         </div>
       </div>
+
+      <details class="surface-subtle rounded-2xl p-4 text-xs">
+        <summary class="cursor-pointer font-semibold select-none">
+          存量旧项目命令覆写与自定义 Docker 镜像（可选，留空自动探测）
+        </summary>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3">
+          <div>
+            <label for="edit-custom-test" class="block font-medium mb-1">测试命令（test）</label>
+            <input
+              id="edit-custom-test"
+              v-model="customTestCmd"
+              type="text"
+              placeholder="如 pnpm test / pytest / go test ./..."
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="edit-custom-typecheck" class="block font-medium mb-1">类型/Lint 命令（typecheck）</label>
+            <input
+              id="edit-custom-typecheck"
+              v-model="customTypecheckCmd"
+              type="text"
+              placeholder="如 pnpm typecheck（填 skip 跳过）"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="edit-custom-build" class="block font-medium mb-1">构建命令（build）</label>
+            <input
+              id="edit-custom-build"
+              v-model="customBuildCmd"
+              type="text"
+              placeholder="如 pnpm build / cargo build"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label for="edit-sandbox-image" class="block font-medium mb-1">自定义 Docker 沙箱镜像</label>
+            <input
+              id="edit-sandbox-image"
+              v-model="sandboxImage"
+              type="text"
+              placeholder="如 python:3.12-slim / golang:1.23-alpine"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+        </div>
+      </details>
 
       <div v-if="mobileTestTargets.length > 0" class="surface-subtle rounded-2xl p-4 space-y-3">
         <div>

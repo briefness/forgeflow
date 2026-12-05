@@ -6,5 +6,10 @@ export default defineConfig({
     environment: 'node',
     testTimeout: 45_000,
     fileParallelism: !process.env.CI,
+    poolOptions: {
+      forks: {
+        maxForks: process.env.CI ? 1 : 3,
+      },
+    },
   },
 });

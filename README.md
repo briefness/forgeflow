@@ -32,7 +32,9 @@ flowchart LR
 - **6 层防死循环引擎**（`src/core/anti-loop.ts`）：爆炸半径拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改。
 - **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`。
 - **多模型 / CLI Runner 接入**（`src/core/runners/`, `src/core/repo-map.ts`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码——支持 **Aider 式 `SEARCH/REPLACE` 精准局部补丁**、**结构化 Repo Map 符号索引**、自动读取仓库内 `AGENTS.md` / `CLAUDE.md`，并内置 `429`/`5xx` 指数退避重试与超时保护。
-- **Git 仓库导入、Worktree 隔离与自动 PR 交付**（`src/core/git.ts`）：支持导入已有 Git 仓库二次迭代、阶段自动提交；交付支持「直接推送 Release Tag」或 **「隔离分支 + 自动创建 GitHub PR（`gitDeliveryMode: pull-request`）」**，无缝兼容公司 `main` 分支保护规范。
+- **新旧项目双模开箱即用（Greenfield & Brownfield 存量老仓库）**（`src/core/brownfield.ts`, `src/core/git.ts`）：
+  - **新项目**：按选中的 Profile 自动初始化完整架构、数据库迁移与验收骨架；
+  - **存量旧项目**：克隆 `repoUrl` 后自动记录初始基线 Commit，**零配置自动探测** Node.js (`pnpm`/`yarn`/`npm`)、Python (`pytest`)、Go (`go test/vet/build`)、Rust (`cargo`)、Java (`mvn`/`gradle`) 原生命令（支持在项目设置中覆写 `customCommands` 与自定义多语言 Docker 沙箱镜像 `sandboxImage`）；自动切换 **Diff-Only 增量质量与安全门禁**（存量未改动的历史 `TODO`/`@ts-ignore` 仅记为 Warning 不误伤阻断，改动文件依然严格拦截）；增量变异测试自动从 `git diff` 选取本次修改的业务文件执行变异验证；交付支持「直接推送 Release Tag」或 **「隔离分支 + 自动创建 GitHub PR（`gitDeliveryMode: pull-request`）」**，无缝兼容公司 `main` 分支保护规范。
 - **独立对抗式 Code Review Agent**（`src/core/code-reviewer.ts`）：在 S5 验收阶段以完全独立的只读上下文审查 `git diff` 与规范（拦截 SQL 拼接、命令注入、DOM XSS、无条件全表删库及 AI 发现的越权/幂等/竞态高危问题），发现 Critical 漏洞直接自动回流 S4 修复重验。
 
 ### 2. 多端真实验收门禁（S5）
