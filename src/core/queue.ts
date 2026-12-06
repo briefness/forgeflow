@@ -9,6 +9,7 @@ export interface QueueStatus {
 interface QueuedJob {
   runId: string;
   projectId: string;
+  bypassGlobalCap?: boolean;
   execute: () => Promise<void>;
   resolve: () => void;
 }
@@ -46,6 +47,35 @@ export class RunConcurrencyQueue {
     return { queued: willQueue, promise };
   }
 
+  /**
+   * Executes a short administrative operation (e.g. instant production git rollback)
+   * under the per-project workspace mutex without being blocked by unrelated projects' global concurrency cap.
+   */
+  runProjectExclusive<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const opId = `exclusive:${projectId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+      let resolveOuter!: () => void;
+      const done = new Promise<void>((r) => {
+        resolveOuter = r;
+      });
+      this.pending.unshift({
+        runId: opId,
+        projectId,
+        bypassGlobalCap: true,
+        execute: async () => {
+          try {
+            resolve(await task());
+          } catch (err) {
+            reject(err);
+          }
+        },
+        resolve: resolveOuter,
+      });
+      void done;
+      this.drain();
+    });
+  }
+
   removeQueued(runId: string): boolean {
     const idx = this.pending.findIndex((j) => j.runId === runId);
     if (idx < 0) return false;
@@ -55,18 +85,41 @@ export class RunConcurrencyQueue {
   }
 
   getStatus(): QueueStatus {
+    const normalQueued = this.pending.filter((p) => !p.bypassGlobalCap);
     return {
       maxConcurrency: this.maxConcurrency,
       activeCount: this.active.size,
-      queuedCount: this.pending.length,
+      queuedCount: normalQueued.length,
       activeRunIds: [...this.active],
-      queuedRunIds: this.pending.map((p) => p.runId),
+      queuedRunIds: normalQueued.map((p) => p.runId),
     };
   }
 
   private drain(): void {
+    // 1. Dispatch high-priority per-project exclusive ops (e.g. instant rollback) as soon as their project lock is free
+    for (let i = 0; i < this.pending.length; i += 1) {
+      const candidate = this.pending[i];
+      if (!candidate?.bypassGlobalCap) continue;
+      if (this.activeProjects.has(candidate.projectId)) continue;
+      const [job] = this.pending.splice(i, 1);
+      i -= 1;
+      if (!job) continue;
+      this.activeProjects.add(job.projectId);
+      job
+        .execute()
+        .catch(() => {})
+        .finally(() => {
+          this.activeProjects.delete(job.projectId);
+          job.resolve();
+          this.drain();
+        });
+    }
+
+    // 2. Dispatch bounded pipeline runs
     while (this.active.size < this.maxConcurrency && this.pending.length > 0) {
-      const nextIdx = this.pending.findIndex((j) => !this.activeProjects.has(j.projectId));
+      const nextIdx = this.pending.findIndex(
+        (j) => !j.bypassGlobalCap && !this.activeProjects.has(j.projectId)
+      );
       if (nextIdx < 0) break;
       const [job] = this.pending.splice(nextIdx, 1);
       if (!job) break;

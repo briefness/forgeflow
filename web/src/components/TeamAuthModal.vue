@@ -13,6 +13,7 @@ const props = defineProps<{
   open: boolean;
   teamAuthActive: boolean;
   hasUsers: boolean;
+  requiresBootstrapToken?: boolean;
   currentUser: AuthenticatedActor | null;
 }>();
 
@@ -31,6 +32,7 @@ const busy = ref(false);
 const username = ref('');
 const displayName = ref('');
 const password = ref('');
+const bootstrapToken = ref('');
 const role = ref<UserRole>('developer');
 
 const resetTargetId = ref<string | null>(null);
@@ -94,10 +96,12 @@ async function handleBootstrap() {
       username: username.value || 'admin',
       displayName: displayName.value || '团队管理员',
       password: password.value,
+      bootstrapToken: bootstrapToken.value.trim() || undefined,
     });
     username.value = '';
     displayName.value = '';
     password.value = '';
+    bootstrapToken.value = '';
     emit('authChanged');
     dialogRef.value?.close();
   } catch (err) {
@@ -259,6 +263,14 @@ async function handleLogout() {
           <input v-model="username" required minlength="3" placeholder="管理员用户名（如 admin）" class="ff-input text-sm" />
           <input v-model="displayName" required placeholder="显示名称（如 Lucas）" class="ff-input text-sm" />
         </div>
+        <input
+          v-if="requiresBootstrapToken"
+          v-model="bootstrapToken"
+          type="password"
+          required
+          placeholder="初始管理员引导密钥 (FORGEFLOW_BOOTSTRAP_TOKEN)"
+          class="ff-input text-sm font-mono"
+        />
         <input v-model="password" type="password" required minlength="8" placeholder="设置管理员密码（至少 8 位）" class="ff-input text-sm" />
         <button
           type="submit"

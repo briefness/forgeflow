@@ -12,7 +12,7 @@ import {
 } from '../core/auth.js';
 import { handleChatOpsWebhook } from '../core/chatops.js';
 import { ForgeFlowDB } from '../core/db.js';
-import { listReleaseTags } from '../core/git.js';
+import { listReleaseTagsAsync } from '../core/git.js';
 import {
   deleteProjectLesson,
   listProjectLessons,
@@ -73,6 +73,8 @@ class HttpError extends Error {
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LOGIN_WINDOW_MS = 5 * 60_000;
 const LOGIN_MAX_ATTEMPTS = 10;
+const LOGIN_MAX_IP_ATTEMPTS = 30;
+const MAX_SSE_CLIENT_BUFFER_BYTES = 512 * 1024;
 
 class LoginRateLimiter {
   private readonly buckets = new Map<string, number[]>();
@@ -84,18 +86,18 @@ class LoginRateLimiter {
       if (fresh.length === 0) this.buckets.delete(k);
       else this.buckets.set(k, fresh);
     }
-    while (this.buckets.size > 2000) {
+    while (this.buckets.size > 4000) {
       const oldestKey = this.buckets.keys().next().value;
       if (oldestKey === undefined) break;
       this.buckets.delete(oldestKey);
     }
   }
 
-  check(key: string): void {
+  check(key: string, maxAttempts = LOGIN_MAX_ATTEMPTS): void {
     const now = Date.now();
     this.prune(now);
     const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
-    if (recent.length >= LOGIN_MAX_ATTEMPTS) {
+    if (recent.length >= maxAttempts) {
       throw new HttpError(429, '登录尝试过于频繁，请 5 分钟后再试');
     }
     if (recent.length > 0) this.buckets.set(key, recent);
@@ -161,17 +163,20 @@ function sendJson(
 }
 
 function buildSessionCookie(req: IncomingMessage, value: string, maxAgeSeconds: number): string {
+  const trustProxy = process.env.FORGEFLOW_TRUST_PROXY === 'true';
   const isHttps =
     process.env.FORGEFLOW_COOKIE_SECURE === 'true' ||
-    String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
+    (trustProxy && String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https');
   const securePart = isHttps ? '; Secure' : '';
   return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${securePart}`;
 }
 
 function getClientIp(req: IncomingMessage): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0]!.trim();
+  if (process.env.FORGEFLOW_TRUST_PROXY === 'true') {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return forwarded.split(',')[0]!.trim();
+    }
   }
   return req.socket.remoteAddress ?? 'unknown';
 }
@@ -246,6 +251,15 @@ export function createForgeFlowServer(options?: {
         sseClients.delete(client);
         continue;
       }
+      // Drop high-volume log chunks for slow consumers experiencing TCP socket backpressure
+      if (client.writableLength > MAX_SSE_CLIENT_BUFFER_BYTES) {
+        if (event.type === 'log_chunk') continue;
+        if (client.writableLength > MAX_SSE_CLIENT_BUFFER_BYTES * 4) {
+          client.destroy();
+          sseClients.delete(client);
+          continue;
+        }
+      }
       client.write(payload);
     }
   };
@@ -277,8 +291,14 @@ export function createForgeFlowServer(options?: {
     const pathname = url.pathname;
 
     try {
-      // Prevent same-origin preview pages (/preview/:runId/*) from invoking ForgeFlow platform APIs
+      // Prevent sandboxed/same-origin preview pages (/preview/:runId/*) and cross-site pages from invoking ForgeFlow platform APIs
       if (pathname.startsWith('/api/')) {
+        const originHeader = String(req.headers.origin ?? '').trim();
+        if (originHeader.toLowerCase() === 'null') {
+          return sendJson(res, 403, {
+            error: 'PREVIEW_ISOLATION_BLOCKED: 实时预览沙箱禁止调用 ForgeFlow 平台管理 API',
+          });
+        }
         const referer = String(req.headers.referer ?? '').trim();
         if (referer) {
           try {
@@ -290,6 +310,35 @@ export function createForgeFlowServer(options?: {
             }
           } catch {
             // ignore malformed referer
+          }
+        }
+
+        // Browser Fetch Metadata & Origin CSRF defense on state-mutating endpoints (excluding external signed webhooks)
+        if (
+          method !== 'GET' &&
+          method !== 'HEAD' &&
+          method !== 'OPTIONS' &&
+          pathname !== '/api/chatops/webhook'
+        ) {
+          const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+          if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+            return sendJson(res, 403, {
+              error: 'CSRF_BLOCKED: 拒绝跨站状态修改请求',
+            });
+          }
+          if (originHeader) {
+            let originHost = '';
+            try {
+              originHost = new URL(originHeader).host.toLowerCase();
+            } catch {
+              originHost = '__invalid__';
+            }
+            const expectedHost = String(req.headers.host ?? '').trim().toLowerCase();
+            if (expectedHost && originHost !== expectedHost) {
+              return sendJson(res, 403, {
+                error: 'CSRF_BLOCKED: Origin 与当前服务 Host 不匹配',
+              });
+            }
           }
         }
       }
@@ -309,6 +358,7 @@ export function createForgeFlowServer(options?: {
         return sendJson(res, 200, {
           teamAuthActive: auth.isTeamAuthActive(),
           hasUsers: db.countUsers() > 0,
+          requiresBootstrapToken: Boolean(process.env.FORGEFLOW_BOOTSTRAP_TOKEN?.trim()),
           user: actor,
         });
       }
@@ -318,17 +368,39 @@ export function createForgeFlowServer(options?: {
         if (db.countUsers() > 0) {
           return sendJson(res, 403, { error: '团队管理员已初始化，请使用管理员账号登录添加成员' });
         }
-        const body = await readJsonBody<{ username?: string; displayName?: string; password?: string }>(
-          req,
-          maxBodyBytes
-        );
-        const user = auth.registerUser({
+        const body = await readJsonBody<{
+          username?: string;
+          displayName?: string;
+          password?: string;
+          bootstrapToken?: string;
+        }>(req, maxBodyBytes);
+        const expectedBootstrapToken = process.env.FORGEFLOW_BOOTSTRAP_TOKEN?.trim() || '';
+        if (expectedBootstrapToken) {
+          const providedToken = String(
+            req.headers['x-bootstrap-token'] ??
+              req.headers['x-forgeflow-bootstrap-token'] ??
+              body.bootstrapToken ??
+              ''
+          ).trim();
+          const matched =
+            providedToken.length === expectedBootstrapToken.length &&
+            crypto.timingSafeEqual(
+              Buffer.from(providedToken),
+              Buffer.from(expectedBootstrapToken)
+            );
+          if (!matched) {
+            return sendJson(res, 403, {
+              error: 'BOOTSTRAP_TOKEN_INVALID: 请提供正确的初始管理员引导密钥 (FORGEFLOW_BOOTSTRAP_TOKEN)',
+            });
+          }
+        }
+        const user = await auth.registerUserAsync({
           username: body.username ?? 'admin',
           displayName: body.displayName ?? '团队管理员',
           password: body.password ?? '',
           role: 'admin',
         });
-        const { token } = auth.login(user.username, body.password ?? '');
+        const { token } = await auth.loginAsync(user.username, body.password ?? '');
         return sendJson(
           res,
           201,
@@ -339,10 +411,13 @@ export function createForgeFlowServer(options?: {
 
       if (method === 'POST' && pathname === '/api/auth/login') {
         const body = await readJsonBody<{ username?: string; password?: string }>(req, maxBodyBytes);
-        const rateKey = `${getClientIp(req)}::${(body.username ?? '').trim().toLowerCase()}`;
-        loginLimiter.check(rateKey);
+        const clientIp = getClientIp(req);
+        const ipRateKey = `${clientIp}::*`;
+        const rateKey = `${clientIp}::${(body.username ?? '').trim().toLowerCase()}`;
+        loginLimiter.check(ipRateKey, LOGIN_MAX_IP_ATTEMPTS);
+        loginLimiter.check(rateKey, LOGIN_MAX_ATTEMPTS);
         try {
-          const { user, token } = auth.login(body.username ?? '', body.password ?? '');
+          const { user, token } = await auth.loginAsync(body.username ?? '', body.password ?? '');
           loginLimiter.reset(rateKey);
           return sendJson(
             res,
@@ -351,6 +426,7 @@ export function createForgeFlowServer(options?: {
             { 'set-cookie': buildSessionCookie(req, token, 604800) }
           );
         } catch (err) {
+          loginLimiter.recordFailure(ipRateKey);
           loginLimiter.recordFailure(rateKey);
           throw err;
         }
@@ -486,7 +562,7 @@ export function createForgeFlowServer(options?: {
               body.role && ['admin', 'developer', 'viewer'].includes(body.role)
                 ? body.role
                 : 'developer';
-            const user = auth.registerUser({
+            const user = await auth.registerUserAsync({
               username: body.username ?? '',
               displayName: body.displayName ?? '',
               password: body.password ?? '',
@@ -504,7 +580,7 @@ export function createForgeFlowServer(options?: {
               return sendJson(res, 403, { error: '权限不足：仅 admin 角色可修改成员权限或重置密码' });
             }
             const body = await readJsonBody<{ role?: UserRole; password?: string }>(req, maxBodyBytes);
-            const user = auth.updateUser(targetUserId, body);
+            const user = await auth.updateUserAsync(targetUserId, body);
             return sendJson(res, 200, { user });
           }
           if (method === 'DELETE') {
@@ -529,7 +605,7 @@ export function createForgeFlowServer(options?: {
             req,
             maxBodyBytes
           );
-          const project = orchestrator.createProject({ ...body, createdBy: actorTag });
+          const project = await orchestrator.createProjectAsync({ ...body, createdBy: actorTag });
           const run =
             body.autoStart !== false
               ? orchestrator.startRun(project.id, { triggeredBy: actorTag })
@@ -725,6 +801,8 @@ export function createForgeFlowServer(options?: {
           const booted = await bootWorkspaceServer(project.workspacePath, profile.targetType, {
             startCommand: project.appStartCommand,
             healthPath: project.appHealthPath,
+            sandboxMode: project.sandboxMode,
+            dockerImage: project.sandboxImage,
           });
           if (!booted) {
             return sendJson(res, 400, { error: '当前项目工作区无法启动临时预发实例进行影子回放' });
@@ -750,7 +828,7 @@ export function createForgeFlowServer(options?: {
           if (method === 'GET') {
             return sendJson(res, 200, {
               incidents: db.listIncidentsForProject(projectId),
-              releaseTags: listReleaseTags(project.workspacePath),
+              releaseTags: await listReleaseTagsAsync(project.workspacePath),
               watchdogStatus: watchdog.getStatus(projectId),
             });
           }
@@ -959,14 +1037,7 @@ export function createForgeFlowServer(options?: {
         const downloadMatch = pathname.match(/^\/api\/runs\/([^/]+)\/download$/);
         if (downloadMatch && method === 'GET') {
           const runId = decodeURIComponent(downloadMatch[1]!);
-          const { filename, buffer } = orchestrator.createWorkspaceArchive(runId);
-          res.writeHead(200, {
-            ...SECURITY_HEADERS,
-            'content-type': 'application/gzip',
-            'content-disposition': `attachment; filename="${filename}"`,
-            'content-length': String(buffer.length),
-          });
-          res.end(buffer);
+          await orchestrator.streamWorkspaceArchive(runId, res, SECURITY_HEADERS);
           return;
         }
 
@@ -984,6 +1055,18 @@ export function createForgeFlowServer(options?: {
           if (!body.action || !['approve', 'changes_requested', 'reject'].includes(body.action)) {
             return sendJson(res, 400, { error: 'Invalid gate action' });
           }
+          const targetGate = db.getGate(gateId);
+          if (
+            targetGate &&
+            body.action === 'approve' &&
+            (targetGate.gateKey === 'GATE_FREEZE_WINDOW' ||
+              targetGate.gateKey === 'GATE_BUDGET_EXCEEDED') &&
+            !canManageUsers(actor.role)
+          ) {
+            return sendJson(res, 403, {
+              error: '权限不足：发布冻结窗破窗与超预算熔断放行仅限 admin 管理员审批',
+            });
+          }
           const gate = orchestrator.resolveGate(gateId, body.action, body.note, actorTag);
           return sendJson(res, 200, { gate });
         }
@@ -994,10 +1077,15 @@ export function createForgeFlowServer(options?: {
       // ---- Ephemeral Live Preview Reverse Proxy (/preview/:runId/*) ----
       const previewProxyMatch = pathname.match(/^\/preview\/([^/]+)(\/.*)?$/);
       if (previewProxyMatch) {
-        if (auth.isTeamAuthActive() && !auth.authenticate(req)) {
+        const runId = decodeURIComponent(previewProxyMatch[1]!);
+        if (
+          auth.isTeamAuthActive() &&
+          req.method !== 'OPTIONS' &&
+          !auth.authenticate(req) &&
+          !previewManager.hasValidPreviewAccessKey(runId, req)
+        ) {
           return sendJson(res, 401, { error: '请先登录团队账号后再访问实时预览环境' });
         }
-        const runId = decodeURIComponent(previewProxyMatch[1]!);
         const subPath = previewProxyMatch[2];
         if (!subPath) {
           res.writeHead(302, { location: `/preview/${encodeURIComponent(runId)}/` });

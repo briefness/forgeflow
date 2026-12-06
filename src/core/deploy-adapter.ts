@@ -6,9 +6,10 @@ import { promisify } from 'node:util';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import { isDockerAvailable } from './sandbox.js';
 import {
-  assertSafeResolvedUrl,
+  buildSafeSubprocessEnv,
   loadProjectEnv,
   redactSecrets,
+  safeExternalFetch,
   validateExternalHttpUrl,
 } from './security.js';
 import type { DeployTarget, ProjectRecord, RunRecord } from './types.js';
@@ -43,8 +44,11 @@ export function validateDeployEndpoint(
     return validateExternalHttpUrl(clean, '云端 CD Webhook 地址');
   }
   if (target === 'ssh-docker') {
-    if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::\/[a-zA-Z0-9._/-]+)?$/.test(clean)) {
-      throw new Error('SSH 目标须为 user@host:/remote/dir 格式（例如 deploy@203.0.113.10:/srv/app）');
+    if (
+      !/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::\/[a-zA-Z0-9._/-]+)?$/.test(clean) ||
+      clean.includes('..')
+    ) {
+      throw new Error('SSH 目标须为 user@host:/remote/dir 格式且禁止包含 .. 路径穿越（例如 deploy@203.0.113.10:/srv/app）');
     }
     return clean;
   }
@@ -86,7 +90,9 @@ export async function executeDeployAdapter(params: {
   }
 
   if (target === 'webhook-cd') {
-    const url = project.deployEndpoint || process.env.FORGEFLOW_DEPLOY_WEBHOOK_URL?.trim() || '';
+    const defaultGlobalUrl = process.env.FORGEFLOW_DEPLOY_WEBHOOK_URL?.trim() || '';
+    const customProjectUrl = project.deployEndpoint?.trim() || '';
+    const url = customProjectUrl || defaultGlobalUrl;
     if (!url) {
       return {
         ok: false,
@@ -96,7 +102,14 @@ export async function executeDeployAdapter(params: {
       };
     }
 
-    const token = env.DEPLOY_TOKEN || process.env.FORGEFLOW_DEPLOY_TOKEN || '';
+    // Never send global platform FORGEFLOW_DEPLOY_TOKEN to a custom user-supplied endpoint (prevent secret exfiltration)
+    const isPlatformDefaultEndpoint = Boolean(!customProjectUrl || customProjectUrl === defaultGlobalUrl);
+    const token =
+      env.DEPLOY_TOKEN || (isPlatformDefaultEndpoint ? process.env.FORGEFLOW_DEPLOY_TOKEN || '' : '');
+    const hmacSecret =
+      env.WEBHOOK_SECRET ||
+      (isPlatformDefaultEndpoint ? process.env.FORGEFLOW_WEBHOOK_SECRET || '' : '');
+
     const postWebhook = async (extra: Record<string, unknown>) => {
       const payload = JSON.stringify({
         projectId: project.id,
@@ -117,19 +130,21 @@ export async function executeDeployAdapter(params: {
         'user-agent': 'ForgeFlow-Deployer/1.0',
       };
       if (token) headers.authorization = `Bearer ${token}`;
-      const secret = process.env.FORGEFLOW_WEBHOOK_SECRET;
-      if (secret) {
-        const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+      if (hmacSecret) {
+        const sig = crypto.createHmac('sha256', hmacSecret).update(payload).digest('hex');
         headers['x-forgeflow-signature'] = `sha256=${sig}`;
       }
 
-      const safeUrl = await assertSafeResolvedUrl(url, '云端 CD Webhook 地址');
-      const res = await fetch(safeUrl, {
-        method: 'POST',
-        headers,
-        body: payload,
-        signal: AbortSignal.timeout(30_000),
-      });
+      const res = await safeExternalFetch(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: payload,
+          signal: AbortSignal.timeout(30_000),
+        },
+        '云端 CD Webhook 地址'
+      );
       if (!res.ok) {
         const bodyErr = redactSecrets(await res.text().catch(() => ''));
         return {
@@ -183,7 +198,11 @@ export async function executeDeployAdapter(params: {
             let probeHealthy = false;
             let probeErr = '';
             try {
-              const pr = await fetch(canaryProbeUrl, { signal: AbortSignal.timeout(8000) });
+              const pr = await safeExternalFetch(
+                canaryProbeUrl,
+                { signal: AbortSignal.timeout(8000) },
+                '金丝雀观测探针地址'
+              );
               probeHealthy = pr.status >= 200 && pr.status < 500;
               if (!probeHealthy) probeErr = `HTTP ${pr.status}`;
             } catch (e) {
@@ -300,8 +319,9 @@ export async function executeDeployAdapter(params: {
   }
 
   if (target === 'ssh-docker') {
-    const endpoint = project.deployEndpoint || process.env.FORGEFLOW_SSH_DEPLOY_TARGET?.trim() || '';
-    if (!endpoint) {
+    const rawEndpoint =
+      project.deployEndpoint || process.env.FORGEFLOW_SSH_DEPLOY_TARGET?.trim() || '';
+    if (!rawEndpoint) {
       return {
         ok: false,
         target,
@@ -309,13 +329,36 @@ export async function executeDeployAdapter(params: {
         detail: '已选择 ssh-docker 模式但未配置目标主机（user@host:/dir）',
       };
     }
+    let endpoint: string;
+    try {
+      endpoint = validateDeployEndpoint('ssh-docker', rawEndpoint) ?? '';
+    } catch (err) {
+      return {
+        ok: false,
+        target,
+        deployedUrl: null,
+        detail: `SSH 部署目标校验失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     const [sshHost, remoteDir = `/srv/${project.slug}`] = endpoint.split(':');
     const safeRemoteCmd = `cd ${remoteDir} && git fetch --tags && git pull --ff-only && docker compose up -d --build`;
     try {
       await execFileAsync(
         'ssh',
-        ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', sshHost!, safeRemoteCmd],
-        { timeout: 120_000 }
+        [
+          '-o',
+          'BatchMode=yes',
+          '-o',
+          'StrictHostKeyChecking=accept-new',
+          '-o',
+          'ConnectTimeout=10',
+          sshHost!,
+          safeRemoteCmd,
+        ],
+        {
+          env: buildSafeSubprocessEnv(),
+          timeout: 120_000,
+        }
       );
       return {
         ok: true,
@@ -350,7 +393,7 @@ export async function executeDeployAdapter(params: {
       ['build', '--platform', 'all', '--profile', easProfile, '--non-interactive', '--no-wait'],
       {
         cwd: path.join(project.workspacePath, 'app'),
-        env: { ...process.env, EXPO_TOKEN: expoToken },
+        env: buildSafeSubprocessEnv({ EXPO_TOKEN: expoToken }),
         timeout: 120_000,
       }
     );

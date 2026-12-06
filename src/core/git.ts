@@ -1,23 +1,46 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { GitCommitSummary } from './types.js';
 import {
+  buildSafeSubprocessEnv,
   ensureWorkspaceGitignore,
   isStrictExternalUrlPolicy,
   redactSecrets,
+  safeExternalFetch,
   validateExternalHttpUrl,
 } from './security.js';
 
+const execFileAsync = promisify(execFile);
+
+// Disable repository-local hooks & fsmonitor so untrusted workspace .git/hooks or .git/config
+// can NEVER execute code on the ForgeFlow host when committing, diffing, or checking out.
+const SAFE_GIT_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'] as const;
+
+function buildGitEnv(): NodeJS.ProcessEnv {
+  return buildSafeSubprocessEnv({ GIT_TERMINAL_PROMPT: '0' });
+}
+
 function runGit(cwd: string, args: string[], timeoutMs = 30_000): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', [...SAFE_GIT_ARGS, ...args], {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: buildGitEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+async function runGitAsync(cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
+  const { stdout } = await execFileAsync('git', [...SAFE_GIT_ARGS, ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    env: buildGitEnv(),
+  });
+  return stdout.trim();
 }
 
 export function validateRepoUrl(rawUrl: string): string {
@@ -52,14 +75,35 @@ export function cloneRepository(repoUrl: string, workspacePath: string): void {
     return;
   }
   fs.mkdirSync(path.dirname(workspacePath), { recursive: true });
-  execFileSync('git', ['clone', '--depth', '20', '--', safeUrl, workspacePath], {
+  execFileSync('git', [...SAFE_GIT_ARGS, 'clone', '--depth', '20', '--', safeUrl, workspacePath], {
     encoding: 'utf8',
     timeout: 60_000,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: buildGitEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   runGit(workspacePath, ['config', 'user.name', 'ForgeFlow Pipeline']);
   runGit(workspacePath, ['config', 'user.email', 'pipeline@forgeflow.local']);
+  ensureWorkspaceGitignore(workspacePath);
+}
+
+export async function cloneRepositoryAsync(repoUrl: string, workspacePath: string): Promise<void> {
+  const safeUrl = validateRepoUrl(repoUrl);
+  if (!safeUrl) return;
+  if (fs.existsSync(path.join(workspacePath, '.git'))) {
+    return;
+  }
+  await fs.promises.mkdir(path.dirname(workspacePath), { recursive: true });
+  await execFileAsync(
+    'git',
+    [...SAFE_GIT_ARGS, 'clone', '--depth', '20', '--', safeUrl, workspacePath],
+    {
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: buildGitEnv(),
+    }
+  );
+  await runGitAsync(workspacePath, ['config', 'user.name', 'ForgeFlow Pipeline']);
+  await runGitAsync(workspacePath, ['config', 'user.email', 'pipeline@forgeflow.local']);
   ensureWorkspaceGitignore(workspacePath);
 }
 
@@ -88,6 +132,31 @@ export function pushReleaseToRemote(
   }
 }
 
+export async function pushReleaseToRemoteAsync(
+  workspacePath: string,
+  repoUrl: string,
+  tagName: string
+): Promise<{ pushed: boolean; detail: string }> {
+  try {
+    const safeUrl = validateRepoUrl(repoUrl);
+    if (!safeUrl) return { pushed: false, detail: '未配置远程仓库地址' };
+    await ensureGitRepoAsync(workspacePath);
+    const remotes = (await runGitAsync(workspacePath, ['remote'])).split('\n').filter(Boolean);
+    if (remotes.includes('origin')) {
+      await runGitAsync(workspacePath, ['remote', 'set-url', 'origin', safeUrl]);
+    } else {
+      await runGitAsync(workspacePath, ['remote', 'add', 'origin', safeUrl]);
+    }
+    const branch = (await runGitAsync(workspacePath, ['rev-parse', '--abbrev-ref', 'HEAD'])) || 'main';
+    await runGitAsync(workspacePath, ['push', 'origin', `HEAD:${branch}`], 45_000);
+    await runGitAsync(workspacePath, ['push', 'origin', tagName], 45_000);
+    return { pushed: true, detail: `已推送分支 ${branch} 与 Release Tag ${tagName} 至远程仓库` };
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+    return { pushed: false, detail: `远程推送跳过或鉴权未配置：${msg.slice(0, 220)}` };
+  }
+}
+
 export function ensureGitRepo(workspacePath: string): void {
   fs.mkdirSync(workspacePath, { recursive: true });
   ensureWorkspaceGitignore(workspacePath);
@@ -96,6 +165,17 @@ export function ensureGitRepo(workspacePath: string): void {
     runGit(workspacePath, ['init', '-b', 'main']);
     runGit(workspacePath, ['config', 'user.name', 'ForgeFlow Pipeline']);
     runGit(workspacePath, ['config', 'user.email', 'pipeline@forgeflow.local']);
+  }
+}
+
+export async function ensureGitRepoAsync(workspacePath: string): Promise<void> {
+  await fs.promises.mkdir(workspacePath, { recursive: true });
+  ensureWorkspaceGitignore(workspacePath);
+  const gitDir = path.join(workspacePath, '.git');
+  if (!fs.existsSync(gitDir)) {
+    await runGitAsync(workspacePath, ['init', '-b', 'main']);
+    await runGitAsync(workspacePath, ['config', 'user.name', 'ForgeFlow Pipeline']);
+    await runGitAsync(workspacePath, ['config', 'user.email', 'pipeline@forgeflow.local']);
   }
 }
 
@@ -114,12 +194,51 @@ export function commitAll(workspacePath: string, message: string): string | null
   return runGit(workspacePath, ['rev-parse', 'HEAD']);
 }
 
+export async function commitAllAsync(workspacePath: string, message: string): Promise<string | null> {
+  await ensureGitRepoAsync(workspacePath);
+  await runGitAsync(workspacePath, ['add', '-A']);
+  const status = await runGitAsync(workspacePath, ['status', '--porcelain']);
+  if (!status) {
+    try {
+      return await runGitAsync(workspacePath, ['rev-parse', 'HEAD']);
+    } catch {
+      return null;
+    }
+  }
+  await runGitAsync(workspacePath, ['commit', '-m', message]);
+  return runGitAsync(workspacePath, ['rev-parse', 'HEAD']);
+}
+
 export function getWorkingDiff(workspacePath: string): string {
   try {
     ensureGitRepo(workspacePath);
     const diff = runGit(workspacePath, ['diff', '--no-color', '--', '.', ':(exclude).pipeline']);
     if (diff) return diff;
     return runGit(workspacePath, ['diff', '--cached', '--no-color', '--', '.', ':(exclude).pipeline']);
+  } catch {
+    return '';
+  }
+}
+
+export async function getWorkingDiffAsync(workspacePath: string): Promise<string> {
+  try {
+    await ensureGitRepoAsync(workspacePath);
+    const diff = await runGitAsync(workspacePath, [
+      'diff',
+      '--no-color',
+      '--',
+      '.',
+      ':(exclude).pipeline',
+    ]);
+    if (diff) return diff;
+    return await runGitAsync(workspacePath, [
+      'diff',
+      '--cached',
+      '--no-color',
+      '--',
+      '.',
+      ':(exclude).pipeline',
+    ]);
   } catch {
     return '';
   }
@@ -135,10 +254,36 @@ export function restoreFilesFromHead(workspacePath: string, relativeFiles: strin
   }
 }
 
+export async function restoreFilesFromHeadAsync(
+  workspacePath: string,
+  relativeFiles: string[]
+): Promise<void> {
+  if (relativeFiles.length === 0) return;
+  try {
+    await ensureGitRepoAsync(workspacePath);
+    await runGitAsync(workspacePath, ['checkout', 'HEAD', '--', ...relativeFiles]);
+  } catch {
+    // Ignore if HEAD does not exist yet
+  }
+}
+
 export function createReleaseTag(workspacePath: string, tagName: string): string | null {
   try {
     ensureGitRepo(workspacePath);
     runGit(workspacePath, ['tag', '-f', tagName]);
+    return tagName;
+  } catch {
+    return null;
+  }
+}
+
+export async function createReleaseTagAsync(
+  workspacePath: string,
+  tagName: string
+): Promise<string | null> {
+  try {
+    await ensureGitRepoAsync(workspacePath);
+    await runGitAsync(workspacePath, ['tag', '-f', tagName]);
     return tagName;
   } catch {
     return null;
@@ -155,6 +300,21 @@ export function listReleaseTags(workspacePath: string): string[] {
   }
 }
 
+export async function listReleaseTagsAsync(workspacePath: string): Promise<string[]> {
+  if (!fs.existsSync(path.join(workspacePath, '.git'))) return [];
+  try {
+    const raw = await runGitAsync(workspacePath, [
+      'tag',
+      '--list',
+      'release/*',
+      '--sort=-creatordate',
+    ]);
+    return raw ? raw.split('\n').filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function rollbackToTag(workspacePath: string, tagName: string): boolean {
   try {
     ensureGitRepo(workspacePath);
@@ -162,6 +322,25 @@ export function rollbackToTag(workspacePath: string, tagName: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function rollbackToTagAsync(workspacePath: string, tagName: string): Promise<boolean> {
+  try {
+    await ensureGitRepoAsync(workspacePath);
+    await runGitAsync(workspacePath, ['checkout', tagName, '--', '.', ':(exclude).pipeline']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getHeadCommitSha(workspacePath: string): string | null {
+  if (!fs.existsSync(path.join(workspacePath, '.git'))) return null;
+  try {
+    return runGit(workspacePath, ['rev-parse', 'HEAD']) || null;
+  } catch {
+    return null;
   }
 }
 
@@ -252,14 +431,18 @@ export async function pushBranchAndCreatePr(params: {
     if (!safeUrl) {
       return { pushed: false, prUrl: null, branchName: safeBranch, detail: '未配置远程仓库地址' };
     }
-    ensureGitRepo(params.workspacePath);
-    const remotes = runGit(params.workspacePath, ['remote']).split('\n').filter(Boolean);
+    await ensureGitRepoAsync(params.workspacePath);
+    const remotes = (await runGitAsync(params.workspacePath, ['remote'])).split('\n').filter(Boolean);
     if (remotes.includes('origin')) {
-      runGit(params.workspacePath, ['remote', 'set-url', 'origin', safeUrl]);
+      await runGitAsync(params.workspacePath, ['remote', 'set-url', 'origin', safeUrl]);
     } else {
-      runGit(params.workspacePath, ['remote', 'add', 'origin', safeUrl]);
+      await runGitAsync(params.workspacePath, ['remote', 'add', 'origin', safeUrl]);
     }
-    runGit(params.workspacePath, ['push', '-u', 'origin', `HEAD:refs/heads/${safeBranch}`], 45_000);
+    await runGitAsync(
+      params.workspacePath,
+      ['push', '-u', 'origin', `HEAD:refs/heads/${safeBranch}`],
+      45_000
+    );
 
     const slug = parseGitHubRepoSlug(safeUrl);
     const token = params.githubToken?.trim() || process.env.GITHUB_TOKEN?.trim() || '';
@@ -270,22 +453,26 @@ export async function pushBranchAndCreatePr(params: {
     ).replace(/\/$/, '');
 
     if (slug && token) {
-      const res = await fetch(`${apiBase}/repos/${slug.owner}/${slug.repo}/pulls`, {
-        method: 'POST',
-        headers: {
-          accept: 'application/vnd.github+json',
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-          'user-agent': 'ForgeFlow-SDLC',
+      const res = await safeExternalFetch(
+        `${apiBase}/repos/${slug.owner}/${slug.repo}/pulls`,
+        {
+          method: 'POST',
+          headers: {
+            accept: 'application/vnd.github+json',
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            'user-agent': 'ForgeFlow-SDLC',
+          },
+          body: JSON.stringify({
+            title: params.title.slice(0, 180),
+            head: safeBranch,
+            base: params.baseBranch || 'main',
+            body: params.body.slice(0, 30_000),
+          }),
+          signal: AbortSignal.timeout(15_000),
         },
-        body: JSON.stringify({
-          title: params.title.slice(0, 180),
-          head: safeBranch,
-          base: params.baseBranch || 'main',
-          body: params.body.slice(0, 30_000),
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
+        'GitHub API URL'
+      );
       if (res.ok) {
         const json = (await res.json()) as { html_url?: string };
         return {

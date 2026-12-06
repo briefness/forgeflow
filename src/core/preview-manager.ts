@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -19,10 +20,22 @@ export interface LivePreviewInfo {
 interface PreviewEntry {
   info: LivePreviewInfo;
   app: BootedTargetApp;
+  accessKey: string;
   expireTimer: ReturnType<typeof setTimeout>;
 }
 
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
+const MAX_PREVIEW_HTML_BYTES = 2 * 1024 * 1024;
+const PREVIEW_SANDBOX_CSP = [
+  'sandbox allow-scripts allow-forms',
+  "default-src 'self' 'unsafe-inline' data: blob:",
+  "img-src 'self' data: blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "connect-src 'self' http: https:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
 
 /**
  * Vercel-Preview / Uffizzi inspired Ephemeral Live Preview Manager:
@@ -40,6 +53,14 @@ export class LivePreviewManager {
 
   getStatus(runId: string): LivePreviewInfo | null {
     return this.active.get(runId)?.info ?? null;
+  }
+
+  hasValidPreviewAccessKey(runId: string, req: IncomingMessage): boolean {
+    const entry = this.active.get(runId);
+    if (!entry) return false;
+    const provided = String(req.headers['x-ff-preview-key'] ?? '').trim();
+    if (!provided || provided.length !== entry.accessKey.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(entry.accessKey));
   }
 
   async startPreview(params: {
@@ -68,13 +89,14 @@ export class LivePreviewManager {
       startedAt: new Date(now).toISOString(),
       expiresAt: new Date(now + this.ttlMs).toISOString(),
     };
+    const accessKey = crypto.randomBytes(24).toString('hex');
 
     const expireTimer = setTimeout(() => {
       void this.stopPreview(params.runId);
     }, this.ttlMs);
     expireTimer.unref();
 
-    this.active.set(params.runId, { info, app, expireTimer });
+    this.active.set(params.runId, { info, app, accessKey, expireTimer });
     return info;
   }
 
@@ -100,6 +122,17 @@ export class LivePreviewManager {
       return;
     }
 
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'access-control-allow-origin': 'null',
+        'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'access-control-allow-headers': 'content-type, x-ff-preview-key',
+        'max-age': '600',
+      });
+      res.end();
+      return;
+    }
+
     this.refreshExpiry(runId, entry);
     const prefix = `/preview/${encodeURIComponent(runId)}`;
     const upstreamPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
@@ -108,9 +141,10 @@ export class LivePreviewManager {
       ...req.headers,
       host: `127.0.0.1:${entry.app.port}`,
     };
-    // Never leak ForgeFlow platform session cookies or Bearer tokens to untrusted preview processes
+    // Never leak ForgeFlow platform session cookies, preview capability keys, or Bearer tokens upstream
     delete forwardHeaders.cookie;
     delete forwardHeaders.authorization;
+    delete forwardHeaders['x-ff-preview-key'];
 
     const upstreamReq = http.request(
       {
@@ -125,12 +159,22 @@ export class LivePreviewManager {
         const isHtml = contentType.includes('text/html');
 
         if (!isHtml) {
-          const outHeaders: Record<string, string | string[]> = {
-            'x-content-type-options': 'nosniff',
-            'referrer-policy': 'same-origin',
-          };
+          const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v !== undefined && k.toLowerCase() !== 'set-cookie') outHeaders[k] = v;
+            const lower = k.toLowerCase();
+            if (
+              v !== undefined &&
+              lower !== 'set-cookie' &&
+              lower !== 'content-security-policy'
+            ) {
+              outHeaders[k] = v;
+            }
+          }
+          outHeaders['x-content-type-options'] = 'nosniff';
+          outHeaders['referrer-policy'] = 'same-origin';
+          outHeaders['content-security-policy'] = PREVIEW_SANDBOX_CSP;
+          if (req.headers.origin === 'null') {
+            outHeaders['access-control-allow-origin'] = 'null';
           }
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
           upstreamRes.pipe(res);
@@ -138,26 +182,51 @@ export class LivePreviewManager {
         }
 
         const chunks: Buffer[] = [];
-        upstreamRes.on('data', (c: Buffer) => chunks.push(c));
+        let bufferedBytes = 0;
+        let overflowed = false;
+        upstreamRes.on('data', (c: Buffer) => {
+          bufferedBytes += c.length;
+          if (bufferedBytes > MAX_PREVIEW_HTML_BYTES) {
+            overflowed = true;
+            upstreamRes.destroy();
+            if (!res.headersSent) {
+              res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' });
+            }
+            res.end('预览页面 HTML 体积超出 2 MiB 安全上限');
+            return;
+          }
+          chunks.push(c);
+        });
         upstreamRes.on('end', () => {
+          if (overflowed) return;
+          const fetchShim = `<script>(function(){const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){const u=typeof i==='string'?i:(i&&i.url)||'';if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);return F.call(this,i,Object.assign({},init,{headers:h}));}return F.call(this,i,init);};}})();</script>`;
           // Rewrite root-relative paths inside HTML/inline module script so navigation & fetch stay under /preview/:runId
-          const html = Buffer.concat(chunks)
+          const rewritten = Buffer.concat(chunks)
             .toString('utf8')
             .replace(/(href|action)="\/(?!\/)/g, `$1="${prefix}/`)
             .replace(/fetch\('\/(?!\/)/g, `fetch('${prefix}/`)
             .replace(/fetch\("\/(?!\/)/g, `fetch("${prefix}/`)
             .replace(/link\.href\s*=\s*'\/(?!\/)/g, `link.href = '${prefix}/`);
+          const html = rewritten.includes('</head>')
+            ? rewritten.replace('</head>', `${fetchShim}</head>`)
+            : `${fetchShim}${rewritten}`;
 
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
             const lower = k.toLowerCase();
-            if (v !== undefined && lower !== 'content-length' && lower !== 'set-cookie') {
+            if (
+              v !== undefined &&
+              lower !== 'content-length' &&
+              lower !== 'set-cookie' &&
+              lower !== 'content-security-policy'
+            ) {
               outHeaders[k] = v;
             }
           }
           outHeaders['x-content-type-options'] = 'nosniff';
           outHeaders['x-frame-options'] = 'SAMEORIGIN';
           outHeaders['referrer-policy'] = 'same-origin';
+          outHeaders['content-security-policy'] = PREVIEW_SANDBOX_CSP;
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
           res.end(html);
         });

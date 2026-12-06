@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -6,11 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
 import { runIncrementalMutationTesting, type MutationTestReport } from './mutation-tester.js';
-import type { SandboxMode } from './sandbox.js';
+import { isDockerAvailable, resolveDockerMountPath, type SandboxMode } from './sandbox.js';
 import { buildSafeSubprocessEnv } from './security.js';
+
+const execFileAsync = promisify(execFile);
 import {
   runShadowTrafficReplay,
   runVisualBaselineDiff,
@@ -68,6 +72,8 @@ export interface RuntimeVerificationReport {
 export interface RuntimeBootOptions {
   startCommand?: string | null;
   healthPath?: string | null;
+  sandboxMode?: SandboxMode;
+  dockerImage?: string | null;
 }
 
 export interface BootedTargetApp {
@@ -192,6 +198,102 @@ async function bootCustomCommandServer(
   };
 }
 
+async function bootDockerContainerServer(params: {
+  workspacePath: string;
+  dockerImage?: string | null;
+  command: string;
+  healthPath: string;
+  collectionPath: string;
+  isCustomCommand: boolean;
+  createPayload: (text: string) => Record<string, unknown>;
+}): Promise<BootedTargetApp | null> {
+  if (!isDockerAvailable()) {
+    throw new Error('Docker 沙箱不可用：宿主机未运行 Docker Daemon，已阻断在宿主机回退启动不可信服务');
+  }
+  const port = await allocateFreePort();
+  const image = params.dockerImage?.trim() || process.env.FORGEFLOW_SANDBOX_IMAGE || 'node:22-alpine';
+  const containerName = `ff-srv-${crypto.randomBytes(6).toString('hex')}`;
+  const mountPath = resolveDockerMountPath(params.workspacePath);
+
+  const stopContainer = async () => {
+    await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 8000 }).catch(() => {});
+  };
+
+  try {
+    await execFileAsync(
+      'docker',
+      [
+        'run',
+        '-d',
+        '--rm',
+        '--name',
+        containerName,
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--memory=512m',
+        '--cpus=1',
+        '--pids-limit=128',
+        '-p',
+        `127.0.0.1:${port}:${port}`,
+        '-v',
+        `${mountPath}:/workspace`,
+        '-w',
+        '/workspace',
+        '-e',
+        'HOME=/tmp',
+        '-e',
+        `PORT=${port}`,
+        '-e',
+        'HOST=0.0.0.0',
+        '-e',
+        'NODE_ENV=test',
+        '--',
+        image,
+        'sh',
+        '-lc',
+        params.command,
+      ],
+      { timeout: 20_000 }
+    );
+  } catch {
+    await stopContainer();
+    return null;
+  }
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 18_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}${params.healthPath}`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.status < 500) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // Container server still warming up
+    }
+    await new Promise((r) => setTimeout(r, 180));
+  }
+
+  if (!ready) {
+    await stopContainer();
+    return null;
+  }
+
+  return {
+    baseUrl,
+    port,
+    healthPath: params.healthPath,
+    collectionPath: params.collectionPath,
+    isCustomCommand: params.isCustomCommand,
+    createPayload: params.createPayload,
+    close: stopContainer,
+  };
+}
+
 export async function bootWorkspaceServer(
   workspacePath: string,
   targetType: TargetType,
@@ -200,8 +302,22 @@ export async function bootWorkspaceServer(
   const fileConfig = readWorkspaceRuntimeConfig(workspacePath);
   const customCmd = bootOptions?.startCommand?.trim() || fileConfig.startCommand?.trim() || null;
   const customHealth = bootOptions?.healthPath?.trim() || fileConfig.healthPath?.trim() || null;
+  const useDocker = bootOptions?.sandboxMode === 'docker';
 
   if (customCmd) {
+    const healthPath =
+      customHealth && customHealth.startsWith('/') ? customHealth : '/api/health';
+    if (useDocker) {
+      return bootDockerContainerServer({
+        workspacePath,
+        dockerImage: bootOptions?.dockerImage,
+        command: customCmd,
+        healthPath,
+        collectionPath: healthPath,
+        isCustomCommand: true,
+        createPayload: (text: string) => ({ title: text }),
+      });
+    }
     return bootCustomCommandServer(workspacePath, customCmd, customHealth);
   }
   const candidates: {
@@ -240,6 +356,28 @@ export async function bootWorkspaceServer(
   for (const c of candidates) {
     const abs = path.join(workspacePath, c.relFile);
     if (!fs.existsSync(abs)) continue;
+
+    if (useDocker) {
+      const containerBootstrap = [
+        `const mod = await import(${JSON.stringify(`./${c.relFile}`)});`,
+        `const fn = mod[${JSON.stringify(c.factoryName)}];`,
+        `if (typeof fn !== 'function') { process.exit(2); }`,
+        `const { server, db } = fn('/tmp/ff-s5-verify.sqlite');`,
+        `server.listen(Number(process.env.PORT), '0.0.0.0');`,
+        `process.on('SIGTERM', () => { server.close(() => { db?.close?.(); process.exit(0); }); });`,
+      ].join(' ');
+      const booted = await bootDockerContainerServer({
+        workspacePath,
+        dockerImage: bootOptions?.dockerImage,
+        command: `node --input-type=module -e ${JSON.stringify(containerBootstrap)}`,
+        healthPath: '/api/health',
+        collectionPath: c.collectionPath,
+        isCustomCommand: false,
+        createPayload: (text: string) => ({ [c.fieldName]: text }),
+      });
+      if (booted) return booted;
+      continue;
+    }
 
     const tmpDb = path.join(
       os.tmpdir(),
@@ -464,11 +602,23 @@ export async function runRuntimeVerification(
     }
   };
 
-  const app = await bootWorkspaceServer(workspacePath, targetType, options?.boot);
+  let app: BootedTargetApp | null = null;
+  let bootFatalErr: string | null = null;
+  try {
+    app = await bootWorkspaceServer(workspacePath, targetType, {
+      ...options?.boot,
+      sandboxMode: options?.sandboxMode ?? options?.boot?.sandboxMode,
+      dockerImage: options?.dockerImage ?? options?.boot?.dockerImage,
+    });
+  } catch (err) {
+    bootFatalErr = err instanceof Error ? err.message : String(err);
+  }
 
   try {
     if (!app) {
-      const canSkipHttpBoot = Boolean(options?.isBrownfield && !options?.boot?.startCommand?.trim());
+      const canSkipHttpBoot = Boolean(
+        !bootFatalErr && options?.isBrownfield && !options?.boot?.startCommand?.trim()
+      );
       if (canSkipHttpBoot) {
         const skipDetail =
           '存量仓库未配置自定义起服命令 (appStartCommand)，已跳过动态 HTTP 探针（如需实测浏览器/DAST/压测可在项目设置补充启动命令）';
@@ -485,7 +635,9 @@ export async function runRuntimeVerification(
           title: '目标服务动态启动探针',
           passed: false,
           durationMs: 0,
-          detail: '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs，或自定义 appStartCommand 未就绪）',
+          detail:
+            bootFatalErr ??
+            '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs，或自定义 appStartCommand 未就绪）',
         });
       }
     } else {

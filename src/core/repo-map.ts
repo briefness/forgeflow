@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { redactSecrets } from './security.js';
+import { assertSafeWorkspaceRelativeWrite, redactSecrets } from './security.js';
 
 export interface SearchReplaceEdit {
   search: string;
@@ -148,17 +148,13 @@ export function applySearchReplacePatches(
   lockedFiles: Set<string> = new Set()
 ): string[] {
   const modified: string[] = [];
-  const rootAbs = path.resolve(workspacePath);
 
   for (const patch of patches) {
-    const normalized = path.normalize(patch.path).replace(/^(\.\.[/\\])+/, '');
-    if (lockedFiles.has(normalized)) {
-      throw new Error(`SECURITY_VIOLATION: Agent attempted to patch locked test file ${normalized}`);
-    }
-    const abs = path.resolve(rootAbs, normalized);
-    if (!abs.startsWith(`${rootAbs}${path.sep}`)) {
-      throw new Error(`PATH_TRAVERSAL_BLOCKED: ${patch.path}`);
-    }
+    const { normalized, absPath: abs } = assertSafeWorkspaceRelativeWrite(
+      workspacePath,
+      patch.path,
+      lockedFiles
+    );
     if (!fs.existsSync(abs)) {
       throw new Error(`PATCH_TARGET_MISSING: Cannot apply SEARCH/REPLACE to non-existent file ${normalized}`);
     }

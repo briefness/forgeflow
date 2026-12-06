@@ -13,7 +13,7 @@ import {
   parseSearchReplaceBlocks,
   type FilePatchOperation,
 } from '../repo-map.js';
-import { isPathInsideRoot, redactSecrets } from '../security.js';
+import { assertSafeWorkspaceRelativeWrite, redactSecrets } from '../security.js';
 
 export interface ApiRunnerConfig {
   id: string;
@@ -197,16 +197,13 @@ export class DirectApiAgentRunner implements AgentRunner {
       written.push(...patched);
     }
     for (const file of parsed.files) {
-      const normalized = path.normalize(file.path).replace(/^(\.\.[/\\])+/, '');
-      if (lockedSet.has(normalized)) {
-        throw new Error(`SECURITY_VIOLATION: API agent attempted to modify locked test file ${normalized}`);
-      }
-      const abs = path.resolve(ctx.workspacePath, normalized);
-      if (!isPathInsideRoot(ctx.workspacePath, abs)) {
-        throw new Error(`PATH_TRAVERSAL_BLOCKED: ${file.path}`);
-      }
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, file.content, 'utf8');
+      const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(
+        ctx.workspacePath,
+        file.path,
+        lockedSet
+      );
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, file.content, 'utf8');
       if (!written.includes(normalized)) written.push(normalized);
     }
 

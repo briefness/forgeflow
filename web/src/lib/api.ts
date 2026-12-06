@@ -68,6 +68,7 @@ export interface MetaPayload {
 export interface AuthStatePayload {
   teamAuthActive: boolean;
   hasUsers: boolean;
+  requiresBootstrapToken?: boolean;
   user: AuthenticatedActor | null;
 }
 
@@ -88,8 +89,12 @@ async function request<T>(path: string, init?: RequestInit & { timeoutMs?: numbe
   try {
     res = await fetch(path, {
       credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
       ...init,
+      headers: {
+        'content-type': 'application/json',
+        'x-forgeflow-request': '1',
+        ...(init?.headers ?? {}),
+      },
       signal,
     });
   } catch (err) {
@@ -132,6 +137,7 @@ export const api = {
     username: string;
     displayName: string;
     password: string;
+    bootstrapToken?: string;
   }): Promise<{ user: UserRecord; token: string }> {
     return request('/api/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) });
   },

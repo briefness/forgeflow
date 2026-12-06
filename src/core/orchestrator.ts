@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import type { ServerResponse } from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,17 +30,20 @@ import {
 import type { ForgeFlowDB } from './db.js';
 import {
   cloneRepository,
-  commitAll,
+  cloneRepositoryAsync,
+  commitAllAsync,
   computeTestLock,
-  createReleaseTag,
-  ensureGitRepo,
+  createReleaseTagAsync,
+  ensureGitRepoAsync,
   getGitLog,
-  getWorkingDiff,
+  getHeadCommitSha,
+  getWorkingDiffAsync,
   listReleaseTags,
+  listReleaseTagsAsync,
   pushBranchAndCreatePr,
-  pushReleaseToRemote,
-  restoreFilesFromHead,
-  rollbackToTag,
+  pushReleaseToRemoteAsync,
+  restoreFilesFromHeadAsync,
+  rollbackToTagAsync,
   validateRepoUrl,
   verifyTestLock,
   type TestLockManifest,
@@ -70,7 +74,8 @@ import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import { runInSandbox } from './sandbox.js';
 import {
-  isPathInsideRoot,
+  buildSafeSubprocessEnv,
+  isRealPathInsideRoot,
   listProjectSecretKeys,
   loadProjectEnv,
   redactObject,
@@ -113,10 +118,23 @@ function slugify(name: string): string {
   return ascii ? `${ascii}-${suffix}` : `app-${suffix}`;
 }
 
+const MAX_LIVE_LOG_RUN_BUCKETS = 32;
+const WORKSPACE_VIEW_CACHE_TTL_MS = 1500;
+
+interface CachedWorkspaceView {
+  headSha: string | null;
+  cachedAt: number;
+  workspaceFiles: WorkspaceFileEntry[];
+  gitCommits: ReturnType<typeof getGitLog>;
+  releaseTags: string[];
+}
+
 export class PipelineOrchestrator extends EventEmitter {
   private readonly activeExecutions = new Map<string, Promise<void>>();
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly liveLogs = new Map<string, LiveLogEntry[]>();
+  private readonly logWriteChains = new Map<string, Promise<void>>();
+  private readonly workspaceViewCache = new Map<string, CachedWorkspaceView>();
   private readonly queue: RunConcurrencyQueue;
   private watchdogStatusProvider: ((projectId: string) => WatchdogProjectStatus | null) | null =
     null;
@@ -131,6 +149,48 @@ export class PipelineOrchestrator extends EventEmitter {
     super();
     fs.mkdirSync(this.workspacesRoot, { recursive: true });
     this.queue = new RunConcurrencyQueue(options?.maxConcurrency);
+  }
+
+  private invalidateWorkspaceView(workspacePath: string): void {
+    this.workspaceViewCache.delete(path.resolve(workspacePath));
+  }
+
+  private getCachedWorkspaceView(workspacePath: string): CachedWorkspaceView {
+    const key = path.resolve(workspacePath);
+    const now = Date.now();
+    const existing = this.workspaceViewCache.get(key);
+    if (existing && now - existing.cachedAt < WORKSPACE_VIEW_CACHE_TTL_MS) {
+      return existing;
+    }
+
+    const headSha = getHeadCommitSha(workspacePath);
+    if (existing && headSha && existing.headSha === headSha && now - existing.cachedAt < 10_000) {
+      return existing;
+    }
+
+    const fresh: CachedWorkspaceView = {
+      headSha,
+      cachedAt: now,
+      workspaceFiles: this.listWorkspaceFiles(workspacePath),
+      gitCommits: existing && headSha && existing.headSha === headSha ? existing.gitCommits : getGitLog(workspacePath),
+      releaseTags: existing && headSha && existing.headSha === headSha ? existing.releaseTags : listReleaseTags(workspacePath),
+    };
+    this.workspaceViewCache.set(key, fresh);
+    return fresh;
+  }
+
+  private pruneLiveLogsMemory(): void {
+    while (this.liveLogs.size > MAX_LIVE_LOG_RUN_BUCKETS) {
+      let victimId: string | undefined;
+      for (const candidateId of this.liveLogs.keys()) {
+        if (!this.activeExecutions.has(candidateId)) {
+          victimId = candidateId;
+          break;
+        }
+      }
+      if (!victimId) break;
+      this.liveLogs.delete(victimId);
+    }
   }
 
   setWatchdogStatusProvider(fn: (projectId: string) => WatchdogProjectStatus | null): void {
@@ -157,6 +217,8 @@ export class PipelineOrchestrator extends EventEmitter {
       boot: {
         startCommand: project.appStartCommand,
         healthPath: project.appHealthPath,
+        sandboxMode: project.sandboxMode,
+        dockerImage: project.sandboxImage,
       },
     });
     this.recordAudit(
@@ -226,7 +288,7 @@ export class PipelineOrchestrator extends EventEmitter {
     return stale;
   }
 
-  createProject(input: CreateProjectInput): ProjectRecord {
+  private prepareProjectRecord(input: CreateProjectInput): ProjectRecord {
     const cleanName = input.name.trim();
     const cleanReq = input.requirement.trim();
     if (!cleanName) throw new Error('项目名称不能为空');
@@ -254,16 +316,10 @@ export class PipelineOrchestrator extends EventEmitter {
     const workspacePath = path.join(this.workspacesRoot, slug);
     const maxRepairAttempts = Math.max(1, Math.min(8, Number(input.maxRepairAttempts ?? 3)));
     const maxBudgetUsd = Math.max(0.1, Math.min(200, Number(input.maxBudgetUsd ?? 5.0)));
-
-    if (repoUrl) {
-      cloneRepository(repoUrl, workspacePath);
-      captureBrownfieldBaseline(workspacePath);
-    }
-
     const sandboxImage = validateSandboxImage(input.sandboxImage);
     const customCommands = sanitizeCustomCommands(input.customCommands);
 
-    const project: ProjectRecord = {
+    return {
       id,
       name: cleanName,
       slug,
@@ -300,7 +356,24 @@ export class PipelineOrchestrator extends EventEmitter {
       createdAt: now,
       updatedAt: now,
     };
+  }
 
+  createProject(input: CreateProjectInput): ProjectRecord {
+    const project = this.prepareProjectRecord(input);
+    if (project.repoUrl) {
+      cloneRepository(project.repoUrl, project.workspacePath);
+      captureBrownfieldBaseline(project.workspacePath);
+    }
+    this.db.insertProject(project);
+    return project;
+  }
+
+  async createProjectAsync(input: CreateProjectInput): Promise<ProjectRecord> {
+    const project = this.prepareProjectRecord(input);
+    if (project.repoUrl) {
+      await cloneRepositoryAsync(project.repoUrl, project.workspacePath);
+      captureBrownfieldBaseline(project.workspacePath);
+    }
     this.db.insertProject(project);
     return project;
   }
@@ -463,6 +536,7 @@ export class PipelineOrchestrator extends EventEmitter {
 
     const deleted = this.db.deleteProject(projectId);
     if (deleted) {
+      this.invalidateWorkspaceView(project.workspacePath);
       const rootAbs = path.resolve(this.workspacesRoot);
       const wsAbs = path.resolve(project.workspacePath);
       if (wsAbs.startsWith(`${rootAbs}${path.sep}`) && fs.existsSync(wsAbs)) {
@@ -559,111 +633,119 @@ export class PipelineOrchestrator extends EventEmitter {
     const project = this.db.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
 
-    const tags = listReleaseTags(project.workspacePath);
-    if (tags.length === 0) {
-      throw new Error('当前项目尚无任何可回滚的历史 Release Tag（需至少完成过一次 S6 发布）');
-    }
+    return this.queue.runProjectExclusive(projectId, async () => {
+      const tags = await listReleaseTagsAsync(project.workspacePath);
+      if (tags.length === 0) {
+        throw new Error('当前项目尚无任何可回滚的历史 Release Tag（需至少完成过一次 S6 发布）');
+      }
 
-    const requested = options?.targetTag?.trim();
-    const targetTag = requested ? (tags.includes(requested) ? requested : null) : (tags[1] ?? tags[0]!);
-    if (!targetTag) {
-      throw new Error(`指定的 Release Tag 不存在：${requested}`);
-    }
+      const requested = options?.targetTag?.trim();
+      const targetTag = requested
+        ? tags.includes(requested)
+          ? requested
+          : null
+        : (tags[1] ?? tags[0]!);
+      if (!targetTag) {
+        throw new Error(`指定的 Release Tag 不存在：${requested}`);
+      }
 
-    const ok = rollbackToTag(project.workspacePath, targetTag);
-    if (!ok) {
-      throw new Error(`执行 Git 回滚至 ${targetTag} 失败`);
-    }
+      const ok = await rollbackToTagAsync(project.workspacePath, targetTag);
+      if (!ok) {
+        throw new Error(`执行 Git 回滚至 ${targetTag} 失败`);
+      }
 
-    const actor = options?.actor?.trim() || 'human-operator';
-    const reason = redactSecrets(options?.reason?.trim() || '生产异常紧急止损回滚');
-    const commitSha = commitAll(
-      project.workspacePath,
-      `revert(ops): rollback to ${targetTag} — ${reason.slice(0, 64)}`
-    );
+      const actor = options?.actor?.trim() || 'human-operator';
+      const reason = redactSecrets(options?.reason?.trim() || '生产异常紧急止损回滚');
+      const commitSha = await commitAllAsync(
+        project.workspacePath,
+        `revert(ops): rollback to ${targetTag} — ${reason.slice(0, 64)}`
+      );
 
-    let pushed = false;
-    if (project.repoUrl) {
-      const rollbackRefTag = `rollback/${Date.now()}`;
-      createReleaseTag(project.workspacePath, rollbackRefTag);
-      pushed = pushReleaseToRemote(project.workspacePath, project.repoUrl, rollbackRefTag).pushed;
-    }
+      let pushed = false;
+      if (project.repoUrl) {
+        const rollbackRefTag = `rollback/${Date.now()}`;
+        await createReleaseTagAsync(project.workspacePath, rollbackRefTag);
+        pushed = (await pushReleaseToRemoteAsync(project.workspacePath, project.repoUrl, rollbackRefTag))
+          .pushed;
+      }
+      this.invalidateWorkspaceView(project.workspacePath);
 
-    // Trigger real Deploy Adapter so production runtime actually switches back to the stable Release Tag
-    const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
-    const deployRun: RunRecord = latestRun ?? {
-      id: `rollback-${Date.now()}`,
-      projectId,
-      iterationNo: 0,
-      changeRequest: reason,
-      triggeredBy: actor,
-      status: 'running',
-      currentStage: 'S6_DEPLOY_VERIFY',
-      maxRepairAttempts: project.maxRepairAttempts,
-      maxBudgetUsd: project.maxBudgetUsd,
-      inputTokens: 0,
-      outputTokens: 0,
-      estimatedCostUsd: 0,
-      durationMs: 0,
-      releaseTag: targetTag,
-      branchName: null,
-      prUrl: null,
-      errorMessage: null,
-      startedAt: new Date().toISOString(),
-      finishedAt: null,
-    };
-    const redeployRes = await executeDeployAdapter({
-      project,
-      run: deployRun,
-      environment: 'production',
-      releaseTag: targetTag,
-    });
-
-    if (options?.incidentId) {
-      this.db.updateIncident(options.incidentId, {
-        status: 'rolled_back',
-        rollbackTag: targetTag,
+      // Trigger real Deploy Adapter so production runtime actually switches back to the stable Release Tag
+      const latestRun = project.latestRunId ? this.db.getRun(project.latestRunId) : null;
+      const deployRun: RunRecord = latestRun ?? {
+        id: `rollback-${Date.now()}`,
+        projectId,
+        iterationNo: 0,
+        changeRequest: reason,
+        triggeredBy: actor,
+        status: 'running',
+        currentStage: 'S6_DEPLOY_VERIFY',
+        maxRepairAttempts: project.maxRepairAttempts,
+        maxBudgetUsd: project.maxBudgetUsd,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+        durationMs: 0,
+        releaseTag: targetTag,
+        branchName: null,
+        prUrl: null,
+        errorMessage: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+      };
+      const redeployRes = await executeDeployAdapter({
+        project,
+        run: deployRun,
+        environment: 'production',
+        releaseTag: targetTag,
       });
-    }
 
-    if (latestRun) {
-      this.recordAudit(
-        latestRun,
-        'production_rollback_executed',
-        'S6_DEPLOY_VERIFY',
-        actor,
-        `已一键回滚生产代码至稳定版本 ${targetTag} 并触发重新部署（${redeployRes.ok ? '成功' : '降级/异常'}：${redeployRes.detail}；原因：${reason}）`,
-        {
-          targetTag,
-          commitSha,
-          pushed,
-          redeployed: redeployRes.ok,
-          deployDetail: redeployRes.detail,
-          incidentId: options?.incidentId ?? null,
-        }
-      );
-      void this.notify(
-        latestRun,
-        'rollback_executed',
-        `生产已止损回滚至 ${targetTag}`,
-        `操作人：${actor}；部署同步：${redeployRes.detail}；原因：${reason}`
-      );
-    }
+      if (options?.incidentId) {
+        this.db.updateIncident(options.incidentId, {
+          status: 'rolled_back',
+          rollbackTag: targetTag,
+        });
+      }
 
-    this.emitStream('incident_updated', projectId, latestRun?.id ?? projectId, {
-      action: 'rollback',
-      targetTag,
-      redeployed: redeployRes.ok,
-      incidentId: options?.incidentId ?? null,
+      if (latestRun) {
+        this.recordAudit(
+          latestRun,
+          'production_rollback_executed',
+          'S6_DEPLOY_VERIFY',
+          actor,
+          `已一键回滚生产代码至稳定版本 ${targetTag} 并触发重新部署（${redeployRes.ok ? '成功' : '降级/异常'}：${redeployRes.detail}；原因：${reason}）`,
+          {
+            targetTag,
+            commitSha,
+            pushed,
+            redeployed: redeployRes.ok,
+            deployDetail: redeployRes.detail,
+            incidentId: options?.incidentId ?? null,
+          }
+        );
+        void this.notify(
+          latestRun,
+          'rollback_executed',
+          `生产已止损回滚至 ${targetTag}`,
+          `操作人：${actor}；部署同步：${redeployRes.detail}；原因：${reason}`
+        );
+      }
+
+      this.emitStream('incident_updated', projectId, latestRun?.id ?? projectId, {
+        action: 'rollback',
+        targetTag,
+        redeployed: redeployRes.ok,
+        incidentId: options?.incidentId ?? null,
+      });
+
+      return {
+        rolledBackTo: targetTag,
+        commitSha,
+        pushed,
+        redeployed: redeployRes.ok,
+        deployDetail: redeployRes.detail,
+      };
     });
-
-    return {
-      rolledBackTo: targetTag,
-      commitSha,
-      pushed,
-      redeployed: redeployRes.ok,
-      deployDetail: redeployRes.detail,
-    };
   }
 
   /**
@@ -885,6 +967,7 @@ export class PipelineOrchestrator extends EventEmitter {
       ],
       {
         cwd: project.workspacePath,
+        env: buildSafeSubprocessEnv(),
         maxBuffer: 64 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'pipe'],
       }
@@ -893,6 +976,72 @@ export class PipelineOrchestrator extends EventEmitter {
       filename: `${project.slug}-v${run.iterationNo}.tar.gz`,
       buffer,
     };
+  }
+
+  async streamWorkspaceArchive(
+    runId: string,
+    res: ServerResponse,
+    securityHeaders: Record<string, string>
+  ): Promise<void> {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    if (!fs.existsSync(project.workspacePath)) {
+      throw new Error('Workspace directory does not exist yet');
+    }
+
+    const filename = `${project.slug}-v${run.iterationNo}.tar.gz`;
+    await new Promise<void>((resolve, reject) => {
+      const tarProc = spawn(
+        'tar',
+        [
+          '-czf',
+          '-',
+          '--exclude=.git',
+          '--exclude=node_modules',
+          '--exclude=data',
+          '--exclude=.env',
+          '--exclude=.env.local',
+          '.',
+        ],
+        {
+          cwd: project.workspacePath,
+          env: buildSafeSubprocessEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+      let stderr = '';
+      tarProc.stderr?.on('data', (c: Buffer) => {
+        if (stderr.length < 2048) stderr += c.toString('utf8');
+      });
+
+      res.writeHead(200, {
+        ...securityHeaders,
+        'content-type': 'application/gzip',
+        'content-disposition': `attachment; filename="${filename}"`,
+      });
+
+      tarProc.stdout?.pipe(res);
+      res.on('close', () => {
+        if (tarProc.exitCode === null) tarProc.kill('SIGTERM');
+      });
+      tarProc.on('error', (err) => {
+        if (!res.headersSent) reject(err);
+        else {
+          res.destroy();
+          resolve();
+        }
+      });
+      tarProc.on('close', (code) => {
+        if (code !== 0 && !res.headersSent) {
+          reject(new Error(`tar archive failed (${code}): ${stderr.trim()}`));
+          return;
+        }
+        resolve();
+      });
+    });
   }
 
   startRun(
@@ -1156,15 +1305,16 @@ export class PipelineOrchestrator extends EventEmitter {
     const gates = this.db.listGates(runId);
     const repairs = this.db.listRepairAttempts(runId);
     const events = this.db.listAuditEvents(runId);
-    const gitCommits = getGitLog(project.workspacePath);
+    const cachedWs = this.getCachedWorkspaceView(project.workspacePath);
+    const gitCommits = cachedWs.gitCommits;
     const artifacts = this.listPipelineArtifacts(project.workspacePath);
-    const workspaceFiles = this.listWorkspaceFiles(project.workspacePath);
+    const workspaceFiles = cachedWs.workspaceFiles;
     const secretKeys = listProjectSecretKeys(project.workspacePath);
     const qualityScorecard = this.loadQualityScorecard(project.workspacePath);
     const codeReviewReport = this.loadCodeReviewReport(project.workspacePath);
     const verificationReport = this.loadVerificationReport(project.workspacePath);
     const screenshots = this.listScreenshots(project.workspacePath);
-    const releaseTags = listReleaseTags(project.workspacePath);
+    const releaseTags = cachedWs.releaseTags;
     const incidents = this.db.listIncidentsForProject(project.id);
     const watchdogStatus = this.watchdogStatusProvider?.(project.id) ?? null;
     const lessons = listProjectLessons(project.workspacePath);
@@ -1229,7 +1379,12 @@ export class PipelineOrchestrator extends EventEmitter {
     }
     const root = path.resolve(project.workspacePath);
     const target = path.resolve(root, normalized);
-    if (!isPathInsideRoot(root, target) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    if (
+      !isRealPathInsideRoot(root, target) ||
+      !fs.existsSync(target) ||
+      fs.lstatSync(target).isSymbolicLink() ||
+      !fs.statSync(target).isFile()
+    ) {
       throw new Error(`File not found: ${normalized}`);
     }
     return redactSecrets(fs.readFileSync(target, 'utf8'));
@@ -1427,8 +1582,10 @@ export class PipelineOrchestrator extends EventEmitter {
           this.emitStream('run_updated', run.projectId, runId, { status: 'failed', errorMessage: msg });
           void this.notify(run, 'run_failed', '流水线执行失败', msg);
         } finally {
+          await this.flushRunLogWrites(runId);
           this.activeExecutions.delete(runId);
           this.abortControllers.delete(runId);
+          this.pruneLiveLogsMemory();
         }
       },
       projectId
@@ -1455,7 +1612,7 @@ export class PipelineOrchestrator extends EventEmitter {
       const run = this.db.getRun(runId)!;
       const project = this.db.getProject(run.projectId)!;
 
-      ensureGitRepo(project.workspacePath);
+      await ensureGitRepoAsync(project.workspacePath);
       this.db.updateRun(runId, { currentStage: stageMeta.id, status: 'running' });
       this.db.updateProject(project.id, { status: 'running' });
       const stageStartMs = Date.now();
@@ -1492,13 +1649,17 @@ export class PipelineOrchestrator extends EventEmitter {
       });
 
       if (signal.aborted || outcome.pausedForGate) {
+        await this.flushRunLogWrites(runId);
+        this.invalidateWorkspaceView(project.workspacePath);
         return;
       }
 
-      const commitSha = commitAll(
+      await this.flushRunLogWrites(runId);
+      const commitSha = await commitAllAsync(
         project.workspacePath,
         `chore(pipeline): v${run.iterationNo} ${stageMeta.id} — ${outcome.summary.slice(0, 68)}`
       );
+      this.invalidateWorkspaceView(project.workspacePath);
 
       this.upsertStage(run, {
         stageId: stageMeta.id,
@@ -1594,11 +1755,26 @@ export class PipelineOrchestrator extends EventEmitter {
       iterationNo: run.iterationNo,
       changeRequest: run.changeRequest,
       onLog: (chunk, stream) => {
-        this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, stream, chunk);
+        this.appendLiveLog(
+          run,
+          ctx.stageId,
+          `${project.runnerId}:${ctx.role}`,
+          stream,
+          chunk,
+          project.workspacePath
+        );
       },
     });
+    this.invalidateWorkspaceView(project.workspacePath);
     if (res.rawOutput) {
-      this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`);
+      this.appendLiveLog(
+        run,
+        ctx.stageId,
+        `${project.runnerId}:${ctx.role}`,
+        'stdout',
+        `${res.summary}\n`,
+        project.workspacePath
+      );
     }
     if (res.usage) {
       this.db.addRunUsage(run.id, {
@@ -1979,14 +2155,15 @@ export class PipelineOrchestrator extends EventEmitter {
           },
         });
 
+        await this.flushRunLogWrites(run.id);
         const postLock = lockManifest
           ? verifyTestLock(project.workspacePath, lockManifest)
           : { valid: true, tamperedFiles: [] as string[] };
         if (!postLock.valid) {
-          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+          await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
         }
 
-        const diff = redactSecrets(getWorkingDiff(project.workspacePath));
+        const diff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
         const postStateHash = computeWorkspaceStateHash(project.workspacePath);
 
         // Verify the S5 patch did not regress L1 security / static / L2 locked tests
@@ -2036,7 +2213,7 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_blast_radius'
         ) {
           if (evaluation.verdict === 'stop_blast_radius') {
-            restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+            await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           }
           this.recordAudit(
             run,
@@ -2050,7 +2227,7 @@ export class PipelineOrchestrator extends EventEmitter {
         }
 
         if (evaluation.verdict === 'revert_regression') {
-          restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           this.recordAudit(
             run,
             'regression_reverted',
@@ -2062,7 +2239,12 @@ export class PipelineOrchestrator extends EventEmitter {
           throw new Error(`S5 回流自愈引入底层回归并已自动回滚：${evaluation.reason}`);
         }
 
-        commitAll(project.workspacePath, `fix(s5-verify): automated repair round ${repairRound} for ${failureFp}`);
+        await this.flushRunLogWrites(run.id);
+        await commitAllAsync(
+          project.workspacePath,
+          `fix(s5-verify): automated repair round ${repairRound} for ${failureFp}`
+        );
+        this.invalidateWorkspaceView(project.workspacePath);
       }
 
       const res = await this.invokeRunner(project, run, {
@@ -2084,7 +2266,10 @@ export class PipelineOrchestrator extends EventEmitter {
 
     // S6_DEPLOY_VERIFY with Release Freeze Windows, Release Tag, Visual Baseline & Auto-Rollback
     const freezeEval = evaluateFreezeWindow(project.freezeWindows);
-    const isEmergencyHotfix = Boolean(run.changeRequest?.startsWith('[HOTFIX'));
+    const linkedHotfixIncident = this.db.findIncidentByHotfixRunId(run.id);
+    const isEmergencyHotfix = Boolean(
+      linkedHotfixIncident && linkedHotfixIncident.severity === 'critical'
+    );
     const freezeBreakGlassApproved = this.db
       .listGates(run.id)
       .some((g) => g.gateKey === 'GATE_FREEZE_WINDOW' && g.status === 'approved');
@@ -2114,11 +2299,11 @@ export class PipelineOrchestrator extends EventEmitter {
         stageId,
         'release-policy',
         `检测到 P0 线上事故热修，已按破窗策略绕过冻结窗（${freezeEval.matchedRule ?? 'policy'}）继续发布`,
-        { matchedRule: freezeEval.matchedRule }
+        { matchedRule: freezeEval.matchedRule, incidentId: linkedHotfixIncident?.id ?? null }
       );
     }
 
-    const previousTags = listReleaseTags(project.workspacePath);
+    const previousTags = await listReleaseTagsAsync(project.workspacePath);
     const s6Bf = this.resolveBrownfieldContext(project, profile);
     const health = s6Bf.commands.healthcheck
       ? await this.runProfileCommand(
@@ -2134,7 +2319,9 @@ export class PipelineOrchestrator extends EventEmitter {
     if (!health.ok) {
       const rollbackTag = previousTags[0] ?? null;
       if (rollbackTag) {
-        const ok = rollbackToTag(project.workspacePath, rollbackTag);
+        await this.flushRunLogWrites(run.id);
+        const ok = await rollbackToTagAsync(project.workspacePath, rollbackTag);
+        this.invalidateWorkspaceView(project.workspacePath);
         const msg = ok
           ? `生产健康探针失败，已自动回滚工作区至上一个健康版本 ${rollbackTag}`
           : `生产健康探针失败，自动回滚至 ${rollbackTag} 失败，需人工处理`;
@@ -2160,8 +2347,13 @@ export class PipelineOrchestrator extends EventEmitter {
     });
 
     const tagName = `release/v${run.iterationNo}-${run.id.slice(0, 6)}`;
-    commitAll(project.workspacePath, `release(pipeline): v${run.iterationNo} production verified`);
-    createReleaseTag(project.workspacePath, tagName);
+    await this.flushRunLogWrites(run.id);
+    await commitAllAsync(
+      project.workspacePath,
+      `release(pipeline): v${run.iterationNo} production verified`
+    );
+    await createReleaseTagAsync(project.workspacePath, tagName);
+    this.invalidateWorkspaceView(project.workspacePath);
     this.db.updateRun(run.id, { releaseTag: tagName });
 
     this.recordAudit(
@@ -2199,7 +2391,11 @@ export class PipelineOrchestrator extends EventEmitter {
           { branchName: prRes.branchName, prUrl: prRes.prUrl, pushed: prRes.pushed }
         );
       } else {
-        const pushRes = pushReleaseToRemote(project.workspacePath, project.repoUrl, tagName);
+        const pushRes = await pushReleaseToRemoteAsync(
+          project.workspacePath,
+          project.repoUrl,
+          tagName
+        );
         this.recordAudit(
           run,
           pushRes.pushed ? 'release_pushed' : 'release_push_skipped',
@@ -2277,8 +2473,8 @@ export class PipelineOrchestrator extends EventEmitter {
 
         const lockCheck = verifyTestLock(project.workspacePath, lockManifest);
         if (!lockCheck.valid) {
-          const tamperDiff = redactSecrets(getWorkingDiff(project.workspacePath));
-          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+          const tamperDiff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
+          await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
           const msg = `检测到锁定测试文件被篡改（已自动从 Git 还原测试文件并熔断）：${lockCheck.tamperedFiles.join(', ')}`;
           this.recordAudit(run, 'test_lock_violation', 'S4_BUILD_HEAL', 'guardrail', msg, {
             tamperedFiles: lockCheck.tamperedFiles,
@@ -2376,11 +2572,12 @@ export class PipelineOrchestrator extends EventEmitter {
         });
 
         const postLock = verifyTestLock(project.workspacePath, lockManifest);
-        const diff = redactSecrets(getWorkingDiff(project.workspacePath));
+        await this.flushRunLogWrites(run.id);
+        const diff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
         const postStateHash = computeWorkspaceStateHash(project.workspacePath);
 
         if (!postLock.valid) {
-          restoreFilesFromHead(project.workspacePath, lockedTestFiles);
+          await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
         }
 
         const recheck: { layer: GateLayer; output: string } | null = postLock.valid
@@ -2440,7 +2637,7 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_blast_radius'
         ) {
           if (evaluation.verdict === 'stop_blast_radius') {
-            restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+            await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           }
           this.recordAudit(
             run,
@@ -2462,7 +2659,7 @@ export class PipelineOrchestrator extends EventEmitter {
 
         if (evaluation.verdict === 'revert_regression') {
           // Revert bad patch back to HEAD so the next attempt doesn't compound syntax/security breakage
-          restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           this.recordAudit(
             run,
             'regression_reverted',
@@ -2610,9 +2807,9 @@ export class PipelineOrchestrator extends EventEmitter {
       ...buildFeatureFlagEnv(project.workspacePath),
     };
     const onLog = (chunk: string, stream: 'stdout' | 'stderr') => {
-      this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk);
+      this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, project.workspacePath);
     };
-    this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`);
+    this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, project.workspacePath);
     let result = await runInSandbox({
       mode: project.sandboxMode,
       cwd: project.workspacePath,
@@ -2738,13 +2935,45 @@ export class PipelineOrchestrator extends EventEmitter {
     this.emitStream('stage_updated', run.projectId, run.id, { stage });
   }
 
+  private enqueueAsyncFileAppend(runId: string, filePath: string, line: string, maxBytes = 2 * 1024 * 1024): void {
+    const prev = this.logWriteChains.get(runId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+        try {
+          const stat = await fs.promises.stat(filePath);
+          if (stat.size >= maxBytes) return;
+        } catch {
+          // file does not exist yet
+        }
+        await fs.promises.appendFile(filePath, line, 'utf8');
+      })
+      .catch(() => {
+        // Non-fatal disk write error should not crash pipeline execution
+      });
+    this.logWriteChains.set(runId, next);
+  }
+
+  private async flushRunLogWrites(runId: string): Promise<void> {
+    while (true) {
+      const pending = this.logWriteChains.get(runId);
+      if (!pending) return;
+      await pending.catch(() => {});
+      if (this.logWriteChains.get(runId) === pending) {
+        this.logWriteChains.delete(runId);
+        return;
+      }
+    }
+  }
+
   private recordAudit(
     run: RunRecord,
     eventType: string,
     stageId: StageId | null,
     actor: string,
     message: string,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    workspacePath?: string
   ): void {
     const event: AuditEventRecord = {
       id: crypto.randomUUID(),
@@ -2759,11 +2988,10 @@ export class PipelineOrchestrator extends EventEmitter {
     };
     this.db.insertAuditEvent(event);
 
-    const project = this.db.getProject(run.projectId);
-    if (project) {
-      const logPath = path.join(project.workspacePath, '.pipeline/run-log.jsonl');
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      fs.appendFileSync(logPath, `${JSON.stringify(event)}\n`, 'utf8');
+    const wsPath = workspacePath ?? this.db.getProject(run.projectId)?.workspacePath;
+    if (wsPath) {
+      const logPath = path.join(wsPath, '.pipeline/run-log.jsonl');
+      this.enqueueAsyncFileAppend(run.id, logPath, `${JSON.stringify(event)}\n`, 8 * 1024 * 1024);
     }
 
     this.emitStream('audit_event', run.projectId, run.id, { event });
@@ -2774,7 +3002,8 @@ export class PipelineOrchestrator extends EventEmitter {
     stageId: StageId,
     source: string,
     stream: 'stdout' | 'stderr',
-    rawText: string
+    rawText: string,
+    workspacePath?: string
   ): void {
     const text = redactSecrets(rawText);
     if (!text) return;
@@ -2794,20 +3023,11 @@ export class PipelineOrchestrator extends EventEmitter {
     }
     this.liveLogs.set(run.id, bucket);
 
-    // Persist raw log line to disk (.pipeline/logs/<runId>.jsonl) so logs survive server restarts
-    const project = this.db.getProject(run.projectId);
-    if (project && fs.existsSync(project.workspacePath)) {
-      try {
-        const logPath = this.getRunLogFilePath(project.workspacePath, run.id);
-        fs.mkdirSync(path.dirname(logPath), { recursive: true });
-        const maxBytes = 2 * 1024 * 1024;
-        const currentSize = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
-        if (currentSize < maxBytes) {
-          fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
-        }
-      } catch {
-        // Non-fatal disk write error should not crash pipeline execution
-      }
+    // Persist raw log line asynchronously (.pipeline/logs/<runId>.jsonl) without blocking event loop
+    const wsPath = workspacePath ?? this.db.getProject(run.projectId)?.workspacePath;
+    if (wsPath && fs.existsSync(wsPath)) {
+      const logPath = this.getRunLogFilePath(wsPath, run.id);
+      this.enqueueAsyncFileAppend(run.id, logPath, `${JSON.stringify(entry)}\n`, 2 * 1024 * 1024);
     }
 
     this.emitStream('log_chunk', run.projectId, run.id, { entry });

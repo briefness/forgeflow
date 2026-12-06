@@ -2,7 +2,12 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { loadProjectEnv, redactSecrets } from './security.js';
+import {
+  loadProjectEnv,
+  redactSecrets,
+  safeExternalFetch,
+  validateExternalHttpUrl,
+} from './security.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import type { MobileTestTarget } from './types.js';
 
@@ -53,13 +58,13 @@ export function validateMobileDeviceEndpoint(
     return clean;
   }
   if (target === 'appium-farm' || target === 'cloud-farm') {
-    if (!/^https?:\/\/[^\s]+$/i.test(clean)) {
-      throw new Error('真机池 / 云真机 API 地址必须以 http:// 或 https:// 开头');
-    }
-    return clean;
+    return validateExternalHttpUrl(clean, '真机池 / 云真机 API 地址');
   }
   // For `auto`, accept either host:port (remote ADB) or http(s):// URL (device farm API)
-  if (!/^[a-zA-Z0-9._-]+:\d{2,5}$/.test(clean) && !/^https?:\/\/[^\s]+$/i.test(clean)) {
+  if (/^https?:\/\//i.test(clean)) {
+    return validateExternalHttpUrl(clean, '真机池 / 云真机 API 地址');
+  }
+  if (!/^[a-zA-Z0-9._-]+:\d{2,5}$/.test(clean)) {
     throw new Error('自动模式下的设备节点地址须为 host:port（ADB）或 http(s)://（真机池 API）');
   }
   return clean;
@@ -382,7 +387,9 @@ async function tryAppiumFarmProvider(
   workspacePath: string,
   endpoint: string | null
 ): Promise<ProviderAttemptResult> {
-  const baseUrl = (endpoint || process.env.FORGEFLOW_APPIUM_FARM_URL?.trim() || '').replace(/\/$/, '');
+  const defaultFarmUrl = (process.env.FORGEFLOW_APPIUM_FARM_URL?.trim() || '').replace(/\/$/, '');
+  const customEndpoint = (endpoint?.trim() || '').replace(/\/$/, '');
+  const baseUrl = customEndpoint || defaultFarmUrl;
   if (!baseUrl) {
     return {
       provider: 'appium-farm',
@@ -392,16 +399,22 @@ async function tryAppiumFarmProvider(
   }
 
   const env = loadProjectEnv(workspacePath);
-  const token = env.DEVICE_FARM_TOKEN || process.env.FORGEFLOW_DEVICE_FARM_TOKEN || '';
+  const isDefaultFarm = Boolean(!customEndpoint || customEndpoint === defaultFarmUrl);
+  const token =
+    env.DEVICE_FARM_TOKEN || (isDefaultFarm ? process.env.FORGEFLOW_DEVICE_FARM_TOKEN || '' : '');
   const headers: Record<string, string> = { accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
 
   try {
     // Probe standard Appium 2 /status or Device Farm /device-farm/api/device endpoint
-    const statusRes = await fetch(`${baseUrl}/status`, {
-      headers,
-      signal: AbortSignal.timeout(5000),
-    });
+    const statusRes = await safeExternalFetch(
+      `${baseUrl}/status`,
+      {
+        headers,
+        signal: AbortSignal.timeout(5000),
+      },
+      '私有真机池地址'
+    );
     if (!statusRes.ok) {
       return {
         provider: 'appium-farm',
@@ -429,10 +442,14 @@ async function tryAppiumFarmProvider(
     let onlineDevices = (statusJson.devices ?? []).filter((d) => !d.offline);
     if (onlineDevices.length === 0) {
       try {
-        const devRes = await fetch(`${baseUrl}/device-farm/api/device`, {
-          headers,
-          signal: AbortSignal.timeout(4000),
-        });
+        const devRes = await safeExternalFetch(
+          `${baseUrl}/device-farm/api/device`,
+          {
+            headers,
+            signal: AbortSignal.timeout(4000),
+          },
+          '私有真机池地址'
+        );
         if (devRes.ok) {
           const list = (await devRes.json()) as { udid?: string; name?: string; offline?: boolean }[];
           if (Array.isArray(list)) {
@@ -452,15 +469,19 @@ async function tryAppiumFarmProvider(
     }));
 
     try {
-      const dispatchRes = await fetch(`${baseUrl}/runs`, {
-        method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'appium-farm',
-          flows: flowsPayload,
-        }),
-        signal: AbortSignal.timeout(20_000),
-      });
+      const dispatchRes = await safeExternalFetch(
+        `${baseUrl}/runs`,
+        {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'appium-farm',
+            flows: flowsPayload,
+          }),
+          signal: AbortSignal.timeout(20_000),
+        },
+        '私有真机池地址'
+      );
       if (dispatchRes.ok) {
         const body = (await dispatchRes.json().catch(() => ({}))) as {
           passed?: boolean;
@@ -511,7 +532,9 @@ async function tryCloudFarmProvider(
   workspacePath: string,
   endpoint: string | null
 ): Promise<ProviderAttemptResult> {
-  const url = (endpoint || process.env.FORGEFLOW_CLOUD_DEVICE_FARM_URL?.trim() || '').trim();
+  const defaultCloudUrl = process.env.FORGEFLOW_CLOUD_DEVICE_FARM_URL?.trim() || '';
+  const customEndpoint = endpoint?.trim() || '';
+  const url = customEndpoint || defaultCloudUrl;
   if (!url) {
     return {
       provider: 'cloud-farm',
@@ -521,11 +544,11 @@ async function tryCloudFarmProvider(
   }
 
   const env = loadProjectEnv(workspacePath);
+  const isDefaultCloud = Boolean(!customEndpoint || customEndpoint === defaultCloudUrl);
   const token =
     env.CLOUD_DEVICE_FARM_TOKEN ||
     env.DEVICE_FARM_TOKEN ||
-    process.env.FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN ||
-    '';
+    (isDefaultCloud ? process.env.FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN || '' : '');
 
   const appJsonPath = path.join(workspacePath, 'app/app.json');
   const appConfig = fs.existsSync(appJsonPath)
@@ -544,17 +567,21 @@ async function tryCloudFarmProvider(
   if (token) headers.authorization = `Bearer ${token}`;
 
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        platform: 'mobile-expo',
-        appConfig,
-        flows,
-        timestamp: new Date().toISOString(),
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
+    const res = await safeExternalFetch(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          platform: 'mobile-expo',
+          appConfig,
+          flows,
+          timestamp: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      },
+      '公有云真机平台地址'
+    );
 
     if (!res.ok) {
       const errText = redactSecrets(await res.text().catch(() => ''));

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { VerificationCheckItem } from './runtime-verifier.js';
+import { buildSafeSubprocessEnv } from './security.js';
 
 export interface BrowserToolchainStatus {
   available: boolean;
@@ -20,17 +21,86 @@ const MAC_CHROME_CANDIDATES = [
 const BIN_CHROME_CANDIDATES = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
 
 const BROWSER_CACHE_TTL_MS = 60_000;
+const MAX_HOST_BROWSER_SLOTS = Math.max(
+  1,
+  Math.min(6, Number(process.env.FORGEFLOW_MAX_BROWSER_CONCURRENCY ?? 2) || 2)
+);
+const BROWSER_SLOT_STALE_MS = 90_000;
 let cachedBrowser: { status: BrowserToolchainStatus; checkedAt: number } | null = null;
 let browserRefreshInFlight = false;
 let browserQueueTail: Promise<void> = Promise.resolve();
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function acquireHostBrowserSlot(): Promise<() => Promise<void>> {
+  const slotsRoot = path.join(os.tmpdir(), 'ff-chrome-host-slots');
+  await fs.promises.mkdir(slotsRoot, { recursive: true });
+
+  while (true) {
+    for (let i = 0; i < MAX_HOST_BROWSER_SLOTS; i += 1) {
+      const slotDir = path.join(slotsRoot, `slot-${i}`);
+      const metaPath = path.join(slotDir, 'owner.json');
+      try {
+        await fs.promises.mkdir(slotDir);
+        await fs.promises.writeFile(
+          metaPath,
+          JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }),
+          'utf8'
+        );
+        return async () => {
+          await fs.promises.rm(slotDir, { recursive: true, force: true }).catch(() => {});
+        };
+      } catch {
+        try {
+          const raw = await fs.promises.readFile(metaPath, 'utf8');
+          const parsed = JSON.parse(raw) as { pid?: number; acquiredAt?: number };
+          const expired =
+            typeof parsed.acquiredAt === 'number' &&
+            Date.now() - parsed.acquiredAt > BROWSER_SLOT_STALE_MS;
+          const dead = typeof parsed.pid === 'number' && !isPidAlive(parsed.pid);
+          if (expired || dead) {
+            await fs.promises.rm(slotDir, { recursive: true, force: true }).catch(() => {});
+          }
+        } catch {
+          try {
+            const st = await fs.promises.stat(slotDir);
+            if (Date.now() - st.mtimeMs > BROWSER_SLOT_STALE_MS) {
+              await fs.promises.rm(slotDir, { recursive: true, force: true }).catch(() => {});
+            }
+          } catch {
+            // slot was concurrently released
+          }
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 75));
+  }
+}
+
 export function withBrowserSlot<T>(fn: () => Promise<T>): Promise<T> {
   const prev = browserQueueTail;
-  let release!: () => void;
+  let releaseLocal!: () => void;
   browserQueueTail = new Promise<void>((resolve) => {
-    release = resolve;
+    releaseLocal = resolve;
   });
-  return prev.then(fn).finally(() => release());
+  return prev
+    .then(async () => {
+      const releaseHost = await acquireHostBrowserSlot();
+      try {
+        return await fn();
+      } finally {
+        await releaseHost();
+      }
+    })
+    .finally(() => releaseLocal());
 }
 
 function findChromeBinarySync(): string | null {
@@ -254,12 +324,17 @@ export async function launchIsolatedHeadlessChrome(executablePath: string): Prom
       '--disable-dev-shm-usage',
       '--disable-extensions',
       '--disable-background-networking',
+      '--disable-file-cookies',
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost',
       '--no-first-run',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
       'about:blank',
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    {
+      env: buildSafeSubprocessEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
   );
 
   const port = await new Promise<number>((resolve, reject) => {
@@ -323,7 +398,7 @@ export async function launchIsolatedHeadlessChrome(executablePath: string): Prom
  *  5) Emulates real Browser Offline mode via CDP Network.emulateNetworkConditions and verifies graceful offline handling
  * Automatically degrades to deterministic fallback when Chrome/Chromium is absent on the host.
  */
-export async function waitForDebuggablePageTarget(port: number, timeoutMs = 5000): Promise<string> {
+export async function waitForDebuggablePageTarget(port: number, timeoutMs = 15_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {

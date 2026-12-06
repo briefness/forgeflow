@@ -249,15 +249,33 @@ export function loadAcceptanceScenarios(workspacePath: string): AcceptanceScenar
   }
 }
 
+function resolveStagingOnlyUrl(rawPathOrUrl: string, baseUrl: string): string {
+  const baseOrigin = new URL(baseUrl).origin;
+  const trimmed = rawPathOrUrl.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`SSRF_BLOCKED: 验收剧本路径不合法 (${trimmed})`);
+    }
+    if (parsed.origin !== baseOrigin) {
+      throw new Error(
+        `SSRF_BLOCKED: 验收剧本禁止访问预发实例以外的外部或内网地址 (${parsed.origin})`
+      );
+    }
+    return parsed.href;
+  }
+  return `${baseUrl}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
+}
+
 async function executeApiAssertStep(
   step: Extract<AcceptanceStep, { action: 'api_assert' }>,
   baseUrl: string,
   vars: Record<string, string>
 ): Promise<void> {
   const targetPath = interpolateString(step.path, vars);
-  const fullUrl = targetPath.startsWith('http://') || targetPath.startsWith('https://')
-    ? targetPath
-    : `${baseUrl}${targetPath.startsWith('/') ? '' : '/'}${targetPath}`;
+  const fullUrl = resolveStagingOnlyUrl(targetPath, baseUrl);
   const headers: Record<string, string> = {};
   if (step.headers) {
     for (const [k, v] of Object.entries(step.headers)) {
@@ -274,6 +292,7 @@ async function executeApiAssertStep(
     method: step.method,
     headers,
     body,
+    redirect: 'manual',
     signal: AbortSignal.timeout(8000),
   });
 
@@ -560,15 +579,14 @@ async function runBrowserScenario(
         switch (step.action) {
           case 'goto': {
             const rel = interpolateString(step.path, vars);
-            const target = rel.startsWith('http://') || rel.startsWith('https://')
-              ? rel
-              : `${baseUrl}${rel.startsWith('/') ? '' : '/'}${rel}`;
+            const target = resolveStagingOnlyUrl(rel, baseUrl);
             await navigateCdpAndWait(cdp, target);
             break;
           }
           case 'reload': {
             const currentHref = await cdp.evaluate<string>('window.location.href');
-            await navigateCdpAndWait(cdp, currentHref);
+            const target = resolveStagingOnlyUrl(currentHref, baseUrl);
+            await navigateCdpAndWait(cdp, target);
             break;
           }
           case 'fill': {

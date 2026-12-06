@@ -3,7 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import zlib from 'node:zlib';
 import type { VerificationCheckItem } from './runtime-verifier.js';
-import { assertSafeResolvedUrl } from './security.js';
+import { assertSafeResolvedUrl, safeExternalFetch } from './security.js';
 
 export interface ShadowEndpointDiff {
   path: string;
@@ -78,7 +78,11 @@ export async function runShadowTrafficReplay(params: {
     let prodStatus = 0;
     let prodBody = '';
     try {
-      const r = await fetch(`${prodOrigin}${p}`, { signal: AbortSignal.timeout(5000) });
+      const r = await safeExternalFetch(
+        `${prodOrigin}${p}`,
+        { signal: AbortSignal.timeout(5000) },
+        '影子流量生产地址'
+      );
       prodStatus = r.status;
       prodBody = await r.text();
     } catch {
@@ -183,22 +187,37 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
+const MAX_PNG_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MAX_PNG_DIMENSION = 4096;
+const MAX_PNG_INFLATED_BYTES = 64 * 1024 * 1024; // 64 MiB anti-zip-bomb ceiling
+
 function decodePngScanlines(filePath: string): {
   width: number;
   height: number;
   raw: Buffer;
 } | null {
   try {
+    const stat = fs.statSync(filePath);
+    if (stat.size > MAX_PNG_FILE_BYTES) return null;
     const buf = fs.readFileSync(filePath);
     if (buf.length < 33 || buf.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
       return null;
     }
     const width = buf.readUInt32BE(16);
     const height = buf.readUInt32BE(20);
+    if (
+      width === 0 ||
+      height === 0 ||
+      width > MAX_PNG_DIMENSION ||
+      height > MAX_PNG_DIMENSION
+    ) {
+      return null;
+    }
     const bitDepth = buf[24] ?? 8;
     const colorType = buf[25] ?? 2;
     const interlace = buf[28] ?? 0;
     const idatChunks: Buffer[] = [];
+    let totalIdatBytes = 0;
     let offset = 8;
     while (offset + 12 <= buf.length) {
       const len = buf.readUInt32BE(offset);
@@ -207,6 +226,8 @@ function decodePngScanlines(filePath: string): {
       const dataEnd = dataStart + len;
       if (dataEnd > buf.length) break;
       if (type === 'IDAT') {
+        totalIdatBytes += len;
+        if (totalIdatBytes > MAX_PNG_FILE_BYTES) return null;
         idatChunks.push(buf.subarray(dataStart, dataEnd));
       } else if (type === 'IEND') {
         break;
@@ -214,7 +235,9 @@ function decodePngScanlines(filePath: string): {
       offset = dataEnd + 4;
     }
     if (idatChunks.length === 0) return null;
-    const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+    const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: MAX_PNG_INFLATED_BYTES,
+    });
 
     // Reconstruct true unfiltered RGB/RGBA pixel values (RFC 2083 filters 0..4)
     // so identical pixels compressed with different PNG scanline filters compare as 0% diff.

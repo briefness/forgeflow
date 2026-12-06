@@ -29,6 +29,7 @@ flowchart LR
 ## 核心能力
 
 ### 1. S1–S6 全流程编排与防死循环自愈
+
 - **6 层防死循环引擎**（`src/core/anti-loop.ts`）：爆炸半径拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改。
 - **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`。
 - **多模型 / CLI Runner 接入**（`src/core/runners/`, `src/core/repo-map.ts`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码——支持 **Aider 式 `SEARCH/REPLACE` 精准局部补丁**、**结构化 Repo Map 符号索引**、自动读取仓库内 `AGENTS.md` / `CLAUDE.md`，并内置 `429`/`5xx` 指数退避重试与超时保护。
@@ -38,6 +39,7 @@ flowchart LR
 - **独立对抗式 Code Review Agent**（`src/core/code-reviewer.ts`）：在 S5 验收阶段以完全独立的只读上下文审查 `git diff` 与规范（拦截 SQL 拼接、命令注入、DOM XSS、无条件全表删库及 AI 发现的越权/幂等/竞态高危问题），发现 Critical 漏洞直接自动回流 S4 修复重验。
 
 ### 2. 多端真实验收门禁（S5）
+
 - **需求驱动的锁定式业务验收剧本引擎**（`src/core/acceptance-runner.ts`）：S3 自动生成并 **SHA-256 锁死** `.pipeline/acceptance-scenarios.json`（禁止 AI 偷改用例），S5 由真实无头 Chrome CDP 与接口引擎逐步执行 `goto` 路由跳转、`fill`/`select`/`click` 真实交互、`assert_url`/`assert_text`/`assert_absent`、`reload` 强制刷新验持久化、`api_assert` 业务规则与状态机流转，并实时拦截交互过程中任何非预期 API `4xx/5xx`；任何一步失败自动留存当前 URL、Console/网络异常列表与失败现场 PNG 截图。
 - **任意公司仓库自定义起服探针**：项目配置支持填写 `appStartCommand`（如 `npm run start`）与 `appHealthPath`（如 `/healthz`），导入公司现有 Vue/React/Next.js/Express/Python 仓库同样可直接拉起跑真浏览器业务剧本与安全/压测门禁。
 - **Web 真无头浏览器 CDP 验收与多模态 AI 视觉 QA**（`src/core/web-browser-verifier.ts`, `src/core/visual-qa.ts`）：零额外依赖直连 Chrome/Chromium CDP，自动执行 Desktop（1280×800）+ Mobile（390×844）真实填表点击、零 `console.error`/未捕获异常断言、CDP 真实断网 UI 提示与防卡死测试，并归档双端 PNG 截图至控制台预览；配置任意多模态模型（OpenAI / Anthropic / Gemini）后自动启用 **Midscene 式 VLM 视觉 QA**，直接看真实截图自动排查白屏、排版重叠、文字乱码与控件缺失（未配密钥时自动降级为 PNG 完整性校验不阻塞）。
@@ -52,6 +54,7 @@ flowchart LR
 - **Gate 2 临时在线实时预览环境**（`src/core/preview-manager.ts`）：类似 Vercel Preview / Uffizzi，在审批前一键拉起当前版本的隔离预览服务并通过 `/preview/:runId/` 反向代理直接点击体验真机效果，审批完成或空闲 15 分钟自动回收释放端口。
 
 ### 3. 本地 & 云端多目标发布与安全护栏（S6）
+
 - **平台自身**：支持本地单机零登录模式（`local`）与云端团队多人 RBAC 模式（`team`，`admin` / `developer` / `viewer` + Personal API Token `ff_pat_*` + 登录限流 `429` + 包体上限 `413` + 完整 CSP/安全头）。
 - **发布冻结窗 & OpenFeature 式特性开关**（`src/core/release-policy.ts`）：支持配置如 `Fri 17:00-23:59,Sat 00:00-23:59,Sun 00:00-23:59` 发布冻结窗（普通发布自动停在 `GATE_FREEZE_WINDOW` 等待管理员破窗，P0 事故热修自动放行）；内置项目级特性开关（`FF_FLAG_*` / `FORGEFLOW_FLAGS_JSON`），将「代码部署」与「功能放量」解耦，支持免发版秒级开关止血。
 - **跨迭代踩坑免疫记忆库**（`src/core/lessons-memory.ts`）：借鉴航空黑匣子与 Mem0，自动把历史线上事故、人工卡点打回批注与团队铁律（带密钥脱敏与提示词注入准入拦截）沉淀至 `.pipeline/lessons-learned.md`，并在每次后续迭代自动注入 AI 提示词上下文，防止重蹈覆辙。
@@ -59,10 +62,12 @@ flowchart LR
 - **产物发布适配器与金丝雀灰度**（`src/core/deploy-adapter.ts`）：自由选择 `local-sandbox`（默认兜底）、`webhook-cd`（Vercel / Fly.io / GitHub Actions / ArgoCD，支持 Bearer + HMAC-SHA256 签名、自动回填 `productionUrl` 与 **Argo Rollouts 式 10% 金丝雀灰度观测 → 100% 全量放量 / 异常 0% 自动撤回**）、`ssh-docker`（远程 Linux SSH + Docker Compose）、`docker-local`（本机容器构建）、`eas-build`（Expo EAS 双端云打包）。回滚操作自动联动触发目标发布适配器把线上切回稳定版。
 
 ### 4. Day-2 线上巡检、止损回滚与 AI 自动热修
+
 - **Production Watchdog**（`src/core/watchdog.ts`）：配置 `productionUrl` 后后台持续合成探活，连续失败达阈值后防风暴抑制并自动建单，可按项目开关自动回滚或自动热修。
 - **一键回滚与故障接警**（`src/core/orchestrator.ts`）：支持控制台秒级回滚至任意历史 `release/v*` Tag；原生兼容 **Sentry Alert Webhook**、**Prometheus Alertmanager Webhook** 与人工报障，一键拉起 AI 热修（强制锁定回归测试并在 S6 发布完成后自动结单）。
 
 ### 5. Vue 3 Web 控制台（`web/`）
+
 - **项目管理**：新建项目（含 Git 导入、技术栈 Profile、部署目标、移动端真机策略、Watchdog 线上地址与止损策略）、在线修改项目配置、安全删除项目（中止运行中任务并清理磁盘）。
 - **流水线实时工作台**：SSE 6 阶段进度追踪（带断网/断线提示与恢复自动重同步）、Gate 1/Gate 2 审批与退回修订、纯 AST 零 `v-html` Markdown 安全产物预览、源码文件浏览器与一键 `.tar.gz` 源码归档下载。
 - **四大运行面板**：**实时日志流终端（永久落盘 `.pipeline/logs/<runId>.jsonl`，重启不丢并支持一键下载 `.log`）**、**质量评分卡与四维验证看板（含业务剧本逐步明细、失败取证与桌面/移动/业务节点 PNG 截图画廊）**、**线上运维与止损台（探活、一键回滚、故障上报、AI 热修）**、**团队成员 RBAC 与 Personal API Token 管理**。

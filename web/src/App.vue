@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type {
+  AuditEventRecord,
   CreateProjectInput,
   GateAction,
   IncidentSeverity,
   LiveLogEntry,
   ProjectRecord,
+  RepairAttemptRecord,
   RunDetail,
   StageId,
+  StageRunRecord,
   UpdateProjectInput,
 } from '../../src/core/types.js';
 import type { AuthStatePayload, MetaPayload } from './lib/api.js';
@@ -64,6 +67,9 @@ const previewBusy = ref(false);
 
 let unsubscribeSse: (() => void) | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let sidebarRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+let loadedRunLogsId: string | null = null;
+let loadedFileRunKey: string | null = null;
 
 const requiresLogin = computed(
   () => Boolean(authState.value?.teamAuthActive && !authState.value?.user)
@@ -139,28 +145,84 @@ async function bootApp() {
     selectedProjectId.value = p.projects[0].id;
     selectedRunId.value = p.projects[0].latestRunId;
   }
-  await refreshSelectedRun();
+  await refreshSelectedRun({ reloadLogs: true, reloadFile: true });
 
   unsubscribeSse = api.subscribeEvents(
     (event) => {
       sseConnected.value = true;
+      const activeRunId = selectedRunId.value ?? runDetail.value?.run.id ?? null;
+
       if (event.type === 'log_chunk') {
         const entry = event.data.entry as LiveLogEntry | undefined;
-        if (entry && entry.runId === (selectedRunId.value ?? runDetail.value?.run.id)) {
-          liveLogs.value = [...liveLogs.value.slice(-299), entry];
+        if (entry && entry.runId === activeRunId) {
+          liveLogs.value.push(entry);
+          if (liveLogs.value.length > 300) {
+            liveLogs.value.splice(0, liveLogs.value.length - 300);
+          }
         }
         return;
       }
+
+      // Events from other projects only need a lightweight sidebar/queue refresh (never reload active file/run!)
+      if (selectedProjectId.value && event.projectId !== selectedProjectId.value) {
+        clearTimeout(sidebarRefreshTimer);
+        sidebarRefreshTimer = setTimeout(() => {
+          void refreshSidebarOnly();
+        }, 400);
+        return;
+      }
+
+      // Incremental in-memory merge for high-frequency audit & repair events on the active run
+      if (event.type === 'audit_event' && runDetail.value && event.runId === activeRunId) {
+        const ev = event.data.event as AuditEventRecord | undefined;
+        if (ev && !runDetail.value.events.some((x) => x.id === ev.id)) {
+          const wasPinnedToLatest = replayStep.value >= runDetail.value.events.length;
+          runDetail.value.events.push(ev);
+          if (wasPinnedToLatest) {
+            replayStep.value = runDetail.value.events.length;
+          }
+        }
+        return;
+      }
+
+      if (event.type === 'repair_recorded' && runDetail.value && event.runId === activeRunId) {
+        const rep = event.data.repair as RepairAttemptRecord | undefined;
+        if (rep && !runDetail.value.repairs.some((x) => x.id === rep.id)) {
+          runDetail.value.repairs.push(rep);
+        }
+        return;
+      }
+
+      const stagePayload =
+        event.type === 'stage_updated'
+          ? (event.data.stage as Partial<StageRunRecord> | undefined)
+          : undefined;
+      if (stagePayload?.stageId && runDetail.value && event.runId === activeRunId) {
+        const idx = runDetail.value.stages.findIndex((s) => s.stageId === stagePayload.stageId);
+        if (idx >= 0 && stagePayload.status === 'running') {
+          runDetail.value.stages[idx] = {
+            ...runDetail.value.stages[idx]!,
+            ...stagePayload,
+          } as StageRunRecord;
+          runDetail.value.run.currentStage = stagePayload.stageId;
+          return;
+        }
+      }
+
+      const shouldReloadFile =
+        (event.type === 'stage_updated' && stagePayload?.status === 'completed') ||
+        event.type === 'run_updated';
+
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => {
-        void refreshProjectsAndRun();
-      }, 120);
+        void refreshProjectsAndRun({ reloadFile: shouldReloadFile, silentFile: true });
+      }, 160);
     },
     (connected, reconnected) => {
       sseConnected.value = connected;
       if (reconnected) {
         showToast('实时连接已恢复，已自动同步最新流水线状态');
-        void refreshProjectsAndRun();
+        void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true });
       }
     }
   );
@@ -179,7 +241,18 @@ async function handleTeamLogin() {
   }
 }
 
-async function refreshProjectsAndRun() {
+async function refreshSidebarOnly() {
+  if (requiresLogin.value) return;
+  const [m, p] = await Promise.all([api.getMeta(), api.listProjects()]);
+  meta.value = m;
+  projects.value = p.projects;
+}
+
+async function refreshProjectsAndRun(options?: {
+  reloadLogs?: boolean;
+  reloadFile?: boolean;
+  silentFile?: boolean;
+}) {
   if (requiresLogin.value) return;
   const [m, p] = await Promise.all([api.getMeta(), api.listProjects()]);
   meta.value = m;
@@ -188,43 +261,68 @@ async function refreshProjectsAndRun() {
   if (proj && !selectedRunId.value) {
     selectedRunId.value = proj.latestRunId;
   }
-  await refreshSelectedRun();
+  await refreshSelectedRun(options);
 }
 
-async function refreshSelectedRun() {
+async function refreshSelectedRun(options?: {
+  reloadLogs?: boolean;
+  reloadFile?: boolean;
+  silentFile?: boolean;
+}) {
   const proj = selectedProject.value;
   const targetRunId = selectedRunId.value ?? proj?.latestRunId ?? null;
   if (!targetRunId) {
     runDetail.value = null;
     selectedFilePath.value = null;
     fileContent.value = '';
+    loadedRunLogsId = null;
+    loadedFileRunKey = null;
     return;
   }
+
+  const needLogs = Boolean(options?.reloadLogs || loadedRunLogsId !== targetRunId);
   const [detail, logsRes] = await Promise.all([
     api.getRunDetail(targetRunId),
-    api.getRunLogs(targetRunId).catch(() => ({ logs: [] as LiveLogEntry[] })),
+    needLogs ? api.getRunLogs(targetRunId).catch(() => ({ logs: [] as LiveLogEntry[] })) : Promise.resolve(null),
   ]);
+  const wasPinnedToLatest =
+    !runDetail.value ||
+    runDetail.value.run.id !== targetRunId ||
+    replayStep.value >= runDetail.value.events.length;
   runDetail.value = detail;
-  liveLogs.value = logsRes.logs;
-  replayStep.value = detail.events.length;
+  if (logsRes) {
+    liveLogs.value = logsRes.logs;
+    loadedRunLogsId = targetRunId;
+  }
+  if (wasPinnedToLatest) {
+    replayStep.value = detail.events.length;
+  }
 
   if (detail.workspaceFiles.length > 0) {
     const exists = detail.workspaceFiles.some((f) => f.path === selectedFilePath.value);
     const nextFile = exists ? selectedFilePath.value! : detail.workspaceFiles[0]!.path;
-    await openWorkspaceFile(nextFile);
+    const nextKey = `${targetRunId}::${nextFile}`;
+    if (options?.reloadFile || loadedFileRunKey !== nextKey) {
+      await openWorkspaceFile(nextFile, { silent: options?.silentFile });
+    }
   } else {
     selectedFilePath.value = null;
     fileContent.value = '';
+    loadedFileRunKey = null;
   }
 }
 
-async function openWorkspaceFile(relPath: string) {
+async function openWorkspaceFile(relPath: string, options?: { silent?: boolean }) {
   if (!runDetail.value) return;
+  const runId = runDetail.value.run.id;
   selectedFilePath.value = relPath;
-  fileLoading.value = true;
+  if (!options?.silent) {
+    fileLoading.value = true;
+  }
   try {
-    const res = await api.getWorkspaceFile(runDetail.value.run.id, relPath);
+    const res = await api.getWorkspaceFile(runId, relPath);
     fileContent.value = res.content;
+    loadedFileRunKey = `${runId}::${relPath}`;
   } catch (err) {
     fileContent.value = err instanceof Error ? err.message : '读取失败';
   } finally {
@@ -237,10 +335,9 @@ async function handleCreateProject(payload: CreateProjectInput & { autoStart: bo
   try {
     const { project, run } = await api.createProject(payload);
     modalOpen.value = false;
-    await refreshProjectsAndRun();
+    await refreshSidebarOnly();
     selectedProjectId.value = project.id;
     selectedRunId.value = run?.id ?? project.latestRunId;
-    await refreshSelectedRun();
     showToast(`项目「${project.name}」已创建并进入调度队列`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : '创建失败');
@@ -255,10 +352,10 @@ async function handleStartIteration() {
   const changeText = iterationChangeRequest.value.trim();
   try {
     const { run } = await api.startRun(selectedProject.value.id, changeText || undefined);
-    selectedRunId.value = run.id;
     iterationChangeRequest.value = '';
     showIterationBox.value = false;
-    await refreshProjectsAndRun();
+    await refreshSidebarOnly();
+    selectedRunId.value = run.id;
     showToast(changeText ? `已启动迭代 v${run.iterationNo}（增量变更）` : `已启动第 v${run.iterationNo} 轮全量运行`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : '启动失败');
@@ -684,6 +781,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('offline', handleWindowOffline);
   unsubscribeSse?.();
   clearTimeout(refreshTimer);
+  clearTimeout(sidebarRefreshTimer);
 });
 </script>
 
@@ -747,6 +845,7 @@ onBeforeUnmount(() => {
       :open="teamModalOpen"
       :team-auth-active="Boolean(authState?.teamAuthActive)"
       :has-users="Boolean(authState?.hasUsers)"
+      :requires-bootstrap-token="Boolean(authState?.requiresBootstrapToken)"
       :current-user="authState?.user ?? null"
       @close="teamModalOpen = false"
       @auth-changed="bootApp"
@@ -1624,6 +1723,7 @@ onBeforeUnmount(() => {
       :open="teamModalOpen"
       :team-auth-active="Boolean(authState?.teamAuthActive)"
       :has-users="Boolean(authState?.hasUsers)"
+      :requires-bootstrap-token="Boolean(authState?.requiresBootstrapToken)"
       :current-user="meta?.currentUser ?? authState?.user ?? null"
       @close="teamModalOpen = false"
       @auth-changed="bootApp"

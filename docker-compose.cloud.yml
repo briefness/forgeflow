@@ -24,8 +24,10 @@ services:
       # Maps container /app/data/workspaces back to host path for sibling Docker sandbox containers
       FORGEFLOW_CONTAINER_DATA_DIR: "/app/data"
       FORGEFLOW_HOST_DATA_DIR: "${FORGEFLOW_HOST_DATA_DIR:-}"
-      # Alternatively uncomment below to share volumes directly from this container:
-      # FORGEFLOW_SANDBOX_VOLUMES_FROM: "forgeflow-cloud"
+      # Optional: set to true ONLY when running behind a trusted reverse proxy (Nginx / Caddy / ALB)
+      # FORGEFLOW_TRUST_PROXY: "true"
+      # Optional: require a one-time token for initial POST /api/auth/bootstrap admin creation
+      # FORGEFLOW_BOOTSTRAP_TOKEN: "change-to-a-random-bootstrap-token"
       # FORGEFLOW_COOKIE_SECURE: "true"
       # Optional: encrypt project secrets (.env.local) at rest via AES-256-GCM
       # FORGEFLOW_MASTER_KEY: "change-to-a-long-random-secret"

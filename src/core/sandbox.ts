@@ -185,20 +185,23 @@ export async function runInSandbox(
       envArgs.push('-e', `${k}=${v}`);
     }
 
-    const volumesFrom = process.env.FORGEFLOW_SANDBOX_VOLUMES_FROM?.trim();
-    const mountArgs = volumesFrom
-      ? ['--volumes-from', volumesFrom, '-w', path.resolve(opts.cwd)]
-      : ['-v', `${resolveDockerMountPath(opts.cwd)}:/workspace`, '-w', '/workspace'];
-
     const args = [
       'run',
       '--rm',
       '--network=none',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges',
       '--memory=512m',
       '--cpus=1',
       '--pids-limit=128',
-      ...mountArgs,
+      '-v',
+      `${resolveDockerMountPath(opts.cwd)}:/workspace`,
+      '-w',
+      '/workspace',
+      '-e',
+      'HOME=/tmp',
       ...envArgs,
+      '--',
       image,
       'sh',
       '-lc',

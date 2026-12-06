@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import { promisify } from 'node:util';
 import type { ForgeFlowDB } from './db.js';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 export type UserRole = 'admin' | 'developer' | 'viewer';
 
@@ -34,12 +37,29 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${hash}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
 export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
   const expected = Buffer.from(expectedHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
@@ -125,6 +145,37 @@ export class TeamAuthService {
     return user;
   }
 
+  async registerUserAsync(params: {
+    username: string;
+    displayName: string;
+    password: string;
+    role: UserRole;
+  }): Promise<UserRecord> {
+    const username = params.username.trim().toLowerCase();
+    const displayName = params.displayName.trim() || username;
+    if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+      throw new Error('用户名须为 3–32 位小写字母、数字或 ._-');
+    }
+    if (params.password.length < 8) {
+      throw new Error('密码长度至少 8 位');
+    }
+    const existing = this.db.getUserByUsername(username);
+    if (existing) {
+      throw new Error(`用户名 "${username}" 已存在`);
+    }
+
+    const passwordHash = await hashPasswordAsync(params.password);
+    const user: UserRecord = {
+      id: crypto.randomUUID(),
+      username,
+      displayName,
+      role: params.role,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.insertUser(user, passwordHash);
+    return user;
+  }
+
   updateUser(
     targetUserId: string,
     patch: { role?: UserRole; password?: string }
@@ -149,6 +200,37 @@ export class TeamAuthService {
         throw new Error('新密码长度至少 8 位');
       }
       this.db.updateUserPassword(targetUserId, hashPassword(patch.password));
+      this.db.deleteSessionsByUserId(targetUserId);
+    }
+
+    return this.db.getUserById(targetUserId)!;
+  }
+
+  async updateUserAsync(
+    targetUserId: string,
+    patch: { role?: UserRole; password?: string }
+  ): Promise<UserRecord> {
+    const target = this.db.getUserById(targetUserId);
+    if (!target) {
+      throw new Error('成员不存在');
+    }
+
+    if (patch.role !== undefined) {
+      if (!['admin', 'developer', 'viewer'].includes(patch.role)) {
+        throw new Error('角色必须是 admin、developer 或 viewer');
+      }
+      if (target.role === 'admin' && patch.role !== 'admin' && this.db.countAdmins() <= 1) {
+        throw new Error('无法降级最后一位管理员，请先指定其他管理员');
+      }
+      this.db.updateUserRole(targetUserId, patch.role);
+    }
+
+    if (patch.password !== undefined && patch.password !== '') {
+      if (patch.password.length < 8) {
+        throw new Error('新密码长度至少 8 位');
+      }
+      const passwordHash = await hashPasswordAsync(patch.password);
+      this.db.updateUserPassword(targetUserId, passwordHash);
       this.db.deleteSessionsByUserId(targetUserId);
     }
 
@@ -205,6 +287,18 @@ export class TeamAuthService {
   login(username: string, password: string): { user: UserRecord; token: string } {
     const found = this.db.getUserAuthByUsername(username.trim().toLowerCase());
     if (!found || !verifyPassword(password, found.passwordHash)) {
+      throw new Error('用户名或密码错误');
+    }
+    const token = generateSessionToken();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    this.db.pruneExpiredSessions();
+    this.db.insertSession(crypto.randomUUID(), found.user.id, hashToken(token), expiresAt);
+    return { user: found.user, token };
+  }
+
+  async loginAsync(username: string, password: string): Promise<{ user: UserRecord; token: string }> {
+    const found = this.db.getUserAuthByUsername(username.trim().toLowerCase());
+    if (!found || !(await verifyPasswordAsync(password, found.passwordHash))) {
       throw new Error('用户名或密码错误');
     }
     const token = generateSessionToken();

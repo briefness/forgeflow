@@ -211,36 +211,54 @@ export function ensureWorkspaceGitignore(workspacePath: string): void {
 }
 
 const ENC_PREFIX = 'ENC[aes-256-gcm:';
+const ENC_V2_TAG = 'v2';
 
-function getMasterKeyBuffer(): Buffer | null {
+function getLegacyMasterKeyBuffer(): Buffer | null {
   const raw = process.env.FORGEFLOW_MASTER_KEY?.trim();
   if (!raw) return null;
   return crypto.createHash('sha256').update(raw, 'utf8').digest();
 }
 
+function deriveScryptMasterKey(rawMasterKey: string, salt: Buffer): Buffer {
+  return crypto.scryptSync(rawMasterKey, salt, 32, { N: 16384, r: 8, p: 1 });
+}
+
 export function encryptSecretValue(plaintext: string): string {
-  const key = getMasterKeyBuffer();
-  if (!key) return plaintext;
+  const rawMaster = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  if (!rawMaster) return plaintext;
+  const salt = crypto.randomBytes(16);
+  const key = deriveScryptMasterKey(rawMaster, salt);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${ENC_PREFIX}${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}]`;
+  return `${ENC_PREFIX}${ENC_V2_TAG}:${salt.toString('base64')}:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}]`;
 }
 
 export function decryptSecretValue(stored: string): string {
   if (!stored.startsWith(ENC_PREFIX) || !stored.endsWith(']')) {
     return stored;
   }
-  const key = getMasterKeyBuffer();
-  if (!key) {
+  const rawMaster = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  if (!rawMaster) {
     throw new Error('检测到已加密的项目密钥，请设置环境变量 FORGEFLOW_MASTER_KEY 后重试');
   }
   const inner = stored.slice(ENC_PREFIX.length, -1);
   const parts = inner.split(':');
+  if (parts.length === 5 && parts[0] === ENC_V2_TAG) {
+    const salt = Buffer.from(parts[1]!, 'base64');
+    const iv = Buffer.from(parts[2]!, 'base64');
+    const tag = Buffer.from(parts[3]!, 'base64');
+    const ciphertext = Buffer.from(parts[4]!, 'base64');
+    const key = deriveScryptMasterKey(rawMaster, salt);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  }
   if (parts.length !== 3) {
     throw new Error('加密密钥格式损坏');
   }
+  const key = getLegacyMasterKeyBuffer()!;
   const iv = Buffer.from(parts[0]!, 'base64');
   const tag = Buffer.from(parts[1]!, 'base64');
   const ciphertext = Buffer.from(parts[2]!, 'base64');
@@ -314,7 +332,7 @@ function writeEnvFile(filePath: string, map: Map<string, string>): void {
   fs.writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
 }
 
-// ---- Path Boundary, Subprocess Secret Isolation & SSRF Guards ----
+// ---- Path Boundary, Symlink Guard, Subprocess Secret Isolation & SSRF Guards ----
 
 export function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   const root = path.resolve(rootDir);
@@ -322,26 +340,110 @@ export function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   return target === root || target.startsWith(`${root}${path.sep}`);
 }
 
+/**
+ * Verifies both lexical path containment AND realpath containment (preventing symlink escapes
+ * out of a workspace directory into host/container filesystems).
+ */
+export function isRealPathInsideRoot(rootDir: string, targetPath: string): boolean {
+  if (!isPathInsideRoot(rootDir, targetPath)) return false;
+  const resolvedRoot = path.resolve(rootDir);
+  if (!fs.existsSync(resolvedRoot)) return true;
+
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(resolvedRoot);
+  } catch {
+    return false;
+  }
+
+  let probe = path.resolve(targetPath);
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  try {
+    if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
+      const linkReal = fs.realpathSync(targetPath);
+      if (linkReal !== realRoot && !linkReal.startsWith(`${realRoot}${path.sep}`)) {
+        return false;
+      }
+    }
+    const realProbe = fs.realpathSync(probe);
+    return realProbe === realRoot || realProbe.startsWith(`${realRoot}${path.sep}`);
+  } catch {
+    return false;
+  }
+}
+
+export function assertSafeWorkspaceRelativeWrite(
+  workspacePath: string,
+  rawRelPath: string,
+  lockedFiles: Iterable<string> = []
+): { normalized: string; absPath: string } {
+  const normalized = path.normalize(rawRelPath).replace(/^(\.\.[/\\])+/, '');
+  const posixRel = normalized.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (
+    !posixRel ||
+    posixRel === '.' ||
+    posixRel === '.git' ||
+    posixRel.startsWith('.git/') ||
+    posixRel.split('/').includes('.git')
+  ) {
+    throw new Error(`SECURITY_BLOCKED: 禁止直接写入受保护的 .git 元数据目录 (${rawRelPath})`);
+  }
+
+  const lowerPosix = posixRel.toLowerCase();
+  for (const locked of lockedFiles) {
+    const cleanLocked = path.normalize(locked).replace(/\\/g, '/').replace(/^\.\//, '');
+    if (cleanLocked === posixRel || cleanLocked.toLowerCase() === lowerPosix) {
+      throw new Error(`SECURITY_VIOLATION: Agent attempted to modify locked test file ${posixRel}`);
+    }
+  }
+
+  const absPath = path.resolve(workspacePath, normalized);
+  if (!isRealPathInsideRoot(workspacePath, absPath)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: ${rawRelPath}`);
+  }
+  return { normalized: posixRel, absPath };
+}
+
 const PLATFORM_PRIVATE_ENV_KEYS = new Set([
   'FORGEFLOW_MASTER_KEY',
+  'FORGEFLOW_BOOTSTRAP_TOKEN',
   'FORGEFLOW_WEBHOOK_SECRET',
   'FORGEFLOW_DEPLOY_WEBHOOK_SECRET',
   'FORGEFLOW_DEPLOY_WEBHOOK_TOKEN',
   'FORGEFLOW_DEPLOY_TOKEN',
   'FORGEFLOW_CHATOPS_TOKEN',
   'FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN',
+  'FORGEFLOW_DEVICE_FARM_TOKEN',
+  'FORGEFLOW_VISUAL_QA_API_KEY',
+]);
+
+const HOST_CREDENTIAL_ENV_KEYS = new Set([
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GITHUB_TOKEN',
+  'EXPO_TOKEN',
 ]);
 
 /**
  * Builds a subprocess environment stripped of ForgeFlow's own platform master keys
  * and signing secrets so untrusted project code cannot exfiltrate them.
  */
-export function buildSafeSubprocessEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+export function buildSafeSubprocessEnv(
+  extra?: Record<string, string>,
+  options?: { includeHostCredentials?: boolean }
+): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
+  const allowHostCreds = Boolean(options?.includeHostCredentials);
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && !PLATFORM_PRIVATE_ENV_KEYS.has(k)) {
-      clean[k] = v;
-    }
+    if (v === undefined || PLATFORM_PRIVATE_ENV_KEYS.has(k)) continue;
+    if (!allowHostCreds && HOST_CREDENTIAL_ENV_KEYS.has(k)) continue;
+    clean[k] = v;
   }
   if (extra) {
     Object.assign(clean, extra);
@@ -364,30 +466,51 @@ const METADATA_HOSTS = new Set([
   'fd00:ec2::254',
 ]);
 
+function extractEmbeddedIpv4(ip: string): string | null {
+  const lower = ip.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return lower;
+  const rest = lower.slice(7);
+  if (rest.includes('.')) return rest;
+  const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hexMatch) return null;
+  const hi = parseInt(hexMatch[1]!, 16);
+  const lo = parseInt(hexMatch[2]!, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isCloudMetadataIp(ip: string): boolean {
-  const clean = ip.toLowerCase().replace(/^::ffff:/, '');
-  if (clean === '0.0.0.0' || clean === '100.100.100.200' || clean === 'fd00:ec2::254') {
+  const raw = ip.toLowerCase();
+  if (raw === 'fd00:ec2::254') return true;
+  const v4 = extractEmbeddedIpv4(raw);
+  if (!v4) return false;
+  if (v4 === '0.0.0.0' || v4 === '100.100.100.200') {
     return true;
   }
-  if (clean.startsWith('169.254.')) return true;
+  if (v4.startsWith('169.254.')) return true;
   return false;
 }
 
 function isPrivateOrLoopbackIp(ip: string): boolean {
   const raw = ip.toLowerCase();
   if (raw === '::1' || raw === '::') return true;
-  if (raw.startsWith('fc') || raw.startsWith('fd') || raw.startsWith('fe80:')) return true;
+  if (raw.startsWith('fc') || raw.startsWith('fd') || raw.startsWith('fe80:') || raw.startsWith('100:')) {
+    return true;
+  }
 
-  const v4 = raw.replace(/^::ffff:/, '');
+  const v4 = extractEmbeddedIpv4(raw);
+  if (!v4) return false;
   const parts = v4.split('.').map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return false;
   }
   const [a = 0, b = 0] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
   return false;
 }
 
@@ -436,20 +559,43 @@ export async function assertSafeResolvedUrl(rawUrl: string, label = 'URL'): Prom
     return clean;
   }
 
-  if (isStrictExternalUrlPolicy()) {
-    let records: { address: string }[];
-    try {
-      records = await dns.lookup(host, { all: true });
-    } catch {
+  let records: { address: string }[];
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch {
+    if (isStrictExternalUrlPolicy()) {
       throw new Error(`SSRF_DNS_FAILED: 无法解析外部域名 ${host}`);
     }
-    for (const rec of records) {
-      if (isCloudMetadataIp(rec.address) || isPrivateOrLoopbackIp(rec.address)) {
-        throw new Error(
-          `SSRF_BLOCKED: 域名 ${host} 解析到了受保护的内网/元数据 IP (${rec.address})`
-        );
-      }
+    return clean;
+  }
+
+  for (const rec of records) {
+    if (isCloudMetadataIp(rec.address)) {
+      throw new Error(
+        `SSRF_BLOCKED: 域名 ${host} 解析到了云厂商元数据受保护 IP (${rec.address})`
+      );
+    }
+    if (isStrictExternalUrlPolicy() && isPrivateOrLoopbackIp(rec.address)) {
+      throw new Error(
+        `SSRF_BLOCKED: 域名 ${host} 解析到了受保护的内网/回环 IP (${rec.address})`
+      );
     }
   }
   return clean;
+}
+
+/**
+ * Executes an outbound HTTP request after SSRF validation with HTTP redirects disabled (`redirect: 'error'`)
+ * so external servers cannot bounce requests to cloud metadata or internal services via 301/302/307.
+ */
+export async function safeExternalFetch(
+  rawUrl: string,
+  init?: RequestInit,
+  label = 'URL'
+): Promise<Response> {
+  const safeUrl = await assertSafeResolvedUrl(rawUrl, label);
+  return fetch(safeUrl, {
+    ...init,
+    redirect: 'error',
+  });
 }

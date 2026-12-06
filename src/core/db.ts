@@ -33,7 +33,9 @@ export class ForgeFlowDB {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.db.exec(
+      'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;'
+    );
     this.migrate();
   }
 
@@ -197,7 +199,8 @@ export class ForgeFlowDB {
         resolved_at TEXT
       );
 
-      CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id);
+      CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, iteration_no DESC);
+      CREATE INDEX IF NOT EXISTS idx_stage_runs_run ON stage_runs(run_id);
       CREATE INDEX IF NOT EXISTS idx_events_run ON audit_events(run_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_gates_run ON gates(run_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
@@ -404,16 +407,19 @@ export class ForgeFlowDB {
   getUserByApiTokenHash(tokenHash: string): UserRecord | null {
     const row = this.db
       .prepare(
-        `SELECT t.id AS token_id, u.id, u.username, u.display_name, u.role, u.created_at
+        `SELECT t.id AS token_id, t.last_used_at, u.id, u.username, u.display_name, u.role, u.created_at
          FROM api_tokens t
          JOIN users u ON u.id = t.user_id
          WHERE t.token_hash = ?`
       )
       .get(tokenHash) as Record<string, unknown> | undefined;
     if (!row) return null;
-    this.db
-      .prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), String(row.token_id));
+    const prevUsedMs = row.last_used_at ? Date.parse(String(row.last_used_at)) : 0;
+    if (!prevUsedMs || Date.now() - prevUsedMs >= 60_000) {
+      this.db
+        .prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?')
+        .run(new Date().toISOString(), String(row.token_id));
+    }
     return mapUserRow(row);
   }
 
@@ -650,10 +656,12 @@ export class ForgeFlowDB {
     return row ? mapRunRow(row) : null;
   }
 
-  listRunsForProject(projectId: string): RunRecord[] {
+  listRunsForProject(projectId: string, limit = 200): RunRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY iteration_no DESC, started_at DESC')
-      .all(projectId) as Record<string, unknown>[];
+      .prepare(
+        'SELECT * FROM runs WHERE project_id = ? ORDER BY iteration_no DESC, started_at DESC LIMIT ?'
+      )
+      .all(projectId, limit) as Record<string, unknown>[];
     return rows.map(mapRunRow);
   }
 
@@ -713,14 +721,17 @@ export class ForgeFlowDB {
     id: string,
     delta: { inputTokens: number; outputTokens: number; estimatedCostUsd: number; durationMs: number }
   ): RunRecord | null {
-    const current = this.getRun(id);
-    if (!current) return null;
-    this.updateRun(id, {
-      inputTokens: current.inputTokens + delta.inputTokens,
-      outputTokens: current.outputTokens + delta.outputTokens,
-      estimatedCostUsd: Number((current.estimatedCostUsd + delta.estimatedCostUsd).toFixed(4)),
-      durationMs: current.durationMs + delta.durationMs,
-    });
+    const res = this.db
+      .prepare(
+        `UPDATE runs
+         SET input_tokens = input_tokens + ?,
+             output_tokens = output_tokens + ?,
+             estimated_cost_usd = ROUND(estimated_cost_usd + ?, 4),
+             duration_ms = duration_ms + ?
+         WHERE id = ?`
+      )
+      .run(delta.inputTokens, delta.outputTokens, delta.estimatedCostUsd, delta.durationMs, id);
+    if (Number(res.changes) === 0) return null;
     return this.getRun(id);
   }
 
@@ -870,10 +881,10 @@ export class ForgeFlowDB {
       );
   }
 
-  listAuditEvents(runId: string): AuditEventRecord[] {
+  listAuditEvents(runId: string, limit = 1000): AuditEventRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM audit_events WHERE run_id = ? ORDER BY created_at ASC')
-      .all(runId) as Record<string, unknown>[];
+      .prepare('SELECT * FROM audit_events WHERE run_id = ? ORDER BY created_at ASC LIMIT ?')
+      .all(runId, limit) as Record<string, unknown>[];
     return rows.map(mapAuditRow);
   }
 
@@ -910,10 +921,10 @@ export class ForgeFlowDB {
     return row ? mapIncidentRow(row) : null;
   }
 
-  listIncidentsForProject(projectId: string): IncidentRecord[] {
+  listIncidentsForProject(projectId: string, limit = 200): IncidentRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM incidents WHERE project_id = ? ORDER BY created_at DESC')
-      .all(projectId) as Record<string, unknown>[];
+      .prepare('SELECT * FROM incidents WHERE project_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(projectId, limit) as Record<string, unknown>[];
     return rows.map(mapIncidentRow);
   }
 
