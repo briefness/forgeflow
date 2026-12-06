@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
-import { redactSecrets } from './security.js';
+import { buildSafeSubprocessEnv, redactSecrets } from './security.js';
 
 export type SandboxMode = 'host' | 'docker';
 
@@ -219,7 +219,7 @@ export async function runInSandbox(
     bin: 'sh',
     args: ['-lc', opts.command],
     cwd: opts.cwd,
-    env: { ...process.env, ...opts.env },
+    env: buildSafeSubprocessEnv(opts.env),
     timeoutMs,
     signal: opts.signal,
     onLog: opts.onLog,

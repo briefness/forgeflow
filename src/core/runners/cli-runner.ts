@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
 import { buildRepoMap } from '../repo-map.js';
-import { redactSecrets } from '../security.js';
+import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 
 export interface CliRunnerOptions {
   id: string;
@@ -61,7 +61,7 @@ export class CliAgentRunner implements AgentRunner {
     const combined = await new Promise<string>((resolve, reject) => {
       const child = spawn(this.binary, args, {
         cwd: ctx.workspacePath,
-        env: { ...process.env },
+        env: buildSafeSubprocessEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 

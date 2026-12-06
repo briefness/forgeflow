@@ -104,25 +104,33 @@ export class LivePreviewManager {
     const prefix = `/preview/${encodeURIComponent(runId)}`;
     const upstreamPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
 
+    const forwardHeaders: http.OutgoingHttpHeaders = {
+      ...req.headers,
+      host: `127.0.0.1:${entry.app.port}`,
+    };
+    // Never leak ForgeFlow platform session cookies or Bearer tokens to untrusted preview processes
+    delete forwardHeaders.cookie;
+    delete forwardHeaders.authorization;
+
     const upstreamReq = http.request(
       {
         hostname: '127.0.0.1',
         port: entry.app.port,
         method: req.method ?? 'GET',
         path: upstreamPath,
-        headers: {
-          ...req.headers,
-          host: `127.0.0.1:${entry.app.port}`,
-        },
+        headers: forwardHeaders,
       },
       (upstreamRes) => {
         const contentType = String(upstreamRes.headers['content-type'] ?? '');
         const isHtml = contentType.includes('text/html');
 
         if (!isHtml) {
-          const outHeaders: Record<string, string | string[]> = {};
+          const outHeaders: Record<string, string | string[]> = {
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'same-origin',
+          };
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v !== undefined) outHeaders[k] = v;
+            if (v !== undefined && k.toLowerCase() !== 'set-cookie') outHeaders[k] = v;
           }
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
           upstreamRes.pipe(res);
@@ -142,10 +150,14 @@ export class LivePreviewManager {
 
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v !== undefined && k.toLowerCase() !== 'content-length') {
+            const lower = k.toLowerCase();
+            if (v !== undefined && lower !== 'content-length' && lower !== 'set-cookie') {
               outHeaders[k] = v;
             }
           }
+          outHeaders['x-content-type-options'] = 'nosniff';
+          outHeaders['x-frame-options'] = 'SAMEORIGIN';
+          outHeaders['referrer-policy'] = 'same-origin';
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
           res.end(html);
         });

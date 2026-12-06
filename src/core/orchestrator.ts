@@ -70,11 +70,13 @@ import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import { runInSandbox } from './sandbox.js';
 import {
+  isPathInsideRoot,
   listProjectSecretKeys,
   loadProjectEnv,
   redactObject,
   redactSecrets,
   scanWorkspaceSecurity,
+  validateExternalHttpUrl,
 } from './security.js';
 import {
   PIPELINE_STAGES,
@@ -239,10 +241,12 @@ export class PipelineOrchestrator extends EventEmitter {
     );
     const deployTarget = normalizeDeployTarget(input.deployTarget);
     const deployEndpoint = validateDeployEndpoint(deployTarget, input.deployEndpoint);
-    const productionUrl = input.productionUrl?.trim() || null;
-    if (productionUrl && !/^https?:\/\/[^\s]+$/i.test(productionUrl)) {
-      throw new Error('线上探测地址 (productionUrl) 必须以 http:// 或 https:// 开头');
-    }
+    const webhookUrl = input.webhookUrl?.trim()
+      ? validateExternalHttpUrl(input.webhookUrl, 'Webhook URL')
+      : null;
+    const productionUrl = input.productionUrl?.trim()
+      ? validateExternalHttpUrl(input.productionUrl, '线上探测地址 (productionUrl)')
+      : null;
 
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -271,7 +275,7 @@ export class PipelineOrchestrator extends EventEmitter {
       sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
       sandboxImage,
       customCommands,
-      webhookUrl: input.webhookUrl?.trim() || null,
+      webhookUrl,
       repoUrl,
       gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
       canaryEnabled: Boolean(input.canaryEnabled),
@@ -321,10 +325,11 @@ export class PipelineOrchestrator extends EventEmitter {
       throw new Error('项目需求描述不能为空');
     }
     const cleanWebhook =
-      input.webhookUrl !== undefined ? input.webhookUrl?.trim() || null : undefined;
-    if (cleanWebhook && !/^https?:\/\/[^\s]+$/i.test(cleanWebhook)) {
-      throw new Error('Webhook URL 必须以 http:// 或 https:// 开头');
-    }
+      input.webhookUrl !== undefined
+        ? input.webhookUrl?.trim()
+          ? validateExternalHttpUrl(input.webhookUrl, 'Webhook URL')
+          : null
+        : undefined;
     const cleanRepoUrl =
       input.repoUrl !== undefined
         ? input.repoUrl?.trim()
@@ -352,10 +357,11 @@ export class PipelineOrchestrator extends EventEmitter {
           ? validateDeployEndpoint(nextDeployTarget, existing.deployEndpoint)
           : undefined;
     const cleanProductionUrl =
-      input.productionUrl !== undefined ? input.productionUrl?.trim() || null : undefined;
-    if (cleanProductionUrl && !/^https?:\/\/[^\s]+$/i.test(cleanProductionUrl)) {
-      throw new Error('线上探测地址 (productionUrl) 必须以 http:// 或 https:// 开头');
-    }
+      input.productionUrl !== undefined
+        ? input.productionUrl?.trim()
+          ? validateExternalHttpUrl(input.productionUrl, '线上探测地址 (productionUrl)')
+          : null
+        : undefined;
     const cleanStartCmd =
       input.appStartCommand !== undefined
         ? input.appStartCommand?.trim()
@@ -897,6 +903,22 @@ export class PipelineOrchestrator extends EventEmitter {
     if (!project) throw new Error(`Project not found: ${projectId}`);
 
     const previousRuns = this.db.listRunsForProject(projectId);
+    // Supersede any stale waiting_gate runs on this project so outdated pending gates cannot overwrite newer runs
+    for (const prev of previousRuns) {
+      if (prev.status === 'waiting_gate') {
+        for (const gate of this.db.listGates(prev.id)) {
+          if (gate.status === 'pending') {
+            this.db.resolveGate(gate.id, 'rejected', '已被新发起的迭代/热修运行自动取代', 'orchestrator');
+          }
+        }
+        void this.previewManager?.stopPreview(prev.id);
+        this.db.updateRun(prev.id, {
+          status: 'cancelled',
+          errorMessage: '已被新发起的迭代或热修运行自动取代',
+          finishedAt: new Date().toISOString(),
+        });
+      }
+    }
     const iterationNo = (previousRuns[0]?.iterationNo ?? 0) + 1;
     const changeRequest = options?.changeRequest?.trim() || null;
     const triggeredBy = options?.triggeredBy?.trim() || 'local';
@@ -1207,7 +1229,7 @@ export class PipelineOrchestrator extends EventEmitter {
     }
     const root = path.resolve(project.workspacePath);
     const target = path.resolve(root, normalized);
-    if (!target.startsWith(root) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    if (!isPathInsideRoot(root, target) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
       throw new Error(`File not found: ${normalized}`);
     }
     return redactSecrets(fs.readFileSync(target, 'utf8'));
@@ -1378,34 +1400,39 @@ export class PipelineOrchestrator extends EventEmitter {
   private scheduleExecution(runId: string, fromStage: StageId, feedback: string | null): void {
     const controller = new AbortController();
     this.abortControllers.set(runId, controller);
+    const projectId = this.db.getRun(runId)?.projectId ?? runId;
 
-    const { promise } = this.queue.enqueue(runId, async () => {
-      if (controller.signal.aborted) return;
-      try {
-        await this.executeFromStage(runId, fromStage, feedback, controller.signal);
-      } catch (err) {
-        const run = this.db.getRun(runId);
-        if (!run) return;
-        const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-        if (controller.signal.aborted || msg === 'RUN_CANCELLED') {
-          return;
+    const { promise } = this.queue.enqueue(
+      runId,
+      async () => {
+        if (controller.signal.aborted) return;
+        try {
+          await this.executeFromStage(runId, fromStage, feedback, controller.signal);
+        } catch (err) {
+          const run = this.db.getRun(runId);
+          if (!run) return;
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+          if (controller.signal.aborted || msg === 'RUN_CANCELLED') {
+            return;
+          }
+          this.db.updateRun(runId, {
+            status: 'failed',
+            errorMessage: msg,
+            finishedAt: new Date().toISOString(),
+          });
+          this.db.updateProject(run.projectId, { status: 'failed' });
+          this.recordAudit(run, 'run_failed', run.currentStage, 'orchestrator', `流水线异常终止：${msg}`, {
+            error: msg,
+          });
+          this.emitStream('run_updated', run.projectId, runId, { status: 'failed', errorMessage: msg });
+          void this.notify(run, 'run_failed', '流水线执行失败', msg);
+        } finally {
+          this.activeExecutions.delete(runId);
+          this.abortControllers.delete(runId);
         }
-        this.db.updateRun(runId, {
-          status: 'failed',
-          errorMessage: msg,
-          finishedAt: new Date().toISOString(),
-        });
-        this.db.updateProject(run.projectId, { status: 'failed' });
-        this.recordAudit(run, 'run_failed', run.currentStage, 'orchestrator', `流水线异常终止：${msg}`, {
-          error: msg,
-        });
-        this.emitStream('run_updated', run.projectId, runId, { status: 'failed', errorMessage: msg });
-        void this.notify(run, 'run_failed', '流水线执行失败', msg);
-      } finally {
-        this.activeExecutions.delete(runId);
-        this.abortControllers.delete(runId);
-      }
-    });
+      },
+      projectId
+    );
 
     this.activeExecutions.set(runId, promise);
   }
@@ -1793,6 +1820,8 @@ export class PipelineOrchestrator extends EventEmitter {
           productionUrl: project.productionUrl,
           changedFiles: liveBf.changedFilesOnly,
           isBrownfield: liveBf.isBrownfield,
+          sandboxMode: project.sandboxMode,
+          dockerImage: project.sandboxImage,
         });
         fs.writeFileSync(
           path.join(project.workspacePath, verifyReportRel),
@@ -1852,6 +1881,7 @@ export class PipelineOrchestrator extends EventEmitter {
           workspacePath: project.workspacePath,
           reviewerName: `adversarial-reviewer(${project.runnerId})`,
           aiReviewRaw: reviewRes.rawOutput,
+          changedFilesOnly: liveBf.changedFilesOnly,
         });
         fs.writeFileSync(
           path.join(project.workspacePath, reviewReportRel),

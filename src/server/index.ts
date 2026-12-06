@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   canManageUsers,
   canWriteProjects,
@@ -34,6 +35,7 @@ import { RunnerRegistry } from '../core/runners/registry.js';
 import { isDockerAvailable } from '../core/sandbox.js';
 import {
   deleteProjectSecret,
+  isPathInsideRoot,
   listProjectSecretKeys,
   saveProjectSecret,
 } from '../core/security.js';
@@ -75,17 +77,34 @@ const LOGIN_MAX_ATTEMPTS = 10;
 class LoginRateLimiter {
   private readonly buckets = new Map<string, number[]>();
 
+  private prune(now: number): void {
+    if (this.buckets.size <= 500) return;
+    for (const [k, list] of this.buckets.entries()) {
+      const fresh = list.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+      if (fresh.length === 0) this.buckets.delete(k);
+      else this.buckets.set(k, fresh);
+    }
+    while (this.buckets.size > 2000) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.buckets.delete(oldestKey);
+    }
+  }
+
   check(key: string): void {
     const now = Date.now();
+    this.prune(now);
     const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
     if (recent.length >= LOGIN_MAX_ATTEMPTS) {
       throw new HttpError(429, '登录尝试过于频繁，请 5 分钟后再试');
     }
-    this.buckets.set(key, recent);
+    if (recent.length > 0) this.buckets.set(key, recent);
+    else this.buckets.delete(key);
   }
 
   recordFailure(key: string): void {
     const now = Date.now();
+    this.prune(now);
     const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
     recent.push(now);
     this.buckets.set(key, recent);
@@ -177,6 +196,17 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BY
   }
 }
 
+function resolveRepoRootDir(): string {
+  if (process.env.FORGEFLOW_ROOT_DIR?.trim()) {
+    return path.resolve(process.env.FORGEFLOW_ROOT_DIR.trim());
+  }
+  const twoUp = path.resolve(import.meta.dirname, '../..');
+  if (fs.existsSync(path.join(twoUp, 'package.json'))) {
+    return twoUp;
+  }
+  return path.resolve(import.meta.dirname, '../../..');
+}
+
 export function createForgeFlowServer(options?: {
   dbPath?: string;
   workspacesRoot?: string;
@@ -185,7 +215,7 @@ export function createForgeFlowServer(options?: {
   maxConcurrency?: number;
   maxBodyBytes?: number;
 }): ServerApp {
-  const rootDir = path.resolve(import.meta.dirname, '../..');
+  const rootDir = resolveRepoRootDir();
   const dbPath = options?.dbPath ?? path.join(rootDir, 'data/forgeflow.sqlite');
   const workspacesRoot = options?.workspacesRoot ?? path.join(rootDir, 'data/workspaces');
   const staticDir = options?.staticDir ?? path.join(rootDir, 'dist/web');
@@ -205,6 +235,7 @@ export function createForgeFlowServer(options?: {
   orchestrator.setPreviewManager(previewManager);
   watchdog.start();
   const loginLimiter = new LoginRateLimiter();
+  db.pruneExpiredSessions();
   orchestrator.recoverInterruptedRuns();
 
   const sseClients = new Set<ServerResponse>();
@@ -220,7 +251,12 @@ export function createForgeFlowServer(options?: {
   };
   orchestrator.on('stream', onStream);
 
+  let heartbeatTicks = 0;
   const sseHeartbeat = setInterval(() => {
+    heartbeatTicks += 1;
+    if (heartbeatTicks % 30 === 0) {
+      db.pruneExpiredSessions();
+    }
     for (const client of sseClients) {
       if (client.writableEnded || client.destroyed) {
         sseClients.delete(client);
@@ -241,6 +277,23 @@ export function createForgeFlowServer(options?: {
     const pathname = url.pathname;
 
     try {
+      // Prevent same-origin preview pages (/preview/:runId/*) from invoking ForgeFlow platform APIs
+      if (pathname.startsWith('/api/')) {
+        const referer = String(req.headers.referer ?? '').trim();
+        if (referer) {
+          try {
+            const refPath = new URL(referer, 'http://127.0.0.1').pathname;
+            if (refPath.startsWith('/preview/')) {
+              return sendJson(res, 403, {
+                error: 'PREVIEW_ISOLATION_BLOCKED: 实时预览沙箱禁止调用 ForgeFlow 平台管理 API',
+              });
+            }
+          } catch {
+            // ignore malformed referer
+          }
+        }
+      }
+
       // ---- Public Health & Auth Endpoints ----
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
@@ -960,7 +1013,9 @@ export function createForgeFlowServer(options?: {
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const candidate = path.resolve(staticDir, rel);
         const targetFile =
-          candidate.startsWith(staticDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+          isPathInsideRoot(staticDir, candidate) &&
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isFile()
             ? candidate
             : path.join(staticDir, 'index.html');
         if (fs.existsSync(targetFile)) {
@@ -1028,7 +1083,7 @@ export function createForgeFlowServer(options?: {
   return { server, db, orchestrator, watchdog, previewManager, runners, auth, gracefulShutdown };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const port = Number(process.env.PORT ?? 4318);
   const app = createForgeFlowServer();
   app.server.listen(port, '0.0.0.0', () => {

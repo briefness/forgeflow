@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { redactSecrets } from './security.js';
+import { assertSafeResolvedUrl, redactSecrets } from './security.js';
 
 export interface NotificationPayload {
   event:
@@ -63,10 +63,12 @@ export async function sendWebhookNotification(
   }
 
   try {
-    const res = await fetch(url, {
+    const safeUrl = await assertSafeResolvedUrl(url, 'Webhook URL');
+    const res = await fetch(safeUrl, {
       method: 'POST',
       headers,
       body: rawBody,
+      redirect: 'error',
       signal: AbortSignal.timeout(8_000),
     });
     return { sent: res.ok, status: res.status };

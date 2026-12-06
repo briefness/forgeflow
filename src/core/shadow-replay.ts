@@ -3,6 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import zlib from 'node:zlib';
 import type { VerificationCheckItem } from './runtime-verifier.js';
+import { assertSafeResolvedUrl } from './security.js';
 
 export interface ShadowEndpointDiff {
   path: string;
@@ -63,7 +64,8 @@ export async function runShadowTrafficReplay(params: {
   paths?: string[];
 }): Promise<{ report: ShadowReplayReport; check: VerificationCheckItem }> {
   const tStart = performance.now();
-  const prodOrigin = new URL(params.productionUrl).origin;
+  const safeProdUrl = await assertSafeResolvedUrl(params.productionUrl, '影子流量生产地址');
+  const prodOrigin = new URL(safeProdUrl).origin;
   const stagingOrigin = new URL(params.stagingBaseUrl).origin;
   const targetPaths =
     params.paths && params.paths.length > 0 ? params.paths : ['/api/health', '/api/items'];

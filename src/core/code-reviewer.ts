@@ -35,9 +35,29 @@ const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', 
  * that conventional smoke/unit tests frequently miss (SQL interpolation, shell injection,
  * DOM XSS sinks, unbounded deletes).
  */
-export function runDeterministicAdversarialAudit(workspacePath: string): CodeReviewFinding[] {
+export function runDeterministicAdversarialAudit(
+  workspacePath: string,
+  options?: { changedFilesOnly?: string[] | null }
+): CodeReviewFinding[] {
   const findings: CodeReviewFinding[] = [];
   if (!fs.existsSync(workspacePath)) return findings;
+  const changedSet =
+    options?.changedFilesOnly !== undefined && options?.changedFilesOnly !== null
+      ? new Set(options.changedFilesOnly)
+      : null;
+
+  const pushFinding = (rel: string, finding: CodeReviewFinding) => {
+    const isUntouchedLegacy = changedSet !== null && !changedSet.has(rel);
+    if (isUntouchedLegacy) {
+      findings.push({
+        ...finding,
+        severity: 'medium',
+        detail: `[存量未改动文件 · 不阻断] ${finding.detail}`,
+      });
+    } else {
+      findings.push(finding);
+    }
+  };
 
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -56,7 +76,7 @@ export function runDeterministicAdversarialAudit(workspacePath: string): CodeRev
         /\b(?:prepare|exec|query)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(content) &&
         /\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b/i.test(content)
       ) {
-        findings.push({
+        pushFinding(rel, {
           severity: 'critical',
           category: 'security',
           file: rel,
@@ -67,7 +87,7 @@ export function runDeterministicAdversarialAudit(workspacePath: string): CodeRev
 
       // 2. Shell command string interpolation via exec / execSync
       if (/\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(content)) {
-        findings.push({
+        pushFinding(rel, {
           severity: 'critical',
           category: 'security',
           file: rel,
@@ -78,7 +98,7 @@ export function runDeterministicAdversarialAudit(workspacePath: string): CodeRev
 
       // 3. Dangerous DOM XSS sinks
       if (/\.(?:innerHTML|outerHTML)\s*=|dangerouslySetInnerHTML|v-html\s*=/.test(content)) {
-        findings.push({
+        pushFinding(rel, {
           severity: 'critical',
           category: 'security',
           file: rel,
@@ -89,7 +109,7 @@ export function runDeterministicAdversarialAudit(workspacePath: string): CodeRev
 
       // 4. Unbounded DELETE without WHERE inside runtime SQL
       if (/['"`]\s*DELETE\s+FROM\s+[a-zA-Z0-9_]+\s*;?\s*['"`]/i.test(content)) {
-        findings.push({
+        pushFinding(rel, {
           severity: 'critical',
           category: 'logic',
           file: rel,
@@ -100,6 +120,7 @@ export function runDeterministicAdversarialAudit(workspacePath: string): CodeRev
 
       // 5. Missing timeout on external fetch in backend services (advisory)
       if (
+        (changedSet === null || changedSet.has(rel)) &&
         /\bfetch\s*\(/.test(content) &&
         !content.includes('AbortSignal.timeout') &&
         !content.includes('AbortController') &&
@@ -206,8 +227,11 @@ export function buildCodeReviewReport(params: {
   workspacePath: string;
   reviewerName: string;
   aiReviewRaw?: string | null;
+  changedFilesOnly?: string[] | null;
 }): CodeReviewReport {
-  const deterministic = runDeterministicAdversarialAudit(params.workspacePath);
+  const deterministic = runDeterministicAdversarialAudit(params.workspacePath, {
+    changedFilesOnly: params.changedFilesOnly,
+  });
   const aiParsed = params.aiReviewRaw ? parseAdversarialReviewJson(params.aiReviewRaw) : null;
   const findings = [...deterministic, ...(aiParsed?.findings ?? [])];
   const criticalCount = findings.filter((f) => f.severity === 'critical').length;

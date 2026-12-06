@@ -108,7 +108,7 @@ describe('Brownfield Legacy Repository Support (Auto-Detect Commands, Diff-Only 
     expect(() => validateSandboxImage('node:22; rm -rf /')).toThrow(/不合法/);
   });
 
-  it('2. Diff-Only Quality & Security Gates ignore untouched legacy debt while strictly blocking newly introduced defects + Git-Diff Mutation targets arbitrary legacy paths', () => {
+  it('2. Diff-Only Quality & Security Gates ignore untouched legacy debt while strictly blocking newly introduced defects + Git-Diff Mutation targets arbitrary legacy paths', async () => {
     const ws = makeTempDir('ff-bf-diff-');
     fs.mkdirSync(path.join(ws, 'lib'), { recursive: true });
     fs.mkdirSync(path.join(ws, 'tests'), { recursive: true });
@@ -187,7 +187,7 @@ describe('Brownfield Legacy Repository Support (Auto-Detect Commands, Diff-Only 
     );
 
     // Git-Diff Mutation Testing automatically targets modified `lib/pricing.mjs` and kills mutants!
-    const mut = runIncrementalMutationTesting(ws, 'node tests/pricing.test.mjs', 4, {
+    const mut = await runIncrementalMutationTesting(ws, 'node tests/pricing.test.mjs', 4, {
       changedFiles: changed,
     });
     expect(mut.report.totalMutants).toBeGreaterThanOrEqual(2);

@@ -209,6 +209,7 @@ export class TeamAuthService {
     }
     const token = generateSessionToken();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    this.db.pruneExpiredSessions();
     this.db.insertSession(crypto.randomUUID(), found.user.id, hashToken(token), expiresAt);
     return { user: found.user, token };
   }

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 
 const REDACT_PATTERNS: { name: string; regex: RegExp; replacement: string }[] = [
@@ -310,4 +312,144 @@ function writeEnvFile(filePath: string, map: Map<string, string>): void {
     lines.push(`${k}="${escaped}"`);
   }
   fs.writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
+}
+
+// ---- Path Boundary, Subprocess Secret Isolation & SSRF Guards ----
+
+export function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
+  const root = path.resolve(rootDir);
+  const target = path.resolve(targetPath);
+  return target === root || target.startsWith(`${root}${path.sep}`);
+}
+
+const PLATFORM_PRIVATE_ENV_KEYS = new Set([
+  'FORGEFLOW_MASTER_KEY',
+  'FORGEFLOW_WEBHOOK_SECRET',
+  'FORGEFLOW_DEPLOY_WEBHOOK_SECRET',
+  'FORGEFLOW_DEPLOY_WEBHOOK_TOKEN',
+  'FORGEFLOW_DEPLOY_TOKEN',
+  'FORGEFLOW_CHATOPS_TOKEN',
+  'FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN',
+]);
+
+/**
+ * Builds a subprocess environment stripped of ForgeFlow's own platform master keys
+ * and signing secrets so untrusted project code cannot exfiltrate them.
+ */
+export function buildSafeSubprocessEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !PLATFORM_PRIVATE_ENV_KEYS.has(k)) {
+      clean[k] = v;
+    }
+  }
+  if (extra) {
+    Object.assign(clean, extra);
+  }
+  return clean;
+}
+
+export function isStrictExternalUrlPolicy(): boolean {
+  if (process.env.FORGEFLOW_ALLOW_PRIVATE_URLS === 'true') return false;
+  return (
+    process.env.NODE_ENV === 'production' || process.env.FORGEFLOW_SSRF_STRICT === 'true'
+  );
+}
+
+const METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '100.100.100.200',
+  'metadata.google.internal',
+  'metadata',
+  'fd00:ec2::254',
+]);
+
+function isCloudMetadataIp(ip: string): boolean {
+  const clean = ip.toLowerCase().replace(/^::ffff:/, '');
+  if (clean === '0.0.0.0' || clean === '100.100.100.200' || clean === 'fd00:ec2::254') {
+    return true;
+  }
+  if (clean.startsWith('169.254.')) return true;
+  return false;
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const raw = ip.toLowerCase();
+  if (raw === '::1' || raw === '::') return true;
+  if (raw.startsWith('fc') || raw.startsWith('fd') || raw.startsWith('fe80:')) return true;
+
+  const v4 = raw.replace(/^::ffff:/, '');
+  const parts = v4.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a = 0, b = 0] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+export function validateExternalHttpUrl(rawUrl: string, label = 'URL'): string {
+  const clean = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error(`${label} 格式不合法，必须以 http:// 或 https:// 开头`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${label} 仅支持 http:// 或 https:// 协议`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`SSRF_BLOCKED: ${label} 禁止在 URL 中内嵌账号密码凭据`);
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (METADATA_HOSTS.has(host) || isCloudMetadataIp(host)) {
+    throw new Error(`SSRF_BLOCKED: ${label} 命中云厂商元数据受保护地址 (${host})`);
+  }
+
+  if (isStrictExternalUrlPolicy()) {
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      (net.isIP(host) !== 0 && isPrivateOrLoopbackIp(host))
+    ) {
+      throw new Error(
+        `SSRF_BLOCKED: 生产严格模式下禁止将 ${label} 指向内网或回环地址 (${host})；内网私有部署如需放行请设置 FORGEFLOW_ALLOW_PRIVATE_URLS=true`
+      );
+    }
+  }
+  return clean;
+}
+
+export async function assertSafeResolvedUrl(rawUrl: string, label = 'URL'): Promise<string> {
+  const clean = validateExternalHttpUrl(rawUrl, label);
+  const parsed = new URL(clean);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+
+  if (net.isIP(host) !== 0) {
+    return clean;
+  }
+
+  if (isStrictExternalUrlPolicy()) {
+    let records: { address: string }[];
+    try {
+      records = await dns.lookup(host, { all: true });
+    } catch {
+      throw new Error(`SSRF_DNS_FAILED: 无法解析外部域名 ${host}`);
+    }
+    for (const rec of records) {
+      if (isCloudMetadataIp(rec.address) || isPrivateOrLoopbackIp(rec.address)) {
+        throw new Error(
+          `SSRF_BLOCKED: 域名 ${host} 解析到了受保护的内网/元数据 IP (${rec.address})`
+        );
+      }
+    }
+  }
+  return clean;
 }

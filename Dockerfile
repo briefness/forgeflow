@@ -1,10 +1,10 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@latest --activate
-COPY package.json pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile || pnpm install
+RUN corepack enable && corepack prepare pnpm@10.12.2 --activate
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY . .
-RUN pnpm build
+RUN pnpm build && CI=true pnpm prune --prod
 
 FROM node:22-alpine AS runner
 WORKDIR /app
@@ -23,12 +23,9 @@ RUN apk add --no-cache git docker-cli openssh-client ca-certificates \
        && fc-cache -f; \
      fi
 
-RUN corepack enable && corepack prepare pnpm@latest --activate
 COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/src ./src
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/tsconfig.json ./
 
 ENV NODE_ENV=production
 ENV PORT=4318
@@ -40,4 +37,4 @@ VOLUME ["/app/data"]
 EXPOSE 4318
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:4318/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["pnpm", "start"]
+CMD ["node", "dist/server/server/index.js"]

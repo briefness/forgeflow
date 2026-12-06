@@ -15,7 +15,9 @@ import { api } from './lib/api.js';
 import { parseMarkdownBlocks } from './lib/markdown.js';
 import CreateProjectModal from './components/CreateProjectModal.vue';
 import GateBanner from './components/GateBanner.vue';
+import OpsPanel from './components/OpsPanel.vue';
 import ProjectSettingsModal from './components/ProjectSettingsModal.vue';
+import QualityVerificationPanel from './components/QualityVerificationPanel.vue';
 import TeamAuthModal from './components/TeamAuthModal.vue';
 
 type ActiveTab = 'files' | 'logs' | 'quality' | 'ops' | 'repairs' | 'audit' | 'secrets' | 'profiles';
@@ -58,18 +60,7 @@ const iterationChangeRequest = ref('');
 const newSecretKey = ref('');
 const newSecretValue = ref('');
 
-const selectedRollbackTag = ref('');
-const rollbackReason = ref('');
-const incidentTitle = ref('');
-const incidentSeverity = ref<IncidentSeverity>('critical');
-const incidentDetail = ref('');
-const incidentAutoRollback = ref(true);
-
 const previewBusy = ref(false);
-const newFlagKey = ref('');
-const newFlagDesc = ref('');
-const newLessonTitle = ref('');
-const newLessonRule = ref('');
 
 let unsubscribeSse: (() => void) | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -341,6 +332,7 @@ async function handleSaveSecret() {
 
 async function handleDeleteSecret(key: string) {
   if (!selectedProject.value) return;
+  if (!window.confirm(`确认删除隔离密钥「${key}」？删除后下次构建与部署将不再生效。`)) return;
   await api.deleteSecret(selectedProject.value.id, key);
   await refreshSelectedRun();
   showToast(`已删除环境变量 ${key}`);
@@ -379,16 +371,27 @@ async function handleProbeProduction() {
   }
 }
 
-async function handleInstantRollback(targetTag?: string, incidentId?: string) {
+async function handleInstantRollback(payload: {
+  targetTag?: string;
+  reason?: string;
+  incidentId?: string;
+}) {
   if (!selectedProject.value || actionBusy.value) return;
+  const tagLabel = payload.targetTag || '上一稳定版本';
+  if (
+    !window.confirm(
+      `确认将项目「${selectedProject.value.name}」紧急回滚至 ${tagLabel} 并触发生产重新部署？`
+    )
+  ) {
+    return;
+  }
   actionBusy.value = true;
   try {
     const res = await api.rollbackProject(selectedProject.value.id, {
-      targetTag: targetTag || selectedRollbackTag.value || undefined,
-      reason: rollbackReason.value.trim() || undefined,
-      incidentId,
+      targetTag: payload.targetTag,
+      reason: payload.reason,
+      incidentId: payload.incidentId,
     });
-    rollbackReason.value = '';
     await refreshProjectsAndRun();
     showToast(
       `已秒级止损回滚至稳定版本 ${res.rolledBackTo}${res.redeployed ? '，并已触发线上重新部署' : ''}`
@@ -400,18 +403,16 @@ async function handleInstantRollback(targetTag?: string, incidentId?: string) {
   }
 }
 
-async function handleReportIncident() {
-  if (!selectedProject.value || !incidentTitle.value.trim() || actionBusy.value) return;
+async function handleReportIncident(payload: {
+  title: string;
+  errorDetail: string;
+  severity: IncidentSeverity;
+  autoRollback: boolean;
+}) {
+  if (!selectedProject.value || !payload.title.trim() || actionBusy.value) return;
   actionBusy.value = true;
   try {
-    const res = await api.reportIncident(selectedProject.value.id, {
-      title: incidentTitle.value.trim(),
-      errorDetail: incidentDetail.value.trim() || incidentTitle.value.trim(),
-      severity: incidentSeverity.value,
-      autoRollback: incidentAutoRollback.value,
-    });
-    incidentTitle.value = '';
-    incidentDetail.value = '';
+    const res = await api.reportIncident(selectedProject.value.id, payload);
     await refreshProjectsAndRun();
     showToast(
       res.rollbackTag
@@ -483,18 +484,16 @@ async function handleStopPreview() {
   }
 }
 
-async function handleAddFlag() {
-  if (!selectedProject.value || !newFlagKey.value.trim()) return;
+async function handleAddFlag(payload: { key: string; description: string }) {
+  if (!selectedProject.value || !payload.key.trim()) return;
   actionBusy.value = true;
   try {
     await api.upsertFlag(selectedProject.value.id, {
-      key: newFlagKey.value.trim(),
+      key: payload.key.trim(),
       enabled: true,
       rolloutPercent: 100,
-      description: newFlagDesc.value.trim(),
+      description: payload.description.trim(),
     });
-    newFlagKey.value = '';
-    newFlagDesc.value = '';
     await refreshSelectedRun();
     showToast('特性开关已保存（自动注入构建与发布环境）');
   } catch (err) {
@@ -504,18 +503,22 @@ async function handleAddFlag() {
   }
 }
 
-async function handleToggleFlag(key: string, nextEnabled: boolean, description: string) {
+async function handleToggleFlag(payload: {
+  key: string;
+  enabled: boolean;
+  description: string;
+}) {
   if (!selectedProject.value) return;
   actionBusy.value = true;
   try {
     await api.upsertFlag(selectedProject.value.id, {
-      key,
-      enabled: nextEnabled,
-      rolloutPercent: nextEnabled ? 100 : 0,
-      description,
+      key: payload.key,
+      enabled: payload.enabled,
+      rolloutPercent: payload.enabled ? 100 : 0,
+      description: payload.description,
     });
     await refreshSelectedRun();
-    showToast(`特性开关 ${key} 已${nextEnabled ? '开启' : '秒级熔断关闭'}`);
+    showToast(`特性开关 ${payload.key} 已${payload.enabled ? '开启' : '秒级熔断关闭'}`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : '切换开关失败');
   } finally {
@@ -534,17 +537,15 @@ async function handleDeleteFlag(key: string) {
   }
 }
 
-async function handleAddLesson() {
-  if (!selectedProject.value || !newLessonTitle.value.trim() || !newLessonRule.value.trim()) return;
+async function handleAddLesson(payload: { title: string; rule: string }) {
+  if (!selectedProject.value || !payload.title.trim() || !payload.rule.trim()) return;
   actionBusy.value = true;
   try {
     await api.addLesson(selectedProject.value.id, {
       category: 'manual',
-      title: newLessonTitle.value.trim(),
-      rule: newLessonRule.value.trim(),
+      title: payload.title.trim(),
+      rule: payload.rule.trim(),
     });
-    newLessonTitle.value = '';
-    newLessonRule.value = '';
     await refreshSelectedRun();
     showToast('已写入项目踩坑免疫记忆库，后续所有迭代自动注入 AI 提示词');
   } catch (err) {
@@ -565,17 +566,14 @@ async function handleDeleteLesson(lessonId: string) {
   }
 }
 
-function incidentStatusLabel(status: string): string {
-  const map: Record<string, string> = {
-    open: '待处理',
-    rolled_back: '已回滚止损',
-    hotfix_running: 'AI 热修中',
-    resolved: '已闭环解决',
-  };
-  return map[status] ?? status;
-}
-
 async function handleDeleteProject(project: ProjectRecord) {
+  if (
+    !window.confirm(
+      `确认永久删除项目「${project.name}」及其运行记录与本地工作区文件？该操作不可恢复。`
+    )
+  ) {
+    return;
+  }
   try {
     await api.deleteProject(project.id);
     if (selectedProjectId.value === project.id) {
@@ -1407,792 +1405,30 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Tab 1.6: Quality Scorecard & AC Traceability -->
-          <div v-else-if="activeTab === 'quality'" class="space-y-4">
-            <div
-              v-if="!runDetail?.qualityScorecard"
-              class="surface-subtle rounded-2xl p-6 text-center text-sm text-[var(--text-muted)]"
-            >
-              质量评分卡将在 S5 预发验收阶段自动生成，评估代码规范、Spec-to-Test AC 覆盖率与产品就绪度。
-            </div>
-            <template v-else>
-              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-                <div class="surface-subtle rounded-2xl p-4">
-                  <div class="text-xs text-[var(--text-muted)]">综合质量评分</div>
-                  <div class="text-2xl font-bold mt-1 flex items-center gap-2">
-                    <span>{{ runDetail.qualityScorecard.overallScore }}/100</span>
-                    <span
-                      class="text-[11px] px-2 py-0.5 rounded-full font-semibold"
-                      :class="
-                        runDetail.qualityScorecard.passed
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                      "
-                    >
-                      {{ runDetail.qualityScorecard.passed ? 'PASSED' : 'FAILED' }}
-                    </span>
-                  </div>
-                </div>
-                <div class="surface-subtle rounded-2xl p-4">
-                  <div class="text-xs text-[var(--text-muted)]">代码质量</div>
-                  <div class="text-2xl font-bold mt-1">{{ runDetail.qualityScorecard.codeQualityScore }}/100</div>
-                </div>
-                <div class="surface-subtle rounded-2xl p-4">
-                  <div class="text-xs text-[var(--text-muted)]">AC 验收覆盖率</div>
-                  <div class="text-2xl font-bold mt-1">{{ runDetail.qualityScorecard.acCoveragePercent }}%</div>
-                </div>
-                <div class="surface-subtle rounded-2xl p-4">
-                  <div class="text-xs text-[var(--text-muted)]">产品就绪度</div>
-                  <div class="text-2xl font-bold mt-1">{{ runDetail.qualityScorecard.productReadinessScore }}/100</div>
-                </div>
-              </div>
-
-              <div class="surface-subtle rounded-2xl p-4 space-y-2.5">
-                <div class="text-xs font-semibold">Spec-to-Test 验收标准追溯矩阵</div>
-                <div class="flex flex-wrap gap-2">
-                  <span
-                    v-for="ac in runDetail.qualityScorecard.specAcIds"
-                    :key="ac"
-                    class="font-mono text-xs px-2.5 py-1 rounded-lg font-medium"
-                    :class="
-                      runDetail.qualityScorecard.coveredAcIds.includes(ac)
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    "
-                  >
-                    {{ runDetail.qualityScorecard.coveredAcIds.includes(ac) ? '✓' : '✕' }} {{ ac }}
-                  </span>
-                  <span v-if="runDetail.qualityScorecard.specAcIds.length === 0" class="text-xs text-[var(--text-muted)]">
-                    未在 02-spec.md 中检测到 AC-N 编号
-                  </span>
-                </div>
-              </div>
-
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div class="surface-subtle rounded-2xl p-4 space-y-2">
-                  <div class="text-xs font-semibold text-rose-600 dark:text-rose-300">
-                    阻塞项 Blockers ({{ runDetail.qualityScorecard.blockers.length }})
-                  </div>
-                  <ul v-if="runDetail.qualityScorecard.blockers.length" class="space-y-1.5 text-xs">
-                    <li
-                      v-for="(b, idx) in runDetail.qualityScorecard.blockers"
-                      :key="idx"
-                      class="rounded-xl p-2.5 bg-rose-500/10"
-                    >
-                      <span class="font-mono font-semibold">[{{ b.rule }}]</span>
-                      <span class="font-mono text-[var(--text-muted)] ml-1">{{ b.file }}</span>
-                      <div class="mt-0.5">{{ b.detail }}</div>
-                    </li>
-                  </ul>
-                  <div v-else class="text-xs text-emerald-700 dark:text-emerald-300">零阻塞问题</div>
-                </div>
-
-                <div class="surface-subtle rounded-2xl p-4 space-y-2">
-                  <div class="text-xs font-semibold text-amber-700 dark:text-amber-300">
-                    优化建议 Warnings ({{ runDetail.qualityScorecard.warnings.length }})
-                  </div>
-                  <ul v-if="runDetail.qualityScorecard.warnings.length" class="space-y-1.5 text-xs">
-                    <li
-                      v-for="(w, idx) in runDetail.qualityScorecard.warnings"
-                      :key="idx"
-                      class="rounded-xl p-2.5 bg-amber-500/10"
-                    >
-                      <span class="font-mono font-semibold">[{{ w.rule }}]</span>
-                      <span class="font-mono text-[var(--text-muted)] ml-1">{{ w.file }}</span>
-                      <div class="mt-0.5">{{ w.detail }}</div>
-                    </li>
-                  </ul>
-                  <div v-else class="text-xs text-[var(--text-muted)]">无额外警告</div>
-                </div>
-              </div>
-
-              <!-- Independent Adversarial Code Review Report -->
-              <div
-                v-if="runDetail.codeReviewReport"
-                class="surface-subtle rounded-2xl p-4 space-y-2 text-xs"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
-                    <span class="font-semibold">独立对抗式代码审查</span>
-                    <span class="font-mono text-[10px] text-[var(--text-muted)]">
-                      {{ runDetail.codeReviewReport.reviewer }}
-                    </span>
-                  </div>
-                  <span
-                    class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                    :class="
-                      runDetail.codeReviewReport.approved
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    "
-                  >
-                    {{ runDetail.codeReviewReport.approved ? 'APPROVED' : 'BLOCKED' }}
-                  </span>
-                </div>
-                <div class="text-[var(--text-muted)]">{{ runDetail.codeReviewReport.summary }}</div>
-                <ul v-if="runDetail.codeReviewReport.findings.length > 0" class="space-y-1.5 pt-1">
-                  <li
-                    v-for="(f, idx) in runDetail.codeReviewReport.findings"
-                    :key="idx"
-                    class="rounded-xl p-2.5"
-                    :class="f.severity === 'critical' ? 'bg-rose-500/15' : 'bg-amber-500/10'"
-                  >
-                    <span class="font-mono font-semibold uppercase">[{{ f.severity }} · {{ f.category }}]</span>
-                    <span class="font-mono text-[var(--text-muted)] ml-1">{{ f.file }}</span>
-                    <div class="font-medium mt-0.5">{{ f.title }}</div>
-                    <div class="text-[var(--text-muted)]">{{ f.detail }}</div>
-                  </li>
-                </ul>
-              </div>
-
-              <!-- 4-Dimensional Runtime Verification Suite -->
-              <div v-if="runDetail.verificationReport" class="pt-3 border-t border-slate-500/15 space-y-3">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <h3 class="text-sm font-bold">
-                    S5 四维运行时实战验证（UI 交互契约 · 动态安全 DAST · 弱网断连韧性 · 并发性能基线）
-                  </h3>
-                  <span
-                    class="text-xs font-semibold px-2.5 py-0.5 rounded-full tabular-nums"
-                    :class="
-                      runDetail.verificationReport.passed
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    "
-                  >
-                    {{ runDetail.verificationReport.overallScore }}/100 · {{ runDetail.verificationReport.passed ? '全部通过' : '存在未通过项' }}
-                  </span>
-                </div>
-
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-                  <div class="surface-subtle rounded-2xl p-3.5">
-                    <div class="text-xs text-[var(--text-muted)]">UI 与契约冒烟</div>
-                    <div class="text-lg font-bold mt-1">{{ runDetail.verificationReport.dimensions.uiContract.score }}/100</div>
-                  </div>
-                  <div class="surface-subtle rounded-2xl p-3.5">
-                    <div class="text-xs text-[var(--text-muted)]">动态安全渗透 (DAST)</div>
-                    <div class="text-lg font-bold mt-1">{{ runDetail.verificationReport.dimensions.securityDast.score }}/100</div>
-                  </div>
-                  <div class="surface-subtle rounded-2xl p-3.5">
-                    <div class="text-xs text-[var(--text-muted)]">弱网与断连韧性</div>
-                    <div class="text-lg font-bold mt-1">{{ runDetail.verificationReport.dimensions.networkResilience.score }}/100</div>
-                  </div>
-                  <div class="surface-subtle rounded-2xl p-3.5">
-                    <div class="text-xs text-[var(--text-muted)]">并发压测 P95 / 吞吐</div>
-                    <div class="text-lg font-bold mt-1">
-                      <template v-if="runDetail.verificationReport.performance">
-                        {{ runDetail.verificationReport.performance.p95Ms }}ms · {{ runDetail.verificationReport.performance.rps }} rps
-                      </template>
-                      <template v-else>—</template>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Advanced Reliability Gates Strip (Mutation Testing + Argos Pixel Diff + Shadow Replay) -->
-                <div
-                  v-if="runDetail.verificationReport.mutationTest || runDetail.verificationReport.visualDiff || runDetail.verificationReport.shadowReplay"
-                  class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs tabular-nums"
-                >
-                  <div v-if="runDetail.verificationReport.mutationTest" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="text-[11px] text-[var(--text-muted)]">增量变异测试（防 AI 写水测试）</div>
-                      <div class="font-semibold mt-0.5">
-                        得分 {{ runDetail.verificationReport.mutationTest.scorePercent }}%
-                        （击杀 {{ runDetail.verificationReport.mutationTest.killed }}/{{ runDetail.verificationReport.mutationTest.totalMutants }}）
-                      </div>
-                    </div>
-                    <span
-                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
-                      :class="runDetail.verificationReport.mutationTest.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
-                    >
-                      {{ runDetail.verificationReport.mutationTest.passed ? 'PASS' : 'FAIL' }}
-                    </span>
-                  </div>
-                  <div v-if="runDetail.verificationReport.visualDiff" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="text-[11px] text-[var(--text-muted)]">Argos 像素级基线对比</div>
-                      <div class="font-semibold mt-0.5">
-                        最大像素变化 {{ runDetail.verificationReport.visualDiff.maxDiffPercent }}%
-                      </div>
-                    </div>
-                    <span
-                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
-                      :class="runDetail.verificationReport.visualDiff.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
-                    >
-                      {{ runDetail.verificationReport.visualDiff.passed ? 'PASS' : 'FAIL' }}
-                    </span>
-                  </div>
-                  <div v-if="runDetail.verificationReport.shadowReplay" class="surface-subtle rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div class="text-[11px] text-[var(--text-muted)]">影子流量回放（生产 vs 预发）</div>
-                      <div class="font-semibold mt-0.5">
-                        {{ runDetail.verificationReport.shadowReplay.endpoints.length }} 条契约比对
-                      </div>
-                    </div>
-                    <span
-                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
-                      :class="runDetail.verificationReport.shadowReplay.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
-                    >
-                      {{ runDetail.verificationReport.shadowReplay.passed ? 'PASS' : 'FAIL' }}
-                    </span>
-                  </div>
-                </div>
-
-                <ul class="space-y-1.5 text-xs">
-                  <li
-                    v-for="chk in runDetail.verificationReport.checks"
-                    :key="chk.id"
-                    class="surface-subtle rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div class="min-w-0 space-y-0.5">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <span
-                          class="font-mono text-[10px] px-1.5 py-0.5 rounded font-semibold"
-                          :class="
-                            chk.passed
-                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                          "
-                        >
-                          {{ chk.passed ? 'PASS' : 'FAIL' }}
-                        </span>
-                        <span class="font-semibold">{{ chk.title }}</span>
-                        <span class="font-mono text-[10px] text-[var(--text-muted)]">{{ chk.id }}</span>
-                      </div>
-                      <div class="text-[var(--text-muted)]">{{ chk.detail }}</div>
-                    </div>
-                    <span class="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
-                      {{ chk.durationMs }}ms
-                    </span>
-                  </li>
-                </ul>
-
-                <!-- Requirement-Driven Business Acceptance Scenarios Trace -->
-                <div
-                  v-if="runDetail.verificationReport.scenarioResults && runDetail.verificationReport.scenarioResults.length > 0"
-                  class="pt-2 space-y-2.5"
-                >
-                  <div class="text-xs font-semibold">
-                    业务验收剧本与交互/跳转逐步留痕 ({{ runDetail.verificationReport.scenarioResults.length }})
-                  </div>
-                  <div class="space-y-2.5">
-                    <div
-                      v-for="sc in runDetail.verificationReport.scenarioResults"
-                      :key="sc.id"
-                      class="surface-subtle rounded-2xl p-3.5 space-y-2 text-xs"
-                    >
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="flex flex-wrap items-center gap-2">
-                          <span
-                            class="font-mono text-[10px] px-1.5 py-0.5 rounded font-semibold"
-                            :class="
-                              sc.passed
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                            "
-                          >
-                            {{ sc.passed ? 'PASS' : 'FAIL' }}
-                          </span>
-                          <span class="font-semibold">{{ sc.title }}</span>
-                          <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300">
-                            {{ sc.kind === 'browser' ? 'Chrome CDP 真实点击/跳转' : '业务接口规则' }}
-                          </span>
-                        </div>
-                        <span class="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                          {{ sc.steps.length }} 步 · {{ sc.durationMs }}ms
-                        </span>
-                      </div>
-
-                      <ol class="space-y-1 pl-1">
-                        <li
-                          v-for="st in sc.steps"
-                          :key="st.index"
-                          class="flex flex-wrap items-start justify-between gap-2 rounded-lg px-2.5 py-1.5"
-                          :class="st.passed ? 'bg-slate-500/5' : 'bg-rose-500/15'"
-                        >
-                          <div class="min-w-0">
-                            <span class="font-mono text-[10px] text-[var(--text-muted)] mr-1.5">
-                              #{{ st.index }} {{ st.action }}
-                            </span>
-                            <span>{{ st.summary }}</span>
-                            <div v-if="st.error" class="text-rose-700 dark:text-rose-300 mt-0.5 font-mono text-[11px]">
-                              ✕ {{ st.error }}
-                            </div>
-                          </div>
-                          <span class="font-mono text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
-                            {{ st.durationMs }}ms
-                          </span>
-                        </li>
-                      </ol>
-
-                      <div
-                        v-if="sc.forensics"
-                        class="rounded-xl p-2.5 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 space-y-1 font-mono"
-                      >
-                        <div>
-                          失败现场：Step #{{ sc.forensics.failedStepIndex }} · URL={{ sc.forensics.currentUrl || '—' }}
-                        </div>
-                        <div>
-                          Console 报错：{{ sc.forensics.consoleErrors.length }} · 未捕获异常：{{ sc.forensics.pageExceptions.length }} · 异常 API：{{ sc.forensics.failedNetworkRequests.length }}
-                        </div>
-                        <div
-                          v-for="(nr, nIdx) in sc.forensics.failedNetworkRequests"
-                          :key="nIdx"
-                          class="rounded-lg bg-rose-500/10 p-1.5 text-[10px] break-all"
-                        >
-                          {{ nr.method }} {{ nr.url }} → HTTP {{ nr.status }}
-                          <span v-if="nr.responseBody"> · 响应：{{ nr.responseBody }}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Multimodal VLM Visual QA Card -->
-                <div
-                  v-if="runDetail.verificationReport.visualQa"
-                  class="surface-subtle rounded-2xl p-3.5 space-y-2 text-xs"
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <span class="font-semibold">多模态 AI 视觉 QA（看截图审白屏/排版/遮挡）</span>
-                      <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-700 dark:text-purple-300">
-                        {{ runDetail.verificationReport.visualQa.mode === 'vlm' ? runDetail.verificationReport.visualQa.provider : 'PNG 完整性兜底' }}
-                      </span>
-                    </div>
-                    <span
-                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums"
-                      :class="
-                        runDetail.verificationReport.visualQa.passed
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                      "
-                    >
-                      {{ runDetail.verificationReport.visualQa.score }}/100 · {{ runDetail.verificationReport.visualQa.passed ? '通过' : '发现视觉缺陷' }}
-                    </span>
-                  </div>
-                  <div class="text-[var(--text-muted)]">{{ runDetail.verificationReport.visualQa.summary }}</div>
-                  <ul v-if="runDetail.verificationReport.visualQa.findings.length > 0" class="space-y-1.5 pt-1">
-                    <li
-                      v-for="(vf, vIdx) in runDetail.verificationReport.visualQa.findings"
-                      :key="vIdx"
-                      class="rounded-xl p-2"
-                      :class="vf.severity === 'critical' ? 'bg-rose-500/15' : 'bg-amber-500/10'"
-                    >
-                      <span class="font-mono font-semibold uppercase">[{{ vf.severity }} · {{ vf.category }}]</span>
-                      <span class="font-mono text-[var(--text-muted)] ml-1">{{ vf.screenshot }}</span>
-                      <div class="font-medium mt-0.5">{{ vf.title }}</div>
-                      <div class="text-[var(--text-muted)]">{{ vf.detail }}</div>
-                    </li>
-                  </ul>
-                </div>
-
-                <!-- Real Browser / Device Verification Screenshots Gallery -->
-                <div v-if="runDetail.screenshots.length > 0" class="pt-2 space-y-2.5">
-                  <div class="text-xs font-semibold">多端真实验收与业务节点截图留痕 ({{ runDetail.screenshots.length }})</div>
-                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <figure
-                      v-for="shot in runDetail.screenshots"
-                      :key="shot"
-                      class="surface-subtle rounded-2xl p-3 space-y-2 m-0"
-                    >
-                      <figcaption class="text-xs font-mono text-[var(--text-muted)] flex items-center justify-between">
-                        <span>{{ shot }}</span>
-                        <span>
-                          {{
-                            shot.startsWith('failure-')
-                              ? '失败现场取证'
-                              : shot.startsWith('scenario-')
-                                ? '业务节点截图'
-                                : shot.includes('desktop')
-                                  ? 'Desktop 1280×800'
-                                  : shot.includes('mobile')
-                                    ? 'Mobile 390×844'
-                                    : 'Device'
-                          }}
-                        </span>
-                      </figcaption>
-                      <img
-                        :src="api.getScreenshotUrl(runDetail.run.id, shot)"
-                        :alt="shot"
-                        loading="lazy"
-                        class="w-full max-h-64 object-contain rounded-xl ring-1 ring-slate-500/20 bg-white dark:bg-slate-900"
-                      />
-                    </figure>
-                  </div>
-                </div>
-              </div>
-            </template>
-          </div>
+          <QualityVerificationPanel
+            v-else-if="activeTab === 'quality'"
+            :run-detail="runDetail"
+          />
 
           <!-- Tab 1.7: Day-2 Production Operations, Instant Rollback & Auto-Hotfix -->
-          <div v-else-if="activeTab === 'ops'" class="space-y-4">
-            <!-- Top Row: Watchdog Monitor + 1-Click Historical Rollback -->
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div class="surface-subtle rounded-2xl p-4 space-y-3">
-                <div class="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 class="text-sm font-semibold">上线后健康哨兵（Watchdog）</h3>
-                    <p class="text-xs text-[var(--text-muted)]">
-                      持续探测生产地址；连续 3 次异常自动建事故单并按策略先回滚止损
-                    </p>
-                  </div>
-                  <button
-                    v-if="canWrite && selectedProject?.productionUrl"
-                    type="button"
-                    :disabled="actionBusy"
-                    class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 shrink-0"
-                    @click="handleProbeProduction"
-                  >
-                    立即探测
-                  </button>
-                </div>
-
-                <div v-if="selectedProject?.productionUrl" class="rounded-xl p-3 surface-card text-xs space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-mono truncate">{{ selectedProject.productionUrl }}</span>
-                    <span
-                      class="px-2 py-0.5 rounded-full font-semibold shrink-0"
-                      :class="
-                        runDetail?.watchdogStatus?.state === 'healthy'
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : runDetail?.watchdogStatus?.state === 'failing'
-                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                      "
-                    >
-                      {{ runDetail?.watchdogStatus?.state ?? '待探测' }}
-                    </span>
-                  </div>
-                  <div class="text-[11px] text-[var(--text-muted)] tabular-nums">
-                    连续失败 {{ runDetail?.watchdogStatus?.consecutiveFailures ?? 0 }}/{{ runDetail?.watchdogStatus?.failureThreshold ?? 3 }}
-                    · 延迟 {{ runDetail?.watchdogStatus?.lastLatencyMs ?? '—' }} ms
-                    · 策略：{{ selectedProject.autoRollbackOnIncident ? '自动回滚' : '仅告警' }}{{ selectedProject.autoHotfixOnIncident ? ' + 自动 AI 热修' : '' }}
-                  </div>
-                  <div v-if="runDetail?.watchdogStatus?.lastError" class="text-[11px] text-rose-600 dark:text-rose-300">
-                    最近异常：{{ runDetail.watchdogStatus.lastError }}
-                  </div>
-                </div>
-                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)] flex items-center justify-between gap-2">
-                  <span>尚未配置生产健康地址 (productionUrl)。</span>
-                  <button
-                    v-if="canWrite"
-                    type="button"
-                    class="text-blue-600 dark:text-blue-400 font-medium underline shrink-0"
-                    @click="settingsModalOpen = true"
-                  >
-                    去项目设置配置
-                  </button>
-                </div>
-              </div>
-
-              <div class="surface-subtle rounded-2xl p-4 space-y-3">
-                <div>
-                  <h3 class="text-sm font-semibold">秒级一键回滚历史稳定版</h3>
-                  <p class="text-xs text-[var(--text-muted)]">
-                    基于不可变 Git Release Tag 瞬间止血，自动提交回滚快照并推送 Webhook 通知
-                  </p>
-                </div>
-
-                <div v-if="runDetail?.releaseTags.length" class="space-y-2.5">
-                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <select
-                      v-model="selectedRollbackTag"
-                      aria-label="选择目标回滚版本"
-                      class="ff-input text-xs font-mono"
-                    >
-                      <option value="">自动选择上一个稳定版 ({{ runDetail.releaseTags[1] ?? runDetail.releaseTags[0] }})</option>
-                      <option v-for="tag in runDetail.releaseTags" :key="tag" :value="tag">
-                        {{ tag }}
-                      </option>
-                    </select>
-                    <input
-                      v-model="rollbackReason"
-                      type="text"
-                      placeholder="回滚原因（如：v2 支付回调 500 激增）"
-                      class="ff-input text-xs"
-                    />
-                  </div>
-                  <button
-                    v-if="canWrite"
-                    type="button"
-                    :disabled="actionBusy"
-                    class="h-9 px-4 rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color]"
-                    @click="handleInstantRollback()"
-                  >
-                    立即回滚止损
-                  </button>
-                </div>
-                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)]">
-                  项目首次完成 S6 生产发布后，此处将列出所有可回滚的 Release Tag。
-                </div>
-              </div>
-            </div>
-
-            <!-- Incident Reporting & External Monitoring Webhook Hint -->
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <!-- OpenFeature-Style Feature Flags (Instant Kill-Switch) -->
-              <div class="surface-subtle rounded-2xl p-4 space-y-3">
-                <div class="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 class="text-sm font-semibold">特性开关（Feature Flags 秒级开关止血）</h3>
-                    <p class="text-xs text-[var(--text-muted)]">
-                      发布与功能解耦，自动以 <code class="font-mono text-[11px]">FF_FLAG_*</code> 与 <code class="font-mono text-[11px]">FORGEFLOW_FLAGS_JSON</code> 注入运行与 CD 环境
-                    </p>
-                  </div>
-                </div>
-
-                <form v-if="canWrite" class="flex flex-wrap gap-2" @submit.prevent="handleAddFlag">
-                  <input
-                    v-model="newFlagKey"
-                    required
-                    placeholder="开关 Key（如 new_checkout）"
-                    class="ff-input text-xs font-mono flex-1 min-w-[140px]"
-                  />
-                  <input
-                    v-model="newFlagDesc"
-                    placeholder="用途说明（可选）"
-                    class="ff-input text-xs flex-1 min-w-[140px]"
-                  />
-                  <button
-                    type="submit"
-                    :disabled="actionBusy"
-                    class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
-                  >
-                    + 添加开关
-                  </button>
-                </form>
-
-                <ul v-if="runDetail?.featureFlags.length" class="space-y-1.5 text-xs">
-                  <li
-                    v-for="fl in runDetail.featureFlags"
-                    :key="fl.key"
-                    class="surface-card rounded-xl px-3 py-2 flex items-center justify-between gap-2"
-                  >
-                    <div class="min-w-0">
-                      <div class="font-mono font-semibold truncate">{{ fl.key }}</div>
-                      <div v-if="fl.description" class="text-[11px] text-[var(--text-muted)] truncate">{{ fl.description }}</div>
-                    </div>
-                    <div class="flex items-center gap-1.5 shrink-0">
-                      <button
-                        v-if="canWrite"
-                        type="button"
-                        class="h-7 px-2.5 rounded-lg text-[11px] font-semibold"
-                        :class="fl.enabled ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'"
-                        @click="handleToggleFlag(fl.key, !fl.enabled, fl.description)"
-                      >
-                        {{ fl.enabled ? 'ON · 点击关停' : 'OFF · 已熔断' }}
-                      </button>
-                      <button
-                        v-if="canWrite"
-                        type="button"
-                        class="h-7 px-2 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-rose-500"
-                        @click="handleDeleteFlag(fl.key)"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </li>
-                </ul>
-                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)]">
-                  尚未创建特性开关。上线高风险功能前可配置开关实现无需重新发版的秒级关停。
-                </div>
-              </div>
-
-              <!-- Cross-Iteration Lessons-Learned Immunity Memory -->
-              <div class="surface-subtle rounded-2xl p-4 space-y-3">
-                <div>
-                  <h3 class="text-sm font-semibold">跨迭代踩坑免疫记忆库（Lessons Learned）</h3>
-                  <p class="text-xs text-[var(--text-muted)]">
-                    每次线上事故与人工卡点退回自动沉淀至 <code class="font-mono text-[11px]">.pipeline/lessons-learned.md</code>，自动注入后续所有迭代，避免 AI 再踩同一坑
-                  </p>
-                </div>
-
-                <form v-if="canWrite" class="space-y-2" @submit.prevent="handleAddLesson">
-                  <div class="flex flex-wrap gap-2">
-                    <input
-                      v-model="newLessonTitle"
-                      required
-                      placeholder="铁律标题（如：禁止裸写金额浮点运算）"
-                      class="ff-input text-xs flex-1 min-w-[160px]"
-                    />
-                    <button
-                      type="submit"
-                      :disabled="actionBusy"
-                      class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
-                    >
-                      + 沉淀铁律
-                    </button>
-                  </div>
-                  <input
-                    v-model="newLessonRule"
-                    required
-                    placeholder="具体约束（如：所有金额必须以整数分存储，前端展示时再格式化）"
-                    class="ff-input text-xs"
-                  />
-                </form>
-
-                <ul v-if="runDetail?.lessons.length" class="space-y-1.5 text-xs max-h-48 overflow-y-auto scroller pr-0.5">
-                  <li
-                    v-for="ls in runDetail.lessons"
-                    :key="ls.id"
-                    class="surface-card rounded-xl px-3 py-2 flex items-start justify-between gap-2"
-                  >
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-1.5">
-                        <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 uppercase">
-                          {{ ls.category }}
-                        </span>
-                        <span class="font-semibold truncate">{{ ls.title }}</span>
-                      </div>
-                      <div class="text-[11px] text-[var(--text-muted)] mt-0.5">{{ ls.rule }}</div>
-                    </div>
-                    <button
-                      v-if="canWrite"
-                      type="button"
-                      class="h-6 px-1.5 rounded text-[11px] text-[var(--text-muted)] hover:text-rose-500 shrink-0"
-                      @click="handleDeleteLesson(ls.id)"
-                    >
-                      ✕
-                    </button>
-                  </li>
-                </ul>
-                <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)]">
-                  暂无历史踩坑记忆；触发线上事故或退回人工卡点时会自动沉淀。
-                </div>
-              </div>
-            </div>
-
-            <div v-if="canWrite" class="surface-subtle rounded-2xl p-4 space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 class="text-sm font-semibold">线上事故接警、ChatOps 群聊指令与 AI 热修入口</h3>
-                  <p class="text-xs text-[var(--text-muted)]">
-                    Sentry / Alertmanager 告警指向 <code class="font-mono text-[11px]">POST /api/projects/{{ selectedProject?.id }}/incidents</code>
-                    · 飞书 / Slack 群聊机器人指令指向 <code class="font-mono text-[11px]">POST /api/chatops/webhook</code>（支持 <code>/build</code>、<code>/approve</code>、<code>/status</code>、<code>/rollback</code>）
-                  </p>
-                </div>
-              </div>
-              <form class="space-y-2.5" @submit.prevent="handleReportIncident">
-                <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                  <input
-                    v-model="incidentTitle"
-                    required
-                    placeholder="事故标题（如：生产环境提交空表单偶发 500）"
-                    class="ff-input text-xs sm:col-span-8"
-                  />
-                  <select v-model="incidentSeverity" aria-label="事故严重级别" class="ff-input text-xs sm:col-span-4">
-                    <option value="critical">Critical（P0 阻断）</option>
-                    <option value="high">High（P1 严重）</option>
-                    <option value="medium">Medium（P2 一般）</option>
-                  </select>
-                </div>
-                <textarea
-                  v-model="incidentDetail"
-                  rows="2"
-                  placeholder="粘贴线上报错堆栈、请求参数或监控告警详情（发起热修时将自动注入并生成锁定回归用例）"
-                  class="ff-input text-xs font-mono"
-                ></textarea>
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <label class="flex items-center gap-2 text-xs cursor-pointer">
-                    <input v-model="incidentAutoRollback" type="checkbox" class="h-4 w-4" />
-                    <span>建单同时先自动回滚至上一稳定版本（推荐）</span>
-                  </label>
-                  <button
-                    type="submit"
-                    :disabled="actionBusy"
-                    class="h-9 px-4 rounded-xl text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 disabled:opacity-50"
-                  >
-                    上报线上事故
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            <!-- Incidents List -->
-            <div class="space-y-2.5">
-              <div class="text-xs font-semibold text-[var(--text-muted)] px-1">
-                生产事故与热修闭环记录 ({{ runDetail?.incidents.length ?? 0 }})
-              </div>
-              <div
-                v-if="!runDetail?.incidents.length"
-                class="surface-subtle rounded-2xl p-6 text-center text-xs text-[var(--text-muted)]"
-              >
-                当前项目零线上事故记录，系统运行健康。
-              </div>
-              <article
-                v-for="inc in runDetail?.incidents ?? []"
-                :key="inc.id"
-                class="surface-subtle rounded-2xl p-4 space-y-2.5 text-xs"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span
-                      class="font-mono px-2 py-0.5 rounded font-semibold uppercase"
-                      :class="
-                        inc.severity === 'critical'
-                          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                          : inc.severity === 'high'
-                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
-                            : 'bg-slate-500/15'
-                      "
-                    >
-                      {{ inc.severity }}
-                    </span>
-                    <span class="font-semibold text-sm">{{ inc.title }}</span>
-                    <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-500/15">{{ inc.source }}</span>
-                    <span v-if="inc.releaseTag" class="font-mono text-[10px] text-[var(--text-muted)]">
-                      触发版本 {{ inc.releaseTag }}
-                    </span>
-                    <span v-if="inc.rollbackTag" class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300">
-                      已回滚 → {{ inc.rollbackTag }}
-                    </span>
-                  </div>
-                  <span
-                    class="px-2.5 py-0.5 rounded-full font-semibold"
-                    :class="
-                      inc.status === 'resolved'
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : inc.status === 'hotfix_running'
-                          ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
-                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                    "
-                  >
-                    {{ incidentStatusLabel(inc.status) }}
-                  </span>
-                </div>
-
-                <pre class="rounded-xl p-3 surface-card text-[11px] whitespace-pre-wrap break-words max-h-36 overflow-auto scroller m-0">{{ inc.errorDetail }}</pre>
-
-                <div v-if="canWrite && inc.status !== 'resolved'" class="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    v-if="runDetail?.releaseTags.length && !inc.rollbackTag"
-                    type="button"
-                    :disabled="actionBusy"
-                    class="h-8 px-3 rounded-lg font-semibold text-rose-700 dark:text-rose-300 bg-rose-500/15 hover:bg-rose-500/25"
-                    @click="handleInstantRollback(undefined, inc.id)"
-                  >
-                    先回滚止损
-                  </button>
-                  <button
-                    v-if="inc.status !== 'hotfix_running'"
-                    type="button"
-                    :disabled="actionBusy"
-                    class="h-8 px-3 rounded-lg font-semibold text-white bg-blue-600 hover:bg-blue-500"
-                    @click="handleStartHotfix(inc.id)"
-                  >
-                    一键发起 AI 热修（含回归测试锁）
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="actionBusy"
-                    class="h-8 px-3 rounded-lg font-medium surface-card hover:bg-slate-500/15"
-                    @click="handleResolveIncident(inc.id)"
-                  >
-                    标记已解决
-                  </button>
-                </div>
-              </article>
-            </div>
-          </div>
+          <OpsPanel
+            v-else-if="activeTab === 'ops'"
+            :selected-project="selectedProject"
+            :run-detail="runDetail"
+            :can-write="canWrite"
+            :action-busy="actionBusy"
+            @open-settings="settingsModalOpen = true"
+            @probe-production="handleProbeProduction"
+            @instant-rollback="handleInstantRollback"
+            @add-flag="handleAddFlag"
+            @toggle-flag="handleToggleFlag"
+            @delete-flag="handleDeleteFlag"
+            @add-lesson="handleAddLesson"
+            @delete-lesson="handleDeleteLesson"
+            @report-incident="handleReportIncident"
+            @start-hotfix="handleStartHotfix"
+            @resolve-incident="handleResolveIncident"
+          />
 
           <!-- Tab 2: Anti-Loop Self-Heal Repairs -->
           <div v-else-if="activeTab === 'repairs'" class="space-y-3">

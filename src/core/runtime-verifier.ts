@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
 import { runIncrementalMutationTesting, type MutationTestReport } from './mutation-tester.js';
+import type { SandboxMode } from './sandbox.js';
+import { buildSafeSubprocessEnv } from './security.js';
 import {
   runShadowTrafficReplay,
   runVisualBaselineDiff,
@@ -119,12 +121,11 @@ async function bootCustomCommandServer(
   const child = spawn('sh', ['-lc', startCommand], {
     cwd: workspacePath,
     detached: process.platform !== 'win32',
-    env: {
-      ...process.env,
+    env: buildSafeSubprocessEnv({
       PORT: String(port),
       HOST: '127.0.0.1',
       NODE_ENV: 'test',
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -259,6 +260,7 @@ export async function bootWorkspaceServer(
 
     const child = spawn(process.execPath, ['--input-type=module', '-e', bootstrapCode], {
       cwd: workspacePath,
+      env: buildSafeSubprocessEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -421,6 +423,8 @@ export async function runRuntimeVerification(
     productionUrl?: string | null;
     changedFiles?: string[] | null;
     isBrownfield?: boolean;
+    sandboxMode?: SandboxMode;
+    dockerImage?: string | null;
   }
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
@@ -816,8 +820,10 @@ export async function runRuntimeVerification(
 
   // ---- 5. Stryker-Style Incremental Mutation Testing (run after target server closes to avoid file/port lock) ----
   if (options?.testCommand?.trim()) {
-    const mut = runIncrementalMutationTesting(workspacePath, options.testCommand.trim(), 4, {
+    const mut = await runIncrementalMutationTesting(workspacePath, options.testCommand.trim(), 4, {
       changedFiles: options?.changedFiles,
+      sandboxMode: options?.sandboxMode,
+      dockerImage: options?.dockerImage,
     });
     mutationTest = mut.report;
     checks.push(mut.check);

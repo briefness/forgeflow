@@ -8,17 +8,20 @@ export interface QueueStatus {
 
 interface QueuedJob {
   runId: string;
+  projectId: string;
   execute: () => Promise<void>;
   resolve: () => void;
 }
 
 /**
- * Bounded concurrency queue for multi-user cloud workloads.
- * Prevents simultaneous team runs from exhausting server CPU/RAM.
+ * Bounded concurrency queue for multi-user cloud workloads with per-project mutex serialization.
+ * Prevents simultaneous team runs from exhausting server CPU/RAM AND guarantees two runs of the
+ * same project never mutate the shared workspace directory concurrently.
  */
 export class RunConcurrencyQueue {
   private readonly maxConcurrency: number;
   private readonly active = new Set<string>();
+  private readonly activeProjects = new Set<string>();
   private readonly pending: QueuedJob[] = [];
 
   constructor(maxConcurrency?: number) {
@@ -26,14 +29,19 @@ export class RunConcurrencyQueue {
     this.maxConcurrency = Math.max(1, maxConcurrency ?? (Number.isFinite(envVal) ? envVal : 2));
   }
 
-  enqueue(runId: string, execute: () => Promise<void>): { queued: boolean; promise: Promise<void> } {
-    const willQueue = this.active.size >= this.maxConcurrency;
+  enqueue(
+    runId: string,
+    execute: () => Promise<void>,
+    projectId = runId
+  ): { queued: boolean; promise: Promise<void> } {
+    const willQueue =
+      this.active.size >= this.maxConcurrency || this.activeProjects.has(projectId);
     let resolveOuter!: () => void;
     const promise = new Promise<void>((resolve) => {
       resolveOuter = resolve;
     });
 
-    this.pending.push({ runId, execute, resolve: resolveOuter });
+    this.pending.push({ runId, projectId, execute, resolve: resolveOuter });
     this.drain();
     return { queued: willQueue, promise };
   }
@@ -58,8 +66,12 @@ export class RunConcurrencyQueue {
 
   private drain(): void {
     while (this.active.size < this.maxConcurrency && this.pending.length > 0) {
-      const job = this.pending.shift()!;
+      const nextIdx = this.pending.findIndex((j) => !this.activeProjects.has(j.projectId));
+      if (nextIdx < 0) break;
+      const [job] = this.pending.splice(nextIdx, 1);
+      if (!job) break;
       this.active.add(job.runId);
+      this.activeProjects.add(job.projectId);
       job
         .execute()
         .catch(() => {
@@ -67,6 +79,7 @@ export class RunConcurrencyQueue {
         })
         .finally(() => {
           this.active.delete(job.runId);
+          this.activeProjects.delete(job.projectId);
           job.resolve();
           this.drain();
         });

@@ -1,8 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { VerificationCheckItem } from './runtime-verifier.js';
+import { runInSandbox, type SandboxMode } from './sandbox.js';
 
 export interface MutantResult {
   id: string;
@@ -119,15 +119,20 @@ function selectTargetFiles(workspacePath: string, changedFiles?: string[] | null
  * re-runs the test command, and restores original bytes atomically in `finally`.
  * If a mutant survives (tests still pass despite broken logic), exposes watery tests.
  */
-export function runIncrementalMutationTesting(
+export async function runIncrementalMutationTesting(
   workspacePath: string,
   testCommand: string,
   maxMutants = 4,
-  options?: { changedFiles?: string[] | null }
-): { report: MutationTestReport; check: VerificationCheckItem } {
+  options?: {
+    changedFiles?: string[] | null;
+    sandboxMode?: SandboxMode;
+    dockerImage?: string | null;
+  }
+): Promise<{ report: MutationTestReport; check: VerificationCheckItem }> {
   const tStart = performance.now();
   const targetFiles = selectTargetFiles(workspacePath, options?.changedFiles);
   const details: MutantResult[] = [];
+  const mode: SandboxMode = options?.sandboxMode ?? 'host';
 
   for (const rel of targetFiles) {
     if (details.length >= maxMutants) break;
@@ -152,18 +157,16 @@ export function runIncrementalMutationTesting(
       let killed = false;
       try {
         fs.writeFileSync(abs, mutatedContent, 'utf8');
-        try {
-          execFileSync('sh', ['-lc', testCommand], {
-            cwd: workspacePath,
-            timeout: 15_000,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
-          // Test command exited 0 despite injected defect -> mutant SURVIVED!
-          killed = false;
-        } catch {
-          // Test command failed -> mutant KILLED by tests!
-          killed = true;
-        }
+        const execRes = await runInSandbox({
+          mode,
+          dockerImage: options?.dockerImage ?? undefined,
+          cwd: workspacePath,
+          command: testCommand,
+          env: {},
+          timeoutMs: 15_000,
+        });
+        // If test exited 0 despite injected defect -> mutant SURVIVED; otherwise -> KILLED!
+        killed = !execRes.ok;
       } finally {
         // Always restore exact original file bytes
         fs.writeFileSync(abs, originalContent, 'utf8');

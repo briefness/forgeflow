@@ -5,7 +5,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import { isDockerAvailable } from './sandbox.js';
-import { loadProjectEnv, redactSecrets } from './security.js';
+import {
+  assertSafeResolvedUrl,
+  loadProjectEnv,
+  redactSecrets,
+  validateExternalHttpUrl,
+} from './security.js';
 import type { DeployTarget, ProjectRecord, RunRecord } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -35,10 +40,7 @@ export function validateDeployEndpoint(
     throw new Error('部署目标地址包含非法字符');
   }
   if (target === 'webhook-cd') {
-    if (!/^https?:\/\/[^\s]+$/i.test(clean)) {
-      throw new Error('云端 CD Webhook 地址必须以 http:// 或 https:// 开头');
-    }
-    return clean;
+    return validateExternalHttpUrl(clean, '云端 CD Webhook 地址');
   }
   if (target === 'ssh-docker') {
     if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::\/[a-zA-Z0-9._/-]+)?$/.test(clean)) {
@@ -121,7 +123,8 @@ export async function executeDeployAdapter(params: {
         headers['x-forgeflow-signature'] = `sha256=${sig}`;
       }
 
-      const res = await fetch(url, {
+      const safeUrl = await assertSafeResolvedUrl(url, '云端 CD Webhook 地址');
+      const res = await fetch(safeUrl, {
         method: 'POST',
         headers,
         body: payload,

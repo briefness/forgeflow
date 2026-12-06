@@ -3,6 +3,8 @@
 node_modules
 dist
 data
+docs
+tests
 coverage
 .env
 .env.*

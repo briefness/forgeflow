@@ -94,7 +94,7 @@ afterEach(() => {
 });
 
 describe('ForgeFlow High-Reliability Upgrades (Mutation, Memory, Preview, Freeze/Flags, Shadow/VisualDiff, ChatOps, Chaos)', () => {
-  it('1. Incremental Mutation Testing kills mutants on strong tests, catches watery tests, and always restores exact bytes', () => {
+  it('1. Incremental Mutation Testing kills mutants on strong tests, catches watery tests, and always restores exact bytes', async () => {
     const ws = makeTempDir('ff-mut-');
     fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
     const domainFile = path.join(ws, 'src/domain.mjs');
@@ -119,7 +119,7 @@ describe('ForgeFlow High-Reliability Upgrades (Mutation, Memory, Preview, Freeze
     ].join('\n');
     fs.writeFileSync(path.join(ws, 'test.mjs'), strongTest, 'utf8');
 
-    const strongRes = runIncrementalMutationTesting(ws, 'node test.mjs');
+    const strongRes = await runIncrementalMutationTesting(ws, 'node test.mjs');
     expect(strongRes.report.totalMutants).toBeGreaterThanOrEqual(2);
     expect(strongRes.report.killed).toBe(strongRes.report.totalMutants);
     expect(strongRes.report.scorePercent).toBe(100);
@@ -127,7 +127,7 @@ describe('ForgeFlow High-Reliability Upgrades (Mutation, Memory, Preview, Freeze
     expect(fs.readFileSync(domainFile, 'utf8')).toBe(originalSource);
 
     // Watery test exits 0 without asserting -> mutants survive -> gate fails & file still restored!
-    const wateryRes = runIncrementalMutationTesting(ws, 'node -e "process.exit(0)"');
+    const wateryRes = await runIncrementalMutationTesting(ws, 'node -e "process.exit(0)"');
     expect(wateryRes.report.totalMutants).toBeGreaterThanOrEqual(2);
     expect(wateryRes.report.killed).toBe(0);
     expect(wateryRes.report.scorePercent).toBe(0);

@@ -13,7 +13,7 @@ import {
   parseSearchReplaceBlocks,
   type FilePatchOperation,
 } from '../repo-map.js';
-import { redactSecrets } from '../security.js';
+import { isPathInsideRoot, redactSecrets } from '../security.js';
 
 export interface ApiRunnerConfig {
   id: string;
@@ -202,7 +202,7 @@ export class DirectApiAgentRunner implements AgentRunner {
         throw new Error(`SECURITY_VIOLATION: API agent attempted to modify locked test file ${normalized}`);
       }
       const abs = path.resolve(ctx.workspacePath, normalized);
-      if (!abs.startsWith(path.resolve(ctx.workspacePath))) {
+      if (!isPathInsideRoot(ctx.workspacePath, abs)) {
         throw new Error(`PATH_TRAVERSAL_BLOCKED: ${file.path}`);
       }
       fs.mkdirSync(path.dirname(abs), { recursive: true });

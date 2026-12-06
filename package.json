@@ -18,9 +18,11 @@
     "dev": "concurrently -n api,web -c cyan,magenta \"pnpm dev:server\" \"pnpm dev:web\"",
     "dev:server": "tsx watch src/server/index.ts",
     "dev:web": "vite --config vite.config.ts",
-    "build": "pnpm build:web && pnpm typecheck",
+    "build": "pnpm build:web && pnpm build:server && pnpm typecheck",
     "build:web": "vite build --config vite.config.ts",
-    "start": "tsx src/server/index.ts",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start": "node dist/server/server/index.js",
+    "start:dev": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import type { ForgeFlowDB } from './db.js';
 import type { PipelineOrchestrator } from './orchestrator.js';
+import { assertSafeResolvedUrl, redactSecrets } from './security.js';
 import type { WatchdogProjectStatus } from './types.js';
 
 export interface WatchdogOptions {
@@ -94,14 +95,16 @@ export class ProductionWatchdog {
     let errorMsg: string | null = null;
 
     try {
-      const res = await fetch(project.productionUrl, {
+      const safeUrl = await assertSafeResolvedUrl(project.productionUrl, '线上探测地址');
+      const res = await fetch(safeUrl, {
         method: 'GET',
+        redirect: 'error',
         signal: AbortSignal.timeout(this.probeTimeoutMs),
       });
       statusCode = res.status;
       ok = res.status >= 200 && res.status < 400;
       if (!ok) {
-        const snippet = (await res.text().catch(() => '')).slice(0, 200);
+        const snippet = redactSecrets((await res.text().catch(() => '')).slice(0, 160));
         errorMsg = `HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`;
       }
     } catch (err) {

@@ -324,6 +324,13 @@ export class ForgeFlowDB {
     this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   }
 
+  pruneExpiredSessions(): number {
+    const res = this.db
+      .prepare('DELETE FROM sessions WHERE expires_at <= ?')
+      .run(new Date().toISOString());
+    return Number(res.changes);
+  }
+
   getUserById(id: string): UserRecord | null {
     const row = this.db
       .prepare('SELECT id, username, display_name, role, created_at FROM users WHERE id = ?')

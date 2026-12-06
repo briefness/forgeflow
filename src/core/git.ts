@@ -3,7 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitCommitSummary } from './types.js';
-import { ensureWorkspaceGitignore, redactSecrets } from './security.js';
+import {
+  ensureWorkspaceGitignore,
+  isStrictExternalUrlPolicy,
+  redactSecrets,
+  validateExternalHttpUrl,
+} from './security.js';
 
 function runGit(cwd: string, args: string[], timeoutMs = 30_000): string {
   return execFileSync('git', args, {
@@ -21,13 +26,21 @@ export function validateRepoUrl(rawUrl: string): string {
   if (clean.startsWith('-') || /[\r\n\0]/.test(clean)) {
     throw new Error('Git 仓库地址格式不合法');
   }
-  const allowed =
-    /^https?:\/\/[^\s]+$/i.test(clean) ||
-    /^ssh:\/\/[^\s]+$/i.test(clean) ||
-    /^git@[\w.-]+:[\w./-]+(?:\.git)?$/i.test(clean) ||
-    /^file:\/\/\/[^\s]+$/i.test(clean);
-  if (!allowed) {
-    throw new Error('Git 仓库地址仅支持 https://、ssh://、git@host:org/repo 或本地 file:/// 协议');
+  if (/^file:\/\/\//i.test(clean)) {
+    if (isStrictExternalUrlPolicy()) {
+      throw new Error(
+        'SECURITY_BLOCKED: 生产严格模式下禁止使用本地 file:/// 仓库协议（如需内网放行请设置 FORGEFLOW_ALLOW_PRIVATE_URLS=true）'
+      );
+    }
+    return clean;
+  }
+  if (/^https?:\/\//i.test(clean)) {
+    return validateExternalHttpUrl(clean, 'Git 仓库地址');
+  }
+  const allowedSsh =
+    /^ssh:\/\/[^\s]+$/i.test(clean) || /^git@[\w.-]+:[\w./-]+(?:\.git)?$/i.test(clean);
+  if (!allowedSsh) {
+    throw new Error('Git 仓库地址仅支持 https://、ssh://、git@host:org/repo 或本地开发下的 file:/// 协议');
   }
   return clean;
 }
