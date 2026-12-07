@@ -1,6 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DeterministicRunner } from './deterministic-runner.js';
-import { CliAgentRunner } from './cli-runner.js';
+import { CliAgentRunner, type CliRunnerReadiness } from './cli-runner.js';
 import { DirectApiAgentRunner, probeOllamaModels } from './api-runner.js';
 import type {
   AgentRunner,
@@ -19,6 +22,144 @@ function detectBinary(name: string): string | null {
   } catch {
     return null;
   }
+}
+
+const CLI_AUTH_CACHE_TTL_MS = 15_000;
+const claudeAuthCache = new Map<string, { loggedIn: boolean | null; checkedAt: number }>();
+
+function probeClaudeCliLoggedIn(binary: string): boolean | null {
+  const now = Date.now();
+  const cached = claudeAuthCache.get(binary);
+  if (cached && now - cached.checkedAt < CLI_AUTH_CACHE_TTL_MS) {
+    return cached.loggedIn;
+  }
+  let loggedIn: boolean | null = null;
+  try {
+    const raw = execFileSync(binary, ['auth', 'status'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      const parsed = JSON.parse(raw.slice(start, end + 1)) as { loggedIn?: unknown };
+      if (typeof parsed.loggedIn === 'boolean') {
+        loggedIn = parsed.loggedIn;
+      }
+    }
+  } catch {
+    loggedIn = null;
+  }
+  claudeAuthCache.set(binary, { loggedIn, checkedAt: now });
+  return loggedIn;
+}
+
+function buildClaudeCliReadiness(
+  claudeBin: string | null,
+  getRuntimeConfig?: (runnerId: string) => RunnerRuntimeConfig | null
+): CliRunnerReadiness {
+  if (!claudeBin) {
+    return { available: false, detail: '未检测到本地命令：claude' };
+  }
+  const envKey = process.env.ANTHROPIC_API_KEY?.trim();
+  if (envKey) {
+    return {
+      available: true,
+      detail: `已就绪（环境变量 ANTHROPIC_API_KEY · ${claudeBin}）`,
+    };
+  }
+  const rtAnthropic = getRuntimeConfig?.('api-anthropic');
+  if (rtAnthropic && rtAnthropic.enabled && rtAnthropic.apiKey?.trim()) {
+    const extraEnv: Record<string, string> = {
+      ANTHROPIC_API_KEY: rtAnthropic.apiKey.trim(),
+    };
+    if (rtAnthropic.baseUrl?.trim()) {
+      extraEnv.ANTHROPIC_BASE_URL = rtAnthropic.baseUrl.trim();
+    }
+    return {
+      available: true,
+      detail: `已就绪（复用控制台配置的 Anthropic API Key · ${claudeBin}）`,
+      extraEnv,
+    };
+  }
+  const loggedIn = probeClaudeCliLoggedIn(claudeBin);
+  if (loggedIn === false) {
+    return {
+      available: false,
+      detail:
+        '检测到本机 claude 命令但尚未登录（请在终端运行 claude login，或在控制台配置 API Key / 本地 Ollama）',
+    };
+  }
+  return {
+    available: true,
+    detail: `已登录就绪：${claudeBin}`,
+  };
+}
+
+function buildCodexCliReadiness(
+  codexBin: string | null,
+  getRuntimeConfig?: (runnerId: string) => RunnerRuntimeConfig | null
+): CliRunnerReadiness {
+  if (!codexBin) {
+    return { available: false, detail: '未检测到本地命令：codex' };
+  }
+  if (process.env.OPENAI_API_KEY?.trim()) {
+    return { available: true, detail: `已就绪（环境变量 OPENAI_API_KEY · ${codexBin}）` };
+  }
+  const rtOpenai = getRuntimeConfig?.('api-openai');
+  if (rtOpenai && rtOpenai.enabled && rtOpenai.apiKey?.trim()) {
+    const extraEnv: Record<string, string> = {
+      OPENAI_API_KEY: rtOpenai.apiKey.trim(),
+    };
+    if (rtOpenai.baseUrl?.trim()) {
+      extraEnv.OPENAI_BASE_URL = rtOpenai.baseUrl.trim();
+    }
+    return {
+      available: true,
+      detail: `已就绪（复用控制台配置的 OpenAI 兼容 API Key · ${codexBin}）`,
+      extraEnv,
+    };
+  }
+  const hasAuthFile = fs.existsSync(path.join(os.homedir(), '.codex', 'auth.json'));
+  if (!hasAuthFile) {
+    return {
+      available: false,
+      detail: '检测到本机 codex 命令但尚未登录（请运行 codex login 或在控制台配置 OpenAI API Key）',
+    };
+  }
+  return { available: true, detail: `已登录就绪：${codexBin}` };
+}
+
+function buildGeminiCliReadiness(
+  geminiBin: string | null,
+  getRuntimeConfig?: (runnerId: string) => RunnerRuntimeConfig | null
+): CliRunnerReadiness {
+  if (!geminiBin) {
+    return { available: false, detail: '未检测到本地命令：gemini' };
+  }
+  if (process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()) {
+    return { available: true, detail: `已就绪（环境变量 GEMINI_API_KEY · ${geminiBin}）` };
+  }
+  const rtGemini = getRuntimeConfig?.('api-gemini');
+  if (rtGemini && rtGemini.enabled && rtGemini.apiKey?.trim()) {
+    return {
+      available: true,
+      detail: `已就绪（复用控制台配置的 Gemini API Key · ${geminiBin}）`,
+      extraEnv: { GEMINI_API_KEY: rtGemini.apiKey.trim() },
+    };
+  }
+  const geminiDir = path.join(os.homedir(), '.gemini');
+  const hasOauth =
+    fs.existsSync(path.join(geminiDir, 'oauth_creds.json')) ||
+    fs.existsSync(path.join(geminiDir, 'google_accounts.json'));
+  if (!hasOauth) {
+    return {
+      available: false,
+      detail: '检测到本机 gemini 命令但尚未登录（请先在终端运行 gemini 登录，或在控制台配置 Gemini API Key）',
+    };
+  }
+  return { available: true, detail: `已登录就绪：${geminiBin}` };
 }
 
 export interface RunnerRegistryOptions {
@@ -44,7 +185,15 @@ export class RunnerRegistry {
         name: 'Claude Code CLI',
         binary: claudeBin ?? 'claude',
         available: Boolean(claudeBin),
-        buildArgs: (prompt) => ['-p', prompt, '--permission-mode', 'acceptEdits'],
+        checkReadiness: () => buildClaudeCliReadiness(claudeBin, getRuntimeConfig),
+        buildArgs: (prompt) => [
+          '-p',
+          prompt,
+          '--permission-mode',
+          'acceptEdits',
+          '--safe-mode',
+          '--no-session-persistence',
+        ],
       })
     );
 
@@ -55,7 +204,8 @@ export class RunnerRegistry {
         name: 'OpenAI Codex CLI',
         binary: codexBin ?? 'codex',
         available: Boolean(codexBin),
-        buildArgs: (prompt) => ['exec', prompt],
+        checkReadiness: () => buildCodexCliReadiness(codexBin, getRuntimeConfig),
+        buildArgs: (prompt) => ['exec', '--full-auto', prompt],
       })
     );
 
@@ -66,6 +216,7 @@ export class RunnerRegistry {
         name: 'Google Gemini CLI',
         binary: geminiBin ?? 'gemini',
         available: Boolean(geminiBin),
+        checkReadiness: () => buildGeminiCliReadiness(geminiBin, getRuntimeConfig),
         buildArgs: (prompt) => ['-p', prompt, '-y'],
       })
     );

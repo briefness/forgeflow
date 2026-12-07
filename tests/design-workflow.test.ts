@@ -47,7 +47,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0, tempDirs.length)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
 

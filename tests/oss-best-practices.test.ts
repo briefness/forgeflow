@@ -18,6 +18,7 @@ import {
   parseSearchReplaceBlocks,
 } from '../src/core/repo-map.js';
 import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import { CliAgentRunner, detectCliFailureFromOutput } from '../src/core/runners/cli-runner.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
 import type { ProjectRecord, RunRecord } from '../src/core/types.js';
@@ -39,7 +40,7 @@ afterEach(() => {
   delete process.env.FORGEFLOW_VISUAL_QA;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
 
@@ -647,6 +648,70 @@ server.listen(port, '127.0.0.1');
       );
     } finally {
       sseServer.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
+
+  it('rejects silent exit-0 CLI hook blocks & auth errors, strips <think> blocks in JSON, and marks failed stage status cleanly', async () => {
+    // 1. detectCliFailureFromOutput catches silent exit-code-0 hook blocks & logged-out outputs
+    expect(
+      detectCliFailureFromOutput(
+        'Claude Code CLI',
+        0,
+        "UserPromptSubmit operation blocked by hook:\n[python3 '/Users/test/.claude/hooks/island.py']: No such file"
+      )
+    ).toContain('Hook 拦截');
+    expect(
+      detectCliFailureFromOutput('Claude Code CLI', 1, 'Not logged in · Please run /login')
+    ).toContain('尚未登录');
+
+    // 2. parseStructuredJson safely strips <think>{...}</think> and accepts object-map files
+    const parsedFromThink = parseStructuredJson(
+      '<think>Reasoning about { "draft": 1 } before outputting JSON</think>\n```json\n{"summary":"ok","files":{".pipeline/01-prd.md":"# Crypto Landing PRD"}}\n```'
+    );
+    expect(parsedFromThink.summary).toBe('ok');
+    expect(parsedFromThink.files).toEqual([
+      { path: '.pipeline/01-prd.md', content: '# Crypto Landing PRD' },
+    ]);
+
+    // 3. When S1 fails on a broken CLI runner, stage S1_PRD_STACK transitions to "failed" (never stuck in "running")
+    const dataRoot = makeTempDir('ff-stage-fail-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataRoot, 'test.sqlite'),
+      workspacesRoot: path.join(dataRoot, 'workspaces'),
+    });
+    app.runners.register(
+      new CliAgentRunner({
+        id: 'cli-mock-hook-blocked',
+        name: 'Mock Blocked CLI',
+        binary: process.execPath,
+        available: true,
+        buildArgs: () => [
+          '-e',
+          'process.stdout.write("UserPromptSubmit operation blocked by hook: missing hook script\\n"); process.exit(0);',
+        ],
+      })
+    );
+
+    try {
+      const project = app.orchestrator.createProject({
+        name: '虚拟币交易官网',
+        requirement: '虚拟币交易官网，web端，纯页面即可，我只是看样式和效果',
+        requestedProfileId: 'auto',
+        runnerId: 'cli-mock-hook-blocked',
+      });
+      const run = app.orchestrator.startRun(project.id);
+      await app.orchestrator.waitForRunIdle(run.id);
+
+      const detail = app.orchestrator.getRunDetail(run.id)!;
+      expect(detail.run.status).toBe('failed');
+      expect(detail.run.errorMessage).toContain('Hook 拦截');
+      expect(detail.run.estimatedCostUsd).toBe(0);
+
+      const s1 = detail.stages.find((s) => s.stageId === 'S1_PRD_STACK')!;
+      expect(s1.status).toBe('failed');
+      expect(s1.finishedAt).toBeTruthy();
+    } finally {
       await app.gracefulShutdown('test-done');
     }
   });

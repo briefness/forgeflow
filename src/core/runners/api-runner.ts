@@ -745,14 +745,14 @@ export class DirectApiAgentRunner implements AgentRunner {
 }
 
 export function parseStructuredJson(raw: string): StructuredFileResponse {
-  const cleaned = raw
-    .trim()
+  const withoutThinking = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const cleaned = withoutThinking
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/```\s*$/, '')
     .trim();
 
-  let parsed: Partial<StructuredFileResponse>;
+  let parsed: Partial<StructuredFileResponse> & { files?: unknown };
   try {
     parsed = JSON.parse(cleaned) as Partial<StructuredFileResponse>;
   } catch {
@@ -762,14 +762,14 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
       try {
         parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<StructuredFileResponse>;
       } catch {
-        const blockPatches = parseSearchReplaceBlocks(raw);
+        const blockPatches = parseSearchReplaceBlocks(withoutThinking);
         if (blockPatches.length > 0) {
           return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
         }
         throw new Error('LLM API returned non-JSON structured output');
       }
     } else {
-      const blockPatches = parseSearchReplaceBlocks(raw);
+      const blockPatches = parseSearchReplaceBlocks(withoutThinking);
       if (blockPatches.length > 0) {
         return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
       }
@@ -791,15 +791,24 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
       )
     : [];
 
+  let normalizedFiles: { path: string; content: string }[] = [];
+  if (Array.isArray(parsed.files)) {
+    normalizedFiles = parsed.files.filter(
+      (f): f is { path: string; content: string } =>
+        Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
+    );
+  } else if (parsed.files && typeof parsed.files === 'object') {
+    for (const [filePath, fileContent] of Object.entries(parsed.files as Record<string, unknown>)) {
+      if (typeof filePath === 'string' && typeof fileContent === 'string') {
+        normalizedFiles.push({ path: filePath, content: fileContent });
+      }
+    }
+  }
+
   return {
     summary: String(parsed.summary ?? ''),
     rootCause: parsed.rootCause ? String(parsed.rootCause) : undefined,
-    files: Array.isArray(parsed.files)
-      ? parsed.files.filter(
-          (f): f is { path: string; content: string } =>
-            Boolean(f && typeof f.path === 'string' && typeof f.content === 'string')
-        )
-      : [],
+    files: normalizedFiles,
     patches,
   };
 }

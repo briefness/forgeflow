@@ -9,11 +9,19 @@ import { loadDesignSpec } from '../design-system.js';
 import { buildRepoMap } from '../repo-map.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 
+export interface CliRunnerReadiness {
+  available: boolean;
+  detail: string;
+  extraEnv?: Record<string, string>;
+}
+
 export interface CliRunnerOptions {
   id: string;
   name: string;
   binary: string;
   available: boolean;
+  detail?: string;
+  checkReadiness?: () => CliRunnerReadiness;
   buildArgs: (prompt: string) => string[];
   timeoutMs?: number;
 }
@@ -36,40 +44,95 @@ const PRIORITY_CONTEXT_FILES = [
   'package.json',
 ];
 
+export function detectCliFailureFromOutput(
+  runnerName: string,
+  exitCode: number | null,
+  rawOutput: string
+): string | null {
+  const trimmed = rawOutput.trim();
+  const tail = trimmed.slice(-600);
+
+  if (/operation blocked by hook:/i.test(trimmed)) {
+    return `[${runnerName}] 被本机用户级 Hook 拦截而未执行生成任务（请检查 ~/.claude/settings.json 中的 hooks 配置，或改用控制台直连 API / 本地 Ollama）：${tail.slice(0, 260)}`;
+  }
+  if (
+    /^not logged in\b/im.test(trimmed) ||
+    /please run \/login/i.test(trimmed) ||
+    /\bauthentication[_\s-]?error\b|\binvalid[_\s-]?api[_\s-]?key\b/i.test(trimmed)
+  ) {
+    return `[${runnerName}] 尚未登录或凭据无效：请在终端执行对应 CLI 登录命令，或点击「配置 AI 模型」填入 API Key / 切换执行引擎`;
+  }
+  if (/credit balance is too low|insufficient_quota/i.test(trimmed)) {
+    return `[${runnerName}] 模型账户余额或配额不足：${tail.slice(0, 240)}`;
+  }
+  if (exitCode !== 0) {
+    return `[${runnerName}] 进程异常退出 (code ${String(exitCode)})：${tail || '无终端输出'}`;
+  }
+  return null;
+}
+
 export class CliAgentRunner implements AgentRunner {
-  readonly info: RunnerInfo;
+  private readonly id: string;
+  private readonly name: string;
   private readonly binary: string;
+  private readonly staticAvailable: boolean;
+  private readonly staticDetail?: string;
+  private readonly checkReadiness?: () => CliRunnerReadiness;
   private readonly buildArgs: (prompt: string) => string[];
   private readonly timeoutMs: number;
 
   constructor(opts: CliRunnerOptions) {
+    this.id = opts.id;
+    this.name = opts.name;
     this.binary = opts.binary;
+    this.staticAvailable = opts.available;
+    this.staticDetail = opts.detail;
+    this.checkReadiness = opts.checkReadiness;
     this.buildArgs = opts.buildArgs;
     this.timeoutMs = opts.timeoutMs ?? 180_000;
-    this.info = {
-      id: opts.id,
-      name: opts.name,
+  }
+
+  private resolveReadiness(): CliRunnerReadiness {
+    if (this.checkReadiness) {
+      return this.checkReadiness();
+    }
+    return {
+      available: this.staticAvailable,
+      detail:
+        this.staticDetail ??
+        (this.staticAvailable
+          ? `检测到本地可执行文件：${this.binary}`
+          : `未检测到本地命令：${this.binary}`),
+    };
+  }
+
+  get info(): RunnerInfo {
+    const readiness = this.resolveReadiness();
+    return {
+      id: this.id,
+      name: this.name,
       kind: 'cli',
-      available: opts.available,
-      description: `调用本地 Coding Agent CLI (${opts.binary}) 在隔离项目目录中直接读写文件并执行任务`,
-      detail: opts.available ? `检测到本地可执行文件：${opts.binary}` : `未检测到本地命令：${opts.binary}`,
+      available: readiness.available,
+      description: `调用本地 Coding Agent CLI (${path.basename(this.binary)}) 在隔离项目目录中直接读写文件并执行任务`,
+      detail: readiness.detail,
     };
   }
 
   async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
-    if (!this.info.available) {
-      throw new Error(`CLI Runner "${this.info.id}" 不可用：未找到 ${this.binary}`);
+    const readiness = this.resolveReadiness();
+    if (!readiness.available) {
+      throw new Error(`[${this.name}] 尚未就绪：${readiness.detail}`);
     }
     if (ctx.signal?.aborted) {
       throw new Error('RUN_CANCELLED');
     }
 
-    const prompt = buildStagePrompt(ctx);
+    const prompt = buildStagePrompt(ctx, { cliDirectWriteHint: true });
     const args = this.buildArgs(prompt);
     const combined = await new Promise<string>((resolve, reject) => {
       const child = spawn(this.binary, args, {
         cwd: ctx.workspacePath,
-        env: buildSafeSubprocessEnv(undefined, { includeHostCredentials: true }),
+        env: buildSafeSubprocessEnv(readiness.extraEnv, { includeHostCredentials: true }),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
@@ -107,7 +170,7 @@ export class CliAgentRunner implements AgentRunner {
         settled = true;
         cleanup();
         child.kill('SIGKILL');
-        reject(new Error(`CLI Runner "${this.info.id}" timed out after ${this.timeoutMs}ms`));
+        reject(new Error(`CLI Runner "${this.id}" timed out after ${this.timeoutMs}ms`));
       }, this.timeoutMs);
 
       child.on('error', (err) => {
@@ -121,11 +184,12 @@ export class CliAgentRunner implements AgentRunner {
         if (settled) return;
         settled = true;
         cleanup();
-        if (code === 0) {
-          resolve(output.trim());
-        } else {
-          reject(new Error(`CLI Runner "${this.info.id}" exited with code ${code}: ${output.slice(-800)}`));
+        const diagnosedError = detectCliFailureFromOutput(this.name, code, output);
+        if (diagnosedError) {
+          reject(new Error(diagnosedError));
+          return;
         }
+        resolve(output.trim());
       });
     });
 
@@ -134,7 +198,7 @@ export class CliAgentRunner implements AgentRunner {
     const estimatedCostUsd = Number(((approxInput * 3 + approxOutput * 15) / 1_000_000).toFixed(4));
 
     return {
-      summary: `[${this.info.id}] 完成 ${ctx.stageId} (${ctx.role})`,
+      summary: `[${this.id}] 完成 ${ctx.stageId} (${ctx.role})`,
       rootCause: ctx.role === 'repair-engineer' ? extractRootCause(combined) : undefined,
       filesWritten: [],
       rawOutput: combined.slice(0, 8000),
@@ -226,7 +290,10 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
   return lines.join('\n');
 }
 
-export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorkspaceSnapshot?: boolean }): string {
+export function buildStagePrompt(
+  ctx: AgentTaskContext,
+  options?: { includeWorkspaceSnapshot?: boolean; cliDirectWriteHint?: boolean }
+): string {
   const lines = [
     `You are acting as role "${ctx.role}" inside ForgeFlow SDLC Pipeline stage "${ctx.stageId}" (Iteration v${ctx.iterationNo}).`,
     `Project: ${ctx.projectName} (slug: ${ctx.slug})`,
@@ -337,6 +404,12 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
     lines.push('\nWrite .pipeline/04-verify.md summarizing staging verification and release readiness.');
   } else if (ctx.stageId === 'S6_DEPLOY_VERIFY') {
     lines.push('\nWrite .pipeline/05-production.md summarizing production deployment and healthcheck.');
+  }
+
+  if (options?.cliDirectWriteHint && ctx.role !== 'code-reviewer') {
+    lines.push(
+      '\nIMPORTANT (Headless CLI Execution): You are running non-interactively inside the workspace root directory. Directly create/write all required files on disk using your file-writing tools — do NOT merely print file contents to stdout and do NOT ask interactive confirmation questions.'
+    );
   }
 
   if (options?.includeWorkspaceSnapshot) {

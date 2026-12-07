@@ -275,9 +275,11 @@ export class PipelineOrchestrator extends EventEmitter {
     for (const run of staleRuns) {
       this.queue.removeQueued(run.id);
       this.abortControllers.get(run.id)?.abort();
+      const msg = `服务收到停机信号 (${reason})，已优雅保存断点，重启后可一键续跑`;
+      this.markActiveRunningStages(run, 'blocked', msg);
       this.db.updateRun(run.id, {
         status: 'interrupted',
-        errorMessage: `服务收到停机信号 (${reason})，已优雅保存断点，重启后可一键续跑`,
+        errorMessage: msg,
       });
       this.db.updateProject(run.projectId, { status: 'interrupted' });
     }
@@ -295,9 +297,11 @@ export class PipelineOrchestrator extends EventEmitter {
     const stale = this.db.listStaleRunningRuns();
     for (const run of stale) {
       if (this.activeExecutions.has(run.id)) continue;
+      const msg = '服务曾重启或异常中断，可点击“断点续跑”从当前阶段安全恢复。';
+      this.markActiveRunningStages(run, 'blocked', msg);
       this.db.updateRun(run.id, {
         status: 'interrupted',
-        errorMessage: '服务曾重启或异常中断，可点击“断点续跑”从当前阶段安全恢复。',
+        errorMessage: msg,
       });
       this.db.updateProject(run.projectId, { status: 'interrupted' });
       this.recordAudit(
@@ -1232,6 +1236,7 @@ export class PipelineOrchestrator extends EventEmitter {
 
     const msg = reason?.trim() || '用户手动中止运行';
     const finishedAt = new Date().toISOString();
+    this.markActiveRunningStages(run, 'blocked', msg);
     this.db.updateRun(runId, { status: 'cancelled', errorMessage: msg, finishedAt });
     this.db.updateProject(run.projectId, { status: 'cancelled', updatedAt: finishedAt });
     this.recordAudit(run, 'run_cancelled', run.currentStage, actor, msg, {});
@@ -1357,7 +1362,15 @@ export class PipelineOrchestrator extends EventEmitter {
     if (!project) return null;
 
     const runs = this.db.listRunsForProject(project.id);
-    const stages = this.db.listStageRuns(runId);
+    const rawStages = this.db.listStageRuns(runId);
+    const stages = rawStages.map((s) => {
+      if (s.status !== 'running') return s;
+      if (run.status === 'failed') return { ...s, status: 'failed' as const };
+      if (run.status === 'cancelled' || run.status === 'interrupted') {
+        return { ...s, status: 'blocked' as const };
+      }
+      return s;
+    });
     const gates = this.db.listGates(runId);
     const repairs = this.db.listRepairAttempts(runId);
     const events = this.db.listAuditEvents(runId);
@@ -1930,6 +1943,7 @@ export class PipelineOrchestrator extends EventEmitter {
           if (controller.signal.aborted || msg === 'RUN_CANCELLED') {
             return;
           }
+          this.markActiveRunningStages(run, 'failed', msg);
           this.db.updateRun(runId, {
             status: 'failed',
             errorMessage: msg,
@@ -1997,7 +2011,32 @@ export class PipelineOrchestrator extends EventEmitter {
         { runnerId: project.runnerId, sandboxMode: project.sandboxMode, iterationNo: run.iterationNo }
       );
 
-      const outcome = await this.runSingleStage(project, run, stageMeta.id, feedback, signal);
+      let outcome: { summary: string; artifacts: string[]; pausedForGate?: boolean };
+      try {
+        outcome = await this.runSingleStage(project, run, stageMeta.id, feedback, signal);
+      } catch (stageErr) {
+        const failedElapsedMs = Date.now() - stageStartMs;
+        this.db.addRunUsage(runId, {
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostUsd: 0,
+          durationMs: failedElapsedMs,
+        });
+        const errMsg = redactSecrets(
+          stageErr instanceof Error ? stageErr.message : String(stageErr)
+        );
+        const cancelled = signal.aborted || errMsg === 'RUN_CANCELLED';
+        this.upsertStage(run, {
+          stageId: stageMeta.id,
+          status: cancelled ? 'blocked' : 'failed',
+          summary: errMsg.slice(0, 240),
+          commitSha: null,
+          artifactFiles: [],
+          startedAt: stageStartIso,
+          finishedAt: new Date().toISOString(),
+        });
+        throw stageErr;
+      }
       feedback = null;
 
       const elapsedMs = Date.now() - stageStartMs;
@@ -2192,7 +2231,10 @@ export class PipelineOrchestrator extends EventEmitter {
         humanFeedback,
         signal,
       });
-      this.assertRequiredFiles(project.workspacePath, ['.pipeline/01-prd.md']);
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/01-prd.md'], {
+        runnerId: project.runnerId,
+        rawOutput: res.rawOutput,
+      });
       return { summary: res.summary, artifacts: res.filesWritten };
     }
 
@@ -2271,7 +2313,10 @@ export class PipelineOrchestrator extends EventEmitter {
         humanFeedback,
         signal,
       });
-      this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md'], {
+        runnerId: project.runnerId,
+        rawOutput: res.rawOutput,
+      });
 
       // Pass 2: Dedicated Creative Art Director + Closed-Loop Headless Render & VLM Critique Polish
       const creativeFiles: string[] = [];
@@ -2398,7 +2443,10 @@ export class PipelineOrchestrator extends EventEmitter {
         signal,
       });
 
-      this.assertRequiredFiles(project.workspacePath, ['.pipeline/03-tasks.json']);
+      this.assertRequiredFiles(project.workspacePath, ['.pipeline/03-tasks.json'], {
+        runnerId: project.runnerId,
+        rawOutput: res.rawOutput,
+      });
       const tasks = this.loadTaskSlices(project.workspacePath);
       const lockedSet = new Set(tasks.flatMap((t) => t.testFiles));
       if (fs.existsSync(path.join(project.workspacePath, ACCEPTANCE_SCENARIOS_FILE))) {
@@ -3419,10 +3467,45 @@ export class PipelineOrchestrator extends EventEmitter {
     return { ok: result.ok, output: result.output };
   }
 
-  private assertRequiredFiles(workspacePath: string, relativePaths: string[]): void {
+  private assertRequiredFiles(
+    workspacePath: string,
+    relativePaths: string[],
+    context?: { runnerId?: string; rawOutput?: string }
+  ): void {
     for (const rel of relativePaths) {
       if (!fs.existsSync(path.join(workspacePath, rel))) {
-        throw new Error(`阶段契约缺失必要产物：${rel}`);
+        const firstLine = context?.rawOutput
+          ? context.rawOutput
+              .split('\n')
+              .map((l) => l.trim())
+              .find(Boolean)
+              ?.slice(0, 160)
+          : undefined;
+        const detail = context?.runnerId
+          ? `（当前引擎 ${context.runnerId} 未在工作区写出该文件${firstLine ? `；输出摘要：${firstLine}` : ''}）`
+          : '';
+        throw new Error(`阶段契约缺失必要产物：${rel}${detail}`);
+      }
+    }
+  }
+
+  private markActiveRunningStages(
+    run: RunRecord,
+    nextStatus: 'failed' | 'blocked',
+    summary: string
+  ): void {
+    const now = new Date().toISOString();
+    for (const st of this.db.listStageRuns(run.id)) {
+      if (st.status === 'running') {
+        this.upsertStage(run, {
+          stageId: st.stageId,
+          status: nextStatus,
+          summary: summary.slice(0, 240),
+          commitSha: st.commitSha,
+          artifactFiles: st.artifactFiles,
+          startedAt: st.startedAt,
+          finishedAt: now,
+        });
       }
     }
   }

@@ -103,6 +103,22 @@ const selectedProject = computed(
   () => projects.value.find((p) => p.id === selectedProjectId.value) ?? null
 );
 
+const selectedProjectRunnerInfo = computed(
+  () => meta.value?.runners.find((r) => r.id === selectedProject.value?.runnerId) ?? null
+);
+
+const alternateReadyRealRunner = computed(() => {
+  const list = meta.value?.runners ?? [];
+  const curId = selectedProject.value?.runnerId;
+  if (preferredRunnerId.value && preferredRunnerId.value !== curId) {
+    const pref = list.find(
+      (r) => r.id === preferredRunnerId.value && r.kind !== 'builtin' && r.available
+    );
+    if (pref) return pref;
+  }
+  return list.find((r) => r.kind !== 'builtin' && r.available && r.id !== curId) ?? null;
+});
+
 const pendingGate = computed(
   () => runDetail.value?.gates.find((g) => g.status === 'pending') ?? null
 );
@@ -469,6 +485,26 @@ async function handleResumeRun() {
   }
 }
 
+async function handleSwitchRunnerAndResume(targetRunnerId: string) {
+  if (!selectedProject.value || !runDetail.value || actionBusy.value) return;
+  actionBusy.value = true;
+  try {
+    await api.updateProject(selectedProject.value.id, { runnerId: targetRunnerId });
+    await api.resumeRun(runDetail.value.run.id);
+    if (targetRunnerId !== 'builtin-sandbox') {
+      activeTab.value = 'logs';
+    }
+    await refreshProjectsAndRun();
+    const targetName =
+      meta.value?.runners.find((r) => r.id === targetRunnerId)?.name ?? targetRunnerId;
+    showToast(`已切换至「${targetName}」并从 ${runDetail.value.run.currentStage} 恢复执行`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '切换引擎续跑失败');
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
 async function handleCancelRun() {
   if (!runDetail.value || actionBusy.value) return;
   actionBusy.value = true;
@@ -826,6 +862,7 @@ function statusBadgeClass(status: string): string {
       return 'bg-blue-500/15 text-blue-700 dark:text-blue-300 ring-1 ring-blue-500/30';
     case 'waiting_gate':
     case 'interrupted':
+    case 'blocked':
     case 'queued':
     case 'pending':
       return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/30';
@@ -846,6 +883,7 @@ function statusLabel(status: string): string {
     running: '执行中',
     waiting_gate: '等待人工卡点',
     interrupted: '可断点续跑',
+    blocked: '已中断',
     completed: '已完成',
     failed: '失败',
     cancelled: '已终止',
@@ -1474,9 +1512,49 @@ onBeforeUnmount(() => {
 
         <section
           v-if="runDetail?.run.errorMessage"
-          class="rounded-2xl p-4 bg-rose-500/10 ring-1 ring-rose-500/35 text-sm text-rose-700 dark:text-rose-300"
+          class="rounded-2xl p-4 bg-rose-500/10 ring-1 ring-rose-500/35 text-sm text-rose-700 dark:text-rose-300 space-y-2.5"
         >
-          <strong>运行提示：</strong> {{ runDetail.run.errorMessage }}
+          <div>
+            <strong>运行提示：</strong> {{ runDetail.run.errorMessage }}
+          </div>
+          <div
+            v-if="selectedProjectRunnerInfo && !selectedProjectRunnerInfo.available"
+            class="text-xs rounded-xl px-3 py-2 bg-[var(--surface)]/80 text-[var(--text-primary)] ring-1 ring-rose-500/25"
+          >
+            <strong>根因诊断：</strong> 当前项目绑定的引擎「{{ selectedProjectRunnerInfo.name }}」尚未登录或未配置凭据 ——
+            {{ selectedProjectRunnerInfo.detail }}
+          </div>
+          <div
+            v-if="canWrite && runDetail.run.status === 'failed'"
+            class="flex flex-wrap items-center gap-2 pt-0.5"
+          >
+            <button
+              v-if="alternateReadyRealRunner"
+              type="button"
+              :disabled="actionBusy"
+              class="h-8 px-3 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 transition"
+              @click="handleSwitchRunnerAndResume(alternateReadyRealRunner.id)"
+            >
+              切换至「{{ alternateReadyRealRunner.name }}」并立即续跑
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="h-8 px-3 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 transition"
+              @click="runnerModalOpen = true"
+            >
+              配置 AI 模型 / 本地 Ollama
+            </button>
+            <button
+              v-if="selectedProject?.runnerId !== 'builtin-sandbox'"
+              type="button"
+              :disabled="actionBusy"
+              class="h-8 px-3 rounded-lg text-xs font-medium bg-[var(--surface)] text-[var(--text-primary)] ring-1 ring-slate-500/25 hover:bg-slate-500/10 disabled:opacity-50 transition"
+              @click="handleSwitchRunnerAndResume('builtin-sandbox')"
+            >
+              改用内置离线引擎体验流程与设计稿 ($0)
+            </button>
+          </div>
         </section>
 
         <!-- Tabbed Inspector -->
