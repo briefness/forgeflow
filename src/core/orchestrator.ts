@@ -31,7 +31,10 @@ import {
   type DesignSpec,
   type DesignUploadInput,
 } from './design-system.js';
-import { extractDesignVisualDnaWithVlm } from './visual-qa.js';
+import {
+  captureAndCritiqueDesignPrototype,
+  extractDesignVisualDnaWithVlm,
+} from './visual-qa.js';
 import {
   computeWorkspaceStateHash,
   isLikelyTransientFlake,
@@ -2031,7 +2034,8 @@ export class PipelineOrchestrator extends EventEmitter {
       const isBrownfield = Boolean(
         baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
       );
-      const isGenerativeRunner = project.runnerId !== 'builtin-sandbox';
+      const runnerInfo = this.runners.get(project.runnerId).info;
+      const isGenerativeRunner = runnerInfo.kind !== 'builtin';
 
       // Extract VLM Visual DNA upfront if imported design mockups/moodboards exist
       const existingDesign = loadDesignSpec(project.workspacePath);
@@ -2054,10 +2058,17 @@ export class PipelineOrchestrator extends EventEmitter {
         }
       }
 
-      // Only pre-seed deterministic files for offline builtin-sandbox or brownfield/imported modes.
-      // For real LLM runners on greenfield UI, leave the canvas open so the AI Art Director creates freely without template anchoring!
+      const wantsCreativeDirectorPass =
+        isGenerativeRunner &&
+        !isBrownfield &&
+        profile.targetType !== 'api' &&
+        project.designMode !== 'preserve-existing' &&
+        project.designMode !== 'imported' &&
+        existingDesign?.mode !== 'imported';
+
+      // Pre-seed deterministic files ONLY for builtin/offline or brownfield/imported modes
       const preFiles: string[] = [];
-      if (!isGenerativeRunner || isBrownfield || existingDesign?.mode === 'imported') {
+      if (!wantsCreativeDirectorPass) {
         const preDesign = ensureDesignArtifactsForS2({
           workspacePath: project.workspacePath,
           projectName: project.name,
@@ -2070,6 +2081,7 @@ export class PipelineOrchestrator extends EventEmitter {
         preFiles.push(...preDesign.filesWritten);
       }
 
+      // Pass 1: Solution Architect (pure system architecture, API contracts & DB DDL)
       const res = await this.invokeRunner(project, run, {
         role: 'solution-architect',
         stageId,
@@ -2083,6 +2095,57 @@ export class PipelineOrchestrator extends EventEmitter {
       });
       this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
 
+      // Pass 2: Dedicated Creative Art Director + Closed-Loop Headless Render & VLM Critique Polish
+      const creativeFiles: string[] = [];
+      if (wantsCreativeDirectorPass) {
+        const cdRes = await this.invokeRunner(project, run, {
+          role: 'creative-director',
+          stageId,
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          humanFeedback,
+          signal,
+        });
+        creativeFiles.push(...cdRes.filesWritten);
+
+        const critique = await captureAndCritiqueDesignPrototype(
+          project.workspacePath,
+          project.requirement
+        );
+        if (critique) {
+          this.recordAudit(
+            run,
+            'design_prototype_visual_critique',
+            stageId,
+            'creative-director-vlm',
+            `S2 原型无头渲染自审评分 ${critique.aestheticScore}/100${critique.needsPolish ? '（触发 1 轮视觉创意打磨）' : '（审美达标）'}：${critique.critiqueSummary}`,
+            {
+              aestheticScore: critique.aestheticScore,
+              needsPolish: critique.needsPolish,
+            }
+          );
+
+          if (critique.needsPolish && critique.actionableFeedback && !signal.aborted) {
+            const polishRes = await this.invokeRunner(project, run, {
+              role: 'creative-director',
+              stageId,
+              projectName: project.name,
+              slug: project.slug,
+              requirement: project.requirement,
+              profile,
+              workspacePath: project.workspacePath,
+              humanFeedback,
+              visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}`,
+              signal,
+            });
+            creativeFiles.push(...polishRes.filesWritten);
+          }
+        }
+      }
+
       // Preserve AI Art Director's original DESIGN.md, design-tokens.css & prototype; fallback/heal only if missing or sloppy
       const designOut = ensureDesignArtifactsForS2({
         workspacePath: project.workspacePath,
@@ -2091,8 +2154,8 @@ export class PipelineOrchestrator extends EventEmitter {
         requestedMode: project.designMode,
         isBrownfield,
         targetType: profile.targetType,
-        humanFeedback: isGenerativeRunner ? null : humanFeedback,
-        preserveAgentAuthored: isGenerativeRunner,
+        humanFeedback: wantsCreativeDirectorPass ? null : humanFeedback,
+        preserveAgentAuthored: wantsCreativeDirectorPass,
       });
       this.recordAudit(
         run,
@@ -2112,7 +2175,12 @@ export class PipelineOrchestrator extends EventEmitter {
       );
 
       const allArtifacts = [
-        ...new Set([...preFiles, ...res.filesWritten, ...designOut.filesWritten]),
+        ...new Set([
+          ...preFiles,
+          ...res.filesWritten,
+          ...creativeFiles,
+          ...designOut.filesWritten,
+        ]),
       ];
       return {
         summary: `${res.summary}；${designOut.spec.summary}`,
@@ -3520,7 +3588,7 @@ function sanitizeHealthPath(raw: string): string {
 }
 
 const ALLOWED_SCREENSHOT_RE =
-  /^(?:web-desktop-screenshot|web-mobile-screenshot|mobile-device-screenshot|(?:scenario|failure)-[a-zA-Z0-9_-]{1,64})\.png$/;
+  /^(?:web-desktop-screenshot|web-mobile-screenshot|mobile-device-screenshot|design-prototype-preview|(?:scenario|failure)-[a-zA-Z0-9_-]{1,64})\.png$/;
 
 function isAllowedScreenshotName(name: string): boolean {
   return ALLOWED_SCREENSHOT_RE.test(name);

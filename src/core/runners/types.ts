@@ -4,6 +4,7 @@ import type { StackProfile } from '../profiles/types.js';
 export type AgentRole =
   | 'product-analyst'
   | 'solution-architect'
+  | 'creative-director'
   | 'qa-engineer'
   | 'fullstack-coder'
   | 'repair-engineer'
@@ -21,6 +22,7 @@ export interface AgentTaskContext {
   profile: StackProfile;
   workspacePath: string;
   humanFeedback?: string | null;
+  visualCritique?: string | null;
   slice?: TaskSlice;
   signal?: AbortSignal;
   onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;

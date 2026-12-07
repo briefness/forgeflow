@@ -26,6 +26,7 @@ const PRIORITY_CONTEXT_FILES = [
   '.pipeline/02-spec.md',
   '.pipeline/design-spec.json',
   '.pipeline/design-tokens.css',
+  '.pipeline/design-prototype.html',
   '.pipeline/schema.sql',
   '.pipeline/03-tasks.json',
   '.pipeline/acceptance-scenarios.json',
@@ -183,7 +184,21 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
   for (const pf of PRIORITY_CONTEXT_FILES) {
     if (allFiles.includes(pf)) prioritized.push(pf);
   }
-  const sourceExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.sql', '.json', '.yaml', '.yml']);
+  const sourceExts = new Set([
+    '.ts',
+    '.tsx',
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.vue',
+    '.html',
+    '.css',
+    '.scss',
+    '.sql',
+    '.json',
+    '.yaml',
+    '.yml',
+  ]);
   for (const f of allFiles) {
     if (prioritized.includes(f)) continue;
     if (f.startsWith('.pipeline/run-log') || f.startsWith('.pipeline/logs/')) continue;
@@ -196,9 +211,11 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
     if (budget <= 400) break;
     const abs = path.join(workspacePath, rel);
     const stat = fs.statSync(abs);
-    if (stat.size > 48 * 1024) continue;
+    if (stat.size > 64 * 1024) continue;
     const content = redactSecrets(fs.readFileSync(abs, 'utf8'));
-    const clipped = content.length > 6000 ? `${content.slice(0, 6000)}\n/* ...truncated... */` : content;
+    const maxClip = rel === '.pipeline/design-prototype.html' ? 14_000 : 6000;
+    const clipped =
+      content.length > maxClip ? `${content.slice(0, maxClip)}\n/* ...truncated... */` : content;
     const block = `\n--- FILE: ${rel} ---\n${clipped}\n--- END FILE ---`;
     if (block.length > budget) continue;
     lines.push(block);
@@ -234,6 +251,26 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
     lines.push(
       '\nWrite .pipeline/01-prd.md and .pipeline/stack.json detailing requirements, edge cases, and selected stack profile.'
     );
+  } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
+    lines.push(
+      '\nYou are the Lead Creative Art Director & Motion Choreographer (inspired by Apple Design, Linear, Pentagram, Anthropic frontend-design & Impeccable).',
+      'Your SOLE focus in this pass is creating an unforgettable, bespoke, non-generic visual identity and interactive prototype for this specific product.',
+      '\n1. Design Thinking Blueprint (commit BEFORE coding):',
+      '   - Sensory/Physical Metaphor: Anchor the design in a vivid real-world material or spatial world tailored to this product (e.g., machined aluminum & acoustic silence, tactile analog instrument, warm archival monograph, architectural blueprint, botanical apothecary). NEVER settle for a safe middle-ground SaaS look.',
+      '   - Modular Aesthetic Composition: You do NOT need one uniform look across every section — combine complementary aesthetic primitives per zone (e.g., monumental editorial typography for narrative headers + crisp 1px tabular hairline grid for data/metrics + asymmetric Bento focus for highlights).',
+      '   - Anti-Cliché Skeleton Ban: DO NOT build the telltale AI template ("pill badge above centered Title Case headline + two CTA buttons with → + 3 equal feature cards + Inter/Roboto font"). Use deliberate spatial asymmetry, expressive display vs. body font pairing, fluid clamp() type scale, tight negative headline tracking, and generous negative space.',
+      '   - Spatial Motion Choreography: Motion must tell a spatial story and earn its place. Invent ONE Signature Interactive Centerpiece exclusive to this product (e.g., scroll-driven stage reveal via IntersectionObserver, kinetic interactive SVG/Canvas diagram, tactile lens/dial configurator, or pointer-reactive spotlight/parallax), paired with physics-based cubic-bezier curves, staggered directional reveals, tactile press feedback, and full @media (prefers-reduced-motion: reduce) support.',
+      '\n2. Output three cohesive files:',
+      '   - DESIGN.md (document the bespoke metaphor, color story, typography scale, per-module aesthetic elements, signature motion choreography, and banned clichés)',
+      '   - .pipeline/design-tokens.css (:root CSS variables --ff-color-primary, --ff-color-on-primary, --ff-color-accent, --ff-color-bg, --ff-color-surface, --ff-color-border, --ff-color-text, --ff-color-text-muted, --ff-radius, --ff-radius-inner, --ff-duration-fast, --ff-duration-base, --ff-duration-slow, --ff-ease with WCAG AA >= 4.5 contrast)',
+      '   - .pipeline/design-prototype.html (self-contained interactive HTML+CSS+JS prototype covering ready/empty/loading/error states; NO external CDN links because it runs inside sandbox CSP default-src \'none\'; style-src/script-src \'unsafe-inline\'; img-src data:).',
+      '\n3. Four Hard Laws: NO indigo/purple AI-slop gradients, NO blur-3xl floating glow blobs, NO emoji-as-icons or Lorem ipsum/hollow slogans ("Elevate/Revolutionize your workflow"), NO transition:all (animate GPU transform/opacity only).'
+    );
+    if (ctx.visualCritique) {
+      lines.push(
+        `\n4. VLM Art-Director Screenshot Critique on Your Previous Draft (MUST fix & elevate):\n${ctx.visualCritique}`
+      );
+    }
   } else if (ctx.stageId === 'S2_ARCH_DB') {
     const existingDesign = loadDesignSpec(ctx.workspacePath);
     const bf = loadBrownfieldBaseline(ctx.workspacePath);
@@ -245,17 +282,6 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
     } else if (isBrownfield || existingDesign?.mode === 'preserve-existing') {
       designHint =
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
-    } else if (ctx.profile.targetType !== 'api') {
-      designHint = [
-        '\nCreative Art Direction Mandate (Greenfield UI — Think from first principles like an Apple / Linear / Pentagram Art Director, NOT from templates):',
-        '1. Derive a UNIQUE Sensory/Physical Metaphor from the essence of this specific product (never reuse generic SaaS dashboard boxes unless it truly is an admin tool; for brand/product sites use Apple-level negative space, monumental typography, and scroll storytelling).',
-        '2. Invent ONE Signature Interactive Centerpiece tailored exclusively to this product (e.g., an interactive SVG/Canvas kinetic stage, a scroll-choreographed breakdown, a live tactile configurator/lens switcher, or pointer-reactive spotlight) plus ready/empty/loading/error states.',
-        '3. Write three cohesive design files from scratch:',
-        '   - DESIGN.md (your bespoke visual metaphor, typography hierarchy, color story, signature interaction choreography, and anti-patterns)',
-        '   - .pipeline/design-tokens.css (:root CSS variables --ff-color-primary, --ff-color-on-primary, --ff-color-accent, --ff-color-bg, --ff-color-surface, --ff-color-border, --ff-color-text, --ff-color-text-muted, --ff-radius, --ff-radius-inner, --ff-duration-base, --ff-ease with WCAG AA >= 4.5 contrast and @media (prefers-reduced-motion: reduce))',
-        '   - .pipeline/design-prototype.html (self-contained HTML+CSS+JS prototype; zero external CDN links because it renders under CSP default-src \'none\'; style-src/script-src \'unsafe-inline\'; img-src data:).',
-        '4. Four Hard Taste Laws: NO indigo/purple AI-slop gradients, NO blur-3xl floating glow blobs, NO emoji-as-icons or Lorem ipsum/cliché slogans, NO transition:all (animate GPU transform/opacity only).',
-      ].join('\n');
     }
     lines.push(
       `\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`

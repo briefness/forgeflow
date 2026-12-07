@@ -84,6 +84,15 @@ ${feedbackSection}`;
       };
     }
 
+    if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
+      return {
+        summary: '内置确定性沙箱设计流程由 design-system 引擎接管',
+        filesWritten: [],
+        rawOutput: '',
+        usage: zeroUsage,
+      };
+    }
+
     if (ctx.stageId === 'S2_ARCH_DB') {
       const target = ctx.profile.targetType;
       const schemaSql =

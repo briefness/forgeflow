@@ -22,6 +22,8 @@ import {
   selectDesignDirectionForWorkspace,
 } from '../src/core/design-system.js';
 import { webFullstackProfile } from '../src/core/profiles/web-fullstack.js';
+import { buildStagePrompt, buildWorkspaceContextSnapshot } from '../src/core/runners/cli-runner.js';
+import type { AgentRunner, AgentTaskContext, AgentTaskResult } from '../src/core/runners/types.js';
 import { runVisualQa } from '../src/core/visual-qa.js';
 import { createForgeFlowServer } from '../src/server/index.js';
 
@@ -558,5 +560,106 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     expect(fs.readFileSync(path.join(aiWs, ROOT_DESIGN_MD_REL), 'utf8')).toContain(
       'Dieter Rams Analog Metaphor'
     );
+
+    // 7. S4 Workspace Context Snapshot includes .pipeline/design-prototype.html and .css/.html files
+    const snap = buildWorkspaceContextSnapshot(aiWs);
+    expect(snap).toContain('--- FILE: .pipeline/design-prototype.html ---');
+    expect(snap).toContain('bespoke-analog-dial');
+    expect(snap).toContain('--- FILE: .pipeline/design-tokens.css ---');
+
+    const cdPrompt = buildStagePrompt({
+      role: 'creative-director',
+      stageId: 'S2_ARCH_DB',
+      projectName: '博朗风合成器官网',
+      slug: 'braun-synth',
+      requirement: '模块化合成器产品展示站',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      workspacePath: aiWs,
+      visualCritique: 'Make the rotary dial centerpiece 40% larger with warmer cream negative space.',
+    });
+    expect(cdPrompt).toContain('Lead Creative Art Director & Motion Choreographer');
+    expect(cdPrompt).toContain('Make the rotary dial centerpiece 40% larger');
+  });
+
+  it('runs a dedicated creative-director pass separate from solution-architect for generative AI runners', async () => {
+    const dataDir = makeTempDir('ff-cd-pass-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+
+    const rolesInvoked: string[] = [];
+    const baseBuiltin = srv.runners.get('builtin-sandbox');
+    const mockGenerativeRunner: AgentRunner = {
+      info: {
+        id: 'mock-creative-llm',
+        name: 'Mock Creative LLM',
+        kind: 'api',
+        available: true,
+        description: 'Simulates a real generative API runner',
+        detail: 'test',
+      },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        rolesInvoked.push(`${ctx.stageId}:${ctx.role}`);
+        if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
+          fs.mkdirSync(path.join(ctx.workspacePath, '.pipeline'), { recursive: true });
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, ROOT_DESIGN_MD_REL),
+            '# DESIGN.md — Bespoke Acoustic Aluminium Stage\n',
+            'utf8'
+          );
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, DESIGN_TOKENS_CSS_REL),
+            ':root { --ff-color-primary: #1f4e46; --ff-radius: 12px; }\n',
+            'utf8'
+          );
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, DESIGN_PROTOTYPE_REL),
+            '<!doctype html><html><body><svg id="bespoke-acoustic-wave"></svg></body></html>',
+            'utf8'
+          );
+          return {
+            summary: 'Crafted bespoke acoustic stage',
+            filesWritten: [ROOT_DESIGN_MD_REL, DESIGN_TOKENS_CSS_REL, DESIGN_PROTOTYPE_REL],
+            rawOutput: '',
+          };
+        }
+        return baseBuiltin.runTask(ctx);
+      },
+    };
+    srv.runners.register(mockGenerativeRunner);
+
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '声学工作室品牌站',
+        requirement: '打造极简声学工作室品牌官网与交互调音展示台',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'mock-creative-llm',
+        requireGate1: true,
+        requireGate2: false,
+      });
+      const prevVqa = process.env.FORGEFLOW_VISUAL_QA;
+      process.env.FORGEFLOW_VISUAL_QA = 'false';
+      try {
+        const run = srv.orchestrator.startRun(proj.id);
+        await srv.orchestrator.waitForRunIdle(run.id);
+        const detail = srv.orchestrator.getRunDetail(run.id)!;
+        expect(detail.run.status).toBe('waiting_gate');
+        expect(rolesInvoked).toContain('S2_ARCH_DB:solution-architect');
+        expect(rolesInvoked).toContain('S2_ARCH_DB:creative-director');
+        expect(detail.designSpec?.authoredBy).toBe('ai-art-director');
+        expect(detail.designSpec?.tokens.primaryColor).toBe('#1f4e46');
+        expect(srv.orchestrator.readDesignPrototypeHtmlForRun(run.id)).toContain(
+          'bespoke-acoustic-wave'
+        );
+      } finally {
+        if (prevVqa === undefined) delete process.env.FORGEFLOW_VISUAL_QA;
+        else process.env.FORGEFLOW_VISUAL_QA = prevVqa;
+      }
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
   });
 });

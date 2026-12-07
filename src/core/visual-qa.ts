@@ -1,14 +1,19 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  DESIGN_PROTOTYPE_REL,
   listDesignReferences,
   loadDesignSpec,
   readDesignReferenceBuffer,
 } from './design-system.js';
 import { fetchWithRetry } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
-import { redactSecrets } from './security.js';
+import { buildSafeSubprocessEnv, redactSecrets } from './security.js';
+import { detectBrowserToolchain, withBrowserSlot } from './web-browser-verifier.js';
 
 export type VisualQaSeverity = 'critical' | 'warning';
 export type VisualQaCategory =
@@ -315,7 +320,11 @@ function collectCandidateScreenshots(workspacePath: string): string[] {
     'web-mobile-screenshot.png',
     'mobile-device-screenshot.png',
   ];
-  const all = fs.readdirSync(dir).filter((f) => f.endsWith('.png') && !f.startsWith('failure-'));
+  const all = fs
+    .readdirSync(dir)
+    .filter(
+      (f) => f.endsWith('.png') && !f.startsWith('failure-') && !f.startsWith('design-prototype-')
+    );
   const ordered: string[] = [];
   for (const p of preferred) {
     if (all.includes(p)) ordered.push(p);
@@ -615,6 +624,141 @@ export async function extractDesignVisualDnaWithVlm(workspacePath: string): Prom
       parsed.motionCues ? `- **建议微动效气质**: ${parsed.motionCues}` : null,
     ].filter(Boolean);
     return lines.length > 0 ? lines.join('\n') : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PrototypeVisualCritiqueResult {
+  screenshotCaptured: boolean;
+  aestheticScore: number;
+  needsPolish: boolean;
+  critiqueSummary: string;
+  actionableFeedback: string;
+}
+
+/**
+ * Closed-loop S2 Visual Self-Critique (inspired by langchain-ai/design-agent & monad-design):
+ *  1) Renders `.pipeline/design-prototype.html` in headless Chrome over an ephemeral sandboxed
+ *     127.0.0.1 HTTP server (strict CSP `default-src 'none'`, zero external/file:// access).
+ *  2) Captures `.pipeline/design-prototype-preview.png` (1280x840).
+ *  3) Calls the configured VLM acting as a strict Creative Art Director to evaluate originality,
+ *     anti-slop taste, spatial composition, typography hierarchy, and clipping/contrast flaws.
+ *  4) Gracefully returns null if no VLM key or no headless Chrome is available.
+ */
+export async function captureAndCritiqueDesignPrototype(
+  workspacePath: string,
+  requirement: string
+): Promise<PrototypeVisualCritiqueResult | null> {
+  const provider = resolveVlmProvider();
+  if (!provider) return null;
+
+  const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  if (!fs.existsSync(protoAbs)) return null;
+
+  const browser = detectBrowserToolchain();
+  if (!browser.available || !browser.executablePath) return null;
+  const chromeBin = browser.executablePath;
+
+  const html = fs.readFileSync(protoAbs, 'utf8');
+  const outPngAbs = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
+  fs.mkdirSync(path.dirname(outPngAbs), { recursive: true });
+
+  const captured = await withBrowserSlot(async () => {
+    const tmpProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-proto-shot-'));
+    const server = http.createServer((_req, res) => {
+      const buf = Buffer.from(html, 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy':
+          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:",
+        'content-length': String(buf.length),
+      });
+      res.end(buf);
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve());
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') return false;
+      const targetUrl = `http://127.0.0.1:${addr.port}/`;
+
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          chromeBin,
+          [
+            '--headless=new',
+            '--disable-gpu',
+            '--no-sandbox',
+            '--disable-dev-shm-usage',
+            '--hide-scrollbars',
+            '--no-first-run',
+            `--user-data-dir=${tmpProfileDir}`,
+            '--window-size=1280,840',
+            `--screenshot=${outPngAbs}`,
+            targetUrl,
+          ],
+          {
+            timeout: 12_000,
+            env: buildSafeSubprocessEnv(),
+          },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
+      return inspectPngIntegrity(outPngAbs).valid;
+    } catch {
+      return false;
+    } finally {
+      server.close();
+      fs.rmSync(tmpProfileDir, { recursive: true, force: true });
+    }
+  });
+
+  if (!captured) return null;
+
+  const base64 = fs.readFileSync(outPngAbs).toString('base64');
+  const prompt = [
+    'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot BEFORE it goes to the client.',
+    'Evaluate ruthlessly across 3 axes:',
+    '1) Anti-Slop Originality: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes)?',
+    '2) Spatial Composition & Typography: Does it have intentional asymmetry, strong typographic contrast, generous breathing room, and a clear signature interactive focal point tailored to the product?',
+    '3) Craft & Legibility: Are there any clipped/overlapping elements, broken contrast, or cramped paddings?',
+    `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
+    'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, color, typography, and signature-focal-piece improvements)" }.',
+    'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
+  ].join('\n');
+
+  try {
+    const raw = await callVlmVisionApi(provider, prompt, [
+      { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
+    ]);
+    const cleaned = raw
+      .trim()
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/, '')
+      .trim();
+    const parsed = JSON.parse(cleaned) as {
+      aestheticScore?: number;
+      needsPolish?: boolean;
+      critiqueSummary?: string;
+      actionableFeedback?: string;
+    };
+    const score = Number.isFinite(Number(parsed.aestheticScore))
+      ? Math.max(0, Math.min(100, Math.round(Number(parsed.aestheticScore))))
+      : 85;
+    const needsPolish = Boolean(parsed.needsPolish ?? score < 82);
+    return {
+      screenshotCaptured: true,
+      aestheticScore: score,
+      needsPolish,
+      critiqueSummary: String(parsed.critiqueSummary ?? '').slice(0, 400),
+      actionableFeedback: String(parsed.actionableFeedback ?? '').slice(0, 1200),
+    };
   } catch {
     return null;
   }
