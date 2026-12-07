@@ -59,6 +59,8 @@ const gateBusy = ref(false);
 const actionBusy = ref(false);
 const toastMessage = ref<string | null>(null);
 const sseConnected = ref(false);
+const sseDisconnected = ref(false);
+const preferredRunnerId = ref<string | null>(null);
 const browserOnline = ref(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
 const showIterationBox = ref(false);
@@ -88,9 +90,12 @@ const isAdmin = computed(() => {
   return role === 'admin';
 });
 
-function handleRunnersUpdated(nextRunners: MetaPayload['runners']) {
+function handleRunnersUpdated(nextRunners: MetaPayload['runners'], savedRunnerId?: string) {
   if (meta.value) {
     meta.value = { ...meta.value, runners: nextRunners };
+  }
+  if (savedRunnerId) {
+    preferredRunnerId.value = savedRunnerId;
   }
 }
 
@@ -109,6 +114,37 @@ const canResume = computed(() =>
 const canCancel = computed(() =>
   ['running', 'queued'].includes(runDetail.value?.run.status ?? '')
 );
+
+const currentRunningStageLabel = computed(() => {
+  const stageId = runDetail.value?.run.currentStage;
+  if (!stageId) return '队列调度中';
+  const stageMeta = meta.value?.stages.find((s) => s.id === stageId);
+  return stageMeta ? `S${stageMeta.order} · ${stageMeta.label}` : stageId;
+});
+
+const latestLiveActivityLine = computed(() => {
+  const activeId = runDetail.value?.run.id;
+  if (!activeId) return '';
+  for (let i = liveLogs.value.length - 1; i >= 0; i -= 1) {
+    const entry = liveLogs.value[i];
+    if (!entry || entry.runId !== activeId) continue;
+    const lines = entry.text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      const last = lines[lines.length - 1]!;
+      return last.length > 150 ? `${last.slice(0, 150)}…` : last;
+    }
+  }
+  const lastEvent = runDetail.value?.events.at(-1)?.message?.trim();
+  if (lastEvent) {
+    return lastEvent.length > 150 ? `${lastEvent.slice(0, 150)}…` : lastEvent;
+  }
+  return runDetail.value?.run.status === 'queued'
+    ? '已在调度队列就绪，即将分配沙箱执行...'
+    : 'AI 引擎与沙箱流水线正在执行当前阶段...';
+});
 
 const isMarkdownFile = computed(() =>
   Boolean(selectedFilePath.value && selectedFilePath.value.toLowerCase().endsWith('.md'))
@@ -160,6 +196,7 @@ function showToast(msg: string) {
 async function bootApp() {
   unsubscribeSse?.();
   unsubscribeSse = null;
+  sseDisconnected.value = false;
   authState.value = await api.getAuthMe();
   if (requiresLogin.value) {
     meta.value = null;
@@ -180,6 +217,7 @@ async function bootApp() {
   unsubscribeSse = api.subscribeEvents(
     (event) => {
       sseConnected.value = true;
+      sseDisconnected.value = false;
       const activeRunId = selectedRunId.value ?? runDetail.value?.run.id ?? null;
 
       if (event.type === 'log_chunk') {
@@ -250,6 +288,7 @@ async function bootApp() {
     },
     (connected, reconnected) => {
       sseConnected.value = connected;
+      sseDisconnected.value = !connected;
       if (reconnected) {
         showToast('实时连接已恢复，已自动同步最新流水线状态');
         void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true });
@@ -257,6 +296,7 @@ async function bootApp() {
     }
   );
   sseConnected.value = true;
+  sseDisconnected.value = false;
 }
 
 async function handleTeamLogin() {
@@ -386,6 +426,9 @@ async function handleCreateProject(payload: CreateProjectInput & { autoStart: bo
     await refreshSidebarOnly();
     selectedProjectId.value = created.project.id;
     selectedRunId.value = run?.id ?? created.project.latestRunId;
+    if (basePayload.autoStart !== false && basePayload.runnerId && basePayload.runnerId !== 'builtin-sandbox') {
+      activeTab.value = 'logs';
+    }
     showToast(`项目「${created.project.name}」已创建并进入调度队列`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : '创建失败');
@@ -1112,7 +1155,7 @@ onBeforeUnmount(() => {
     <main class="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
       <!-- Offline / Weak-Network Reconnection Banner -->
       <div
-        v-if="!browserOnline || !sseConnected"
+        v-if="!browserOnline || sseDisconnected"
         role="status"
         aria-live="polite"
         class="rounded-2xl px-4 py-3 bg-amber-500/15 ring-1 ring-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
@@ -1378,6 +1421,35 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
+          </div>
+
+          <!-- Live Streaming Activity Bar while run is running or queued -->
+          <div
+            v-if="canCancel && runDetail"
+            role="status"
+            aria-live="polite"
+            class="rounded-2xl px-3.5 py-2.5 bg-blue-500/10 ring-1 ring-blue-500/30 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+              <span class="relative flex h-2.5 w-2.5 shrink-0">
+                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-600"></span>
+              </span>
+              <span class="font-semibold text-blue-700 dark:text-blue-300 shrink-0">
+                {{ currentRunningStageLabel }}
+              </span>
+              <span class="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                {{ latestLiveActivityLine }}
+              </span>
+            </div>
+            <button
+              v-if="activeTab !== 'logs'"
+              type="button"
+              class="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-blue-600 text-white hover:bg-blue-500 shrink-0 transition"
+              @click="activeTab = 'logs'"
+            >
+              查看实时日志流 →
+            </button>
           </div>
         </header>
 
@@ -1901,6 +1973,7 @@ onBeforeUnmount(() => {
       :open="modalOpen"
       :profiles="meta?.profiles ?? []"
       :runners="meta?.runners ?? []"
+      :preferred-runner-id="preferredRunnerId"
       :mobile-test-targets="meta?.mobileTestTargets ?? []"
       :deploy-targets="meta?.deployTargets ?? []"
       :docker-available="Boolean(meta?.dockerAvailable)"

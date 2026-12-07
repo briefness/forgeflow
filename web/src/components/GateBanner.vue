@@ -40,6 +40,8 @@ const emit = defineEmits<{
 }>();
 
 const note = ref('');
+const noteInputRef = ref<HTMLTextAreaElement | null>(null);
+const noteValidationMsg = ref<string | null>(null);
 const protoViewport = ref<'desktop' | 'mobile'>('desktop');
 const activeDirectionId = ref<string | null>(props.designSpec?.selectedDirectionId ?? null);
 const figmaCopyStatus = ref<'idle' | 'copying' | 'copied' | 'error'>('idle');
@@ -49,6 +51,19 @@ watch(
   () => props.designSpec?.selectedDirectionId,
   (next) => {
     if (next) activeDirectionId.value = next;
+  }
+);
+
+watch(note, (val) => {
+  if (val.trim()) {
+    noteValidationMsg.value = null;
+  }
+});
+
+watch(
+  () => props.gate.id,
+  () => {
+    noteValidationMsg.value = null;
   }
 );
 
@@ -140,16 +155,22 @@ async function copySvgForFigma() {
 }
 
 function prefillFeedbackPrefix(prefix: string) {
+  noteValidationMsg.value = null;
   const cur = note.value.trim();
-  if (cur.startsWith(prefix)) return;
-  note.value = cur ? `${prefix} ${cur}` : `${prefix} `;
+  if (!cur.startsWith(prefix)) {
+    note.value = cur ? `${prefix} ${cur}` : `${prefix} `;
+  }
+  noteInputRef.value?.focus();
 }
 
 function optInNonGoal(item: string) {
+  noteValidationMsg.value = null;
   const clause = `请将此项纳入本次实现范围：${item}`;
   const cur = note.value.trim();
-  if (cur.includes(item)) return;
-  note.value = cur ? `${cur}；${clause}` : clause;
+  if (!cur.includes(item)) {
+    note.value = cur ? `${cur}；${clause}` : clause;
+  }
+  noteInputRef.value?.focus();
 }
 
 function pickDirection(directionId: string) {
@@ -208,7 +229,15 @@ function notePlaceholder(gateKey: string): string {
 }
 
 function trigger(gateId: string, action: GateAction) {
-  emit('resolve', gateId, action, note.value.trim());
+  const trimmed = note.value.trim();
+  if (action === 'changes_requested' && !trimmed) {
+    noteValidationMsg.value =
+      '请先填写希望调整的具体细节（或点击上方快捷标签），以便 AI 精准重塑当前阶段';
+    noteInputRef.value?.focus();
+    return;
+  }
+  noteValidationMsg.value = null;
+  emit('resolve', gateId, action, trimmed);
   note.value = '';
 }
 </script>
@@ -757,11 +786,24 @@ function trigger(gateId: string, action: GateAction) {
       </div>
       <textarea
         :id="`gate-note-${gate.id}`"
+        ref="noteInputRef"
         v-model="note"
         rows="2"
         :placeholder="notePlaceholder(gate.gateKey)"
+        :aria-invalid="noteValidationMsg ? 'true' : 'false'"
+        :aria-describedby="noteValidationMsg ? `gate-note-error-${gate.id}` : undefined"
         class="ff-input text-sm"
+        :class="noteValidationMsg ? 'ring-2 ring-amber-500/70' : ''"
+        @keydown.meta.enter.prevent="!busy ? trigger(gate.id, 'changes_requested') : undefined"
+        @keydown.ctrl.enter.prevent="!busy ? trigger(gate.id, 'changes_requested') : undefined"
       ></textarea>
+      <p
+        v-if="noteValidationMsg"
+        :id="`gate-note-error-${gate.id}`"
+        class="text-xs font-medium text-amber-800 dark:text-amber-200"
+      >
+        {{ noteValidationMsg }}
+      </p>
     </div>
 
     <div class="flex flex-wrap items-center gap-2.5">
@@ -781,10 +823,12 @@ function trigger(gateId: string, action: GateAction) {
       <button
         type="button"
         :disabled="busy"
+        title="快捷键：在批注框内按 ⌘+Enter 或 Ctrl+Enter"
         class="h-10 px-4 rounded-xl text-sm font-semibold text-amber-900 dark:text-amber-200 bg-amber-500/25 hover:bg-amber-500/35 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
         @click="trigger(gate.id, 'changes_requested')"
       >
         带批注打回重跑
+        <span class="hidden sm:inline text-[11px] font-normal opacity-75 ml-0.5">⌘↵</span>
       </button>
       <button
         type="button"

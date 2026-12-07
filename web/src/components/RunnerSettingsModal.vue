@@ -10,7 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  updated: [runners: RunnerInfo[]];
+  updated: [runners: RunnerInfo[], savedRunnerId?: string];
 }>();
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
@@ -96,7 +96,7 @@ async function handleSave(cfg: RunnerConfigSummary) {
     });
     syncDrafts(res.configs);
     ollamaModels.value = res.detectedOllamaModels;
-    emit('updated', res.runners);
+    emit('updated', res.runners, cfg.runnerId);
     infoMsg.value = `已保存「${cfg.name}」配置并即时生效（无需重启服务）`;
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存失败';
