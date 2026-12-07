@@ -5,7 +5,9 @@ import type { LoopGuardVerdict } from './anti-loop.js';
 import type { UserRecord, UserRole } from './auth.js';
 import type { ProjectCustomCommands } from './brownfield.js';
 import { normalizeDesignMode } from './design-system.js';
+import type { RunnerRuntimeConfig } from './runners/types.js';
 import type { SandboxMode } from './sandbox.js';
+import { decryptSecretValue, encryptSecretValue } from './security.js';
 import type {
   AuditEventRecord,
   DeployTarget,
@@ -201,6 +203,15 @@ export class ForgeFlowDB {
         reported_by TEXT NOT NULL,
         created_at TEXT NOT NULL,
         resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS runner_configs (
+        runner_id TEXT PRIMARY KEY,
+        api_key_enc TEXT,
+        base_url TEXT,
+        model TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, iteration_no DESC);
@@ -972,6 +983,94 @@ export class ForgeFlowDB {
       );
     return this.getIncident(id);
   }
+
+  // ---- Dynamic Runtime LLM / Ollama Runner Configs ----
+  getRunnerConfig(runnerId: string): RunnerRuntimeConfig | null {
+    const row = this.db
+      .prepare('SELECT * FROM runner_configs WHERE runner_id = ?')
+      .get(runnerId) as Record<string, unknown> | undefined;
+    return row ? mapRunnerConfigRow(row) : null;
+  }
+
+  listRunnerConfigs(): RunnerRuntimeConfig[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runner_configs ORDER BY runner_id ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map(mapRunnerConfigRow);
+  }
+
+  upsertRunnerConfig(input: {
+    runnerId: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+    baseUrl?: string | null;
+    model?: string | null;
+    enabled?: boolean;
+  }): RunnerRuntimeConfig {
+    const existing = this.db
+      .prepare('SELECT api_key_enc, base_url, model, enabled FROM runner_configs WHERE runner_id = ?')
+      .get(input.runnerId) as
+      | { api_key_enc?: string | null; base_url?: string | null; model?: string | null; enabled?: number }
+      | undefined;
+
+    let nextApiKeyEnc: string | null = existing?.api_key_enc ?? null;
+    if (input.clearApiKey) {
+      nextApiKeyEnc = null;
+    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
+      nextApiKeyEnc = encryptSecretValue(input.apiKey.trim());
+    }
+
+    const nextBaseUrl =
+      input.baseUrl !== undefined
+        ? input.baseUrl?.trim() || null
+        : (existing?.base_url ?? null);
+    const nextModel =
+      input.model !== undefined
+        ? input.model?.trim() || null
+        : (existing?.model ?? null);
+    const nextEnabled =
+      input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 1);
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO runner_configs (runner_id, api_key_enc, base_url, model, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(runner_id) DO UPDATE SET
+           api_key_enc = excluded.api_key_enc,
+           base_url = excluded.base_url,
+           model = excluded.model,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`
+      )
+      .run(input.runnerId, nextApiKeyEnc, nextBaseUrl, nextModel, nextEnabled, now);
+
+    return this.getRunnerConfig(input.runnerId)!;
+  }
+
+  deleteRunnerConfig(runnerId: string): boolean {
+    const res = this.db.prepare('DELETE FROM runner_configs WHERE runner_id = ?').run(runnerId);
+    return Number(res.changes) > 0;
+  }
+}
+
+function mapRunnerConfigRow(r: Record<string, unknown>): RunnerRuntimeConfig {
+  let decryptedKey: string | null = null;
+  if (r.api_key_enc && String(r.api_key_enc).trim()) {
+    try {
+      decryptedKey = decryptSecretValue(String(r.api_key_enc));
+    } catch {
+      decryptedKey = null;
+    }
+  }
+  return {
+    runnerId: String(r.runner_id),
+    apiKey: decryptedKey,
+    baseUrl: r.base_url ? String(r.base_url) : null,
+    model: r.model ? String(r.model) : null,
+    enabled: r.enabled === undefined ? true : Number(r.enabled) === 1,
+    updatedAt: String(r.updated_at),
+  };
 }
 
 function mapUserRow(r: Record<string, unknown>): UserRecord {

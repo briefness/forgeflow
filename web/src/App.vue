@@ -21,6 +21,7 @@ import GateBanner from './components/GateBanner.vue';
 import OpsPanel from './components/OpsPanel.vue';
 import ProjectSettingsModal from './components/ProjectSettingsModal.vue';
 import QualityVerificationPanel from './components/QualityVerificationPanel.vue';
+import RunnerSettingsModal from './components/RunnerSettingsModal.vue';
 import TeamAuthModal from './components/TeamAuthModal.vue';
 
 type ActiveTab = 'files' | 'logs' | 'quality' | 'ops' | 'repairs' | 'audit' | 'secrets' | 'profiles';
@@ -47,6 +48,7 @@ const previewDesignProto = ref(true);
 const liveLogs = ref<LiveLogEntry[]>([]);
 const settingsModalOpen = ref(false);
 const settingsSaving = ref(false);
+const runnerModalOpen = ref(false);
 
 const replayStep = ref<number>(0);
 const eventFilterStage = ref<string>('ALL');
@@ -80,6 +82,17 @@ const canWrite = computed(() => {
   const role = meta.value?.currentUser.role ?? authState.value?.user?.role;
   return role === 'admin' || role === 'developer';
 });
+
+const isAdmin = computed(() => {
+  const role = meta.value?.currentUser.role ?? authState.value?.user?.role;
+  return role === 'admin';
+});
+
+function handleRunnersUpdated(nextRunners: MetaPayload['runners']) {
+  if (meta.value) {
+    meta.value = { ...meta.value, runners: nextRunners };
+  }
+}
 
 const selectedProject = computed(
   () => projects.value.find((p) => p.id === selectedProjectId.value) ?? null
@@ -1063,6 +1076,21 @@ onBeforeUnmount(() => {
         </div>
 
         <button
+          v-if="isAdmin"
+          type="button"
+          class="w-full surface-subtle hover:bg-slate-500/15 rounded-2xl p-3 flex items-center justify-between gap-2 text-left transition-[background-color]"
+          @click="runnerModalOpen = true"
+        >
+          <div class="min-w-0">
+            <div class="text-xs font-semibold truncate">AI 模型与本地 Ollama</div>
+            <div class="text-[11px] text-[var(--text-muted)] truncate">
+              免重启配 Key · DeepSeek / OpenRouter / Ollama
+            </div>
+          </div>
+          <span class="text-xs text-blue-600 dark:text-blue-400 shrink-0">配置</span>
+        </button>
+
+        <button
           type="button"
           class="w-full surface-subtle hover:bg-slate-500/15 rounded-2xl p-3 flex items-center justify-between gap-2 text-left transition-[background-color]"
           @click="teamModalOpen = true"
@@ -1878,7 +1906,14 @@ onBeforeUnmount(() => {
       :docker-available="Boolean(meta?.dockerAvailable)"
       :submitting="submitting"
       @close="modalOpen = false"
+      @open-runner-settings="runnerModalOpen = true"
       @submit="handleCreateProject"
+    />
+
+    <RunnerSettingsModal
+      :open="runnerModalOpen"
+      @close="runnerModalOpen = false"
+      @updated="handleRunnersUpdated"
     />
 
     <ProjectSettingsModal

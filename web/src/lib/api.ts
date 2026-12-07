@@ -36,7 +36,7 @@ import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
 import type { ProfileMeta } from '../../../src/core/profiles/types.js';
 import type { QueueStatus } from '../../../src/core/queue.js';
 import type { FeatureFlagRecord } from '../../../src/core/release-policy.js';
-import type { RunnerInfo } from '../../../src/core/runners/types.js';
+import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
 import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
 
 export interface MobileTestTargetMeta {
@@ -215,6 +215,54 @@ export const api = {
 
   getMeta(): Promise<MetaPayload> {
     return request<MetaPayload>('/api/meta');
+  },
+
+  getRunnerSettings(): Promise<{
+    configs: RunnerConfigSummary[];
+    runners: RunnerInfo[];
+    detectedOllamaModels: string[];
+  }> {
+    return request('/api/settings/runners');
+  },
+
+  saveRunnerSetting(payload: {
+    runnerId: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+    baseUrl?: string | null;
+    model?: string | null;
+    enabled?: boolean;
+  }): Promise<{
+    configs: RunnerConfigSummary[];
+    runners: RunnerInfo[];
+    detectedOllamaModels: string[];
+  }> {
+    return request('/api/settings/runners', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetRunnerSetting(runnerId: string): Promise<{
+    configs: RunnerConfigSummary[];
+    runners: RunnerInfo[];
+    detectedOllamaModels: string[];
+  }> {
+    return request(`/api/settings/runners/${encodeURIComponent(runnerId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  probeOllama(baseUrl?: string | null): Promise<{
+    probe: { reachable: boolean; baseUrl: string; models: string[]; error?: string };
+    configs: RunnerConfigSummary[];
+    runners: RunnerInfo[];
+    detectedOllamaModels: string[];
+  }> {
+    return request('/api/settings/runners/ollama-probe', {
+      method: 'POST',
+      body: JSON.stringify({ baseUrl }),
+    });
   },
 
   listProjects(): Promise<{ projects: ProjectRecord[] }> {

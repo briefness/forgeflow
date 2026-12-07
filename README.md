@@ -7,7 +7,7 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(Zero%20Backend%20NPM%20Deps)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/E2E%20%26%20Security%20Tests-62%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/E2E%20%26%20Security%20Tests-63%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/Deploy-Single%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **English** · **[简体中文](./README.zh-CN.md)**
@@ -131,14 +131,13 @@ flowchart LR
 
 ---
 
-## Connecting Real AI Runners
+## Connecting Real AI Runners (Live Web UI Config, Cloud APIs & Zero-Key Local Ollama)
 
-Copy [`.env.example`](./.env.example) to `.env` and configure any API key (or install `claude` / `codex` CLI locally), then select the runner in Project Settings:
+You can configure LLM providers **directly inside the Web Console (`AI 模型与本地 Ollama`) with zero server restart** (encrypted at rest in SQLite), or via [`.env`](./.env.example):
 
-```bash
-cp .env.example .env
-# Supports OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, FORGEFLOW_MASTER_KEY, FORGEFLOW_AUTH_MODE=team
-```
+- **1-Click Cloud APIs (Real-Time SSE Token Streaming)**: **OpenAI**, **DeepSeek**, **OpenRouter**, **SiliconFlow**, **Anthropic Claude**, and **Google Gemini** — live token streaming directly into the console terminal so long generations never look frozen.
+- **Zero-Key Local Models (`Ollama` / `vLLM` / `LM Studio`)**: Auto-discovers installed local models via `/api/tags` (e.g., `qwen2.5-coder:14b`, `deepseek-coder-v2`) at `$0` token cost.
+- **Local CLI Agents**: Auto-detects **`claude`** (Claude Code), **`codex`** (OpenAI Codex CLI), and **`gemini`** (Google Gemini CLI) on the host.
 
 All generative runners use **Aider-style `SEARCH/REPLACE` surgical blocks**, **structured Repo Map symbol indexing**, and automatic `AGENTS.md` / `CLAUDE.md` discovery with exponential backoff on `429`/`5xx`.
 
@@ -148,7 +147,7 @@ All generative runners use **Aider-style `SEARCH/REPLACE` surgical blocks**, **s
 
 ```bash
 pnpm typecheck   # Strict TypeScript check across server & Vue 3 web client
-pnpm test        # 62 E2E tests (anti-loop, creative design & Figma export, gates, Chrome CDP, DAST, RBAC, Day-2 ops)
+pnpm test        # 63 E2E tests (anti-loop, creative design & Figma export, live LLM/Ollama SSE, gates, Chrome CDP, DAST, RBAC, Day-2 ops)
 pnpm build       # Production Vite bundle + server compile + typecheck
 ```
 

@@ -599,3 +599,37 @@ export async function safeExternalFetch(
     redirect: 'error',
   });
 }
+
+/**
+ * Validates a custom LLM API / Ollama / vLLM Base URL configured via Web UI or env.
+ * Blocks cloud metadata endpoints (169.254.169.254 / metadata.google.internal) and embedded credentials,
+ * while permitting public HTTPS LLM providers and local Ollama/vLLM loopback endpoints.
+ */
+export function validateLlmBaseUrl(rawUrl: string): string {
+  const clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!clean || /[\r\n\0]/.test(clean) || clean.length > 320) {
+    throw new Error('LLM Base URL 格式不合法');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('LLM Base URL 必须是合法的 http:// 或 https:// 地址');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('LLM Base URL 仅支持 http:// 或 https:// 协议');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('LLM Base URL 禁止内嵌用户名或密码，请通过 API Key 字段单独填写');
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    host === '0.0.0.0' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    (net.isIP(host) !== 0 && isCloudMetadataIp(host))
+  ) {
+    throw new Error(`SSRF_BLOCKED: 禁止将 LLM Base URL 指向受保护的云元数据或非法地址 (${host})`);
+  }
+  return clean;
+}

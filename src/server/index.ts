@@ -44,6 +44,7 @@ import {
   isPathInsideRoot,
   listProjectSecretKeys,
   saveProjectSecret,
+  validateLlmBaseUrl,
 } from '../core/security.js';
 import {
   DEPLOY_TARGETS,
@@ -236,7 +237,10 @@ export function createForgeFlowServer(options?: {
 
   const db = new ForgeFlowDB(dbPath);
   const auth = new TeamAuthService(db, enforceTeamAuth);
-  const runners = new RunnerRegistry();
+  const runners = new RunnerRegistry({
+    getRuntimeConfig: (runnerId) => db.getRunnerConfig(runnerId),
+    autoProbeOllama: process.env.VITEST !== 'true',
+  });
   const orchestrator = new PipelineOrchestrator(db, runners, workspacesRoot, {
     maxConcurrency: options?.maxConcurrency,
   });
@@ -532,6 +536,95 @@ export function createForgeFlowServer(options?: {
             queue: orchestrator.getQueueStatus(),
             teamAuthActive: auth.isTeamAuthActive(),
             currentUser: actor,
+          });
+        }
+
+        // ---- Live Runtime LLM & Local Ollama Configuration (No Restart Needed) ----
+        if (pathname === '/api/settings/runners') {
+          if (method === 'GET') {
+            if (!canManageUsers(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：仅 admin 管理员可查看或配置全局模型凭据' });
+            }
+            return sendJson(res, 200, {
+              configs: runners.listConfigurableSummaries(),
+              runners: runners.listInfo(),
+              detectedOllamaModels: runners.getDetectedOllamaModels(),
+            });
+          }
+          if (method === 'PUT') {
+            if (!canManageUsers(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：仅 admin 管理员可修改全局模型凭据' });
+            }
+            const body = await readJsonBody<{
+              runnerId?: string;
+              apiKey?: string | null;
+              clearApiKey?: boolean;
+              baseUrl?: string | null;
+              model?: string | null;
+              enabled?: boolean;
+            }>(req, maxBodyBytes);
+            const runnerId = String(body.runnerId ?? '').trim();
+            if (!runnerId || !runners.isConfigurableRunner(runnerId)) {
+              return sendJson(res, 400, { error: `不支持在线配置的 Runner: ${runnerId}` });
+            }
+            const cleanBaseUrl =
+              body.baseUrl !== undefined
+                ? body.baseUrl && body.baseUrl.trim()
+                  ? validateLlmBaseUrl(body.baseUrl)
+                  : null
+                : undefined;
+            const cleanModel =
+              body.model !== undefined
+                ? body.model && body.model.trim()
+                  ? body.model.trim().slice(0, 120)
+                  : null
+                : undefined;
+            const saved = db.upsertRunnerConfig({
+              runnerId,
+              apiKey: body.apiKey,
+              clearApiKey: Boolean(body.clearApiKey),
+              baseUrl: cleanBaseUrl,
+              model: cleanModel,
+              enabled: body.enabled,
+            });
+            if (runnerId === 'api-ollama') {
+              await runners.refreshOllamaStatus(saved.baseUrl);
+            }
+            return sendJson(res, 200, {
+              configs: runners.listConfigurableSummaries(),
+              runners: runners.listInfo(),
+              detectedOllamaModels: runners.getDetectedOllamaModels(),
+            });
+          }
+        }
+
+        const deleteRunnerCfgMatch = pathname.match(/^\/api\/settings\/runners\/([^/]+)$/);
+        if (deleteRunnerCfgMatch && method === 'DELETE') {
+          if (!canManageUsers(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：仅 admin 管理员可重置全局模型凭据' });
+          }
+          const runnerId = decodeURIComponent(deleteRunnerCfgMatch[1]!);
+          db.deleteRunnerConfig(runnerId);
+          return sendJson(res, 200, {
+            configs: runners.listConfigurableSummaries(),
+            runners: runners.listInfo(),
+            detectedOllamaModels: runners.getDetectedOllamaModels(),
+          });
+        }
+
+        if (pathname === '/api/settings/runners/ollama-probe' && method === 'POST') {
+          if (!canManageUsers(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：仅 admin 管理员可探测模型节点' });
+          }
+          const body = await readJsonBody<{ baseUrl?: string | null }>(req, maxBodyBytes);
+          const cleanBaseUrl =
+            body.baseUrl && body.baseUrl.trim() ? validateLlmBaseUrl(body.baseUrl) : null;
+          const probe = await runners.refreshOllamaStatus(cleanBaseUrl);
+          return sendJson(res, 200, {
+            probe,
+            configs: runners.listConfigurableSummaries(),
+            runners: runners.listInfo(),
+            detectedOllamaModels: runners.getDetectedOllamaModels(),
           });
         }
 

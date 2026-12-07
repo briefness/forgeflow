@@ -27,6 +27,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
+  openRunnerSettings: [];
   submit: [payload: CreateProjectInput & { autoStart: boolean }];
 }>();
 
@@ -318,7 +319,16 @@ function handleSubmit() {
         </div>
 
         <div>
-          <label for="runner-select" class="block text-sm font-medium mb-1">AI 执行引擎</label>
+          <div class="flex items-center justify-between mb-1">
+            <label for="runner-select" class="block text-sm font-medium">AI 执行引擎</label>
+            <button
+              type="button"
+              class="text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+              @click="emit('openRunnerSettings')"
+            >
+              配置密钥 / Ollama
+            </button>
+          </div>
           <select id="runner-select" v-model="runnerId" class="ff-input text-xs">
             <option
               v-for="r in runners"

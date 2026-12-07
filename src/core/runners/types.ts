@@ -58,6 +58,37 @@ export interface RunnerInfo {
   available: boolean;
   description: string;
   detail: string;
+  configurable?: boolean;
+  requiresApiKey?: boolean;
+  activeModel?: string;
+  activeBaseUrl?: string | null;
+  configSource?: 'web-ui' | 'env' | 'auto-detected' | 'none';
+}
+
+export interface RunnerRuntimeConfig {
+  runnerId: string;
+  apiKey: string | null;
+  baseUrl: string | null;
+  model: string | null;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface RunnerConfigSummary {
+  runnerId: string;
+  name: string;
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama';
+  requiresApiKey: boolean;
+  hasApiKey: boolean;
+  maskedKeyHint: string | null;
+  baseUrl: string | null;
+  defaultBaseUrl: string;
+  model: string;
+  defaultModel: string;
+  enabled: boolean;
+  available: boolean;
+  source: 'web-ui' | 'env' | 'auto-detected' | 'none';
+  updatedAt: string | null;
 }
 
 export interface AgentRunner {

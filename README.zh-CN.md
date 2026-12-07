@@ -7,7 +7,7 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(后端零第三方运行时依赖)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/全链路与安全测试-62%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/全链路与安全测试-63%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/部署-单条%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **[English](./README.md)** · **简体中文**
@@ -129,10 +129,10 @@ flowchart LR
 
 ---
 
-## 接入真实大模型 Runner 与生产上线建议
+## 接入真实大模型与本地免费 Ollama（支持网页端免重启配置 & 实时流式输出）
 
-1. 复制 [`.env.example`](./.env.example) 为 `.env`，按需填入 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`（或在宿主机安装登录 `claude` / `codex` CLI），即可在项目设置中切换真实 AI Runner（内置 Aider 式 `SEARCH/REPLACE` 精准局部补丁与 Repo Map 符号索引）。
-2. 云端部署建议开启 `FORGEFLOW_AUTH_MODE=team`、`FORGEFLOW_COOKIE_SECURE=true` 与 `FORGEFLOW_MASTER_KEY`，并在 Nginx 反向代理中设置 `proxy_buffering off;` 以保证 SSE 实时日志流零延迟推送，同时挂载持久化备份 `data/` 目录。
+1. **网页端免重启即配即用**：无需改服务器 `.env` 或重启容器，直接在控制台左侧点击 **「AI 模型与本地 Ollama」** 即可在线配置 **OpenAI / DeepSeek / OpenRouter / 硅基流动 / Anthropic Claude / Google Gemini**（密钥支持 AES-256-GCM 加密落盘），或**一键自动探测本机免 Key 的 Ollama / vLLM / LM Studio 本地模型**（同时自动识别宿主机 `claude`、`codex`、`gemini` 三大 CLI Agent）；所有直连 API Runner 均支持 **SSE 实时流式输出（含 DeepSeek R1 思考流实时回显）**，彻底告别长耗时生成时的“假死等待”。
+2. **生产云端加固**：建议开启 `FORGEFLOW_AUTH_MODE=team`、`FORGEFLOW_COOKIE_SECURE=true` 与 `FORGEFLOW_MASTER_KEY`，并在 Nginx 反向代理中设置 `proxy_buffering off;` 以保证 SSE 实时日志流零延迟推送，同时挂载持久化备份 `data/` 目录。
 
 ---
 
@@ -140,7 +140,7 @@ flowchart LR
 
 ```bash
 pnpm typecheck   # TypeScript 前后端严格类型检查
-pnpm test        # 62 项全链路测试（防死循环 / 创意设计与 Figma 导出 / 多级卡点 / 真 Chrome CDP / DAST / Day-2 运维）
+pnpm test        # 63 项全链路测试（防死循环 / 创意设计与 Figma 导出 / 在线模型配置与流式输出 / 多级卡点 / 真 Chrome CDP / DAST / Day-2 运维）
 pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 ```
 

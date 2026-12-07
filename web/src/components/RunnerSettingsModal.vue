@@ -1,0 +1,364 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
+import { api } from '../lib/api.js';
+import { attachDialogLightDismissFallback } from '../lib/form-a11y.js';
+
+const props = defineProps<{
+  open: boolean;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  updated: [runners: RunnerInfo[]];
+}>();
+
+const dialogRef = ref<HTMLDialogElement | null>(null);
+const configs = ref<RunnerConfigSummary[]>([]);
+const ollamaModels = ref<string[]>([]);
+const loading = ref(false);
+const savingId = ref<string | null>(null);
+const probingOllama = ref(false);
+const errorMsg = ref<string | null>(null);
+const infoMsg = ref<string | null>(null);
+
+const drafts = reactive<
+  Record<
+    string,
+    {
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+      enabled: boolean;
+    }
+  >
+>({});
+
+const OPENAI_COMPAT_PRESETS: readonly {
+  label: string;
+  baseUrl: string;
+  model: string;
+}[] = [
+  { label: 'OpenAI 官方', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
+  { label: 'DeepSeek 官方', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
+  { label: '硅基流动 SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
+];
+
+let cleanupDismiss: (() => void) | null = null;
+
+function syncDrafts(list: RunnerConfigSummary[]) {
+  configs.value = list;
+  for (const cfg of list) {
+    drafts[cfg.runnerId] = {
+      apiKey: '',
+      baseUrl: cfg.baseUrl ?? cfg.defaultBaseUrl,
+      model: cfg.model || cfg.defaultModel,
+      enabled: cfg.enabled,
+    };
+  }
+}
+
+async function loadSettings() {
+  loading.value = true;
+  errorMsg.value = null;
+  try {
+    const res = await api.getRunnerSettings();
+    syncDrafts(res.configs);
+    ollamaModels.value = res.detectedOllamaModels;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '读取模型配置失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+function applyOpenAiPreset(preset: { baseUrl: string; model: string }) {
+  const target = drafts['api-openai'];
+  if (!target) return;
+  target.baseUrl = preset.baseUrl;
+  target.model = preset.model;
+}
+
+async function handleSave(cfg: RunnerConfigSummary) {
+  const draft = drafts[cfg.runnerId];
+  if (!draft) return;
+  savingId.value = cfg.runnerId;
+  errorMsg.value = null;
+  infoMsg.value = null;
+  try {
+    const res = await api.saveRunnerSetting({
+      runnerId: cfg.runnerId,
+      apiKey: draft.apiKey.trim() || undefined,
+      baseUrl: draft.baseUrl.trim() || null,
+      model: draft.model.trim() || cfg.defaultModel,
+      enabled: draft.enabled,
+    });
+    syncDrafts(res.configs);
+    ollamaModels.value = res.detectedOllamaModels;
+    emit('updated', res.runners);
+    infoMsg.value = `已保存「${cfg.name}」配置并即时生效（无需重启服务）`;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '保存失败';
+  } finally {
+    savingId.value = null;
+  }
+}
+
+async function handleClearOverride(cfg: RunnerConfigSummary) {
+  savingId.value = cfg.runnerId;
+  errorMsg.value = null;
+  infoMsg.value = null;
+  try {
+    const res = await api.resetRunnerSetting(cfg.runnerId);
+    syncDrafts(res.configs);
+    ollamaModels.value = res.detectedOllamaModels;
+    emit('updated', res.runners);
+    infoMsg.value = `已清除「${cfg.name}」在线配置，回退至环境变量默认值`;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '重置失败';
+  } finally {
+    savingId.value = null;
+  }
+}
+
+async function handleProbeOllama() {
+  probingOllama.value = true;
+  errorMsg.value = null;
+  infoMsg.value = null;
+  try {
+    const customBase = drafts['api-ollama']?.baseUrl?.trim() || null;
+    const res = await api.probeOllama(customBase);
+    syncDrafts(res.configs);
+    ollamaModels.value = res.detectedOllamaModels;
+    emit('updated', res.runners);
+    if (res.probe.reachable) {
+      if (res.probe.models[0] && drafts['api-ollama']) {
+        drafts['api-ollama'].model = res.probe.models[0];
+      }
+      infoMsg.value =
+        res.probe.models.length > 0
+          ? `探测成功！发现 ${res.probe.models.length} 个本地模型：${res.probe.models.slice(0, 4).join(', ')}`
+          : `Ollama 服务在线 (${res.probe.baseUrl})，但尚未拉取模型（可执行 ollama pull qwen2.5-coder:14b）`;
+    } else {
+      errorMsg.value = `未连接上 Ollama (${res.probe.baseUrl})：${res.probe.error ?? '请确认已运行 ollama serve'}`;
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '探测 Ollama 失败';
+  } finally {
+    probingOllama.value = false;
+  }
+}
+
+function handleClose() {
+  if (dialogRef.value) dialogRef.value.returnValue = '';
+  emit('close');
+}
+
+onMounted(() => {
+  if (dialogRef.value) {
+    cleanupDismiss = attachDialogLightDismissFallback(dialogRef.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  cleanupDismiss?.();
+});
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    const dialog = dialogRef.value;
+    if (!dialog) return;
+    if (isOpen) {
+      if (!dialog.open) dialog.showModal();
+      infoMsg.value = null;
+      errorMsg.value = null;
+      void loadSettings();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }
+);
+</script>
+
+<template>
+  <dialog
+    ref="dialogRef"
+    class="ff-modal"
+    closedby="any"
+    aria-labelledby="runner-settings-title"
+    @close="handleClose"
+  >
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+      <div>
+        <h1 id="runner-settings-title" class="text-lg font-semibold tracking-tight">
+          AI 模型与本地 Ollama 免重启配置
+        </h1>
+        <p class="text-xs text-[var(--text-muted)] mt-0.5">
+          在线配置 OpenAI / DeepSeek / OpenRouter / Claude / Gemini 或免 Key 本地 Ollama（密钥落盘自动加密，即时生效且支持实时流式输出）
+        </p>
+      </div>
+      <button
+        type="button"
+        aria-label="关闭弹窗"
+        class="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-slate-500/10"
+        @click="dialogRef?.close()"
+      >
+        ✕
+      </button>
+    </div>
+
+    <div class="scroller overflow-y-auto px-6 py-5 space-y-4">
+      <div
+        v-if="errorMsg"
+        class="rounded-xl p-3 bg-rose-500/15 text-xs text-rose-700 dark:text-rose-300"
+      >
+        {{ errorMsg }}
+      </div>
+      <div
+        v-if="infoMsg"
+        class="rounded-xl p-3 bg-emerald-500/15 text-xs text-emerald-700 dark:text-emerald-300"
+      >
+        {{ infoMsg }}
+      </div>
+
+      <div v-if="loading" class="text-xs text-[var(--text-muted)] py-6 text-center">
+        加载模型配置中...
+      </div>
+
+      <div
+        v-for="cfg in configs"
+        :key="cfg.runnerId"
+        class="surface-subtle rounded-2xl p-4 space-y-3"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-sm font-semibold">{{ cfg.name }}</span>
+            <span
+              class="text-[11px] px-2 py-0.5 rounded-md font-medium"
+              :class="
+                cfg.available
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-500/15 text-[var(--text-muted)]'
+              "
+            >
+              {{ cfg.available ? '已就绪' : '未配置' }}
+            </span>
+            <span v-if="cfg.maskedKeyHint" class="text-[11px] font-mono text-[var(--text-muted)]">
+              当前密钥: {{ cfg.maskedKeyHint }}
+            </span>
+          </div>
+
+          <div v-if="cfg.runnerId === 'api-ollama'" class="flex items-center gap-1.5">
+            <button
+              type="button"
+              :disabled="probingOllama"
+              class="h-7 px-2.5 rounded-lg text-xs font-medium bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/25"
+              @click="handleProbeOllama"
+            >
+              {{ probingOllama ? '探测中...' : '探测本机 Ollama 模型' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Quick Presets for OpenAI-compatible providers (DeepSeek / OpenRouter / SiliconFlow) -->
+        <div v-if="cfg.runnerId === 'api-openai'" class="flex flex-wrap items-center gap-1.5 text-xs">
+          <span class="text-[11px] text-[var(--text-muted)]">一键填入兼容厂商：</span>
+          <button
+            v-for="preset in OPENAI_COMPAT_PRESETS"
+            :key="preset.label"
+            type="button"
+            class="h-6 px-2 rounded-md text-[11px] bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10"
+            @click="applyOpenAiPreset(preset)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+
+        <div v-if="drafts[cfg.runnerId]" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div v-if="cfg.requiresApiKey">
+            <label :for="`key-${cfg.runnerId}`" class="block text-[11px] font-medium mb-1 text-[var(--text-muted)]">
+              API Key {{ cfg.hasApiKey ? '（留空保持原密钥不变）' : '' }}
+            </label>
+            <input
+              :id="`key-${cfg.runnerId}`"
+              v-model="drafts[cfg.runnerId]!.apiKey"
+              type="password"
+              autocomplete="off"
+              :placeholder="cfg.maskedKeyHint ?? 'sk-... / AIza...'"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+
+          <div :class="cfg.requiresApiKey ? '' : 'sm:col-span-2'">
+            <label :for="`url-${cfg.runnerId}`" class="block text-[11px] font-medium mb-1 text-[var(--text-muted)]">
+              API Base URL{{ cfg.runnerId === 'api-ollama' ? '（Docker 内连宿主机可用 http://host.docker.internal:11434/v1）' : '' }}
+            </label>
+            <input
+              :id="`url-${cfg.runnerId}`"
+              v-model="drafts[cfg.runnerId]!.baseUrl"
+              type="url"
+              :placeholder="cfg.defaultBaseUrl"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+
+          <div>
+            <label :for="`model-${cfg.runnerId}`" class="block text-[11px] font-medium mb-1 text-[var(--text-muted)]">
+              模型名称 (Model ID)
+            </label>
+            <select
+              v-if="cfg.runnerId === 'api-ollama' && ollamaModels.length > 0"
+              :id="`model-${cfg.runnerId}`"
+              v-model="drafts[cfg.runnerId]!.model"
+              class="ff-input text-xs font-mono"
+            >
+              <option v-for="m in ollamaModels" :key="m" :value="m">{{ m }}</option>
+            </select>
+            <input
+              v-else
+              :id="`model-${cfg.runnerId}`"
+              v-model="drafts[cfg.runnerId]!.model"
+              type="text"
+              :placeholder="cfg.defaultModel"
+              class="ff-input text-xs font-mono"
+            />
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              v-if="drafts[cfg.runnerId]"
+              v-model="drafts[cfg.runnerId]!.enabled"
+              type="checkbox"
+              class="h-3.5 w-3.5"
+            />
+            <span class="text-[var(--text-muted)]">启用该引擎</span>
+          </label>
+
+          <div class="flex items-center gap-2">
+            <button
+              v-if="cfg.source === 'web-ui'"
+              type="button"
+              :disabled="savingId === cfg.runnerId"
+              class="h-8 px-3 rounded-lg text-xs surface-card hover:bg-slate-500/10"
+              @click="handleClearOverride(cfg)"
+            >
+              恢复默认
+            </button>
+            <button
+              type="button"
+              :disabled="savingId === cfg.runnerId"
+              class="h-8 px-3.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
+              @click="handleSave(cfg)"
+            >
+              {{ savingId === cfg.runnerId ? '保存中...' : cfg.runnerId === 'api-ollama' ? '保存并启用本地模型' : '保存并立即启用' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+</template>

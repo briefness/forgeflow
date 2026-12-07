@@ -5,7 +5,9 @@ import type {
   AgentTaskContext,
   AgentTaskResult,
   AgentUsageMetrics,
+  RunnerConfigSummary,
   RunnerInfo,
+  RunnerRuntimeConfig,
 } from './types.js';
 import { buildStagePrompt } from './cli-runner.js';
 import {
@@ -13,15 +15,24 @@ import {
   parseSearchReplaceBlocks,
   type FilePatchOperation,
 } from '../repo-map.js';
-import { assertSafeWorkspaceRelativeWrite, redactSecrets } from '../security.js';
+import {
+  assertSafeWorkspaceRelativeWrite,
+  redactSecrets,
+  validateLlmBaseUrl,
+} from '../security.js';
 
 export interface ApiRunnerConfig {
   id: string;
   name: string;
-  provider: 'openai' | 'anthropic' | 'gemini';
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama';
   envKey: string;
-  model: string;
-  baseUrl?: string;
+  modelEnvKey?: string;
+  baseUrlEnvKey?: string;
+  defaultModel: string;
+  defaultBaseUrl: string;
+  requiresApiKey?: boolean;
+  getRuntimeConfig?: (runnerId: string) => RunnerRuntimeConfig | null;
+  isLocalAvailable?: () => boolean;
 }
 
 export interface StructuredFileResponse {
@@ -117,46 +128,271 @@ function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function maskKeyHint(key: string | null | undefined): string | null {
+  const clean = key?.trim();
+  if (!clean) return null;
+  if (clean.length <= 8) return '••••';
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+class LiveStreamLogBuffer {
+  private buf = '';
+  private lastFlushMs = Date.now();
+  private emittedAny = false;
+
+  constructor(private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void) {}
+
+  push(text: string): void {
+    if (!text || !this.onLog) return;
+    this.buf += text;
+    const now = Date.now();
+    if (this.buf.includes('\n') || this.buf.length >= 120 || now - this.lastFlushMs >= 120) {
+      this.flush();
+    }
+  }
+
+  flush(ensureTrailingNewline = false): void {
+    if (!this.onLog) return;
+    if (this.buf.length > 0) {
+      this.onLog(redactSecrets(this.buf), 'stdout');
+      this.emittedAny = true;
+      this.buf = '';
+      this.lastFlushMs = Date.now();
+    }
+    if (ensureTrailingNewline && this.emittedAny) {
+      this.onLog('\n', 'stdout');
+    }
+  }
+}
+
+async function readSseDataLines(
+  res: Response,
+  onEventData: (data: string, eventType: string) => void
+): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let carry = '';
+  let currentEvent = 'message';
+  let dataParts: string[] = [];
+
+  const dispatch = () => {
+    if (dataParts.length > 0) {
+      onEventData(dataParts.join('\n'), currentEvent);
+      dataParts = [];
+    }
+    currentEvent = 'message';
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    carry += decoder.decode(value, { stream: true });
+    let nlIdx = carry.indexOf('\n');
+    while (nlIdx >= 0) {
+      const line = carry.slice(0, nlIdx).replace(/\r$/, '');
+      carry = carry.slice(nlIdx + 1);
+      if (line === '') {
+        dispatch();
+      } else if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataParts.push(line.slice(5).trimStart());
+      }
+      nlIdx = carry.indexOf('\n');
+    }
+  }
+  carry += decoder.decode();
+  if (carry.trim()) {
+    for (const rawLine of carry.split('\n')) {
+      const line = rawLine.replace(/\r$/, '');
+      if (line.startsWith('data:')) {
+        dataParts.push(line.slice(5).trimStart());
+      }
+    }
+  }
+  dispatch();
+}
+
+export async function probeOllamaModels(rawBaseUrl?: string | null): Promise<{
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  error?: string;
+}> {
+  const candidate =
+    rawBaseUrl?.trim() || process.env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434/v1';
+  let validatedBase: string;
+  try {
+    validatedBase = validateLlmBaseUrl(candidate);
+  } catch (err) {
+    return {
+      reachable: false,
+      baseUrl: candidate,
+      models: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const rootUrl = validatedBase.replace(/\/v1$/i, '');
+  try {
+    const res = await fetch(`${rootUrl}/api/tags`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!res.ok) {
+      return {
+        reachable: false,
+        baseUrl: validatedBase,
+        models: [],
+        error: `HTTP ${res.status}`,
+      };
+    }
+    const json = (await res.json()) as { models?: { name?: string }[] };
+    const models = (json.models ?? [])
+      .map((m) => String(m.name ?? '').trim())
+      .filter(Boolean);
+    return { reachable: true, baseUrl: validatedBase, models };
+  } catch (err) {
+    return {
+      reachable: false,
+      baseUrl: validatedBase,
+      models: [],
+      error: err instanceof Error ? err.message : '本机未检测到运行中的 Ollama 服务',
+    };
+  }
+}
+
 export class DirectApiAgentRunner implements AgentRunner {
-  readonly info: RunnerInfo;
   private readonly config: ApiRunnerConfig;
 
   constructor(config: ApiRunnerConfig) {
     this.config = config;
-    const apiKey = process.env[config.envKey];
-    const available = Boolean(apiKey && apiKey.trim().length > 0);
-    this.info = {
-      id: config.id,
-      name: config.name,
-      kind: 'api',
+  }
+
+  private resolveEffective() {
+    const rt = this.config.getRuntimeConfig?.(this.config.id) ?? null;
+    const envKeyVal = this.config.envKey ? process.env[this.config.envKey]?.trim() || null : null;
+    const envBaseUrl = this.config.baseUrlEnvKey
+      ? process.env[this.config.baseUrlEnvKey]?.trim() || null
+      : null;
+    const envModel = this.config.modelEnvKey
+      ? process.env[this.config.modelEnvKey]?.trim() || null
+      : null;
+
+    const requiresApiKey = this.config.requiresApiKey ?? this.config.provider !== 'ollama';
+    const apiKey = rt?.apiKey?.trim() || envKeyVal || null;
+    const baseUrl = rt?.baseUrl?.trim() || envBaseUrl || this.config.defaultBaseUrl;
+    const model = rt?.model?.trim() || envModel || this.config.defaultModel;
+    const enabled = rt ? rt.enabled : true;
+
+    let source: RunnerConfigSummary['source'] = 'none';
+    if (rt && (rt.apiKey || rt.baseUrl || rt.model || !requiresApiKey)) {
+      source = 'web-ui';
+    } else if (apiKey || envBaseUrl || envModel) {
+      source = 'env';
+    } else if (!requiresApiKey && this.config.isLocalAvailable?.()) {
+      source = 'auto-detected';
+    }
+
+    const available =
+      enabled &&
+      (requiresApiKey
+        ? Boolean(apiKey)
+        : Boolean(source !== 'none' || this.config.isLocalAvailable?.()));
+
+    return {
+      rt,
+      requiresApiKey,
+      apiKey,
+      baseUrl,
+      model,
+      enabled,
       available,
-      description: `直连 ${config.provider.toUpperCase()} HTTP API (${config.model})，自动注入工作区上下文、结构化写入文件并计量成本`,
-      detail: available
-        ? `已检测到环境变量 ${config.envKey}`
-        : `未配置环境变量 ${config.envKey}（配置后重启即可启用）`,
+      source,
+    };
+  }
+
+  get info(): RunnerInfo {
+    const eff = this.resolveEffective();
+    const detail = !eff.enabled
+      ? '已在模型配置面板中手动停用'
+      : eff.available
+        ? eff.source === 'web-ui'
+          ? `已由控制台在线配置 (${eff.model})`
+          : eff.source === 'auto-detected'
+            ? `已自动探测到本机在线服务 (${eff.baseUrl})`
+            : `已加载环境变量 ${this.config.envKey || this.config.baseUrlEnvKey} (${eff.model})`
+        : eff.requiresApiKey
+          ? `可在右上角「AI 模型配置」免重启填入密钥，或设置 ${this.config.envKey}`
+          : `启动本机 Ollama (11434) 或在「AI 模型配置」指定地址即可免 Key 使用`;
+
+    return {
+      id: this.config.id,
+      name: this.config.name,
+      kind: 'api',
+      available: eff.available,
+      description:
+        this.config.provider === 'ollama'
+          ? `免 API Key 直连本地 Ollama / vLLM / LM Studio (${eff.model})，流式实时输出代码`
+          : `直连 ${this.config.provider.toUpperCase()} 流式 API (${eff.model})，支持 Aider 式精准补丁与实时成本计量`,
+      detail,
+      configurable: true,
+      requiresApiKey: eff.requiresApiKey,
+      activeModel: eff.model,
+      activeBaseUrl: eff.baseUrl,
+      configSource: eff.source,
+    };
+  }
+
+  getConfigSummary(): RunnerConfigSummary {
+    const eff = this.resolveEffective();
+    return {
+      runnerId: this.config.id,
+      name: this.config.name,
+      provider: this.config.provider,
+      requiresApiKey: eff.requiresApiKey,
+      hasApiKey: Boolean(eff.apiKey),
+      maskedKeyHint: maskKeyHint(eff.apiKey),
+      baseUrl: eff.rt?.baseUrl ?? null,
+      defaultBaseUrl: this.config.defaultBaseUrl,
+      model: eff.model,
+      defaultModel: this.config.defaultModel,
+      enabled: eff.enabled,
+      available: eff.available,
+      source: eff.source,
+      updatedAt: eff.rt?.updatedAt ?? null,
     };
   }
 
   async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
-    const apiKey = process.env[this.config.envKey];
-    if (!apiKey) {
-      throw new Error(`API Runner "${this.info.id}" 缺少环境变量 ${this.config.envKey}`);
+    const eff = this.resolveEffective();
+    if (!eff.enabled) {
+      throw new Error(`Runner "${this.config.id}" 已停用，请在「AI 模型配置」中启用`);
+    }
+    if (eff.requiresApiKey && !eff.apiKey) {
+      throw new Error(
+        `API Runner "${this.config.id}" 尚未配置密钥：请点击控制台「AI 模型配置」免重启填入，或配置环境变量 ${this.config.envKey}`
+      );
     }
     if (ctx.signal?.aborted) {
       throw new Error('RUN_CANCELLED');
     }
 
+    const effectiveKey = eff.apiKey ?? 'ollama';
+
     if (ctx.role === 'code-reviewer') {
       const reviewPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: false });
       const { text: rawReview, usage } = await this.callProvider(
-        apiKey,
+        effectiveKey,
+        eff.baseUrl,
+        eff.model,
         'You are an independent read-only adversarial code reviewer. Output valid JSON only.',
         reviewPrompt,
         ctx.signal,
         ctx.onLog
       );
       return {
-        summary: `[${this.info.id}] 独立对抗式代码审查完成`,
+        summary: `[${this.config.id}] 独立对抗式代码审查完成`,
         filesWritten: [],
         rawOutput: redactSecrets(rawReview).slice(0, 8000),
         usage,
@@ -172,19 +408,21 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
     ctx.onLog?.(
-      `[${this.info.id}] Sending ${ctx.stageId} (${ctx.role}) prompt (${userPrompt.length} chars) to ${this.config.model}...\n`,
+      `[${this.config.id}] Streaming ${ctx.stageId} (${ctx.role}) via ${eff.model} (${userPrompt.length} chars prompt)...\n`,
       'stdout'
     );
 
     const { text: rawText, usage } = await this.callProvider(
-      apiKey,
+      effectiveKey,
+      eff.baseUrl,
+      eff.model,
       systemPrompt,
       userPrompt,
       ctx.signal,
       ctx.onLog
     );
     ctx.onLog?.(
-      `[${this.info.id}] Response received (${usage.inputTokens} in / ${usage.outputTokens} out, $${usage.estimatedCostUsd.toFixed(4)})\n`,
+      `[${this.config.id}] Completed (${usage.inputTokens} in / ${usage.outputTokens} out, $${usage.estimatedCostUsd.toFixed(4)})\n`,
       'stdout'
     );
 
@@ -208,11 +446,11 @@ export class DirectApiAgentRunner implements AgentRunner {
     }
 
     if (written.length > 0) {
-      ctx.onLog?.(`[${this.info.id}] Written files: ${written.join(', ')}\n`, 'stdout');
+      ctx.onLog?.(`[${this.config.id}] Written files: ${written.join(', ')}\n`, 'stdout');
     }
 
     return {
-      summary: parsed.summary || `[${this.info.id}] 完成 ${ctx.stageId}`,
+      summary: parsed.summary || `[${this.config.id}] 完成 ${ctx.stageId}`,
       rootCause: parsed.rootCause,
       filesWritten: written,
       rawOutput: redactSecrets(rawText).slice(0, 8000),
@@ -222,54 +460,122 @@ export class DirectApiAgentRunner implements AgentRunner {
 
   private async callProvider(
     apiKey: string,
+    baseUrl: string,
+    model: string,
     system: string,
     user: string,
     signal?: AbortSignal,
     onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void
   ): Promise<{ text: string; usage: AgentUsageMetrics }> {
-    if (this.config.provider === 'openai') {
-      const base = this.config.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1';
+    const isLocalZeroCost = this.config.provider === 'ollama';
+
+    if (this.config.provider === 'openai' || this.config.provider === 'ollama') {
+      const cleanBase = validateLlmBaseUrl(baseUrl);
+      const bodyPayload: Record<string, unknown> = {
+        model,
+        stream: true,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      };
+      if (!isLocalZeroCost) {
+        bodyPayload.stream_options = { include_usage: true };
+      }
+
       const res = await fetchWithRetry(
-        `${base.replace(/\/$/, '')}/chat/completions`,
+        `${cleanBase}/chat/completions`,
         {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({
-            model: this.config.model,
-            response_format: { type: 'json_object' },
-            messages: [
-              { role: 'system', content: system },
-              { role: 'user', content: user },
-            ],
-          }),
+          body: JSON.stringify(bodyPayload),
         },
-        { signal, onLog, label: this.info.id }
+        { signal, onLog, label: this.config.id }
       );
-      if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${redactSecrets(await res.text())}`);
+      if (!res.ok) {
+        throw new Error(
+          `${isLocalZeroCost ? 'Ollama/Local' : 'OpenAI'} API error ${res.status}: ${redactSecrets(await res.text())}`
+        );
+      }
+
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (ct.includes('text/event-stream')) {
+        let fullText = '';
+        let inputTokens = 0;
+        let outputTokens = 0;
+        const logBuf = new LiveStreamLogBuffer(onLog);
+
+        await readSseDataLines(res, (data) => {
+          if (!data || data === '[DONE]') return;
+          try {
+            const chunk = JSON.parse(data) as {
+              choices?: {
+                delta?: { content?: string; reasoning_content?: string };
+                message?: { content?: string };
+              }[];
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            };
+            const delta = chunk.choices?.[0]?.delta;
+            if (delta?.reasoning_content) {
+              logBuf.push(delta.reasoning_content);
+            }
+            const piece = delta?.content ?? chunk.choices?.[0]?.message?.content ?? '';
+            if (piece) {
+              fullText += piece;
+              logBuf.push(piece);
+            }
+            if (chunk.usage) {
+              inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+              outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+            }
+          } catch {
+            // ignore non-JSON keepalive frame
+          }
+        });
+        logBuf.flush(true);
+
+        if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+        if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
+
+        return {
+          text: fullText || '{}',
+          usage: {
+            inputTokens,
+            outputTokens,
+            estimatedCostUsd: isLocalZeroCost
+              ? 0
+              : Number(((inputTokens * 2 + outputTokens * 8) / 1_000_000).toFixed(4)),
+          },
+        };
+      }
+
       const json = (await res.json()) as {
         choices?: { message?: { content?: string } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
-      const inputTokens = json.usage?.prompt_tokens ?? 0;
+      const inputTokens = json.usage?.prompt_tokens ?? Math.ceil((system.length + user.length) / 4);
       const outputTokens = json.usage?.completion_tokens ?? 0;
       return {
         text: json.choices?.[0]?.message?.content ?? '{}',
         usage: {
           inputTokens,
           outputTokens,
-          estimatedCostUsd: Number(((inputTokens * 2 + outputTokens * 8) / 1_000_000).toFixed(4)),
+          estimatedCostUsd: isLocalZeroCost
+            ? 0
+            : Number(((inputTokens * 2 + outputTokens * 8) / 1_000_000).toFixed(4)),
         },
       };
     }
 
     if (this.config.provider === 'anthropic') {
-      const base = this.config.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1';
+      const cleanBase = validateLlmBaseUrl(baseUrl);
       const maxTokens = Math.max(4096, Number(process.env.ANTHROPIC_MAX_TOKENS ?? 16384) || 16384);
       const res = await fetchWithRetry(
-        `${base.replace(/\/$/, '')}/messages`,
+        `${cleanBase}/messages`,
         {
           method: 'POST',
           headers: {
@@ -278,15 +584,62 @@ export class DirectApiAgentRunner implements AgentRunner {
             'anthropic-version': '2023-06-01',
           },
           body: JSON.stringify({
-            model: this.config.model,
+            model,
             max_tokens: maxTokens,
+            stream: true,
             system,
             messages: [{ role: 'user', content: user }],
           }),
         },
-        { signal, onLog, label: this.info.id }
+        { signal, onLog, label: this.config.id }
       );
-      if (!res.ok) throw new Error(`Anthropic API error ${res.status}: ${redactSecrets(await res.text())}`);
+      if (!res.ok) {
+        throw new Error(`Anthropic API error ${res.status}: ${redactSecrets(await res.text())}`);
+      }
+
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (ct.includes('text/event-stream')) {
+        let fullText = '';
+        let inputTokens = 0;
+        let outputTokens = 0;
+        const logBuf = new LiveStreamLogBuffer(onLog);
+
+        await readSseDataLines(res, (data) => {
+          if (!data || data === '[DONE]') return;
+          try {
+            const ev = JSON.parse(data) as {
+              type?: string;
+              message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+              delta?: { type?: string; text?: string };
+              usage?: { output_tokens?: number };
+            };
+            if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) {
+              inputTokens = ev.message.usage.input_tokens;
+            } else if (ev.type === 'content_block_delta' && ev.delta?.text) {
+              fullText += ev.delta.text;
+              logBuf.push(ev.delta.text);
+            } else if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
+              outputTokens = ev.usage.output_tokens;
+            }
+          } catch {
+            // ignore malformed SSE chunk
+          }
+        });
+        logBuf.flush(true);
+
+        if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+        if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
+
+        return {
+          text: fullText || '{}',
+          usage: {
+            inputTokens,
+            outputTokens,
+            estimatedCostUsd: Number(((inputTokens * 3 + outputTokens * 15) / 1_000_000).toFixed(4)),
+          },
+        };
+      }
+
       const json = (await res.json()) as {
         content?: { type: string; text?: string }[];
         usage?: { input_tokens?: number; output_tokens?: number };
@@ -303,9 +656,10 @@ export class DirectApiAgentRunner implements AgentRunner {
       };
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      this.config.model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const cleanGeminiBase = validateLlmBaseUrl(baseUrl);
+    const url = `${cleanGeminiBase}/models/${encodeURIComponent(
+      model
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
     const res = await fetchWithRetry(
       url,
       {
@@ -317,17 +671,70 @@ export class DirectApiAgentRunner implements AgentRunner {
           generationConfig: { responseMimeType: 'application/json' },
         }),
       },
-      { signal, onLog, label: this.info.id }
+      { signal, onLog, label: this.config.id }
     );
-    if (!res.ok) throw new Error(`Gemini API error ${res.status}: ${redactSecrets(await res.text())}`);
-    const json = (await res.json()) as {
+    if (!res.ok) {
+      throw new Error(`Gemini API error ${res.status}: ${redactSecrets(await res.text())}`);
+    }
+
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (ct.includes('text/event-stream')) {
+      let fullText = '';
+      let inputTokens = 0;
+      let outputTokens = 0;
+      const logBuf = new LiveStreamLogBuffer(onLog);
+
+      await readSseDataLines(res, (data) => {
+        if (!data || data === '[DONE]') return;
+        try {
+          const chunk = JSON.parse(data) as {
+            candidates?: { content?: { parts?: { text?: string }[] } }[];
+            usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+          };
+          const piece =
+            chunk.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+          if (piece) {
+            fullText += piece;
+            logBuf.push(piece);
+          }
+          if (chunk.usageMetadata) {
+            inputTokens = chunk.usageMetadata.promptTokenCount ?? inputTokens;
+            outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      });
+      logBuf.flush(true);
+
+      if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+      if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
+
+      return {
+        text: fullText || '{}',
+        usage: {
+          inputTokens,
+          outputTokens,
+          estimatedCostUsd: Number(((inputTokens * 1.25 + outputTokens * 10) / 1_000_000).toFixed(4)),
+        },
+      };
+    }
+
+    const rawJson = await res.json();
+    const items = Array.isArray(rawJson) ? rawJson : [rawJson];
+    let fullText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    for (const item of items as {
       candidates?: { content?: { parts?: { text?: string }[] } }[];
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
-    };
-    const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
-    const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
+    }[]) {
+      fullText += item.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      inputTokens = item.usageMetadata?.promptTokenCount ?? inputTokens;
+      outputTokens = item.usageMetadata?.candidatesTokenCount ?? outputTokens;
+    }
     return {
-      text: json.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}',
+      text: fullText || '{}',
       usage: {
         inputTokens,
         outputTokens,

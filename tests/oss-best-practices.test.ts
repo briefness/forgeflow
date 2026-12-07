@@ -18,10 +18,12 @@ import {
   parseSearchReplaceBlocks,
 } from '../src/core/repo-map.js';
 import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import { getProfileById } from '../src/core/profiles/registry.js';
 import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
 import type { ProjectRecord, RunRecord } from '../src/core/types.js';
 import { runVisualQa } from '../src/core/visual-qa.js';
 import { detectBrowserToolchain } from '../src/core/web-browser-verifier.js';
+import { createForgeFlowServer } from '../src/server/index.js';
 
 const tempDirs: string[] = [];
 
@@ -511,5 +513,141 @@ server.listen(port, '127.0.0.1');
     const broken = await runVisualQa(ws);
     expect(broken.report?.passed).toBe(false);
     expect(broken.check?.passed).toBe(false);
+  });
+
+  it('supports zero-restart Web UI LLM & local Ollama configuration with SSRF protection and real-time SSE token streaming', async () => {
+    // 1. Spin up a mock local Ollama + OpenAI SSE streaming HTTP server
+    const sseServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/tags') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: [{ name: 'qwen2.5-coder:14b' }, { name: 'deepseek-r1:14b' }],
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        const finalJson = JSON.stringify({
+          summary: 'Streamed PRD via live SSE chunks',
+          files: [{ path: '.pipeline/01-prd.md', content: '# Streamed PRD\n- Scope verified\n' }],
+          patches: [],
+        });
+        // Stream reasoning_content first (must go to live log ONLY, never corrupt JSON!), then split JSON across 3 SSE chunks
+        const p1 = finalJson.slice(0, 28);
+        const p2 = finalJson.slice(28, 72);
+        const p3 = finalJson.slice(72);
+
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Analyzing scope...\n' } }] })}\n\n`
+        );
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: p1 } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: p2 } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: p3 } }],
+            usage: { prompt_tokens: 120, completion_tokens: 45 },
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => sseServer.listen(0, '127.0.0.1', resolve));
+    const ssePort = (sseServer.address() as { port: number }).port;
+
+    const dataDir = makeTempDir('ff-live-llm-cfg-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'ws'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const apiPort = (app.server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${apiPort}`;
+
+    try {
+      // 2. Cloud metadata SSRF baseUrl must be rejected
+      const ssrfRes = await fetch(`${base}/api/settings/runners`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          runnerId: 'api-openai',
+          apiKey: 'sk-live-secret-1234567890',
+          baseUrl: 'http://169.254.169.254/latest/meta-data',
+          model: 'deepseek-chat',
+        }),
+      });
+      expect(ssrfRes.status).toBe(400);
+
+      // 3. Probe local Ollama via Web UI endpoint -> discovers local models without API key
+      const probeRes = await fetch(`${base}/api/settings/runners/ollama-probe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({ baseUrl: `http://127.0.0.1:${ssePort}/v1` }),
+      });
+      expect(probeRes.status).toBe(200);
+      const probeJson = (await probeRes.json()) as {
+        probe: { reachable: boolean; models: string[] };
+      };
+      expect(probeJson.probe.reachable).toBe(true);
+      expect(probeJson.probe.models).toContain('qwen2.5-coder:14b');
+
+      // 4. Configure api-ollama live via PUT /api/settings/runners (zero server restart)
+      const saveRes = await fetch(`${base}/api/settings/runners`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          runnerId: 'api-ollama',
+          baseUrl: `http://127.0.0.1:${ssePort}/v1`,
+          model: 'qwen2.5-coder:14b',
+          enabled: true,
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+      const saveJson = (await saveRes.json()) as {
+        runners: { id: string; available: boolean; activeModel?: string }[];
+      };
+      const ollamaRunnerInfo = saveJson.runners.find((r) => r.id === 'api-ollama');
+      expect(ollamaRunnerInfo?.available).toBe(true);
+      expect(ollamaRunnerInfo?.activeModel).toBe('qwen2.5-coder:14b');
+
+      // 5. Execute runner task directly and verify real-time SSE token streaming + $0 cost + file output
+      const taskWs = makeTempDir('ff-sse-ws-');
+      const streamedLogs: string[] = [];
+      const ollamaRunner = app.runners.get('api-ollama');
+      const result = await ollamaRunner.runTask({
+        role: 'product-analyst',
+        stageId: 'S1_PRD_STACK',
+        projectName: 'Stream Test App',
+        slug: 'stream-test-app',
+        requirement: 'Build a real-time inventory dashboard',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: taskWs,
+        onLog: (chunk) => streamedLogs.push(chunk),
+      });
+
+      const combinedLog = streamedLogs.join('');
+      expect(combinedLog).toContain('Analyzing scope...');
+      expect(combinedLog).toContain('Streamed PRD via live SSE chunks');
+      expect(result.filesWritten).toContain('.pipeline/01-prd.md');
+      expect(result.usage?.estimatedCostUsd).toBe(0);
+      expect(fs.readFileSync(path.join(taskWs, '.pipeline/01-prd.md'), 'utf8')).toContain(
+        '# Streamed PRD'
+      );
+    } finally {
+      sseServer.close();
+      await app.gracefulShutdown('test-done');
+    }
   });
 });
