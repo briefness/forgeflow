@@ -338,13 +338,38 @@ export function createForgeFlowServer(options?: {
           }
           if (originHeader) {
             let originHost = '';
+            let originHostname = '';
             try {
-              originHost = new URL(originHeader).host.toLowerCase();
+              const parsedOrigin = new URL(originHeader);
+              originHost = parsedOrigin.host.toLowerCase();
+              originHostname = parsedOrigin.hostname.toLowerCase();
             } catch {
               originHost = '__invalid__';
             }
-            const expectedHost = String(req.headers.host ?? '').trim().toLowerCase();
-            if (expectedHost && originHost !== expectedHost) {
+            const forwardedHost =
+              process.env.FORGEFLOW_TRUST_PROXY === 'true'
+                ? String(req.headers['x-forwarded-host'] ?? '')
+                    .split(',')[0]
+                    ?.trim()
+                    .toLowerCase() || ''
+                : '';
+            const expectedHost =
+              forwardedHost || String(req.headers.host ?? '').trim().toLowerCase();
+            const expectedHostname = expectedHost.split(':')[0] ?? '';
+            const isLocalLoopback = (h: string) =>
+              h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+            const remoteAddr = req.socket.remoteAddress ?? '';
+            const isLoopbackSocket =
+              remoteAddr === '127.0.0.1' ||
+              remoteAddr === '::1' ||
+              remoteAddr === '::ffff:127.0.0.1';
+            const isTrustedLocalDevProxy =
+              isLoopbackSocket &&
+              req.headers['x-forgeflow-request'] === '1' &&
+              isLocalLoopback(originHostname) &&
+              isLocalLoopback(expectedHostname);
+
+            if (expectedHost && originHost !== expectedHost && !isTrustedLocalDevProxy) {
               return sendJson(res, 403, {
                 error: 'CSRF_BLOCKED: Origin 与当前服务 Host 不匹配',
               });

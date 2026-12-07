@@ -617,12 +617,31 @@ describe('Repository Audit Security, Isolation & Concurrency Hardening Suite', (
       });
       expect(csrfForeignOrigin.status).toBe(403);
 
+      // Local Vite dev proxy (Origin http://localhost:5178 -> Host 127.0.0.1:PORT with x-forgeflow-request: 1) is allowed,
+      // while cross-port loopback WITHOUT custom preflight header is still blocked!
+      const untrustedLoopbackCrossPort = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: {
+          cookie: adminCookie,
+          origin: 'http://localhost:5178',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          username: 'evil3',
+          displayName: 'Evil3',
+          password: 'StrongPassword123!',
+          role: 'admin',
+        }),
+      });
+      expect(untrustedLoopbackCrossPort.status).toBe(403);
+
       // 3. Create a developer user and verify GATE_FREEZE_WINDOW / GATE_BUDGET_EXCEEDED require admin
       const createDev = await fetch(`${baseUrl}/api/users`, {
         method: 'POST',
         headers: {
           cookie: adminCookie,
-          origin: baseUrl,
+          origin: 'http://localhost:5178',
+          'x-forgeflow-request': '1',
           'content-type': 'application/json',
         },
         body: JSON.stringify({
