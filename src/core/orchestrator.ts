@@ -2031,21 +2031,14 @@ export class PipelineOrchestrator extends EventEmitter {
       const isBrownfield = Boolean(
         baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
       );
+      const isGenerativeRunner = project.runnerId !== 'builtin-sandbox';
 
-      // 1. Pre-seed bespoke design contract (DESIGN.md, design-tokens.css, prototype) BEFORE invoking S2 runner
-      const preDesign = ensureDesignArtifactsForS2({
-        workspacePath: project.workspacePath,
-        projectName: project.name,
-        requirement: project.requirement,
-        requestedMode: project.designMode,
-        isBrownfield,
-        targetType: profile.targetType,
-        humanFeedback,
-      });
+      // Extract VLM Visual DNA upfront if imported design mockups/moodboards exist
+      const existingDesign = loadDesignSpec(project.workspacePath);
       if (
-        preDesign.spec.mode === 'imported' &&
-        preDesign.spec.references.length > 0 &&
-        !preDesign.spec.visualDna
+        existingDesign?.mode === 'imported' &&
+        existingDesign.references.length > 0 &&
+        !existingDesign.visualDna
       ) {
         const dna = await extractDesignVisualDnaWithVlm(project.workspacePath);
         if (dna) {
@@ -2056,12 +2049,27 @@ export class PipelineOrchestrator extends EventEmitter {
             stageId,
             'visual-qa',
             '已通过多模态 VLM 从导入设计稿中提取视觉 DNA 并写入 DESIGN.md',
-            { referenceCount: preDesign.spec.references.length }
+            { referenceCount: existingDesign.references.length }
           );
         }
       }
 
-      // 2. Run S2 Solution Architect with full awareness of DESIGN.md & bespoke tokens
+      // Only pre-seed deterministic files for offline builtin-sandbox or brownfield/imported modes.
+      // For real LLM runners on greenfield UI, leave the canvas open so the AI Art Director creates freely without template anchoring!
+      const preFiles: string[] = [];
+      if (!isGenerativeRunner || isBrownfield || existingDesign?.mode === 'imported') {
+        const preDesign = ensureDesignArtifactsForS2({
+          workspacePath: project.workspacePath,
+          projectName: project.name,
+          requirement: project.requirement,
+          requestedMode: project.designMode,
+          isBrownfield,
+          targetType: profile.targetType,
+          humanFeedback,
+        });
+        preFiles.push(...preDesign.filesWritten);
+      }
+
       const res = await this.invokeRunner(project, run, {
         role: 'solution-architect',
         stageId,
@@ -2075,7 +2083,7 @@ export class PipelineOrchestrator extends EventEmitter {
       });
       this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
 
-      // 3. Post-runner validation: heal if LLM accidentally overwrote prototype with AI-slop patterns
+      // Preserve AI Art Director's original DESIGN.md, design-tokens.css & prototype; fallback/heal only if missing or sloppy
       const designOut = ensureDesignArtifactsForS2({
         workspacePath: project.workspacePath,
         projectName: project.name,
@@ -2083,6 +2091,8 @@ export class PipelineOrchestrator extends EventEmitter {
         requestedMode: project.designMode,
         isBrownfield,
         targetType: profile.targetType,
+        humanFeedback: isGenerativeRunner ? null : humanFeedback,
+        preserveAgentAuthored: isGenerativeRunner,
       });
       this.recordAudit(
         run,
@@ -2092,6 +2102,7 @@ export class PipelineOrchestrator extends EventEmitter {
         designOut.spec.summary,
         {
           mode: designOut.spec.mode,
+          authoredBy: designOut.spec.authoredBy,
           topology: designOut.spec.topology,
           isBrownfield,
           hasPrototype: Boolean(designOut.spec.prototypeFile),
@@ -2101,7 +2112,7 @@ export class PipelineOrchestrator extends EventEmitter {
       );
 
       const allArtifacts = [
-        ...new Set([...preDesign.filesWritten, ...res.filesWritten, ...designOut.filesWritten]),
+        ...new Set([...preFiles, ...res.filesWritten, ...designOut.filesWritten]),
       ];
       return {
         summary: `${res.summary}；${designOut.spec.summary}`,

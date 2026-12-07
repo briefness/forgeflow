@@ -47,6 +47,7 @@ export interface AestheticElement {
 export type MotionPresetId = 'crisp-snappy' | 'fluid-spring' | 'editorial-calm' | 'minimal-instant';
 
 export type InteractionTopologyId =
+  | 'scrollytelling-showcase'
   | 'kanban'
   | 'timeline'
   | 'catalog-gallery'
@@ -133,6 +134,7 @@ export interface DesignSpec {
   targetType: TargetType;
   generatedAt: string;
   summary: string;
+  authoredBy?: 'ai-art-director' | 'deterministic-engine';
   designNotes: string | null;
   visualDna?: string | null;
   selectedDirectionId: DesignArchetypeId | null;
@@ -627,6 +629,12 @@ export function readDesignReferenceBuffer(
 }
 
 const INTERACTION_TOPOLOGIES: Record<InteractionTopologyId, InteractionTopologyMeta & { keywords: RegExp }> = {
+  'scrollytelling-showcase': {
+    id: 'scrollytelling-showcase',
+    name: '叙事品牌官网 (Narrative Showcase)',
+    description: 'Apple 式大留白张力排版 + 动态交互视觉舞台 + 滚动渐进揭示 + 非对称 Bento 特性矩阵（无后台 CRUD 感）',
+    keywords: /官网|品牌|落地页|宣传|产品发布|产品主页|个人主页|展示站|门户首页|landing|showcase|official|marketing|apple/,
+  },
   kanban: {
     id: 'kanban',
     name: '多泳道状态看板 (Kanban Board)',
@@ -670,6 +678,7 @@ export function listAllInteractionTopologies(): InteractionTopologyMeta[] {
 export function detectInteractionTopology(requirement: string): InteractionTopologyId {
   const lower = requirement.toLowerCase();
   const priorityOrder: InteractionTopologyId[] = [
+    'scrollytelling-showcase',
     'timeline',
     'catalog-gallery',
     'reader-split',
@@ -1525,8 +1534,35 @@ export function buildInteractivePrototypeHtml(params: {
       </form>
     </section>`;
 
+  const showcaseStageHtml = `<section class="showcase-hero">
+      <div class="showcase-eyebrow">${safeDirName} · 叙事焦点</div>
+      <h1 class="showcase-headline">${safeName}</h1>
+      <p class="showcase-sub">${safeReq}</p>
+      <div class="lens-switcher" role="tablist" aria-label="交互视角切换">
+        <button type="button" class="pill active" data-lens="0">核心理念</button>
+        <button type="button" class="pill" data-lens="1">精密工艺</button>
+        <button type="button" class="pill" data-lens="2">交互体验</button>
+      </div>
+      <div id="kinetic-stage" class="kinetic-stage">
+        <svg id="kinetic-svg" viewBox="0 0 560 200" width="100%" height="190" aria-label="动态几何焦点舞台">
+          <circle id="k-ring-outer" cx="280" cy="100" r="76" fill="none" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.5" />
+          <circle id="k-ring-mid" cx="280" cy="100" r="48" fill="none" stroke="var(--ff-color-primary)" stroke-width="2" stroke-dasharray="180 40" />
+          <circle id="k-core" cx="280" cy="100" r="16" fill="var(--ff-color-primary)" />
+          <line id="k-axis" x1="110" y1="100" x2="450" y2="100" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="4 4" />
+        </svg>
+        <div id="lens-caption" class="meta-note" style="text-align:center;margin-top:8px;">移动鼠标体验微光视差 · 点击上方胶囊切换产品叙事分镜</div>
+      </div>
+    </section>
+    <section class="card" style="margin-top:18px;">
+      <h3 class="section-title">核心亮点章节（滚动渐进揭示 · 点击卡片查看细节）</h3>
+      <div id="state-container"></div>
+    </section>
+    <form id="proto-form" style="display:none"><input id="title-input" /></form>`;
+
   const mainBodyHtml =
-    archetypeId === 'technical-noir'
+    topology === 'scrollytelling-showcase'
+      ? showcaseStageHtml
+      : archetypeId === 'technical-noir'
       ? `<div class="noir-frame">
       <aside class="cmd-rail">
         <div class="rail-head"><span class="beacon"></span><span>LIVE · ${escapeHtml(topology.toUpperCase())}</span></div>
@@ -1715,6 +1751,19 @@ export function buildInteractivePrototypeHtml(params: {
       border-radius: var(--ff-radius); ${cardRimCss} padding: 18px;
     }
     .bento-title { margin: 6px 0 0; font-size: 22px; }
+    .showcase-hero { text-align: center; padding: 36px 16px 24px; }
+    .showcase-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ff-color-primary); }
+    .showcase-headline { font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.08; letter-spacing: -0.035em; margin: 10px auto 12px; max-width: 18ch; }
+    .showcase-sub { font-size: 15px; color: var(--ff-color-text-muted); max-width: 56ch; margin: 0 auto 20px; }
+    .lens-switcher { display: inline-flex; gap: 6px; padding: 4px; border-radius: 999px; border: 1px solid var(--ff-color-border); background: var(--ff-color-surface); margin-bottom: 18px; }
+    .lens-switcher .pill { border: 0; border-radius: 999px; padding: 6px 14px; }
+    .kinetic-stage {
+      position: relative; max-width: 720px; margin: 0 auto; padding: 22px;
+      border-radius: var(--ff-radius); border: ${borderWidth} solid var(--ff-color-border);
+      background: radial-gradient(280px circle at var(--spot-x, 50%) var(--spot-y, 50%), rgba(128,128,128,0.11), transparent 70%), var(--ff-color-surface);
+      ${cardRimCss} overflow: hidden;
+    }
+    #k-ring-mid, #k-core, #k-ring-outer { transition: transform var(--ff-duration-slow) var(--ff-ease); transform-origin: 280px 100px; }
     .metrics {
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: ${useHairlineGrid ? '0' : '12px'};
@@ -2052,6 +2101,33 @@ export function buildInteractivePrototypeHtml(params: {
       notify('已录入新业务记录');
     });
 
+    const kStage = document.getElementById('kinetic-stage');
+    if (kStage) {
+      kStage.addEventListener('pointermove', function (e) {
+        const rect = kStage.getBoundingClientRect();
+        kStage.style.setProperty('--spot-x', (e.clientX - rect.left) + 'px');
+        kStage.style.setProperty('--spot-y', (e.clientY - rect.top) + 'px');
+      });
+      const lensTexts = [
+        '克制留白与大字重视觉锚点，让核心价值第一眼直达用户',
+        '精密几何比例与同心圆角细节，遵循 60fps GPU 合成物理曲线',
+        '全状态无障碍反馈与响应式视口自适应，兼顾叙事美感与真实交互'
+      ];
+      document.querySelectorAll('[data-lens]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const idx = Number(btn.getAttribute('data-lens') || '0');
+          document.querySelectorAll('[data-lens]').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          const mid = document.getElementById('k-ring-mid');
+          const core = document.getElementById('k-core');
+          const cap = document.getElementById('lens-caption');
+          if (mid) mid.style.transform = 'rotate(' + (idx * 65) + 'deg) scale(' + (1 + idx * 0.12) + ')';
+          if (core) core.style.transform = 'scale(' + (1 + idx * 0.22) + ')';
+          if (cap) cap.textContent = lensTexts[idx] || lensTexts[0];
+        });
+      });
+    }
+
     render();
   </script>
 </body>
@@ -2062,38 +2138,49 @@ export function buildInteractivePrototypeHtml(params: {
 function writeDesignContractFiles(
   workspacePath: string,
   spec: DesignSpec,
-  projectName: string
+  projectName: string,
+  options?: { preserveExistingFiles?: boolean }
 ): { tokensCssFile: string | null; designMdFile: string | null; filesWritten: string[] } {
   const filesWritten: string[] = [];
   if (spec.mode === 'none') {
     return { tokensCssFile: null, designMdFile: null, filesWritten };
   }
 
+  const preserve = Boolean(options?.preserveExistingFiles);
   const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
   let tokensCssFile: string | null = null;
   let designMdFile: string | null = null;
 
-  // Always write .pipeline/DESIGN.md; for greenfield projects also write root DESIGN.md if absent
-  const designMd = buildDesignMarkdown(spec, projectName);
+  const rootMdAbs = path.join(workspacePath, ROOT_DESIGN_MD_REL);
   const pipelineMdAbs = path.join(workspacePath, PIPELINE_DESIGN_MD_REL);
+  const hasAgentRootMd = preserve && !spec.isBrownfield && fs.existsSync(rootMdAbs) && fs.statSync(rootMdAbs).size > 40;
+
+  const designMd = hasAgentRootMd
+    ? fs.readFileSync(rootMdAbs, 'utf8')
+    : buildDesignMarkdown(spec, projectName);
+
   fs.mkdirSync(path.dirname(pipelineMdAbs), { recursive: true });
   fs.writeFileSync(pipelineMdAbs, designMd, 'utf8');
   designMdFile = PIPELINE_DESIGN_MD_REL;
   filesWritten.push(PIPELINE_DESIGN_MD_REL);
 
   if (!spec.isBrownfield) {
-    const rootMdAbs = path.join(workspacePath, ROOT_DESIGN_MD_REL);
-    fs.writeFileSync(rootMdAbs, designMd, 'utf8');
-    filesWritten.push(ROOT_DESIGN_MD_REL);
+    if (!hasAgentRootMd) {
+      fs.writeFileSync(rootMdAbs, designMd, 'utf8');
+      filesWritten.push(ROOT_DESIGN_MD_REL);
+    }
 
     const cssAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
-    fs.writeFileSync(
-      cssAbs,
-      buildDesignTokensCss(spec.tokens, activeDir?.name ?? 'Custom', spec.motionProfile),
-      'utf8'
-    );
+    const hasAgentTokensCss = preserve && fs.existsSync(cssAbs) && fs.statSync(cssAbs).size > 20;
+    if (!hasAgentTokensCss) {
+      fs.writeFileSync(
+        cssAbs,
+        buildDesignTokensCss(spec.tokens, activeDir?.name ?? 'Custom', spec.motionProfile),
+        'utf8'
+      );
+      filesWritten.push(DESIGN_TOKENS_CSS_REL);
+    }
     tokensCssFile = DESIGN_TOKENS_CSS_REL;
-    filesWritten.push(DESIGN_TOKENS_CSS_REL);
   }
 
   return { tokensCssFile, designMdFile, filesWritten };
@@ -2268,6 +2355,7 @@ export function ensureDesignArtifactsForS2(params: {
   targetType: TargetType;
   humanFeedback?: string | null;
   forceRefreshPrototype?: boolean;
+  preserveAgentAuthored?: boolean;
 }): { spec: DesignSpec; filesWritten: string[]; healedSlopPrototype?: boolean } {
   const {
     workspacePath,
@@ -2278,6 +2366,7 @@ export function ensureDesignArtifactsForS2(params: {
     targetType,
     humanFeedback,
     forceRefreshPrototype,
+    preserveAgentAuthored,
   } = params;
   const existingSpec = loadDesignSpec(workspacePath);
   const refs = listDesignReferences(workspacePath);
@@ -2335,6 +2424,14 @@ export function ensureDesignArtifactsForS2(params: {
     );
   }
 
+  // If a real AI Art Director authored .pipeline/design-tokens.css, sync its bespoke CSS variables into spec.tokens!
+  const agentCssAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+  const hasAgentAuthoredCss =
+    Boolean(preserveAgentAuthored) && fs.existsSync(agentCssAbs) && fs.statSync(agentCssAbs).size > 20;
+  if (hasAgentAuthoredCss) {
+    tokens = mergeCustomTokens(tokens, fs.readFileSync(agentCssAbs, 'utf8'));
+  }
+
   const pages = existingSpec?.pages ?? buildDefaultPages(projectName, targetType);
   const filesWritten: string[] = [];
 
@@ -2385,16 +2482,24 @@ export function ensureDesignArtifactsForS2(params: {
     designMdFile: null,
   };
 
+  let agentAuthoredCleanProto = false;
   if (effectiveMode === 'generate') {
     const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
     let existingProtoHasSlop = false;
     if (prototypeFile && fs.existsSync(protoAbs)) {
       const existingHtml = fs.readFileSync(protoAbs, 'utf8');
       existingProtoHasSlop = ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
-      if (existingProtoHasSlop) healedSlopPrototype = true;
+      if (existingProtoHasSlop) {
+        healedSlopPrototype = true;
+      } else if (preserveAgentAuthored) {
+        agentAuthoredCleanProto = true;
+      }
     }
 
-    if (!prototypeFile || Boolean(forceRefreshPrototype) || Boolean(humanFeedback?.trim()) || existingProtoHasSlop) {
+    if (
+      !agentAuthoredCleanProto &&
+      (!prototypeFile || Boolean(forceRefreshPrototype) || Boolean(humanFeedback?.trim()) || existingProtoHasSlop)
+    ) {
       const html = buildInteractivePrototypeHtml({ projectName, requirement, spec });
       fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
       fs.writeFileSync(protoAbs, html, 'utf8');
@@ -2405,8 +2510,14 @@ export function ensureDesignArtifactsForS2(params: {
     prototypeFile = null;
   }
 
+  spec.authoredBy = agentAuthoredCleanProto ? 'ai-art-director' : 'deterministic-engine';
+  if (agentAuthoredCleanProto) {
+    spec.summary = `已由 AI 创意主创从零构思专属视觉隐喻与交互原型（主色 ${spec.tokens.primaryColor} · 已通过 Anti-Slop 审美校验）`;
+  }
   spec.prototypeFile = prototypeFile;
-  const contract = writeDesignContractFiles(workspacePath, spec, projectName);
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName, {
+    preserveExistingFiles: agentAuthoredCleanProto || hasAgentAuthoredCss,
+  });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
   filesWritten.push(...contract.filesWritten);

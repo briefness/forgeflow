@@ -507,5 +507,56 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     const serverSrc = fs.readFileSync(serverModPath, 'utf8');
     expect(serverSrc).toContain('.pipeline/design-tokens.css');
     expect(serverSrc).toContain('--ff-radius-inner');
+
+    // 5. Brand/official websites use Apple-inspired Narrative Showcase (no forced CRUD form)
+    const brandWs = makeTempDir('ff-brand-showcase-');
+    const brandOut = ensureDesignArtifactsForS2({
+      workspacePath: brandWs,
+      projectName: 'Aether 声学耳机官网',
+      requirement: '做一个极简声学耳机品牌官网与产品发布落地页',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+    });
+    expect(brandOut.spec.topology).toBe('scrollytelling-showcase');
+    const brandHtml = fs.readFileSync(path.join(brandWs, DESIGN_PROTOTYPE_REL), 'utf8');
+    expect(brandHtml).toContain('kinetic-stage');
+
+    // 6. Real AI Art Director original creation is preserved 100% untouched (no template overwrite!)
+    const aiWs = makeTempDir('ff-ai-art-director-');
+    fs.mkdirSync(path.join(aiWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(aiWs, ROOT_DESIGN_MD_REL),
+      '# DESIGN.md — Bespoke Dieter Rams Analog Metaphor\nCustom rotary dial centerpiece.\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(aiWs, DESIGN_TOKENS_CSS_REL),
+      ':root { --ff-color-primary: #2d4a3e; --ff-radius: 6px; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(aiWs, DESIGN_PROTOTYPE_REL),
+      '<!doctype html><html><body><canvas id="bespoke-analog-dial"></canvas></body></html>',
+      'utf8'
+    );
+
+    const preserved = ensureDesignArtifactsForS2({
+      workspacePath: aiWs,
+      projectName: '博朗风合成器官网',
+      requirement: '模块化合成器产品展示站',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+      preserveAgentAuthored: true,
+    });
+    expect(preserved.spec.authoredBy).toBe('ai-art-director');
+    expect(preserved.spec.tokens.primaryColor).toBe('#2d4a3e');
+    expect(fs.readFileSync(path.join(aiWs, DESIGN_PROTOTYPE_REL), 'utf8')).toContain(
+      'bespoke-analog-dial'
+    );
+    expect(fs.readFileSync(path.join(aiWs, ROOT_DESIGN_MD_REL), 'utf8')).toContain(
+      'Dieter Rams Analog Metaphor'
+    );
   });
 });

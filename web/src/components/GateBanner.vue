@@ -95,7 +95,11 @@ function pickTopology(topology: string) {
 }
 
 function designModeLabel(mode?: DesignSpec['mode']): string {
-  if (mode === 'generate') return '新项目反 AI 味原型（3 方案可选）';
+  if (mode === 'generate') {
+    return props.designSpec?.authoredBy === 'ai-art-director'
+      ? 'AI 创意主创原创设计'
+      : '专属设计原型';
+  }
   if (mode === 'preserve-existing') return '旧项目保持原风格';
   if (mode === 'imported') {
     return props.designSpec?.referenceKind === 'style-moodboard'
@@ -220,61 +224,91 @@ function trigger(gateId: string, action: GateAction) {
         </div>
       </div>
 
-      <div
-        v-if="designSpec?.candidates && designSpec.candidates.length > 1"
-        class="space-y-1.5"
-      >
-        <div class="text-xs font-medium text-[var(--text-muted)]">
-          对比并锁定视觉方向（点击即时切换预览，同时更新 DESIGN.md 与 design-tokens.css）：
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <button
-            v-for="cand in designSpec.candidates"
-            :key="cand.id"
-            type="button"
-            :disabled="busy"
-            class="text-left rounded-xl p-2.5 ring-1 transition active:scale-[0.98]"
-            :class="
-              (activeDirectionId ?? designSpec.selectedDirectionId) === cand.id
-                ? 'ring-blue-500 bg-blue-500/10'
-                : 'ring-slate-500/20 surface-subtle hover:ring-slate-500/40'
-            "
-            @click="pickDirection(cand.id)"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-semibold truncate">{{ cand.name }}</span>
-              <span class="flex items-center gap-1 shrink-0">
-                <span
-                  class="w-3 h-3 rounded-full ring-1 ring-black/15"
-                  :style="{ backgroundColor: cand.tokens.backgroundColor }"
-                ></span>
-                <span
-                  class="w-3 h-3 rounded-full ring-1 ring-black/15"
-                  :style="{ backgroundColor: cand.tokens.primaryColor }"
-                ></span>
-                <span
-                  class="w-3 h-3 rounded-full ring-1 ring-black/15"
-                  :style="{ backgroundColor: cand.tokens.accentColor }"
-                ></span>
-              </span>
-            </div>
-            <div class="text-[11px] text-[var(--text-muted)] mt-1 line-clamp-2">
-              {{ cand.tagline }}
-            </div>
-          </button>
-        </div>
+      <div v-if="prototypeUrl" class="flex justify-center bg-slate-950/5 dark:bg-black/25 rounded-xl p-2">
+        <iframe
+          :src="prototypeUrl"
+          title="S2 交互式前端设计原型预览"
+          sandbox="allow-scripts"
+          class="rounded-lg border border-slate-500/20 bg-white transition-[width] duration-200"
+          :class="protoViewport === 'mobile' ? 'w-[390px] h-[440px]' : 'w-full h-[420px]'"
+        ></iframe>
       </div>
 
-      <div
-        v-if="displayedAestheticElements.length || designSpec?.motionProfile"
-        class="rounded-xl p-3 surface-subtle space-y-2.5"
+      <details
+        v-if="
+          designSpec?.authoredBy !== 'ai-art-director' &&
+          ((designSpec?.candidates && designSpec.candidates.length > 1) ||
+            displayedAestheticElements.length ||
+            designSpec?.motionProfile)
+        "
+        class="rounded-xl surface-subtle px-3 py-2 text-xs"
       >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="text-xs font-medium text-[var(--text-muted)]">
-            按模块混搭美学原语（点击可自由开关，不必整站统一一种风格）：
-          </span>
-          <div v-if="availableMotionPresets?.length" class="flex flex-wrap items-center gap-1">
-            <span class="text-[11px] text-[var(--text-muted)] mr-1">动效节奏：</span>
+        <summary class="cursor-pointer font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] select-none">
+          手动切换离线兜底方向 / 交互拓扑 / 动效参数（推荐直接在下方批注框用自然语言描述你的创意想法并打回重塑）
+        </summary>
+        <div class="pt-3 space-y-2.5">
+          <div
+            v-if="designSpec?.candidates && designSpec.candidates.length > 1"
+            class="grid grid-cols-1 sm:grid-cols-3 gap-2"
+          >
+            <button
+              v-for="cand in designSpec.candidates"
+              :key="cand.id"
+              type="button"
+              :disabled="busy"
+              class="text-left rounded-xl p-2.5 ring-1 transition active:scale-[0.98]"
+              :class="
+                (activeDirectionId ?? designSpec.selectedDirectionId) === cand.id
+                  ? 'ring-blue-500 bg-blue-500/10'
+                  : 'ring-slate-500/20 bg-[var(--surface)] hover:ring-slate-500/40'
+              "
+              @click="pickDirection(cand.id)"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold truncate">{{ cand.name }}</span>
+                <span class="flex items-center gap-1 shrink-0">
+                  <span
+                    class="w-3 h-3 rounded-full ring-1 ring-black/15"
+                    :style="{ backgroundColor: cand.tokens.backgroundColor }"
+                  ></span>
+                  <span
+                    class="w-3 h-3 rounded-full ring-1 ring-black/15"
+                    :style="{ backgroundColor: cand.tokens.primaryColor }"
+                  ></span>
+                  <span
+                    class="w-3 h-3 rounded-full ring-1 ring-black/15"
+                    :style="{ backgroundColor: cand.tokens.accentColor }"
+                  ></span>
+                </span>
+              </div>
+              <div class="text-[11px] text-[var(--text-muted)] mt-1 line-clamp-2">
+                {{ cand.tagline }}
+              </div>
+            </button>
+          </div>
+
+          <div v-if="availableTopologies?.length && designSpec?.mode === 'generate'" class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[var(--text-muted)] mr-1">拓扑：</span>
+            <button
+              v-for="tp in availableTopologies"
+              :key="tp.id"
+              type="button"
+              :disabled="busy"
+              :title="tp.description"
+              class="h-6 px-2.5 rounded-md text-[11px] font-medium transition"
+              :class="
+                designSpec?.topology === tp.id
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-[var(--surface)] text-[var(--text-muted)] ring-1 ring-slate-500/15 hover:text-[var(--text-primary)]'
+              "
+              @click="pickTopology(tp.id)"
+            >
+              {{ tp.name.split(' ')[0] }}
+            </button>
+          </div>
+
+          <div v-if="availableMotionPresets?.length" class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[var(--text-muted)] mr-1">动效：</span>
             <button
               v-for="mp in availableMotionPresets"
               :key="mp.id"
@@ -291,56 +325,28 @@ function trigger(gateId: string, action: GateAction) {
               {{ mp.name.split(' ')[0] }} ({{ mp.durationBase }})
             </button>
           </div>
-        </div>
-        <div v-if="displayedAestheticElements.length" class="flex flex-wrap gap-1.5">
-          <button
-            v-for="el in displayedAestheticElements"
-            :key="el.id"
-            type="button"
-            :disabled="busy"
-            :title="`${el.description}（${el.usageRule}）`"
-            class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] ring-1 transition active:scale-[0.97]"
-            :class="
-              activeElementIdSet.has(el.id)
-                ? 'bg-blue-500/15 ring-blue-500/50 text-[var(--text-primary)] font-medium'
-                : 'bg-[var(--surface)] ring-slate-500/15 text-[var(--text-muted)] opacity-65 hover:opacity-100'
-            "
-            @click="toggleAestheticElement(el.id)"
-          >
-            <span class="font-semibold text-blue-700 dark:text-blue-300">[{{ el.scopeLabel }}]</span>
-            <span>{{ el.name }}</span>
-          </button>
-        </div>
-        <div v-if="availableTopologies?.length && designSpec?.mode === 'generate'" class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-500/15">
-          <span class="text-[11px] text-[var(--text-muted)] mr-1">业务交互拓扑：</span>
-          <button
-            v-for="tp in availableTopologies"
-            :key="tp.id"
-            type="button"
-            :disabled="busy"
-            :title="tp.description"
-            class="h-6 px-2.5 rounded-md text-[11px] font-medium transition"
-            :class="
-              designSpec?.topology === tp.id
-                ? 'bg-blue-600 text-white'
-                : 'bg-[var(--surface)] text-[var(--text-muted)] ring-1 ring-slate-500/15 hover:text-[var(--text-primary)]'
-            "
-            @click="pickTopology(tp.id)"
-          >
-            {{ tp.name.split(' ')[0] }}
-          </button>
-        </div>
-      </div>
 
-      <div v-if="prototypeUrl" class="flex justify-center bg-slate-950/5 dark:bg-black/25 rounded-xl p-2">
-        <iframe
-          :src="prototypeUrl"
-          title="S2 交互式前端设计原型预览"
-          sandbox="allow-scripts"
-          class="rounded-lg border border-slate-500/20 bg-white transition-[width] duration-200"
-          :class="protoViewport === 'mobile' ? 'w-[390px] h-[440px]' : 'w-full h-[420px]'"
-        ></iframe>
-      </div>
+          <div v-if="displayedAestheticElements.length" class="flex flex-wrap gap-1.5">
+            <button
+              v-for="el in displayedAestheticElements"
+              :key="el.id"
+              type="button"
+              :disabled="busy"
+              :title="`${el.description}（${el.usageRule}）`"
+              class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] ring-1 transition active:scale-[0.97]"
+              :class="
+                activeElementIdSet.has(el.id)
+                  ? 'bg-blue-500/15 ring-blue-500/50 text-[var(--text-primary)] font-medium'
+                  : 'bg-[var(--surface)] ring-slate-500/15 text-[var(--text-muted)] opacity-65 hover:opacity-100'
+              "
+              @click="toggleAestheticElement(el.id)"
+            >
+              <span class="font-semibold text-blue-700 dark:text-blue-300">[{{ el.scopeLabel }}]</span>
+              <span>{{ el.name }}</span>
+            </button>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="space-y-2">

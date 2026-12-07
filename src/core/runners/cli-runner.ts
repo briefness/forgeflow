@@ -246,8 +246,16 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
       designHint =
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
     } else if (ctx.profile.targetType !== 'api') {
-      designHint =
-        ' A bespoke anti-slop design contract is already prepared in DESIGN.md, .pipeline/design-tokens.css, and .pipeline/design-prototype.html. Align .pipeline/02-spec.md with DESIGN.md. If you refine .pipeline/design-prototype.html, STRICTLY use the CSS variables from .pipeline/design-tokens.css — NEVER use indigo/purple AI-slop gradients, floating blur-3xl glow blobs, emoji icons, transition:all, or Lorem ipsum.';
+      designHint = [
+        '\nCreative Art Direction Mandate (Greenfield UI — Think from first principles like an Apple / Linear / Pentagram Art Director, NOT from templates):',
+        '1. Derive a UNIQUE Sensory/Physical Metaphor from the essence of this specific product (never reuse generic SaaS dashboard boxes unless it truly is an admin tool; for brand/product sites use Apple-level negative space, monumental typography, and scroll storytelling).',
+        '2. Invent ONE Signature Interactive Centerpiece tailored exclusively to this product (e.g., an interactive SVG/Canvas kinetic stage, a scroll-choreographed breakdown, a live tactile configurator/lens switcher, or pointer-reactive spotlight) plus ready/empty/loading/error states.',
+        '3. Write three cohesive design files from scratch:',
+        '   - DESIGN.md (your bespoke visual metaphor, typography hierarchy, color story, signature interaction choreography, and anti-patterns)',
+        '   - .pipeline/design-tokens.css (:root CSS variables --ff-color-primary, --ff-color-on-primary, --ff-color-accent, --ff-color-bg, --ff-color-surface, --ff-color-border, --ff-color-text, --ff-color-text-muted, --ff-radius, --ff-radius-inner, --ff-duration-base, --ff-ease with WCAG AA >= 4.5 contrast and @media (prefers-reduced-motion: reduce))',
+        '   - .pipeline/design-prototype.html (self-contained HTML+CSS+JS prototype; zero external CDN links because it renders under CSP default-src \'none\'; style-src/script-src \'unsafe-inline\'; img-src data:).',
+        '4. Four Hard Taste Laws: NO indigo/purple AI-slop gradients, NO blur-3xl floating glow blobs, NO emoji-as-icons or Lorem ipsum/cliché slogans, NO transition:all (animate GPU transform/opacity only).',
+      ].join('\n');
     }
     lines.push(
       `\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`
