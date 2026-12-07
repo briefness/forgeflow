@@ -11,13 +11,17 @@ ForgeFlow 是一个可本地单机运行、也可直接部署至云端服务器�
 
 ```mermaid
 flowchart LR
-  S1["S1 需求与栈识别"] --> S2["S2 架构 Schema & AI 创意主创设计"]
-  S2 --> G1{"Gate 1 架构 + 交互设计原型拍板（可选）"}
-  G1 -->|通过| S3["S3 任务拆解与测试锁定"]
+  S1["S1 需求与栈识别"] --> G0{"Gate 0 PRD 边界确认（可选）"}
+  G0 -->|通过| S2["S2 架构 Schema & AI 创意主创设计"]
+  G0 -->|退回修订| S1
+  S2 --> G1{"Gate 1 架构 + 交互原型 & Figma 导出拍板"}
+  G1 -->|通过| S3["S3 任务拆解与 SHA-256 测试锁定"]
   G1 -->|退回修订| S2
-  S3 --> S4["S4 编码与 6 层防死循环自愈"]
+  S3 --> G1B{"Gate 1.5 锁定验收用例确认（可选）"}
+  G1B -->|通过| S4["S4 编码、高危 SQL 审批与 6 层防死循环自愈"]
+  G1B -->|退回修订| S3
   S4 --> S5["S5 四维真实验收（Chrome CDP / VLM 视觉对齐 / DAST / 弱网 / 压测）"]
-  S5 --> G2{"Gate 2 上线审批（可选）"}
+  S5 --> G2{"Gate 2 实时预发试玩 & 上线审批"}
   G2 -->|准予发布| S6["S6 多目标部署与 Release Tag"]
   S6 --> WD["Day-2 Watchdog 巡检 / Sentry & Alertmanager 接警"]
   WD -->|线上异常| RB["秒级回滚历史 Release Tag"]
@@ -71,8 +75,8 @@ flowchart LR
 
 ### 5. Vue 3 Web 控制台（`web/`）
 
-- **项目管理**：新建项目（含 Git 导入、技术栈 Profile、部署目标、移动端真机策略、Watchdog 线上地址与止损策略）、在线修改项目配置、安全删除项目（中止运行中任务并清理磁盘）。
-- **流水线实时工作台**：SSE 6 阶段进度追踪（带断网/断线提示与恢复自动重同步）、Gate 1/Gate 2 审批与退回修订、纯 AST 零 `v-html` Markdown 安全产物预览、源码文件浏览器与一键 `.tar.gz` 源码归档下载。
+- **项目管理**：新建项目（含 Git 导入、设计稿/情绪板与 Design Tokens 导入、技术栈 Profile、部署目标、移动端真机策略、按需人工卡点配置、Watchdog 线上地址与止损策略）、在线修改项目配置、安全删除项目（中止运行中任务并清理磁盘）。
+- **流水线实时工作台**：SSE 6 阶段进度追踪（带断网/断线提示与恢复自动重同步）、同屏聚合决策摘要的多级人工卡点（Gate 0 / Gate 1 / Gate 1.5 / Gate 2 及破坏性 SQL 等高危熔断审批）、一键复制/导出 Figma 可编辑矢量分层稿（`.svg`）与 Figma Variables（`.json`）、沙箱交互原型实时预览、纯 AST 零 `v-html` Markdown 安全产物预览、源码文件浏览器与一键 `.tar.gz` 源码归档下载。
 - **四大运行面板**：**实时日志流终端（永久落盘 `.pipeline/logs/<runId>.jsonl`，重启不丢并支持一键下载 `.log`）**、**质量评分卡与四维验证看板（含业务剧本逐步明细、失败取证与桌面/移动/业务节点 PNG 截图画廊）**、**线上运维与止损台（探活、一键回滚、故障上报、AI 热修）**、**团队成员 RBAC 与 Personal API Token 管理**。
 
 ---
@@ -135,6 +139,6 @@ FORGEFLOW_INSTALL_VERIFICATION_TOOLS=false docker compose -f docker-compose.clou
 
 ```bash
 pnpm typecheck   # TypeScript 严格类型检查
-pnpm test        # 24 项全链路 / 防死循环 / 四维验收 / 真 Chrome CDP / Day-2 运维测试
-pnpm build       # 生产前端打包 + 类型校验
+pnpm test        # 62 项全链路 / 创意设计与 Figma 导出 / 多级卡点 / 防死循环 / 四维验收 / Day-2 运维测试
+pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 ```
