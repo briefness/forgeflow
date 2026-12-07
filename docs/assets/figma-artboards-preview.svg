@@ -1,0 +1,252 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="1040" viewBox="0 0 2500 1040">
+  <title>Atelier Acoustic Studio — ForgeFlow Figma Editable Artboards</title>
+  <desc>Drag and drop or Cmd/Ctrl+V directly into Figma. Every group, shape, and text node is a native editable Figma layer.</desc>
+
+  <!-- Figma Canvas Backdrop -->
+  <rect id="Figma_Canvas_Backdrop" x="0" y="0" width="2500" height="1040" fill="#e5e7eb" />
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 1: DESIGN SYSTEM, COLOR TOKENS & INFORMATION ARCHITECTURE    -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_1_Design_System_Tokens">
+    <text x="40" y="52" fill="#374151" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">01 / DESIGN SYSTEM &amp; VARIABLES (500 × 900)</text>
+    <rect id="Frame_Design_Tokens" x="40" y="72" width="500" height="900" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" />
+
+    <g id="Tokens_Header">
+      <circle cx="76" cy="112" r="8" fill="#19355f" />
+      <text x="94" y="118" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="20" font-weight="700">Atelier Acoustic Studio</text>
+      <text x="68" y="148" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">方向：AI Art Director Bespoke · 拓扑：叙事品牌官网 (Narrativ…</text>
+      <text x="68" y="170" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">60-30-10 Color Budget · Concentric Radii 10px / 6px</text>
+      <line x1="68" y1="192" x2="512" y2="192" stroke="#e2e2dd" stroke-width="1" />
+    </g>
+
+    <g id="Tokens_Color_Palette">
+      <g id="Token_Color_Primary">
+        <rect x="68" y="216" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="80" y="230" width="52" height="52" rx="4" fill="#19355f" stroke="#e2e2dd" stroke-width="1" />
+        <text x="144" y="248" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-primary</text>
+        <text x="144" y="266" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#19355F</text>
+        <text x="144" y="282" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">AA 12.2:1</text>
+      </g>
+      <g id="Token_Color_OnPrimary">
+        <rect x="296" y="216" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="308" y="230" width="52" height="52" rx="4" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <text x="372" y="248" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-on-primary</text>
+        <text x="372" y="266" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#FFFFFF</text>
+        <text x="372" y="282" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">On Primary</text>
+      </g>
+      <g id="Token_Color_Accent">
+        <rect x="68" y="310" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="80" y="324" width="52" height="52" rx="4" fill="#0d9488" stroke="#e2e2dd" stroke-width="1" />
+        <text x="144" y="342" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-accent</text>
+        <text x="144" y="360" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#0D9488</text>
+        <text x="144" y="376" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">10% Accent</text>
+      </g>
+      <g id="Token_Color_Background">
+        <rect x="296" y="310" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="308" y="324" width="52" height="52" rx="4" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="372" y="342" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-bg</text>
+        <text x="372" y="360" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#F6F6F4</text>
+        <text x="372" y="376" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">60% Canvas</text>
+      </g>
+      <g id="Token_Color_Surface">
+        <rect x="68" y="404" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="80" y="418" width="52" height="52" rx="4" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <text x="144" y="436" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-surface</text>
+        <text x="144" y="454" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#FFFFFF</text>
+        <text x="144" y="470" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">30% Surface</text>
+      </g>
+      <g id="Token_Color_Border">
+        <rect x="296" y="404" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="308" y="418" width="52" height="52" rx="4" fill="#e2e2dd" stroke="#e2e2dd" stroke-width="1" />
+        <text x="372" y="436" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-border</text>
+        <text x="372" y="454" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#E2E2DD</text>
+        <text x="372" y="470" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">1px Hairline</text>
+      </g>
+      <g id="Token_Color_Text">
+        <rect x="68" y="498" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="80" y="512" width="52" height="52" rx="4" fill="#18181b" stroke="#e2e2dd" stroke-width="1" />
+        <text x="144" y="530" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-text</text>
+        <text x="144" y="548" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#18181B</text>
+        <text x="144" y="564" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">AA 17.7:1</text>
+      </g>
+      <g id="Token_Color_TextMuted">
+        <rect x="296" y="498" width="212" height="80" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <rect x="308" y="512" width="52" height="52" rx="4" fill="#52525b" stroke="#e2e2dd" stroke-width="1" />
+        <text x="372" y="530" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">--ff-color-text-muted</text>
+        <text x="372" y="548" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">#52525B</text>
+        <text x="372" y="564" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="10">Metadata</text>
+      </g>
+    </g>
+
+    <g id="Tokens_Typography_And_Radius">
+      <rect x="68" y="602" width="444" height="148" rx="10" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+      <text x="86" y="630" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">TYPOGRAPHY &amp; CONCENTRIC RADIUS SPECIMEN</text>
+      <text x="86" y="662" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="20" font-weight="700">Aa 标题排版 Atelier Acoustic Studio</text>
+      <text x="86" y="688" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">正文与等宽数值 0123456789 · ¥48,200.00 (tabular-nums)</text>
+      <text x="86" y="716" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Motion: 160ms · cubic-bezier(0.2, 0, 0, 1)</text>
+      <rect x="420" y="640" width="72" height="72" rx="10" fill="#ffffff" stroke="#19355f" stroke-width="1.5" />
+      <rect x="432" y="652" width="48" height="48" rx="6" fill="#19355f" fill-opacity="0.15" stroke="#19355f" stroke-width="1" />
+    </g>
+
+    <g id="Tokens_Page_Architecture">
+      <text x="68" y="770" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">PAGE ARCHITECTURE &amp; 4-STATE COVERAGE</text>
+      <g id="IA_Page_1">
+        <rect x="68" y="782" width="444" height="52" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="84" y="804" fill="#19355f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">/</text>
+        <text x="196" y="804" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="12" font-weight="700">Acoustic Stage</text>
+        <text x="84" y="822" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">Interactive frequency tuning &amp; produ…</text>
+      </g>
+      <g id="IA_Page_2">
+        <rect x="68" y="844" width="444" height="52" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="84" y="866" fill="#19355f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">/studio</text>
+        <text x="196" y="866" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="12" font-weight="700">Listening Rooms</text>
+        <text x="84" y="884" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">Spatial acoustic calibration &amp; booki…</text>
+      </g>
+      <g id="IA_Page_3">
+        <rect x="68" y="906" width="444" height="52" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="84" y="928" fill="#19355f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">/specs</text>
+        <text x="196" y="928" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="12" font-weight="700">Frequency Ledger</text>
+        <text x="84" y="946" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">Precision measurement charts &amp; Downl…</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 2: DESKTOP MAIN WORKSPACE (1440 × 900)                       -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_2_Desktop_1440x900">
+    <text x="580" y="52" fill="#374151" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">02 / DESKTOP — 1440 × 900 (叙事品牌官网 (Narrativ…)</text>
+    <rect id="Frame_Desktop_1440" x="580" y="72" width="1440" height="900" fill="#f6f6f4" stroke="#cbd5e1" stroke-width="1" />
+
+    <g id="Desktop_Topbar">
+      <rect x="612" y="92" width="1376" height="56" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+      <circle cx="638" cy="120" r="7" fill="#19355f" />
+      <text x="656" y="126" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="16" font-weight="700">Atelier Acoustic Studio</text>
+      <rect x="940" y="107" width="190" height="26" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+      <text x="1035" y="124" text-anchor="middle" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">叙事品牌官网 (Narrativ…</text>
+      <g id="Desktop_State_Pills">
+        <rect x="1632" y="106" width="68" height="28" rx="6" fill="#19355f" />
+        <text x="1666" y="124" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11" font-weight="700">Ready</text>
+        <rect x="1708" y="106" width="68" height="28" rx="6" fill="none" stroke="#e2e2dd" stroke-width="1" />
+        <text x="1742" y="124" text-anchor="middle" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">Empty</text>
+        <rect x="1784" y="106" width="74" height="28" rx="6" fill="none" stroke="#e2e2dd" stroke-width="1" />
+        <text x="1821" y="124" text-anchor="middle" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">Loading</text>
+        <rect x="1866" y="106" width="98" height="28" rx="6" fill="#19355f" fill-opacity="0.14" />
+        <text x="1915" y="124" text-anchor="middle" fill="#19355f" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11" font-weight="700">新建记录</text>
+      </g>
+    </g>
+
+
+      <g id="Desktop_Showcase_Hero">
+        <text x="1300" y="210" text-anchor="middle" fill="#19355f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">AI Art Director Bespoke · NARRATIVE STAGE</text>
+        <text x="1300" y="262" text-anchor="middle" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="42" font-weight="700">Atelier Acoustic Studio</text>
+        <text x="1300" y="298" text-anchor="middle" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="15">Minimalist acoustic engineering showcase &amp; interactive fre…</text>
+        <g id="Showcase_Focal_Stage">
+          <rect x="860" y="328" width="880" height="296" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+          <line x1="960" y1="476" x2="1640" y2="476" stroke="#e2e2dd" stroke-width="1" stroke-dasharray="6 6" />
+          <circle cx="1300" cy="476" r="108" fill="none" stroke="#e2e2dd" stroke-width="1.5" />
+          <circle cx="1300" cy="476" r="68" fill="none" stroke="#19355f" stroke-width="2.5" stroke-dasharray="220 48" />
+          <circle cx="1300" cy="476" r="22" fill="#19355f" />
+          <rect x="1224" y="570" width="152" height="36" rx="18" fill="#19355f" />
+          <text x="1300" y="593" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="13" font-weight="700">新建记录</text>
+        </g>
+        <g id="Showcase_Story_Chapters">
+          <g id="Story_Chapter_1">
+            <rect x="628" y="656" width="437" height="260" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+            <rect x="650" y="680" width="72" height="24" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+            <text x="686" y="696" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">处理中</text>
+            <text x="650" y="740" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="17" font-weight="700">客户工单 #TK-1042：企业…</text>
+            <text x="650" y="772" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">模块焦点叙事与渐进交互展示章节 01</text>
+            <line x1="650" y1="868" x2="1043" y2="868" stroke="#e2e2dd" stroke-width="1" />
+            <text x="650" y="894" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">P1 · 2h</text>
+          </g>
+          <g id="Story_Chapter_2">
+            <rect x="1081" y="656" width="437" height="260" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+            <rect x="1103" y="680" width="72" height="24" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+            <text x="1139" y="696" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">待验收</text>
+            <text x="1103" y="740" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="17" font-weight="700">季度需求评审 #RQ-218：…</text>
+            <text x="1103" y="772" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">模块焦点叙事与渐进交互展示章节 02</text>
+            <line x1="1103" y1="868" x2="1496" y2="868" stroke="#e2e2dd" stroke-width="1" />
+            <text x="1103" y="894" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">P2 · 今日</text>
+          </g>
+          <g id="Story_Chapter_3">
+            <rect x="1534" y="656" width="437" height="260" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+            <rect x="1556" y="680" width="72" height="24" rx="6" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+            <text x="1592" y="696" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">已闭环</text>
+            <text x="1556" y="740" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="17" font-weight="700">权限审计记录 #AU-891：…</text>
+            <text x="1556" y="772" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">模块焦点叙事与渐进交互展示章节 03</text>
+            <line x1="1556" y1="868" x2="1949" y2="868" stroke="#e2e2dd" stroke-width="1" />
+            <text x="1556" y="894" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">已完成</text>
+          </g>
+        </g>
+      </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 3: MOBILE RESPONSIVE VIEWPORT (390 × 844)                    -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_3_Mobile_390x844">
+    <text x="2060" y="52" fill="#374151" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">03 / MOBILE — 390 × 844</text>
+    <rect id="Frame_Mobile_390" x="2060" y="72" width="390" height="844" rx="32" fill="#f6f6f4" stroke="#cbd5e1" stroke-width="1.5" />
+
+    <g id="Mobile_Status_Bar">
+      <text x="2090" y="102" fill="#18181b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">9:41</text>
+      <rect x="2205" y="86" width="100" height="22" rx="11" fill="#18181b" fill-opacity="0.12" />
+      <rect x="2396" y="91" width="24" height="12" rx="3" fill="none" stroke="#18181b" stroke-width="1.2" />
+      <rect x="2399" y="94" width="16" height="6" rx="1.5" fill="#18181b" />
+    </g>
+
+    <g id="Mobile_Header">
+      <rect x="2080" y="124" width="350" height="54" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+      <circle cx="2102" cy="151" r="6" fill="#19355f" />
+      <text x="2118" y="156" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="15" font-weight="700">Atelier Acoustic S…</text>
+    </g>
+
+    <g id="Mobile_Summary_Card">
+      <rect x="2080" y="194" width="350" height="104" rx="10" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+      <text x="2098" y="222" fill="#19355f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">叙事品牌官网 (Narrativ…</text>
+      <text x="2098" y="250" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="20" font-weight="700">3 条核心业务视图</text>
+      <text x="2098" y="276" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="12">Minimalist acoustic engineer…</text>
+    </g>
+
+    <g id="Mobile_Filter_Bar">
+      <rect x="2080" y="312" width="76" height="28" rx="6" fill="#19355f" />
+      <text x="2118" y="330" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11" font-weight="700">全部</text>
+      <rect x="2164" y="312" width="84" height="28" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+      <text x="2206" y="330" text-anchor="middle" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">进行中</text>
+      <rect x="2256" y="312" width="174" height="28" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+      <text x="2270" y="330" fill="#52525b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="11">检索…</text>
+    </g>
+
+    <g id="Mobile_Record_List">
+      <g id="Mobile_Card_1">
+        <rect x="2080" y="354" width="350" height="118" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2096" y="390" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="14" font-weight="700">客户工单 #TK-1042：企…</text>
+        <text x="2096" y="416" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">P1 · 2h</text>
+        <rect x="2096" y="432" width="84" height="24" rx="4" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2138" y="448" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">处理中</text>
+      </g>
+      <g id="Mobile_Card_2">
+        <rect x="2080" y="488" width="350" height="118" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2096" y="524" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="14" font-weight="700">季度需求评审 #RQ-218：…</text>
+        <text x="2096" y="550" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">P2 · 今日</text>
+        <rect x="2096" y="566" width="84" height="24" rx="4" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2138" y="582" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">待验收</text>
+      </g>
+      <g id="Mobile_Card_3">
+        <rect x="2080" y="622" width="350" height="118" rx="6" fill="#ffffff" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2096" y="658" fill="#18181b" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, sans-serif" font-size="14" font-weight="700">权限审计记录 #AU-891：…</text>
+        <text x="2096" y="684" fill="#52525b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">已完成</text>
+        <rect x="2096" y="700" width="84" height="24" rx="4" fill="#f6f6f4" stroke="#e2e2dd" stroke-width="1" />
+        <text x="2138" y="716" text-anchor="middle" fill="#0d9488" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">已闭环</text>
+      </g>
+    </g>
+
+    <g id="Mobile_Bottom_CTA">
+      <rect x="2080" y="844" width="350" height="48" rx="6" fill="#19355f" />
+      <text x="2255" y="873" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, &apos;PingFang SC&apos;, &apos;Segoe UI&apos;, sans-serif" font-size="14" font-weight="700">新建记录</text>
+    </g>
+  </g>
+</svg>

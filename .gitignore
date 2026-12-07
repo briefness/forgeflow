@@ -1,6 +1,10 @@
 node_modules/
 dist/
-docs/
+docs/*
+!docs/assets/
+docs/assets/*
+!docs/assets/forgeflow-hero-gate1.png
+!docs/assets/figma-artboards-preview.svg
 data/
 coverage/
 .vite/
