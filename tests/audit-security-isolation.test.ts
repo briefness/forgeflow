@@ -760,6 +760,7 @@ describe('Repository Audit Security, Isolation & Concurrency Hardening Suite', (
           runnerId: 'builtin-sandbox',
           sandboxMode: 'host',
           sandboxImage: null,
+          designMode: 'auto',
           workspacePath: ws,
           repoUrl: null,
           gitDeliveryMode: 'direct-push',

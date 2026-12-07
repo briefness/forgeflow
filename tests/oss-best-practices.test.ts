@@ -335,6 +335,7 @@ server.listen(port, '127.0.0.1');
       sandboxMode: 'host',
       sandboxImage: null,
       customCommands: null,
+      designMode: 'auto',
       webhookUrl: null,
       repoUrl: null,
       gitDeliveryMode: 'direct-push',

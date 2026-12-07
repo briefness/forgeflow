@@ -1,0 +1,2066 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { TargetType } from './types.js';
+
+export type DesignMode = 'auto' | 'generate' | 'preserve-existing' | 'imported';
+
+export type EffectiveDesignMode = 'generate' | 'preserve-existing' | 'imported' | 'none';
+
+export type DesignReferenceKind = 'exact-mockup' | 'style-moodboard';
+
+export type DesignArchetypeId =
+  | 'swiss-precision'
+  | 'editorial-paper'
+  | 'technical-noir'
+  | 'organic-craft'
+  | 'calm-utility'
+  | 'neo-brutalist-studio';
+
+export type AestheticElementScope =
+  | 'metrics'
+  | 'content'
+  | 'controls'
+  | 'list'
+  | 'navigation'
+  | 'feedback'
+  | 'hero';
+
+export type AestheticElementId =
+  | 'tabular-hairline-grid'
+  | 'editorial-reading-rhythm'
+  | 'tactile-press-controls'
+  | 'staggered-list-reveal'
+  | 'calm-shimmer-skeleton'
+  | 'status-beacon-badges'
+  | 'asymmetric-bento-focus'
+  | 'offset-hard-frame';
+
+export interface AestheticElement {
+  id: AestheticElementId;
+  name: string;
+  scope: AestheticElementScope;
+  scopeLabel: string;
+  description: string;
+  usageRule: string;
+}
+
+export type MotionPresetId = 'crisp-snappy' | 'fluid-spring' | 'editorial-calm' | 'minimal-instant';
+
+export interface MotionProfile {
+  id: MotionPresetId;
+  name: string;
+  durationFast: string;
+  durationBase: string;
+  durationSlow: string;
+  easing: string;
+  staggerMs: number;
+  pressScale: string;
+  rules: string[];
+}
+
+export interface DesignReferenceAsset {
+  filename: string;
+  label: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  bytes: number;
+  uploadedAt: string;
+}
+
+export interface DesignTokens {
+  primaryColor: string;
+  accentColor: string;
+  surfaceColor: string;
+  backgroundColor: string;
+  borderColor: string;
+  textColor: string;
+  mutedTextColor: string;
+  borderRadius: string;
+  shadowStyle: string;
+  fontFamily: string;
+  headingFontFamily: string;
+  layoutGrammar: string;
+  styleTone: string;
+}
+
+export interface DesignDirectionCandidate {
+  id: DesignArchetypeId;
+  name: string;
+  tagline: string;
+  rationale: string;
+  tokens: DesignTokens;
+  antiPatterns: string[];
+}
+
+export interface ExistingStyleProfile {
+  uiLibraries: string[];
+  cssFrameworks: string[];
+  styleFiles: string[];
+  cssVariablesSample: string[];
+  hasExistingDesignMd: boolean;
+  existingDesignMdSnippet: string | null;
+  summary: string;
+}
+
+export interface DesignPageSpec {
+  route: string;
+  name: string;
+  purpose: string;
+  keyComponents: string[];
+  states: ('ready' | 'empty' | 'loading' | 'error')[];
+}
+
+export interface DesignSpec {
+  version: 2;
+  mode: EffectiveDesignMode;
+  requestedMode: DesignMode;
+  referenceKind: DesignReferenceKind;
+  isBrownfield: boolean;
+  targetType: TargetType;
+  generatedAt: string;
+  summary: string;
+  designNotes: string | null;
+  visualDna?: string | null;
+  selectedDirectionId: DesignArchetypeId | null;
+  candidates: DesignDirectionCandidate[];
+  tokens: DesignTokens;
+  aestheticElements: AestheticElement[];
+  motionProfile: MotionProfile;
+  antiSlopRules: string[];
+  pages: DesignPageSpec[];
+  existingStyle: ExistingStyleProfile | null;
+  references: DesignReferenceAsset[];
+  prototypeFile: string | null;
+  tokensCssFile: string | null;
+  designMdFile: string | null;
+}
+
+export interface DesignUploadImageInput {
+  name?: string;
+  label?: string;
+  dataUrl: string;
+}
+
+export interface DesignUploadInput {
+  designMode?: DesignMode;
+  referenceKind?: DesignReferenceKind;
+  designNotes?: string | null;
+  designTokensJson?: string | null;
+  images?: DesignUploadImageInput[];
+  clearExistingImages?: boolean;
+}
+
+export interface AntiSlopFinding {
+  file: string;
+  rule: string;
+  detail: string;
+}
+
+export const DESIGN_SPEC_REL = '.pipeline/design-spec.json';
+export const DESIGN_PROTOTYPE_REL = '.pipeline/design-prototype.html';
+export const DESIGN_TOKENS_CSS_REL = '.pipeline/design-tokens.css';
+export const PIPELINE_DESIGN_MD_REL = '.pipeline/DESIGN.md';
+export const ROOT_DESIGN_MD_REL = 'DESIGN.md';
+export const DESIGN_REFS_DIR_REL = '.pipeline/design-refs';
+
+const MAX_DESIGN_IMAGES = 4;
+const MAX_DESIGN_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB per image
+const ALLOWED_REF_FILENAME_RE = /^ref-[a-zA-Z0-9_-]{1,48}\.(?:png|jpg|jpeg|webp)$/;
+
+export const CORE_ANTI_SLOP_RULES: readonly string[] = [
+  '严格遵循 60-30-10 配色法则（60% 中性画布、30% 结构表面、仅 10% 克制强调色），禁止默认蓝紫渐变（indigo/purple/pink gradient）与无意义霓虹发光阴影。',
+  '禁止千篇一律的“居中大 Hero + 三列均分特性卡片 + 毛玻璃背景”AI 模板布局；按核心业务动线组合模块化美学原语。',
+  '禁止用原始 Emoji 替代功能图标；所有数字、金额、统计指标必须使用 font-variant-numeric: tabular-nums。',
+  '禁止假大空 AI 营销文案（如“一站式智能赋能”“Revolutionize your workflow”）与 Lorem ipsum / Test 1 占位数据，必须使用贴合当前领域的真实感业务文案。',
+  '动效仅允许动画化 GPU 合成属性（transform / opacity / clip-path），禁止 transition: all 或过渡 width/height/top/left，且必须提供 @media (prefers-reduced-motion: reduce) 降级。',
+  '所有前端颜色/圆角/字体/动效时长优先引用 .pipeline/design-tokens.css 中声明的 CSS 变量，保证原型与正式代码物理同源。',
+];
+
+const AESTHETIC_ELEMENTS_LIBRARY: Record<AestheticElementId, AestheticElement> = {
+  'tabular-hairline-grid': {
+    id: 'tabular-hairline-grid',
+    name: '瑞士 1px 发丝线数据网格',
+    scope: 'metrics',
+    scopeLabel: '指标 / 表格区',
+    description: '用 1px 精密分割线替代厚重卡片嵌套，所有数值强制 tabular-nums 等宽对齐',
+    usageRule: '仅用于 KPI 指标条、财务/对账表格与统计面板，不强制套用到正文阅读区',
+  },
+  'editorial-reading-rhythm': {
+    id: 'editorial-reading-rhythm',
+    name: '杂志编辑阅读韵律',
+    scope: 'content',
+    scopeLabel: '详情 / 文档区',
+    description: '衬线标题配 1.65 行高正文与 65ch 最佳阅读宽度，突出段落呼吸感',
+    usageRule: '应用于文章详情、知识库正文、工单说明与长文本抽屉，提升可读性',
+  },
+  'tactile-press-controls': {
+    id: 'tactile-press-controls',
+    name: '实体触感按压控件',
+    scope: 'controls',
+    scopeLabel: '按钮 / 表单区',
+    description: '主按钮点击具备微妙按压缩放（scale 0.97）与清晰 :focus-visible 键盘焦点环',
+    usageRule: '应用于主提交按钮、筛选标签与表单输入，避免生硬无反馈的静态按钮',
+  },
+  'staggered-list-reveal': {
+    id: 'staggered-list-reveal',
+    name: '克制级联列表入场',
+    scope: 'list',
+    scopeLabel: '列表 / 卡片流',
+    description: '首屏列表项以 30–45ms 级联淡入上移（仅 transform+opacity，单次不循环）',
+    usageRule: '仅用于数据初次加载与新建条目插入，严禁滚动时反复抖动或超 300ms 延迟',
+  },
+  'calm-shimmer-skeleton': {
+    id: 'calm-shimmer-skeleton',
+    name: '低对比静谧骨架屏',
+    scope: 'feedback',
+    scopeLabel: '加载 / 空态区',
+    description: '与真实行高一致的低对比骨架占位，避免白屏闪烁与 CLS 布局跳动',
+    usageRule: '应用于异步列表、详情抽屉与图表加载态，在 prefers-reduced-motion 下静态展示',
+  },
+  'status-beacon-badges': {
+    id: 'status-beacon-badges',
+    name: '精密状态指示灯徽章',
+    scope: 'navigation',
+    scopeLabel: '状态 / 运维区',
+    description: '等宽状态标签配 6px 语义状态点（运行中/告警/健康），一眼区分系统态',
+    usageRule: '应用于部署状态、工单流转、实时监控与设备在线态，不滥用于普通装饰文本',
+  },
+  'asymmetric-bento-focus': {
+    id: 'asymmetric-bento-focus',
+    name: '非对称视觉焦点拼图',
+    scope: 'hero',
+    scopeLabel: '首屏 / 展示区',
+    description: '打破均分三列，以 1.6:1 主次比例突出核心业务场景与行动召唤',
+    usageRule: '应用于消费端首页、门店展示或产品总览首屏，避免传统居中大 Hero 模板',
+  },
+  'offset-hard-frame': {
+    id: 'offset-hard-frame',
+    name: '新粗野偏移硬描边',
+    scope: 'controls',
+    scopeLabel: '重点操作 / 强调卡',
+    description: '2px 高对比描边 + 3px 偏移硬阴影，hover 时微位移形成实体按键感',
+    usageRule: '仅点缀于核心行动卡或独立创意模块，避免全站过度拥挤',
+  },
+};
+
+const MOTION_PRESETS: Record<MotionPresetId, MotionProfile> = {
+  'crisp-snappy': {
+    id: 'crisp-snappy',
+    name: '精密干脆动效 (Crisp Snappy)',
+    durationFast: '110ms',
+    durationBase: '160ms',
+    durationSlow: '240ms',
+    easing: 'cubic-bezier(0.2, 0, 0, 1)',
+    staggerMs: 30,
+    pressScale: '0.97',
+    rules: [
+      '干脆无回弹，适合高频操作工具、金融表格与工程控制台',
+      '仅过渡 transform / opacity / border-color，禁止 transition: all',
+      '必须响应 prefers-reduced-motion: reduce 降级为 0ms 瞬时切换',
+    ],
+  },
+  'fluid-spring': {
+    id: 'fluid-spring',
+    name: '自然缓出微动效 (Fluid Spring)',
+    durationFast: '140ms',
+    durationBase: '220ms',
+    durationSlow: '320ms',
+    easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    staggerMs: 40,
+    pressScale: '0.96',
+    rules: [
+      '丝滑减速缓出，适合消费端、生活方式、社区与创意展示产品',
+      '列表首屏级联入场总时长控制在 320ms 内，不阻塞用户点击',
+      '必须响应 prefers-reduced-motion: reduce 关闭位移与级联动画',
+    ],
+  },
+  'editorial-calm': {
+    id: 'editorial-calm',
+    name: '静谧阅读动效 (Editorial Calm)',
+    durationFast: '140ms',
+    durationBase: '200ms',
+    durationSlow: '280ms',
+    easing: 'cubic-bezier(0.25, 0.1, 0.25, 1)',
+    staggerMs: 35,
+    pressScale: '0.98',
+    rules: [
+      '以克制淡入和微距位移为主，绝不打断长文阅读与内容专注度',
+      '抽屉/弹层开合使用 opacity + 6px translateY，避免大幅弹跳',
+      '必须响应 prefers-reduced-motion: reduce 保持零位移',
+    ],
+  },
+  'minimal-instant': {
+    id: 'minimal-instant',
+    name: '极速低干扰动效 (Minimal Instant)',
+    durationFast: '80ms',
+    durationBase: '110ms',
+    durationSlow: '160ms',
+    easing: 'cubic-bezier(0.2, 0, 0, 1)',
+    staggerMs: 15,
+    pressScale: '0.98',
+    rules: [
+      '极致低延迟响应，保留按压反馈与焦点过渡，取消装饰性入场动画',
+      '适合专业高频录入、医疗/交易终端与低配设备',
+    ],
+  },
+};
+
+/**
+ * Composes 3–5 modular Aesthetic Elements tailored to the requirement's distinct functional modules
+ * (a single project intentionally combines complementary elements per zone rather than forcing one monolithic look).
+ */
+export function selectAestheticElements(
+  requirement: string,
+  archetypeId: DesignArchetypeId
+): AestheticElement[] {
+  const lower = requirement.toLowerCase();
+  const picked = new Set<AestheticElementId>([
+    'tactile-press-controls',
+    'calm-shimmer-skeleton',
+  ]);
+
+  if (/金融|财务|统计|报表|数据|账单|看板|表格|dashboard|metric|analytics|billing/.test(lower) || archetypeId === 'swiss-precision') {
+    picked.add('tabular-hairline-grid');
+  }
+  if (/文章|博客|文档|知识库|详情|评论|社区|阅读|工单|wiki|docs|blog|content|editorial/.test(lower) || archetypeId === 'editorial-paper') {
+    picked.add('editorial-reading-rhythm');
+  }
+  if (/监控|运维|状态|部署|实时|审批|流程|工单|ai|agent|pipeline|status|ops/.test(lower) || archetypeId === 'technical-noir') {
+    picked.add('status-beacon-badges');
+  }
+  if (/电商|商城|餐饮|展示|首屏|预约|活动|作品|shop|store|landing|showcase|lifestyle/.test(lower) || archetypeId === 'organic-craft') {
+    picked.add('asymmetric-bento-focus');
+  }
+  if (archetypeId === 'neo-brutalist-studio') {
+    picked.add('offset-hard-frame');
+  }
+  picked.add('staggered-list-reveal');
+
+  return [...picked].slice(0, 5).map((id) => AESTHETIC_ELEMENTS_LIBRARY[id]);
+}
+
+export function listAllAestheticElements(): AestheticElement[] {
+  return Object.values(AESTHETIC_ELEMENTS_LIBRARY);
+}
+
+export function listAllMotionPresets(): MotionProfile[] {
+  return Object.values(MOTION_PRESETS);
+}
+
+export function selectMotionProfile(
+  requirement: string,
+  archetypeId: DesignArchetypeId
+): MotionProfile {
+  const lower = requirement.toLowerCase();
+  if (/高频|交易|医疗|挂号|pos|极速|trading|terminal/.test(lower)) {
+    return MOTION_PRESETS['minimal-instant'];
+  }
+  if (archetypeId === 'editorial-paper' || /阅读|文档|博客|知识库|wiki|docs/.test(lower)) {
+    return MOTION_PRESETS['editorial-calm'];
+  }
+  if (archetypeId === 'organic-craft' || archetypeId === 'neo-brutalist-studio') {
+    return MOTION_PRESETS['fluid-spring'];
+  }
+  return MOTION_PRESETS['crisp-snappy'];
+}
+
+const ARCHETYPE_LIBRARY: Record<
+  DesignArchetypeId,
+  Omit<DesignDirectionCandidate, 'rationale'> & { keywords: RegExp }
+> = {
+  'swiss-precision': {
+    id: 'swiss-precision',
+    name: '瑞士精密网格 (Swiss Precision)',
+    tagline: '冷白画布 · 1px 硬边线 · 墨绿克制强调 · 零浮夸阴影',
+    keywords: /金融|财务|支付|结算|交易|账单|供应链|erp|库存|统计|报表|finance|billing|crypto|trading|analytics/,
+    tokens: {
+      primaryColor: '#0f766e',
+      accentColor: '#b45309',
+      surfaceColor: '#ffffff',
+      backgroundColor: '#f4f4f2',
+      borderColor: '#d6d5cf',
+      textColor: '#111312',
+      mutedTextColor: '#525754',
+      borderRadius: '4px',
+      shadowStyle: 'none',
+      fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      headingFontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+      layoutGrammar: '高信息密度 1px 网格分割线布局，顶部紧凑工具栏 + 表格优先数据流 + 侧边详情面板',
+      styleTone: '瑞士国际主义实用主义（高对比等宽数值、硬朗 1px 分割线、极度克制的墨绿强调色）',
+    },
+    antiPatterns: ['禁止大圆角气泡卡片', '禁止弥散彩色阴影', '禁止低对比浅灰正文'],
+  },
+  'editorial-paper': {
+    id: 'editorial-paper',
+    name: '暖纸杂志编辑风 (Editorial Paper)',
+    tagline: '暖纸底色 · 衬线标题 · 陶土赤褐点缀 · 呼吸感留白',
+    keywords: /内容|博客|文档|知识库|社区|论坛|阅读|写作|出版|笔记|播客|blog|wiki|docs|cms|editorial|community|journal/,
+    tokens: {
+      primaryColor: '#9a3412',
+      accentColor: '#1f4d3a',
+      surfaceColor: '#fffdf9',
+      backgroundColor: '#f8f5ef',
+      borderColor: '#e4ddd1',
+      textColor: '#1c1917',
+      mutedTextColor: '#665e55',
+      borderRadius: '8px',
+      shadowStyle: '0 1px 2px rgba(28, 25, 23, 0.05)',
+      fontFamily: '"Source Sans 3", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+      headingFontFamily: 'Georgia, "Noto Serif SC", "Songti SC", serif',
+      layoutGrammar: '杂志编辑双栏非对称布局（左侧主叙事流 + 右侧精炼元数据索引），强调字重与留白节奏',
+      styleTone: '人文纸质出版物审美（暖纸底色、衬线标题配无衬线正文、克制的陶土棕主色）',
+    },
+    antiPatterns: ['禁止冷色调蓝白后台风', '禁止密集红绿徽章堆砌', '禁止生硬居中对齐正文'],
+  },
+  'technical-noir': {
+    id: 'technical-noir',
+    name: '深色工程精密风 (Technical Noir)',
+    tagline: '深炭黑底 · 发丝线边框 · 翡翠绿状态点 · 命令行质感',
+    keywords: /ai|agent|开发|运维|监控|日志|部署|工作流|cli|api|devops|cloud|infra|ide|security|observability|pipeline/,
+    tokens: {
+      primaryColor: '#10b981',
+      accentColor: '#38bdf8',
+      surfaceColor: '#12161c',
+      backgroundColor: '#0b0e13',
+      borderColor: '#232a35',
+      textColor: '#edf2f7',
+      mutedTextColor: '#8b96a8',
+      borderRadius: '8px',
+      shadowStyle: '0 0 0 1px rgba(255,255,255,0.04)',
+      fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      headingFontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
+      layoutGrammar: '左侧极简指令导航 + 右侧高对比状态流与实时操作区，突出等宽标签与状态指示点',
+      styleTone: '精密工程仪器风（炭黑画布、极细发丝线边框、克制翡翠绿强调，零紫蓝霓虹光晕）',
+    },
+    antiPatterns: ['禁止赛博朋克霓虹紫蓝光晕', '禁止高饱和渐变按钮', '禁止无层次纯黑死灰'],
+  },
+  'organic-craft': {
+    id: 'organic-craft',
+    name: '有机暖调手作风 (Organic Craft)',
+    tagline: '燕麦米白 · 橄榄深绿 · 焦糖暖橙 · 非对称画廊',
+    keywords: /电商|商城|餐饮|咖啡|健身|运动|宠物|旅行|生活|预约|门店|健康|shop|store|food|fitness|pet|travel|lifestyle|booking/,
+    tokens: {
+      primaryColor: '#3f6212',
+      accentColor: '#c2410c',
+      surfaceColor: '#ffffff',
+      backgroundColor: '#f5f2eb',
+      borderColor: '#dfd8ca',
+      textColor: '#201e1a',
+      mutedTextColor: '#635d52',
+      borderRadius: '16px',
+      shadowStyle: '0 2px 10px rgba(32, 30, 26, 0.06)',
+      fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+      headingFontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+      layoutGrammar: '非对称画廊与卡片节奏（突出主操作与生活场景氛围），拒绝冷冰冰的企业表格感',
+      styleTone: '自然有机品牌质感（燕麦米白画布 + 橄榄绿主色 + 焦糖橙辅助，温暖克制）',
+    },
+    antiPatterns: ['禁止冰冷科技蓝', '禁止密集表单堆叠', '禁止廉价促销大红弹窗'],
+  },
+  'calm-utility': {
+    id: 'calm-utility',
+    name: '柔和结构效率风 (Calm Utility)',
+    tagline: '暖灰画布 · 深岩蓝主色 · 清晰动线 · 零视觉噪音',
+    keywords: /工单|客服|crm|协作|项目|任务|医疗|教育|课程|审批|hr|oa|ticket|support|task|education|medical|clinic/,
+    tokens: {
+      primaryColor: '#1e3a5f',
+      accentColor: '#0d9488',
+      surfaceColor: '#ffffff',
+      backgroundColor: '#f6f6f4',
+      borderColor: '#e2e2dd',
+      textColor: '#18181b',
+      mutedTextColor: '#52525b',
+      borderRadius: '10px',
+      shadowStyle: '0 1px 3px rgba(24, 24, 27, 0.06)',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif',
+      headingFontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+      layoutGrammar: '清晰主次双栏工作台（左侧高频录入/筛选 + 右侧状态流转清单），强调可达性与状态反馈',
+      styleTone: '低疲劳度专业效率工具（深岩蓝替代烂大街亮蓝、暖灰底色降低眼疲劳）',
+    },
+    antiPatterns: ['禁止高饱和亮蓝渐变', '禁止多重嵌套卡片', '禁止隐藏核心操作入口'],
+  },
+  'neo-brutalist-studio': {
+    id: 'neo-brutalist-studio',
+    name: '新粗野工作室风 (Neo-Brutalist Studio)',
+    tagline: '米白画布 · 2px 墨黑硬框 · 偏移硬阴影 · 朱红强调',
+    keywords: /创意|设计|活动|黑客松|投票|独立|作品集|音乐|艺术|游戏|studio|creative|event|portfolio|indie|music|art/,
+    tokens: {
+      primaryColor: '#be123c',
+      accentColor: '#1d4ed8',
+      surfaceColor: '#ffffff',
+      backgroundColor: '#fffdf5',
+      borderColor: '#18181b',
+      textColor: '#18181b',
+      mutedTextColor: '#44403c',
+      borderRadius: '6px',
+      shadowStyle: '3px 3px 0 #18181b',
+      fontFamily: '"Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif',
+      headingFontFamily: '"Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif',
+      layoutGrammar: '高辨识度粗边框模块拼贴，视觉焦点强烈，适合独立产品与年轻化创意场景',
+      styleTone: '鲜明独立设计工作室风格（米白底 + 2px 墨黑描边 + 偏移硬阴影 + 朱红点缀）',
+    },
+    antiPatterns: ['禁止模糊渐变阴影', '禁止毛玻璃效果', '禁止无对比浅灰边框'],
+  },
+};
+
+export function normalizeDesignMode(raw?: string | null): DesignMode {
+  if (raw === 'generate' || raw === 'preserve-existing' || raw === 'imported') {
+    return raw;
+  }
+  return 'auto';
+}
+
+export function normalizeDesignReferenceKind(raw?: string | null): DesignReferenceKind {
+  return raw === 'style-moodboard' ? 'style-moodboard' : 'exact-mockup';
+}
+
+export function isAllowedDesignRefFilename(filename: string): boolean {
+  return ALLOWED_REF_FILENAME_RE.test(filename);
+}
+
+export function detectImageMimeFromBuffer(
+  buf: Buffer
+): { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; ext: 'png' | 'jpg' | 'webp' } | null {
+  if (buf.length < 12) return null;
+  if (buf.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') {
+    return { mimeType: 'image/png', ext: 'png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { mimeType: 'image/webp', ext: 'webp' };
+  }
+  return null;
+}
+
+export function listDesignReferences(workspacePath: string): DesignReferenceAsset[] {
+  const existingSpec = loadDesignSpec(workspacePath);
+  const labelMap = new Map<string, { label: string; uploadedAt: string }>();
+  for (const r of existingSpec?.references ?? []) {
+    labelMap.set(r.filename, { label: r.label, uploadedAt: r.uploadedAt });
+  }
+
+  const refsDir = path.join(workspacePath, DESIGN_REFS_DIR_REL);
+  if (!fs.existsSync(refsDir)) return [];
+
+  const results: DesignReferenceAsset[] = [];
+  for (const entry of fs.readdirSync(refsDir).sort()) {
+    if (!isAllowedDesignRefFilename(entry)) continue;
+    const abs = path.join(refsDir, entry);
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_DESIGN_IMAGE_BYTES) continue;
+      const buf = fs.readFileSync(abs);
+      const detected = detectImageMimeFromBuffer(buf);
+      if (!detected) continue;
+      const meta = labelMap.get(entry);
+      results.push({
+        filename: entry,
+        label: meta?.label || entry.replace(/\.[a-z]+$/i, ''),
+        mimeType: detected.mimeType,
+        bytes: stat.size,
+        uploadedAt: meta?.uploadedAt || stat.mtime.toISOString(),
+      });
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+  return results;
+}
+
+export function loadDesignSpec(workspacePath: string): DesignSpec | null {
+  const abs = path.join(workspacePath, DESIGN_SPEC_REL);
+  if (!fs.existsSync(abs)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(abs, 'utf8')) as DesignSpec;
+  } catch {
+    return null;
+  }
+}
+
+export function hasDesignPrototype(workspacePath: string): boolean {
+  const abs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  if (!fs.existsSync(abs)) return false;
+  try {
+    return fs.statSync(abs).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function readDesignPrototypeHtml(workspacePath: string): string | null {
+  const abs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  if (!fs.existsSync(abs)) return null;
+  return fs.readFileSync(abs, 'utf8');
+}
+
+export function readDesignReferenceBuffer(
+  workspacePath: string,
+  filename: string
+): { buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  if (!isAllowedDesignRefFilename(filename)) {
+    throw new Error('非法设计稿文件名');
+  }
+  const abs = path.join(workspacePath, DESIGN_REFS_DIR_REL, filename);
+  if (!fs.existsSync(abs)) return null;
+  const buf = fs.readFileSync(abs);
+  const detected = detectImageMimeFromBuffer(buf);
+  if (!detected) {
+    throw new Error('设计稿图片格式损坏或不受支持');
+  }
+  return { buffer: buf, mimeType: detected.mimeType };
+}
+
+/**
+ * Selects 3 visually distinct, domain-appropriate aesthetic directions (Diverge → Converge)
+ * so the user can compare 3 non-slop design directions in Gate 1 and lock one.
+ */
+export function selectDesignCandidates(requirement: string): DesignDirectionCandidate[] {
+  const lower = requirement.toLowerCase();
+  const all = Object.values(ARCHETYPE_LIBRARY);
+  const scored = all.map((arch) => {
+    const matched = arch.keywords.test(lower);
+    return { arch, score: matched ? 10 : 0 };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const primary = scored[0]!.score > 0 ? scored[0]!.arch : ARCHETYPE_LIBRARY['calm-utility'];
+
+  // Pick 2 contrasting alternatives so the 3 options span genuinely different aesthetics
+  const contrastMap: Record<DesignArchetypeId, [DesignArchetypeId, DesignArchetypeId]> = {
+    'swiss-precision': ['technical-noir', 'calm-utility'],
+    'editorial-paper': ['organic-craft', 'swiss-precision'],
+    'technical-noir': ['swiss-precision', 'calm-utility'],
+    'organic-craft': ['editorial-paper', 'neo-brutalist-studio'],
+    'calm-utility': ['swiss-precision', 'editorial-paper'],
+    'neo-brutalist-studio': ['editorial-paper', 'technical-noir'],
+  };
+
+  const [alt1Id, alt2Id] = contrastMap[primary.id];
+  const picks = [primary, ARCHETYPE_LIBRARY[alt1Id], ARCHETYPE_LIBRARY[alt2Id]];
+
+  return picks.map((arch, idx) => ({
+    id: arch.id,
+    name: arch.name,
+    tagline: arch.tagline,
+    rationale:
+      idx === 0
+        ? `最贴合当前业务领域的推荐视觉方向：${arch.tokens.styleTone}`
+        : `差异化备选方向 ${idx}：${arch.tokens.styleTone}`,
+    tokens: { ...arch.tokens },
+    antiPatterns: [...arch.antiPatterns],
+  }));
+}
+
+/**
+ * Scans an existing (brownfield) repository for its UI component libraries, CSS framework,
+ * theme stylesheets, CSS custom properties, and any existing root `DESIGN.md`.
+ */
+export function scanExistingProjectStyle(workspacePath: string): ExistingStyleProfile {
+  const uiLibraries: string[] = [];
+  const cssFrameworks: string[] = [];
+  const styleFiles: string[] = [];
+  const cssVariables = new Set<string>();
+
+  const rootDesignMdPath = path.join(workspacePath, ROOT_DESIGN_MD_REL);
+  let hasExistingDesignMd = false;
+  let existingDesignMdSnippet: string | null = null;
+  if (fs.existsSync(rootDesignMdPath)) {
+    try {
+      const content = fs.readFileSync(rootDesignMdPath, 'utf8').trim();
+      if (content.length > 0) {
+        hasExistingDesignMd = true;
+        existingDesignMdSnippet = content.slice(0, 1200);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const pkgPath = path.join(workspacePath, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      const uiCandidates: [string, string][] = [
+        ['antd', 'Ant Design'],
+        ['@mui/material', 'Material UI'],
+        ['@chakra-ui/react', 'Chakra UI'],
+        ['@radix-ui/react-dialog', 'Radix UI / shadcn'],
+        ['element-plus', 'Element Plus'],
+        ['naive-ui', 'Naive UI'],
+        ['ant-design-vue', 'Ant Design Vue'],
+        ['vuetify', 'Vuetify'],
+        ['primevue', 'PrimeVue'],
+        ['@headlessui/vue', 'Headless UI'],
+        ['@headlessui/react', 'Headless UI'],
+        ['lucide-vue-next', 'Lucide Icons'],
+        ['lucide-react', 'Lucide Icons'],
+        ['nativewind', 'NativeWind'],
+        ['react-native-paper', 'React Native Paper'],
+      ];
+      for (const [pkgName, label] of uiCandidates) {
+        if (deps[pkgName] && !uiLibraries.includes(label)) {
+          uiLibraries.push(label);
+        }
+      }
+      if (deps.tailwindcss || deps['@tailwindcss/vite'] || deps['@tailwindcss/postcss']) {
+        cssFrameworks.push('Tailwind CSS');
+      }
+      if (deps.sass || deps['node-sass']) cssFrameworks.push('Sass/SCSS');
+      if (deps.less) cssFrameworks.push('Less');
+      if (deps['styled-components'] || deps['@emotion/react']) cssFrameworks.push('CSS-in-JS');
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  for (const cfg of ['tailwind.config.js', 'tailwind.config.ts', 'tailwind.config.mjs', 'tailwind.config.cjs']) {
+    if (fs.existsSync(path.join(workspacePath, cfg))) {
+      styleFiles.push(cfg);
+      if (!cssFrameworks.includes('Tailwind CSS')) cssFrameworks.push('Tailwind CSS');
+    }
+  }
+
+  const scanDirs = ['src', 'web/src', 'app', 'styles', 'client/src', 'frontend/src'];
+  const ignored = new Set(['node_modules', '.git', 'dist', 'build', '.pipeline']);
+
+  const walkStyles = (dir: string, depth: number) => {
+    if (depth > 3 || styleFiles.length >= 16 || !fs.existsSync(dir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (ignored.has(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkStyles(abs, depth + 1);
+      } else if (/\.(?:css|scss|less)$/i.test(entry.name)) {
+        const rel = path.relative(workspacePath, abs);
+        styleFiles.push(rel);
+        try {
+          const content = fs.readFileSync(abs, 'utf8').slice(0, 12_000);
+          const matches = content.matchAll(/(--[a-zA-Z0-9_-]{2,40})\s*:\s*([^;\n]{1,48})/g);
+          for (const m of matches) {
+            if (cssVariables.size < 16) {
+              cssVariables.add(`${m[1]}: ${m[2]!.trim()}`);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  for (const relDir of scanDirs) {
+    walkStyles(path.join(workspacePath, relDir), 0);
+  }
+
+  const parts: string[] = [];
+  if (hasExistingDesignMd) parts.push('已检测到仓库既有 DESIGN.md 规范');
+  if (cssFrameworks.length > 0) parts.push(`样式方案：${cssFrameworks.join(' / ')}`);
+  if (uiLibraries.length > 0) parts.push(`已有组件库：${uiLibraries.join(' / ')}`);
+  if (styleFiles.length > 0) parts.push(`样式文件：${styleFiles.slice(0, 4).join(', ')}`);
+  if (cssVariables.size > 0) parts.push(`已提取 ${cssVariables.size} 个主题 CSS 变量`);
+
+  const summary =
+    parts.length > 0
+      ? `存量项目保持现有视觉风格（${parts.join('；')}），严禁推翻既有设计系统或引入冲突的新 UI 库。`
+      : '存量项目保持现有视觉与布局风格，不生成新设计稿，新增页面/组件需与现有页面保持一致。';
+
+  return {
+    uiLibraries,
+    cssFrameworks,
+    styleFiles: styleFiles.slice(0, 12),
+    cssVariablesSample: [...cssVariables],
+    hasExistingDesignMd,
+    existingDesignMdSnippet,
+    summary,
+  };
+}
+
+export function resolveEffectiveDesignMode(params: {
+  requestedMode: DesignMode;
+  isBrownfield: boolean;
+  targetType: TargetType;
+  hasImportedRefs: boolean;
+  hasImportedNotes: boolean;
+}): EffectiveDesignMode {
+  const { requestedMode, isBrownfield, targetType, hasImportedRefs, hasImportedNotes } = params;
+
+  if (requestedMode === 'imported' || hasImportedRefs) {
+    return 'imported';
+  }
+  if (requestedMode === 'preserve-existing') {
+    return 'preserve-existing';
+  }
+  if (requestedMode === 'generate') {
+    return targetType === 'api' ? 'none' : 'generate';
+  }
+
+  if (isBrownfield) {
+    return hasImportedNotes ? 'imported' : 'preserve-existing';
+  }
+  if (targetType === 'api') {
+    return 'none';
+  }
+  return 'generate';
+}
+
+function mergeCustomTokens(base: DesignTokens, rawJson?: string | null): DesignTokens {
+  if (!rawJson?.trim()) return base;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<DesignTokens>;
+    if (!parsed || typeof parsed !== 'object') return base;
+    const pick = (key: keyof DesignTokens): string => {
+      const val = parsed[key];
+      return typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 160
+        ? val.trim()
+        : base[key];
+    };
+    return {
+      primaryColor: pick('primaryColor'),
+      accentColor: pick('accentColor'),
+      surfaceColor: pick('surfaceColor'),
+      backgroundColor: pick('backgroundColor'),
+      borderColor: pick('borderColor'),
+      textColor: pick('textColor'),
+      mutedTextColor: pick('mutedTextColor'),
+      borderRadius: pick('borderRadius'),
+      shadowStyle: pick('shadowStyle'),
+      fontFamily: pick('fontFamily'),
+      headingFontFamily: pick('headingFontFamily'),
+      layoutGrammar: pick('layoutGrammar'),
+      styleTone: pick('styleTone'),
+    };
+  } catch {
+    return base;
+  }
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildDefaultPages(projectName: string, targetType: TargetType): DesignPageSpec[] {
+  if (targetType === 'mobile') {
+    return [
+      {
+        route: '/(tabs)/index',
+        name: `${projectName} 主列表页`,
+        purpose: '核心记录列表、快速新增入口与下拉刷新同步状态',
+        keyComponents: ['SafeAreaView', 'SearchBar', 'RecordCardList', 'PrimaryFAB', 'OfflineBanner'],
+        states: ['ready', 'empty', 'loading', 'error'],
+      },
+      {
+        route: '/create',
+        name: '新建 / 编辑表单页',
+        purpose: '强参数校验表单提交（必填与长度边界提示）',
+        keyComponents: ['FormInput', 'ValidationErrorBanner', 'SubmitButton'],
+        states: ['ready', 'loading', 'error'],
+      },
+    ];
+  }
+  return [
+    {
+      route: '/',
+      name: `${projectName} 主工作台`,
+      purpose: '总览关键指标、核心业务列表与快速创建交互',
+      keyComponents: ['TopHeader', 'MetricStrip', 'QuickCreateForm', 'DataListTable', 'StatusBadge'],
+      states: ['ready', 'empty', 'loading', 'error'],
+    },
+    {
+      route: '/items/:id',
+      name: '详情与状态流转抽屉',
+      purpose: '查看完整字段、修改状态与操作审计留痕',
+      keyComponents: ['DetailDrawer', 'StatusTransitionBar', 'AuditTimeline'],
+      states: ['ready', 'loading', 'error'],
+    },
+  ];
+}
+
+function buildDomainSampleRecords(requirement: string): { title: string; tag: string; meta: string }[] {
+  const lower = requirement.toLowerCase();
+  if (/金融|财务|支付|结算|账单|finance|billing/.test(lower)) {
+    return [
+      { title: '华东区 Q4 渠道分润对账单 #INV-2026-041', tag: '待核销', meta: '¥48,200.00' },
+      { title: '跨境供应商 USD 结算批次 #PAY-8812', tag: '已入账', meta: '$12,450.00' },
+      { title: 'SaaS 企业年付合同开票申请 #TAX-309', tag: '审核中', meta: '¥19,800.00' },
+    ];
+  }
+  if (/内容|博客|文档|知识库|社区|wiki|docs|editorial/.test(lower)) {
+    return [
+      { title: '设计系统演进：为什么我们放弃了默认紫蓝渐变', tag: '已发布', meta: '阅读 6 分钟' },
+      { title: 'SQLite WAL 模式在单机高并发场景的压测笔记', tag: '草稿', meta: '修订 v3' },
+      { title: '2026 前端无障碍表单校验清单（原生 HTML 优先）', tag: '已发布', meta: '精选专栏' },
+    ];
+  }
+  if (/电商|商城|餐饮|咖啡|健身|宠物|预约|shop|food|pet|fitness/.test(lower)) {
+    return [
+      { title: '埃塞俄比亚耶加雪菲 · 水洗浅烘 250g 拼配', tag: '在售', meta: '库存 34' },
+      { title: '周末手冲体验课预约（周六 14:00 场次）', tag: '余 3 位', meta: '门店 A' },
+      { title: '会员季卡续费与积分兑换核销单', tag: '已完成', meta: '核销 128' },
+    ];
+  }
+  if (/ai|agent|运维|监控|日志|部署|devops|pipeline/.test(lower)) {
+    return [
+      { title: 'prod-ap-east-1 网关 P95 延迟基线巡检', tag: 'healthy', meta: '18.4ms' },
+      { title: 'release/v1.4.2 金丝雀 10% 灰度观测窗口', tag: 'canary', meta: '0.00% err' },
+      { title: 'staging-db-migration 幂等校验与锁表检查', tag: 'passed', meta: '412ms' },
+    ];
+  }
+  return [
+    { title: '客户工单 #TK-1042：企业 SSO 回调域名白名单配置', tag: '处理中', meta: 'P1 · 2h' },
+    { title: '季度需求评审 #RQ-218：导出 CSV 与权限分级', tag: '待验收', meta: 'P2 · 今日' },
+    { title: '权限审计记录 #AU-891：只读成员访问隔离验证', tag: '已闭环', meta: '已完成' },
+  ];
+}
+
+export function buildDesignTokensCss(
+  tokens: DesignTokens,
+  directionName: string,
+  motion?: MotionProfile
+): string {
+  const m = motion ?? MOTION_PRESETS['crisp-snappy'];
+  return `/* Auto-generated by ForgeFlow Design System (${directionName} · ${m.name}) */
+/* Single source of truth shared between S2 interactive prototype and S4 production UI */
+:root {
+  --ff-color-primary: ${tokens.primaryColor};
+  --ff-color-accent: ${tokens.accentColor};
+  --ff-color-bg: ${tokens.backgroundColor};
+  --ff-color-surface: ${tokens.surfaceColor};
+  --ff-color-border: ${tokens.borderColor};
+  --ff-color-text: ${tokens.textColor};
+  --ff-color-text-muted: ${tokens.mutedTextColor};
+  --ff-radius: ${tokens.borderRadius};
+  --ff-shadow: ${tokens.shadowStyle};
+  --ff-font-body: ${tokens.fontFamily};
+  --ff-font-heading: ${tokens.headingFontFamily};
+  --ff-duration-fast: ${m.durationFast};
+  --ff-duration-base: ${m.durationBase};
+  --ff-duration-slow: ${m.durationSlow};
+  --ff-ease: ${m.easing};
+  --ff-stagger-ms: ${m.staggerMs}ms;
+  --ff-press-scale: ${m.pressScale};
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ff-duration-fast: 0ms;
+    --ff-duration-base: 0ms;
+    --ff-duration-slow: 0ms;
+    --ff-stagger-ms: 0ms;
+    --ff-press-scale: 1;
+  }
+}
+`;
+}
+
+export function buildDesignMarkdown(spec: DesignSpec, projectName: string): string {
+  const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
+  const lines: string[] = [
+    `# DESIGN.md — ${projectName}`,
+    '',
+    `> 此文件是项目的前端视觉与交互契约（Design Contract）。所有 AI Coding Agent 与工程师在编写或修改 UI 前必须遵守此规范。`,
+    '',
+    '## 1. 设计模式与方向',
+    `- **生效模式**: \`${spec.mode}\`（${spec.summary}）`,
+  ];
+
+  if (spec.mode === 'imported') {
+    lines.push(
+      `- **参考图用途**: \`${spec.referenceKind}\`（${
+        spec.referenceKind === 'style-moodboard'
+          ? '风格情绪板：提取参考图配色、字体气质、边框与留白密度，布局按新项目需求重构'
+          : '精确设计稿：严格对齐参考图的布局层级、组件结构与配色'
+      }）`
+    );
+    if (spec.references.length > 0) {
+      lines.push(`- **参考图清单**: ${spec.references.map((r) => `\`${r.filename}\` (${r.label})`).join(', ')}`);
+    }
+  } else if (spec.mode === 'preserve-existing' && spec.existingStyle) {
+    lines.push(
+      `- **既有样式框架**: ${spec.existingStyle.cssFrameworks.join(', ') || '沿用现有样式'}`,
+      `- **既有组件库**: ${spec.existingStyle.uiLibraries.join(', ') || '沿用现有组件'}`,
+      `- **核心铁律**: 严禁推翻存量项目视觉风格、严禁引入冲突的新 UI 组件库。`
+    );
+  } else if (activeDir) {
+    lines.push(
+      `- **选定美学方向**: **${activeDir.name}** — ${activeDir.tagline}`,
+      `- **布局语法**: ${spec.tokens.layoutGrammar}`,
+      `- **风格基调**: ${spec.tokens.styleTone}`
+    );
+  }
+
+  if (spec.designNotes) {
+    lines.push('', '## 2. 项目补充设计说明', spec.designNotes);
+  }
+
+  if (spec.visualDna) {
+    lines.push('', '## 2.5 多模态 VLM 提取的参考图视觉 DNA', spec.visualDna);
+  }
+
+  lines.push(
+    '',
+    '## 3. Design Tokens（物理同源于 `.pipeline/design-tokens.css`）',
+    `- \`--ff-color-primary\`: \`${spec.tokens.primaryColor}\``,
+    `- \`--ff-color-accent\`: \`${spec.tokens.accentColor}\``,
+    `- \`--ff-color-bg\`: \`${spec.tokens.backgroundColor}\``,
+    `- \`--ff-color-surface\`: \`${spec.tokens.surfaceColor}\``,
+    `- \`--ff-color-border\`: \`${spec.tokens.borderColor}\``,
+    `- \`--ff-color-text\`: \`${spec.tokens.textColor}\``,
+    `- \`--ff-color-text-muted\`: \`${spec.tokens.mutedTextColor}\``,
+    `- \`--ff-radius\`: \`${spec.tokens.borderRadius}\``,
+    `- \`--ff-shadow\`: \`${spec.tokens.shadowStyle}\``,
+    `- \`--ff-font-heading\`: \`${spec.tokens.headingFontFamily}\``,
+    `- \`--ff-font-body\`: \`${spec.tokens.fontFamily}\``,
+    '',
+    '## 4. 反 AI 味铁律（Anti-Slop Guardrails）',
+    ...spec.antiSlopRules.map((r) => `- ${r}`)
+  );
+
+  if (activeDir?.antiPatterns.length) {
+    lines.push(...activeDir.antiPatterns.map((p) => `- [方向禁用] ${p}`));
+  }
+
+  if (spec.aestheticElements?.length) {
+    lines.push(
+      '',
+      '## 5. 按模块组合的美学原语（允许不同区域混搭不同美学元素）',
+      ...spec.aestheticElements.map(
+        (el) => `- **[${el.scopeLabel}] ${el.name}** (\`${el.id}\`): ${el.description}。适用边界：${el.usageRule}`
+      )
+    );
+  }
+
+  if (spec.motionProfile) {
+    lines.push(
+      '',
+      `## 6. 动效与微交互规范（${spec.motionProfile.name}）`,
+      `- **时长阶梯**: fast=\`${spec.motionProfile.durationFast}\` / base=\`${spec.motionProfile.durationBase}\` / slow=\`${spec.motionProfile.durationSlow}\``,
+      `- **缓动曲线**: \`${spec.motionProfile.easing}\` · **列表级联步进**: \`${spec.motionProfile.staggerMs}ms\` · **按钮按压缩放**: \`${spec.motionProfile.pressScale}\``,
+      ...spec.motionProfile.rules.map((r) => `- ${r}`)
+    );
+  }
+
+  if (spec.pages.length > 0) {
+    lines.push('', '## 7. 页面信息架构与四态要求');
+    for (const p of spec.pages) {
+      lines.push(
+        `- **${p.name}** (\`${p.route}\`): ${p.purpose} — 必须覆盖状态：${p.states.join(' / ')}`
+      );
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export function buildInteractivePrototypeHtml(params: {
+  projectName: string;
+  requirement: string;
+  spec: DesignSpec;
+  directionOverride?: DesignDirectionCandidate | null;
+}): string {
+  const { projectName, requirement, spec, directionOverride } = params;
+  const activeDir =
+    directionOverride ??
+    spec.candidates.find((c) => c.id === spec.selectedDirectionId) ??
+    spec.candidates[0] ??
+    null;
+  const tokens = activeDir?.tokens ?? spec.tokens;
+  const archetypeId = activeDir?.id ?? 'calm-utility';
+
+  const safeName = escapeHtml(projectName);
+  const safeReq = escapeHtml(requirement.slice(0, 260));
+  const safeDirName = escapeHtml(activeDir?.name ?? '定制设计方向');
+  const safeTone = escapeHtml(tokens.styleTone);
+  const safeHex = (val: string, fallback: string) => (/^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback);
+
+  const primary = safeHex(tokens.primaryColor, '#1e3a5f');
+  const accent = safeHex(tokens.accentColor, '#0d9488');
+  const bg = safeHex(tokens.backgroundColor, '#f6f6f4');
+  const surface = safeHex(tokens.surfaceColor, '#ffffff');
+  const border = safeHex(tokens.borderColor, '#e2e2dd');
+  const text = safeHex(tokens.textColor, '#18181b');
+  const muted = safeHex(tokens.mutedTextColor, '#52525b');
+  const radius = /^\d{1,2}px$/.test(tokens.borderRadius) ? tokens.borderRadius : '10px';
+  const borderWidth = archetypeId === 'neo-brutalist-studio' ? '2px' : '1px';
+  const isDark = archetypeId === 'technical-noir';
+  const activeElementSet = new Set((spec.aestheticElements ?? []).map((e) => e.id));
+  const useHairlineGrid =
+    archetypeId === 'swiss-precision' || activeElementSet.has('tabular-hairline-grid');
+  const useEditorialRhythm =
+    archetypeId === 'editorial-paper' || activeElementSet.has('editorial-reading-rhythm');
+  const useStatusBeacons =
+    archetypeId === 'technical-noir' || activeElementSet.has('status-beacon-badges');
+  const useBentoFocus =
+    archetypeId === 'organic-craft' || activeElementSet.has('asymmetric-bento-focus');
+  const useOffsetFrame =
+    archetypeId === 'neo-brutalist-studio' || activeElementSet.has('offset-hard-frame');
+
+  const sampleRecords = buildDomainSampleRecords(requirement);
+  const sampleRecordsJson = JSON.stringify(sampleRecords).replace(/</g, '\\u003c');
+
+  const pagesHtml = spec.pages
+    .map(
+      (p) => `
+      <div class="page-chip">
+        <div class="page-route">${escapeHtml(p.route)}</div>
+        <div class="page-name">${escapeHtml(p.name)}</div>
+        <div class="page-desc">${escapeHtml(p.purpose)}</div>
+      </div>`
+    )
+    .join('');
+
+  const mainBodyHtml =
+    archetypeId === 'technical-noir'
+      ? `<div class="noir-frame">
+      <aside class="cmd-rail">
+        <div class="rail-head"><span class="beacon"></span><span>LIVE</span></div>
+        <div class="rail-nav">
+          <div class="rail-item active">总览工作台</div>
+          <div class="rail-item">实时流</div>
+          <div class="rail-item">策略规则</div>
+        </div>
+        <div class="rail-kbd">⌘K 快速检索</div>
+      </aside>
+      <div class="noir-main">
+        <section class="metrics">
+          <div class="metric-cell"><div class="kpi-label">业务记录</div><div class="kpi-val" id="kpi-total">3</div></div>
+          <div class="metric-cell"><div class="kpi-label">主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
+          <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '160ms')}</div></div>
+        </section>
+        <main class="layout">
+          <section class="card">
+            <h3 class="section-title">快速录入</h3>
+            <p class="meta-note">${safeReq}</p>
+            <form id="proto-form">
+              <label class="form-label" for="title-input">业务标题（1–120 字符）</label>
+              <input id="title-input" class="input" placeholder="输入真实业务记录标题..." maxlength="120" />
+              <button type="submit" class="btn-primary">提交记录</button>
+            </form>
+          </section>
+          <section class="card">
+            <h3 class="section-title">实时状态流（点击条目展开抽屉）</h3>
+            <div id="state-container"></div>
+          </section>
+        </main>
+      </div>
+    </div>`
+      : archetypeId === 'editorial-paper'
+        ? `<header class="masthead">
+      <div class="masthead-kicker">${safeDirName} · ${escapeHtml(spec.targetType.toUpperCase())}</div>
+      <h1 class="masthead-title">${safeName}</h1>
+      <p class="masthead-deck">${safeReq}</p>
+    </header>
+    <section class="metrics">
+      <div class="metric-cell"><div class="kpi-label">已收录条目</div><div class="kpi-val" id="kpi-total">3</div></div>
+      <div class="metric-cell"><div class="kpi-label">主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
+      <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '200ms')}</div></div>
+    </section>
+    <main class="layout editorial-layout">
+      <section class="card reading-col">
+        <h3 class="section-title">精选业务内容流（点击条目展开阅读抽屉）</h3>
+        <div id="state-container"></div>
+      </section>
+      <section class="card">
+        <h3 class="section-title">撰稿 / 新增条目</h3>
+        <p class="meta-note">提交后实时写入阅读流并校验 1–120 字符边界</p>
+        <form id="proto-form">
+          <label class="form-label" for="title-input">条目标题</label>
+          <input id="title-input" class="input" placeholder="输入真实业务标题..." maxlength="120" />
+          <button type="submit" class="btn-primary">发布条目</button>
+        </form>
+      </section>
+    </main>`
+        : `${
+            useBentoFocus
+              ? `<section class="bento-hero">
+      <div class="bento-spot">
+        <div class="kpi-label">核心业务焦点</div>
+        <h2 class="bento-title">${safeName}</h2>
+        <p class="meta-note" style="margin-top:6px;">${safeReq}</p>
+      </div>
+      <div class="bento-side">
+        <div class="kpi-label">实时记录数</div>
+        <div class="kpi-val" id="kpi-total" style="font-size:34px;">3</div>
+        <div class="meta-note" style="margin-top:6px;">点击下方任意条目可平滑滑出详情抽屉</div>
+      </div>
+    </section>`
+              : `<section class="metrics">
+      <div class="metric-cell"><div class="kpi-label">业务记录</div><div class="kpi-val" id="kpi-total">3</div></div>
+      <div class="metric-cell"><div class="kpi-label">视觉主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
+      <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '160ms')}</div></div>
+    </section>`
+          }
+    <main class="layout">
+      <section class="card">
+        <h3 class="section-title">快速录入</h3>
+        <p class="meta-note">${safeReq}</p>
+        <form id="proto-form">
+          <label class="form-label" for="title-input">业务标题（1–120 字符）</label>
+          <input id="title-input" class="input" placeholder="输入真实业务记录标题..." maxlength="120" />
+          <button type="submit" class="btn-primary">提交记录</button>
+        </form>
+      </section>
+      <section class="card">
+        <h3 class="section-title">核心业务清单（点击条目展开详情抽屉）</h3>
+        <div id="state-container"></div>
+      </section>
+    </main>`;
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName} — ${safeDirName}</title>
+  <style>
+    :root {
+      --ff-color-primary: ${primary};
+      --ff-color-accent: ${accent};
+      --ff-color-bg: ${bg};
+      --ff-color-surface: ${surface};
+      --ff-color-border: ${border};
+      --ff-color-text: ${text};
+      --ff-color-text-muted: ${muted};
+      --ff-radius: ${radius};
+      --ff-shadow: ${tokens.shadowStyle.replace(/[<>]/g, '')};
+      --ff-font-body: ${tokens.fontFamily.replace(/[<>]/g, '')};
+      --ff-font-heading: ${tokens.headingFontFamily.replace(/[<>]/g, '')};
+      --ff-duration-fast: ${spec.motionProfile?.durationFast ?? '120ms'};
+      --ff-duration-base: ${spec.motionProfile?.durationBase ?? '180ms'};
+      --ff-duration-slow: ${spec.motionProfile?.durationSlow ?? '260ms'};
+      --ff-ease: ${spec.motionProfile?.easing ?? 'cubic-bezier(0.2, 0, 0, 1)'};
+      --ff-stagger-ms: ${spec.motionProfile?.staggerMs ?? 35}ms;
+      --ff-press-scale: ${spec.motionProfile?.pressScale ?? '0.97'};
+    }
+    @keyframes ff-fade-up {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes ff-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--ff-font-body);
+      background: var(--ff-color-bg);
+      color: var(--ff-color-text);
+      line-height: ${useEditorialRhythm ? '1.65' : '1.55'};
+      -webkit-font-smoothing: antialiased;
+    }
+    h1, h2, h3, .brand-title { font-family: var(--ff-font-heading); letter-spacing: -0.02em; }
+    .shell { max-width: 1080px; margin: 0 auto; padding: 18px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 12px 16px; background: var(--ff-color-surface);
+      border: ${borderWidth} solid var(--ff-color-border); border-radius: var(--ff-radius);
+      box-shadow: var(--ff-shadow); margin-bottom: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .swatch {
+      width: 11px; height: 11px; border-radius: ${useHairlineGrid ? '2px' : '999px'};
+      background: var(--ff-color-primary); flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 16px; }
+    .dir-pill {
+      font-size: 11px; padding: 2px 8px; border-radius: var(--ff-radius);
+      border: 1px solid var(--ff-color-border); color: var(--ff-color-text-muted);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+    .state-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    .state-btn {
+      border: ${borderWidth} solid var(--ff-color-border); background: transparent;
+      color: var(--ff-color-text-muted); padding: 5px 10px; border-radius: var(--ff-radius);
+      font-size: 12px; cursor: pointer; font-weight: 600;
+      transition: transform var(--ff-duration-fast) var(--ff-ease), background-color var(--ff-duration-fast) var(--ff-ease), color var(--ff-duration-fast) var(--ff-ease);
+    }
+    .state-btn:active { transform: scale(var(--ff-press-scale)); }
+    .state-btn:focus-visible, .btn-primary:focus-visible, .input:focus-visible {
+      outline: 2px solid var(--ff-color-primary); outline-offset: 2px;
+    }
+    .state-btn.active {
+      background: var(--ff-color-primary); color: ${isDark ? '#0b0e13' : '#ffffff'};
+      border-color: var(--ff-color-primary);
+    }
+    .noir-frame { display: grid; grid-template-columns: 168px 1fr; gap: 14px; }
+    @media (max-width: 720px) { .noir-frame { grid-template-columns: 1fr; } }
+    .cmd-rail {
+      background: var(--ff-color-surface); border: 1px solid var(--ff-color-border);
+      border-radius: var(--ff-radius); padding: 14px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+    }
+    .rail-head { display: flex; align-items: center; gap: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--ff-color-primary); font-weight: 700; }
+    .beacon { width: 7px; height: 7px; border-radius: 999px; background: var(--ff-color-primary); box-shadow: 0 0 0 3px rgba(16,185,129,0.2); }
+    .rail-nav { display: flex; flex-direction: column; gap: 4px; }
+    .rail-item { padding: 7px 10px; border-radius: 6px; font-size: 12px; color: var(--ff-color-text-muted); }
+    .rail-item.active { background: rgba(16,185,129,0.14); color: var(--ff-color-text); font-weight: 600; }
+    .rail-kbd { font-family: ui-monospace, monospace; font-size: 11px; color: var(--ff-color-text-muted); border: 1px solid var(--ff-color-border); border-radius: 6px; padding: 5px 8px; text-align: center; }
+    .masthead { padding: 16px 4px 18px; border-bottom: 1px solid var(--ff-color-border); margin-bottom: 16px; }
+    .masthead-kicker { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ff-color-primary); font-weight: 700; }
+    .masthead-title { font-size: 30px; margin: 6px 0 8px; line-height: 1.15; }
+    .masthead-deck { font-size: 14px; color: var(--ff-color-text-muted); max-width: 65ch; margin: 0; }
+    .bento-hero { display: grid; grid-template-columns: 1.65fr 1fr; gap: 12px; margin-bottom: 14px; }
+    @media (max-width: 640px) { .bento-hero { grid-template-columns: 1fr; } }
+    .bento-spot, .bento-side {
+      background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
+      border-radius: var(--ff-radius); box-shadow: var(--ff-shadow); padding: 18px;
+    }
+    .bento-title { margin: 6px 0 0; font-size: 22px; }
+    .metrics {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: ${useHairlineGrid ? '0' : '12px'};
+      margin-bottom: 14px;
+      ${useHairlineGrid ? `border: 1px solid var(--ff-color-border); background: var(--ff-color-surface);` : ''}
+    }
+    @media (max-width: 640px) { .metrics { grid-template-columns: 1fr; } }
+    .metric-cell {
+      background: var(--ff-color-surface);
+      border: ${useHairlineGrid ? '0' : `${borderWidth} solid var(--ff-color-border)`};
+      ${useHairlineGrid ? `border-right: 1px solid var(--ff-color-border);` : `border-radius: var(--ff-radius); box-shadow: var(--ff-shadow);`}
+      padding: 13px 15px;
+    }
+    .metric-cell:last-child { border-right: 0; }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ff-color-text-muted); }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-mono { font-size: 13px; padding-top: 6px; font-family: ui-monospace, monospace; }
+    .layout {
+      display: grid;
+      grid-template-columns: 1fr 1.8fr;
+      gap: 14px;
+    }
+    .editorial-layout { grid-template-columns: 1.65fr 1fr; }
+    @media (max-width: 760px) { .layout, .editorial-layout { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
+      border-radius: var(--ff-radius); box-shadow: var(--ff-shadow); padding: 16px;
+    }
+    .reading-col .item-title { font-family: var(--ff-font-heading); font-size: 15px; }
+    .section-title { margin: 0 0 6px; font-size: 15px; font-weight: 700; }
+    .meta-note { font-size: 12px; color: var(--ff-color-text-muted); margin: 0; }
+    .form-label { display: block; font-size: 12px; font-weight: 600; margin: 12px 0 6px; color: var(--ff-color-text-muted); }
+    .input {
+      width: 100%; padding: 9px 12px; border-radius: var(--ff-radius);
+      border: ${borderWidth} solid var(--ff-color-border); font-size: 14px;
+      outline: none; margin-bottom: 10px; background: var(--ff-color-bg); color: var(--ff-color-text);
+    }
+    .input:focus { border-color: var(--ff-color-primary); }
+    .btn-primary {
+      width: 100%; padding: 10px 14px; border: ${borderWidth} solid var(--ff-color-primary);
+      border-radius: var(--ff-radius); background: var(--ff-color-primary);
+      color: ${isDark ? '#0b0e13' : '#ffffff'}; font-weight: 600; font-size: 14px; cursor: pointer;
+      ${useOffsetFrame ? 'box-shadow: 3px 3px 0 #18181b;' : ''}
+      transition: transform var(--ff-duration-fast) var(--ff-ease), opacity var(--ff-duration-fast) var(--ff-ease);
+    }
+    .btn-primary:hover { opacity: 0.94; ${useOffsetFrame ? 'transform: translate(-1px, -1px);' : ''} }
+    .btn-primary:active { transform: ${useOffsetFrame ? 'translate(2px, 2px)' : 'scale(var(--ff-press-scale))'}; }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+    .item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 14px; border-radius: var(--ff-radius); cursor: pointer;
+      border: 1px solid var(--ff-color-border); background: var(--ff-color-bg);
+      animation: ff-fade-up var(--ff-duration-base) var(--ff-ease) both;
+      transition: transform var(--ff-duration-fast) var(--ff-ease), border-color var(--ff-duration-fast) var(--ff-ease);
+    }
+    .item:hover { border-color: var(--ff-color-primary); transform: translateY(-1px); }
+    .item-title { font-size: 14px; font-weight: 600; }
+    .item-meta { font-size: 12px; color: var(--ff-color-text-muted); font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; padding: 2px 9px; border-radius: var(--ff-radius);
+      border: 1px solid var(--ff-color-border); color: var(--ff-color-accent);
+      font-weight: 600; white-space: nowrap;
+    }
+    .badge-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ff-color-accent); }
+    .banner-err {
+      padding: 12px; border-radius: var(--ff-radius);
+      background: ${isDark ? 'rgba(220,38,38,0.16)' : '#fef2f2'};
+      color: ${isDark ? '#fca5a5' : '#991b1b'};
+      border: 1px solid ${isDark ? 'rgba(248,113,113,0.4)' : '#fecaca'}; font-size: 13px;
+    }
+    .empty-box {
+      padding: 28px 16px; text-align: center; color: var(--ff-color-text-muted);
+      border: 1px dashed var(--ff-color-border); border-radius: var(--ff-radius); font-size: 13px;
+    }
+    .skeleton {
+      height: 52px; border-radius: var(--ff-radius);
+      background: linear-gradient(90deg, ${isDark ? 'rgba(255,255,255,0.04) 25%, rgba(255,255,255,0.1) 50%, rgba(255,255,255,0.04) 75%' : 'rgba(24,24,27,0.05) 25%, rgba(24,24,27,0.11) 50%, rgba(24,24,27,0.05) 75%'});
+      background-size: 200% 100%;
+      animation: ff-shimmer 1.4s linear infinite;
+    }
+    .pages-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 14px; }
+    .page-chip {
+      background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
+      border-radius: var(--ff-radius); padding: 12px;
+    }
+    .page-route { font-family: ui-monospace, monospace; font-size: 11px; color: var(--ff-color-primary); }
+    .page-name { font-weight: 600; font-size: 13px; margin-top: 2px; }
+    .page-desc { font-size: 12px; color: var(--ff-color-text-muted); margin-top: 4px; }
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.36);
+      opacity: 0; pointer-events: none;
+      transition: opacity var(--ff-duration-base) var(--ff-ease);
+    }
+    .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+    .drawer {
+      position: fixed; top: 12px; right: 12px; bottom: 12px; width: min(360px, calc(100vw - 24px));
+      background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
+      border-radius: var(--ff-radius); box-shadow: 0 18px 40px rgba(0,0,0,0.18);
+      padding: 18px; transform: translateX(110%);
+      transition: transform var(--ff-duration-slow) var(--ff-ease);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .drawer-backdrop.open .drawer { transform: translateX(0); }
+    .drawer-close {
+      align-self: flex-end; border: 1px solid var(--ff-color-border); background: transparent;
+      color: var(--ff-color-text-muted); border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <div class="brand">
+          <span class="swatch"></span>
+          <span class="brand-title">${safeName}</span>
+          <span class="dir-pill">${safeDirName}</span>
+        </div>
+        <p class="meta-note" style="margin-top:4px;">${safeTone}</p>
+      </div>
+      <div class="state-bar" role="group" aria-label="原型状态预览">
+        <button class="state-btn active" data-state="ready">正常态</button>
+        <button class="state-btn" data-state="empty">空态</button>
+        <button class="state-btn" data-state="loading">加载态</button>
+        <button class="state-btn" data-state="error">报错态</button>
+      </div>
+    </header>
+
+    ${mainBodyHtml}
+
+    <section class="pages-row">${pagesHtml}</section>
+  </div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-label="条目详情抽屉">
+      <button id="drawer-close" class="drawer-close" type="button">关闭 ✕</button>
+      <div class="kpi-label">详情预览（平滑滑入微动效）</div>
+      <h3 id="drawer-title" class="section-title" style="font-size:18px;"></h3>
+      <p id="drawer-meta" class="meta-note"></p>
+      <div id="drawer-badge"></div>
+      <p class="meta-note" style="margin-top:8px;line-height:1.65;">
+        当前抽屉遵循 design-tokens.css 中的 GPU transform 滑入曲线，并在 prefers-reduced-motion 下自动降级为零位移。
+      </p>
+    </aside>
+  </div>
+
+  <script>
+    const items = ${sampleRecordsJson};
+    const showBeaconDot = ${useStatusBeacons ? 'true' : 'false'};
+    let currentState = 'ready';
+    const container = document.getElementById('state-container');
+    const totalEl = document.getElementById('kpi-total');
+    const backdrop = document.getElementById('drawer-backdrop');
+    const drawerTitle = document.getElementById('drawer-title');
+    const drawerMeta = document.getElementById('drawer-meta');
+    const drawerBadge = document.getElementById('drawer-badge');
+
+    function openDrawer(it) {
+      drawerTitle.textContent = it.title;
+      drawerMeta.textContent = it.meta;
+      drawerBadge.innerHTML = '<span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + it.tag.replace(/</g, '&lt;') + '</span>';
+      backdrop.classList.add('open');
+      backdrop.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeDrawer() {
+      backdrop.classList.remove('open');
+      backdrop.setAttribute('aria-hidden', 'true');
+    }
+
+    document.getElementById('drawer-close').addEventListener('click', closeDrawer);
+    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) closeDrawer(); });
+
+    function render() {
+      if (totalEl) totalEl.textContent = String(items.length);
+      if (currentState === 'loading') {
+        container.innerHTML = '<div class="list"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>';
+        return;
+      }
+      if (currentState === 'error') {
+        container.innerHTML = '<div class="banner-err">服务连接超时（模拟报错态），请保留输入内容后点击重试。</div>';
+        return;
+      }
+      if (currentState === 'empty' || items.length === 0) {
+        container.innerHTML = '<div class="empty-box">当前暂无记录，请在表单区录入第一条真实业务数据。</div>';
+        return;
+      }
+      container.innerHTML = '<div class="list">' + items.map(function (it, idx) {
+        return '<div class="item" data-idx="' + idx + '" style="animation-delay:calc(var(--ff-stagger-ms) * ' + idx + ')"><div><div class="item-title">' + it.title.replace(/</g, '&lt;') + '</div><div class="item-meta">' + it.meta.replace(/</g, '&lt;') + '</div></div><span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + it.tag.replace(/</g, '&lt;') + '</span></div>';
+      }).join('') + '</div>';
+      container.querySelectorAll('.item').forEach(function (el) {
+        el.addEventListener('click', function () {
+          const i = Number(el.getAttribute('data-idx'));
+          if (items[i]) openDrawer(items[i]);
+        });
+      });
+    }
+
+    document.querySelectorAll('.state-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        currentState = btn.getAttribute('data-state') || 'ready';
+        document.querySelectorAll('.state-btn').forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        render();
+      });
+    });
+
+    document.getElementById('proto-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const input = document.getElementById('title-input');
+      const val = (input.value || '').trim();
+      if (!val) return;
+      items.unshift({ title: val, tag: '新建', meta: '刚刚录入' });
+      input.value = '';
+      currentState = 'ready';
+      document.querySelectorAll('.state-btn').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-state') === 'ready');
+      });
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
+`;
+}
+
+function writeDesignContractFiles(
+  workspacePath: string,
+  spec: DesignSpec,
+  projectName: string
+): { tokensCssFile: string | null; designMdFile: string | null; filesWritten: string[] } {
+  const filesWritten: string[] = [];
+  if (spec.mode === 'none') {
+    return { tokensCssFile: null, designMdFile: null, filesWritten };
+  }
+
+  const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
+  let tokensCssFile: string | null = null;
+  let designMdFile: string | null = null;
+
+  // Always write .pipeline/DESIGN.md; for greenfield projects also write root DESIGN.md if absent
+  const designMd = buildDesignMarkdown(spec, projectName);
+  const pipelineMdAbs = path.join(workspacePath, PIPELINE_DESIGN_MD_REL);
+  fs.mkdirSync(path.dirname(pipelineMdAbs), { recursive: true });
+  fs.writeFileSync(pipelineMdAbs, designMd, 'utf8');
+  designMdFile = PIPELINE_DESIGN_MD_REL;
+  filesWritten.push(PIPELINE_DESIGN_MD_REL);
+
+  if (!spec.isBrownfield) {
+    const rootMdAbs = path.join(workspacePath, ROOT_DESIGN_MD_REL);
+    fs.writeFileSync(rootMdAbs, designMd, 'utf8');
+    filesWritten.push(ROOT_DESIGN_MD_REL);
+
+    const cssAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+    fs.writeFileSync(
+      cssAbs,
+      buildDesignTokensCss(spec.tokens, activeDir?.name ?? 'Custom', spec.motionProfile),
+      'utf8'
+    );
+    tokensCssFile = DESIGN_TOKENS_CSS_REL;
+    filesWritten.push(DESIGN_TOKENS_CSS_REL);
+  }
+
+  return { tokensCssFile, designMdFile, filesWritten };
+}
+
+/**
+ * Validates and persists user-imported design reference images (PNG/JPEG/WebP) and optional
+ * design notes / Design Tokens JSON into `.pipeline/design-refs/` and `.pipeline/design-spec.json`.
+ */
+export function saveImportedDesignAssets(
+  workspacePath: string,
+  input: DesignUploadInput,
+  context: {
+    projectName: string;
+    requirement: string;
+    isBrownfield: boolean;
+    targetType: TargetType;
+    requestedMode: DesignMode;
+  }
+): DesignSpec {
+  const refsDir = path.join(workspacePath, DESIGN_REFS_DIR_REL);
+  fs.mkdirSync(refsDir, { recursive: true });
+
+  if (input.clearExistingImages) {
+    for (const f of fs.readdirSync(refsDir)) {
+      if (isAllowedDesignRefFilename(f)) {
+        fs.rmSync(path.join(refsDir, f), { force: true });
+      }
+    }
+  }
+
+  const existingRefs = listDesignReferences(workspacePath);
+  const newImages = input.images ?? [];
+  if (newImages.length > 0 && existingRefs.length + newImages.length > MAX_DESIGN_IMAGES) {
+    throw new Error(`最多支持导入 ${MAX_DESIGN_IMAGES} 张设计稿参考图（当前已有 ${existingRefs.length} 张）`);
+  }
+
+  const savedRefs: DesignReferenceAsset[] = [...existingRefs];
+  const now = new Date().toISOString();
+
+  for (let i = 0; i < newImages.length; i += 1) {
+    const img = newImages[i]!;
+    const rawDataUrl = String(img.dataUrl ?? '').trim();
+    const b64Match = rawDataUrl.match(/^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+    const b64Payload = b64Match ? b64Match[1]!.replace(/\s+/g, '') : rawDataUrl.replace(/\s+/g, '');
+    if (!b64Payload || b64Payload.length > MAX_DESIGN_IMAGE_BYTES * 1.4) {
+      throw new Error('设计稿图片体积超过单张 4MB 上限或编码格式非法');
+    }
+    const buf = Buffer.from(b64Payload, 'base64');
+    if (buf.length === 0 || buf.length > MAX_DESIGN_IMAGE_BYTES) {
+      throw new Error('设计稿图片大小须在 1B ~ 4MB 之间');
+    }
+    const detected = detectImageMimeFromBuffer(buf);
+    if (!detected) {
+      throw new Error('仅支持有效的 PNG / JPEG / WebP 设计稿图片（文件头校验未通过）');
+    }
+
+    const baseSlug =
+      (img.name || img.label || `screen-${savedRefs.length + 1}`)
+        .toLowerCase()
+        .replace(/\.[a-z0-9]+$/i, '')
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24) || `screen-${savedRefs.length + 1}`;
+    const filename = `ref-${savedRefs.length + 1}-${baseSlug}.${detected.ext}`;
+    if (!isAllowedDesignRefFilename(filename)) {
+      throw new Error('生成的设计稿文件名不合法');
+    }
+
+    fs.writeFileSync(path.join(refsDir, filename), buf);
+    savedRefs.push({
+      filename,
+      label: (img.label || img.name || `设计稿 ${savedRefs.length + 1}`).trim().slice(0, 60),
+      mimeType: detected.mimeType,
+      bytes: buf.length,
+      uploadedAt: now,
+    });
+  }
+
+  const existingSpec = loadDesignSpec(workspacePath);
+  const designNotes =
+    input.designNotes !== undefined
+      ? input.designNotes?.trim().slice(0, 8000) || null
+      : existingSpec?.designNotes ?? null;
+  const referenceKind =
+    input.referenceKind !== undefined
+      ? normalizeDesignReferenceKind(input.referenceKind)
+      : existingSpec?.referenceKind ?? 'exact-mockup';
+
+  const requestedMode = input.designMode ?? context.requestedMode;
+  const effectiveMode = resolveEffectiveDesignMode({
+    requestedMode,
+    isBrownfield: context.isBrownfield,
+    targetType: context.targetType,
+    hasImportedRefs: savedRefs.length > 0,
+    hasImportedNotes: Boolean(designNotes),
+  });
+
+  const candidates =
+    existingSpec?.candidates?.length
+      ? existingSpec.candidates
+      : selectDesignCandidates(context.requirement);
+  const selectedDirectionId = existingSpec?.selectedDirectionId ?? candidates[0]!.id;
+  const baseTokens = existingSpec?.tokens ?? candidates[0]!.tokens;
+  const tokens = mergeCustomTokens(baseTokens, input.designTokensJson);
+  const existingStyle = context.isBrownfield ? scanExistingProjectStyle(workspacePath) : null;
+
+  const refKindLabel = referenceKind === 'style-moodboard' ? '风格情绪板' : '精确设计稿';
+  const summary =
+    effectiveMode === 'imported'
+      ? `已导入${refKindLabel}基线（${savedRefs.length} 张参考图${designNotes ? ' + 设计规范说明' : ''}），S4 编码与 S5 视觉 QA 将按此基线对齐。`
+      : effectiveMode === 'preserve-existing'
+        ? existingStyle?.summary || '存量项目保持现有风格，不生成新设计稿。'
+        : effectiveMode === 'none'
+          ? '纯后端 API 项目，无需前端视觉设计稿。'
+          : '新项目将在 S2 自动生成 3 套差异化美学方向与可交互 HTML 设计原型。';
+
+  const spec: DesignSpec = {
+    version: 2,
+    mode: effectiveMode,
+    requestedMode,
+    referenceKind,
+    isBrownfield: context.isBrownfield,
+    targetType: context.targetType,
+    generatedAt: now,
+    summary,
+    designNotes,
+    selectedDirectionId: effectiveMode === 'none' ? null : selectedDirectionId,
+    candidates: effectiveMode === 'generate' ? candidates : [],
+    tokens,
+    aestheticElements:
+      effectiveMode === 'none'
+        ? []
+        : selectAestheticElements(context.requirement, selectedDirectionId),
+    motionProfile: selectMotionProfile(context.requirement, selectedDirectionId),
+    antiSlopRules: [...CORE_ANTI_SLOP_RULES],
+    pages: existingSpec?.pages ?? buildDefaultPages(context.projectName, context.targetType),
+    existingStyle,
+    references: savedRefs,
+    prototypeFile: hasDesignPrototype(workspacePath) ? DESIGN_PROTOTYPE_REL : null,
+    tokensCssFile: null,
+    designMdFile: null,
+  };
+
+  const contract = writeDesignContractFiles(workspacePath, spec, context.projectName);
+  spec.tokensCssFile = contract.tokensCssFile;
+  spec.designMdFile = contract.designMdFile;
+
+  const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
+  fs.mkdirSync(path.dirname(specAbs), { recursive: true });
+  fs.writeFileSync(specAbs, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+  return spec;
+}
+
+/**
+ * Ensures `.pipeline/design-spec.json`, `.pipeline/DESIGN.md`, `.pipeline/design-tokens.css`,
+ * and (for greenfield UI projects without imported mockups) `.pipeline/design-prototype.html`
+ * exist after S2.
+ */
+export function ensureDesignArtifactsForS2(params: {
+  workspacePath: string;
+  projectName: string;
+  requirement: string;
+  requestedMode: DesignMode;
+  isBrownfield: boolean;
+  targetType: TargetType;
+}): { spec: DesignSpec; filesWritten: string[] } {
+  const { workspacePath, projectName, requirement, requestedMode, isBrownfield, targetType } = params;
+  const existingSpec = loadDesignSpec(workspacePath);
+  const refs = listDesignReferences(workspacePath);
+  const designNotes = existingSpec?.designNotes ?? null;
+  const referenceKind = existingSpec?.referenceKind ?? 'exact-mockup';
+
+  const effectiveMode = resolveEffectiveDesignMode({
+    requestedMode,
+    isBrownfield,
+    targetType,
+    hasImportedRefs: refs.length > 0,
+    hasImportedNotes: Boolean(designNotes),
+  });
+
+  const existingStyle =
+    effectiveMode === 'preserve-existing' || isBrownfield
+      ? scanExistingProjectStyle(workspacePath)
+      : null;
+
+  const candidates =
+    effectiveMode === 'generate'
+      ? existingSpec?.candidates?.length
+        ? existingSpec.candidates
+        : selectDesignCandidates(requirement)
+      : [];
+
+  const selectedDirectionId: DesignArchetypeId | null =
+    effectiveMode === 'generate'
+      ? existingSpec?.selectedDirectionId &&
+        candidates.some((c) => c.id === existingSpec.selectedDirectionId)
+        ? existingSpec.selectedDirectionId
+        : candidates[0]!.id
+      : null;
+
+  const activeCandidate = candidates.find((c) => c.id === selectedDirectionId) ?? candidates[0] ?? null;
+  const tokens =
+    activeCandidate?.tokens ??
+    existingSpec?.tokens ??
+    selectDesignCandidates(requirement)[0]!.tokens;
+  const pages = existingSpec?.pages ?? buildDefaultPages(projectName, targetType);
+  const filesWritten: string[] = [];
+
+  let prototypeFile: string | null = hasDesignPrototype(workspacePath) ? DESIGN_PROTOTYPE_REL : null;
+
+  const refKindLabel = referenceKind === 'style-moodboard' ? '风格情绪板' : '精确设计稿';
+  const summary =
+    effectiveMode === 'imported'
+      ? `采用已导入${refKindLabel}（${refs.length} 张参考图${designNotes ? ' + 设计说明' : ''}），S4 与 S5 视觉 QA 将按此对齐`
+      : effectiveMode === 'preserve-existing'
+        ? existingStyle?.summary || '存量旧项目保持现有风格，不生成新设计稿'
+        : effectiveMode === 'generate'
+          ? `已生成 3 套差异化反 AI 味视觉方向（默认推荐：${activeCandidate?.name ?? '定制方向'}），可在 Gate 1 一键切换并锁定`
+          : '纯后端 API 服务，跳过前端设计稿生成';
+
+  const spec: DesignSpec = {
+    version: 2,
+    mode: effectiveMode,
+    requestedMode,
+    referenceKind,
+    isBrownfield,
+    targetType,
+    generatedAt: new Date().toISOString(),
+    summary,
+    designNotes,
+    selectedDirectionId,
+    candidates,
+    tokens,
+    aestheticElements:
+      effectiveMode === 'none'
+        ? []
+        : selectAestheticElements(requirement, selectedDirectionId ?? 'calm-utility'),
+    motionProfile: selectMotionProfile(requirement, selectedDirectionId ?? 'calm-utility'),
+    antiSlopRules: [...CORE_ANTI_SLOP_RULES],
+    pages: effectiveMode === 'none' ? [] : pages,
+    existingStyle,
+    references: refs,
+    prototypeFile: null,
+    tokensCssFile: null,
+    designMdFile: null,
+  };
+
+  if (effectiveMode === 'generate') {
+    if (!prototypeFile) {
+      const html = buildInteractivePrototypeHtml({ projectName, requirement, spec });
+      const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+      fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
+      fs.writeFileSync(protoAbs, html, 'utf8');
+      prototypeFile = DESIGN_PROTOTYPE_REL;
+      filesWritten.push(DESIGN_PROTOTYPE_REL);
+    }
+  } else if (effectiveMode === 'preserve-existing' || effectiveMode === 'none') {
+    prototypeFile = null;
+  }
+
+  spec.prototypeFile = prototypeFile;
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName);
+  spec.tokensCssFile = contract.tokensCssFile;
+  spec.designMdFile = contract.designMdFile;
+  filesWritten.push(...contract.filesWritten);
+
+  const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
+  fs.mkdirSync(path.dirname(specAbs), { recursive: true });
+  fs.writeFileSync(specAbs, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+  filesWritten.push(DESIGN_SPEC_REL);
+
+  return { spec, filesWritten: [...new Set(filesWritten)] };
+}
+
+/**
+ * Renders the interactive HTML prototype for a specific candidate direction (live preview in Gate 1)
+ * without mutating workspace files, or falls back to the saved `.pipeline/design-prototype.html`.
+ */
+export function renderPrototypeHtmlForDirection(params: {
+  workspacePath: string;
+  projectName: string;
+  requirement: string;
+  directionId?: string | null;
+}): string | null {
+  const { workspacePath, projectName, requirement, directionId } = params;
+  const spec = loadDesignSpec(workspacePath);
+  if (directionId && spec?.candidates?.length) {
+    const match = spec.candidates.find((c) => c.id === directionId);
+    if (match) {
+      return buildInteractivePrototypeHtml({
+        projectName,
+        requirement,
+        spec,
+        directionOverride: match,
+      });
+    }
+  }
+  return readDesignPrototypeHtml(workspacePath);
+}
+
+/**
+ * Locks a user-selected aesthetic direction, modular aesthetic element mix, and/or motion preset
+ * in Gate 1, regenerating `.pipeline/design-prototype.html`, `.pipeline/design-tokens.css`,
+ * `DESIGN.md`, and `.pipeline/design-spec.json`.
+ */
+export function selectDesignDirectionForWorkspace(params: {
+  workspacePath: string;
+  projectName: string;
+  requirement: string;
+  directionId?: string | null;
+  aestheticElementIds?: string[] | null;
+  motionPresetId?: string | null;
+}): DesignSpec {
+  const { workspacePath, projectName, requirement, directionId, aestheticElementIds, motionPresetId } = params;
+  const spec = loadDesignSpec(workspacePath);
+  if (!spec) {
+    throw new Error('当前项目尚未生成设计规范');
+  }
+
+  let activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0] ?? null;
+
+  if (directionId) {
+    const chosen = spec.candidates.find((c) => c.id === directionId);
+    if (!chosen) {
+      throw new Error(`未知的设计方向：${directionId}`);
+    }
+    activeDir = chosen;
+    spec.selectedDirectionId = chosen.id;
+    spec.tokens = { ...chosen.tokens };
+    if (!aestheticElementIds) {
+      spec.aestheticElements = selectAestheticElements(requirement, chosen.id);
+    }
+    if (!motionPresetId) {
+      spec.motionProfile = selectMotionProfile(requirement, chosen.id);
+    }
+  }
+
+  if (Array.isArray(aestheticElementIds)) {
+    const valid = aestheticElementIds
+      .filter((id): id is AestheticElementId => id in AESTHETIC_ELEMENTS_LIBRARY)
+      .slice(0, 6);
+    spec.aestheticElements = valid.map((id) => AESTHETIC_ELEMENTS_LIBRARY[id]);
+  }
+
+  if (motionPresetId) {
+    if (!(motionPresetId in MOTION_PRESETS)) {
+      throw new Error(`未知的动效节奏：${motionPresetId}`);
+    }
+    spec.motionProfile = MOTION_PRESETS[motionPresetId as MotionPresetId];
+  }
+
+  spec.generatedAt = new Date().toISOString();
+  spec.summary = activeDir
+    ? `已锁定美学方向「${activeDir.name}」+ ${spec.aestheticElements.length} 个模块化原语 + ${spec.motionProfile.name}，已同步至 DESIGN.md 与 design-tokens.css`
+    : `已更新模块化美学原语（${spec.aestheticElements.length} 个）与动效节奏（${spec.motionProfile.name}）`;
+
+  if (spec.mode === 'generate' || hasDesignPrototype(workspacePath)) {
+    const html = buildInteractivePrototypeHtml({
+      projectName,
+      requirement,
+      spec,
+      directionOverride: activeDir,
+    });
+    const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+    fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
+    fs.writeFileSync(protoAbs, html, 'utf8');
+    spec.prototypeFile = DESIGN_PROTOTYPE_REL;
+  }
+
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName);
+  spec.tokensCssFile = contract.tokensCssFile;
+  spec.designMdFile = contract.designMdFile;
+
+  const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
+  fs.writeFileSync(specAbs, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+  return spec;
+}
+
+export function attachVisualDnaToDesignSpec(
+  workspacePath: string,
+  projectName: string,
+  visualDna: string
+): DesignSpec | null {
+  const spec = loadDesignSpec(workspacePath);
+  if (!spec) return null;
+  const clean = visualDna.trim().slice(0, 4000);
+  if (!clean) return spec;
+  spec.visualDna = clean;
+  spec.generatedAt = new Date().toISOString();
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName);
+  spec.tokensCssFile = contract.tokensCssFile;
+  spec.designMdFile = contract.designMdFile;
+  fs.writeFileSync(path.join(workspacePath, DESIGN_SPEC_REL), `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+  return spec;
+}
+
+const FRONTEND_EXTS = new Set(['.vue', '.tsx', '.jsx', '.html', '.css', '.scss']);
+const AUDIT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'data', '.pipeline']);
+
+const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
+  {
+    rule: 'SLOP_PURPLE_BLUE_GRADIENT',
+    regex:
+      /(?:from-(?:indigo|purple|violet|blue)-[4567]00[\s\S]{0,60}to-(?:purple|violet|pink|fuchsia|indigo)-[4567]00)|(?:linear-gradient\([^)]*(?:#6366f1|#8b5cf6|#a855f7)[^)]*(?:#8b5cf6|#a855f7|#ec4899|#3b82f6))/i,
+    detail: '检测到高频 AI 味蓝紫/紫粉渐变，建议改用 DESIGN.md 约定的克制 60-30-10 配色方案',
+  },
+  {
+    rule: 'SLOP_GENERIC_AI_COPY',
+    regex:
+      /\b(?:Lorem ipsum|Revolutionize your workflow|Seamless AI-powered|Supercharge your productivity)\b|一站式智能赋能|颠覆传统工作流/i,
+    detail: '检测到典型 AI 味空泛营销文案或 Lorem ipsum 占位文本，请替换为贴合业务的真实微文案',
+  },
+  {
+    rule: 'SLOP_EMOJI_UI_ICONS',
+    regex: /(?:🚀|✨|🔥|💡|🎯|⚡){2,}|<button[^>]*>\s*(?:🚀|✨|🔥|💡|🎯)/,
+    detail: '检测到按钮或界面中堆砌原始 Emoji 当图标，建议改用规范 SVG 图标或简洁文字',
+  },
+  {
+    rule: 'SLOP_TRANSITION_ALL',
+    regex: /\btransition\s*:\s*all\b|\btransition-all\b/i,
+    detail: '检测到 transition: all / transition-all，动效请明确限定 GPU 合成属性（transform / opacity）并遵循 design-tokens.css 动效时长',
+  },
+];
+
+/**
+ * Deterministic zero-cost Anti-Slop static audit on frontend UI files.
+ * Respects `onlyFiles` for brownfield diff-only enforcement and skips pure API / legacy untouched files.
+ */
+export function runAntiSlopAudit(
+  workspacePath: string,
+  options?: { onlyFiles?: string[] }
+): AntiSlopFinding[] {
+  if (!fs.existsSync(workspacePath)) return [];
+  const files: string[] = [];
+
+  if (options?.onlyFiles) {
+    for (const rel of options.onlyFiles) {
+      const abs = path.join(workspacePath, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile() && FRONTEND_EXTS.has(path.extname(abs).toLowerCase())) {
+        files.push(abs);
+      }
+    }
+  } else {
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (AUDIT_IGNORED_DIRS.has(entry.name)) continue;
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(abs);
+        else if (entry.isFile() && FRONTEND_EXTS.has(path.extname(entry.name).toLowerCase())) {
+          files.push(abs);
+        }
+      }
+    };
+    walk(workspacePath);
+  }
+
+  const findings: AntiSlopFinding[] = [];
+  for (const abs of files) {
+    let content: string;
+    try {
+      content = fs.readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const rel = path.relative(workspacePath, abs);
+    for (const rule of ANTI_SLOP_RULES) {
+      if (rule.regex.test(content)) {
+        findings.push({ file: rel, rule: rule.rule, detail: rule.detail });
+      }
+    }
+  }
+  return findings;
+}

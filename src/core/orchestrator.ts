@@ -16,6 +16,23 @@ import {
 } from './brownfield.js';
 import { buildCodeReviewReport, type CodeReviewReport } from './code-reviewer.js';
 import {
+  attachVisualDnaToDesignSpec,
+  ensureDesignArtifactsForS2,
+  hasDesignPrototype,
+  listDesignReferences,
+  loadDesignSpec,
+  normalizeDesignMode,
+  readDesignPrototypeHtml,
+  readDesignReferenceBuffer,
+  renderPrototypeHtmlForDirection,
+  saveImportedDesignAssets,
+  selectDesignDirectionForWorkspace,
+  type DesignReferenceAsset,
+  type DesignSpec,
+  type DesignUploadInput,
+} from './design-system.js';
+import { extractDesignVisualDnaWithVlm } from './visual-qa.js';
+import {
   computeWorkspaceStateHash,
   isLikelyTransientFlake,
   normalizeErrorFingerprint,
@@ -331,6 +348,7 @@ export class PipelineOrchestrator extends EventEmitter {
       sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
       sandboxImage,
       customCommands,
+      designMode: normalizeDesignMode(input.designMode),
       webhookUrl,
       repoUrl,
       gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
@@ -364,6 +382,17 @@ export class PipelineOrchestrator extends EventEmitter {
       cloneRepository(project.repoUrl, project.workspacePath);
       captureBrownfieldBaseline(project.workspacePath);
     }
+    if (input.designImport) {
+      const profile = this.resolveProjectProfile(project);
+      const isBrownfield = Boolean(project.repoUrl || hasExistingCodebase(project.workspacePath));
+      saveImportedDesignAssets(project.workspacePath, input.designImport, {
+        projectName: project.name,
+        requirement: project.requirement,
+        isBrownfield,
+        targetType: profile.targetType,
+        requestedMode: project.designMode,
+      });
+    }
     this.db.insertProject(project);
     return project;
   }
@@ -373,6 +402,17 @@ export class PipelineOrchestrator extends EventEmitter {
     if (project.repoUrl) {
       await cloneRepositoryAsync(project.repoUrl, project.workspacePath);
       captureBrownfieldBaseline(project.workspacePath);
+    }
+    if (input.designImport) {
+      const profile = this.resolveProjectProfile(project);
+      const isBrownfield = Boolean(project.repoUrl || hasExistingCodebase(project.workspacePath));
+      saveImportedDesignAssets(project.workspacePath, input.designImport, {
+        projectName: project.name,
+        requirement: project.requirement,
+        isBrownfield,
+        targetType: profile.targetType,
+        requestedMode: project.designMode,
+      });
     }
     this.db.insertProject(project);
     return project;
@@ -464,6 +504,8 @@ export class PipelineOrchestrator extends EventEmitter {
         input.customCommands !== undefined
           ? sanitizeCustomCommands(input.customCommands)
           : undefined,
+      designMode:
+        input.designMode !== undefined ? normalizeDesignMode(input.designMode) : undefined,
       webhookUrl: cleanWebhook,
       repoUrl: cleanRepoUrl,
       gitDeliveryMode:
@@ -1320,6 +1362,9 @@ export class PipelineOrchestrator extends EventEmitter {
     const lessons = listProjectLessons(project.workspacePath);
     const featureFlags = listFeatureFlags(project.workspacePath);
     const livePreview = this.previewManager?.getStatus(runId) ?? null;
+    const designSpec = loadDesignSpec(project.workspacePath);
+    const designProtoExists = hasDesignPrototype(project.workspacePath);
+    const designRefs = listDesignReferences(project.workspacePath);
 
     return {
       project,
@@ -1343,7 +1388,145 @@ export class PipelineOrchestrator extends EventEmitter {
       lessons,
       featureFlags,
       livePreview,
+      designSpec,
+      hasDesignPrototype: designProtoExists,
+      designRefs,
     };
+  }
+
+  getProjectDesign(projectId: string): {
+    designMode: ProjectRecord['designMode'];
+    designSpec: DesignSpec | null;
+    hasDesignPrototype: boolean;
+    designRefs: DesignReferenceAsset[];
+  } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    return {
+      designMode: project.designMode,
+      designSpec: loadDesignSpec(project.workspacePath),
+      hasDesignPrototype: hasDesignPrototype(project.workspacePath),
+      designRefs: listDesignReferences(project.workspacePath),
+    };
+  }
+
+  updateProjectDesign(
+    projectId: string,
+    input: DesignUploadInput,
+    actor = 'human-operator'
+  ): {
+    designMode: ProjectRecord['designMode'];
+    designSpec: DesignSpec;
+    hasDesignPrototype: boolean;
+    designRefs: DesignReferenceAsset[];
+  } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    const nextMode =
+      input.designMode !== undefined ? normalizeDesignMode(input.designMode) : project.designMode;
+    if (input.designMode !== undefined && nextMode !== project.designMode) {
+      this.db.updateProjectSettings(projectId, { designMode: nextMode });
+    }
+    const profile = this.resolveProjectProfile(project);
+    const baseline = loadBrownfieldBaseline(project.workspacePath);
+    const isBrownfield = Boolean(
+      baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
+    );
+    const spec = saveImportedDesignAssets(project.workspacePath, input, {
+      projectName: project.name,
+      requirement: project.requirement,
+      isBrownfield,
+      targetType: profile.targetType,
+      requestedMode: nextMode,
+    });
+    this.invalidateWorkspaceView(project.workspacePath);
+    if (project.latestRunId) {
+      const latestRun = this.db.getRun(project.latestRunId);
+      if (latestRun) {
+        this.recordAudit(
+          latestRun,
+          'design_assets_updated',
+          latestRun.currentStage,
+          actor,
+          `已更新项目设计配置（模式: ${spec.mode} · 参考图: ${spec.references.length} 张）`,
+          { mode: spec.mode, refCount: spec.references.length }
+        );
+      }
+    }
+    return {
+      designMode: nextMode,
+      designSpec: spec,
+      hasDesignPrototype: hasDesignPrototype(project.workspacePath),
+      designRefs: spec.references,
+    };
+  }
+
+  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null): string {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const html = directionId
+      ? renderPrototypeHtmlForDirection({
+          workspacePath: project.workspacePath,
+          projectName: project.name,
+          requirement: project.requirement,
+          directionId,
+        })
+      : readDesignPrototypeHtml(project.workspacePath);
+    if (!html) throw new Error('Design prototype not found');
+    return html;
+  }
+
+  selectDesignDirectionForRun(
+    runId: string,
+    options: {
+      directionId?: string | null;
+      aestheticElementIds?: string[] | null;
+      motionPresetId?: string | null;
+    },
+    actor = 'human-operator'
+  ): DesignSpec {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const updated = selectDesignDirectionForWorkspace({
+      workspacePath: project.workspacePath,
+      projectName: project.name,
+      requirement: project.requirement,
+      directionId: options.directionId,
+      aestheticElementIds: options.aestheticElementIds,
+      motionPresetId: options.motionPresetId,
+    });
+    this.invalidateWorkspaceView(project.workspacePath);
+    this.recordAudit(
+      run,
+      'design_direction_selected',
+      run.currentStage,
+      actor,
+      updated.summary,
+      {
+        directionId: updated.selectedDirectionId,
+        aestheticElements: updated.aestheticElements.map((e) => e.id),
+        motionPresetId: updated.motionProfile.id,
+      }
+    );
+    return updated;
+  }
+
+  readDesignReferenceForRun(
+    runId: string,
+    filename: string
+  ): { buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const safeName = path.basename(filename);
+    const ref = readDesignReferenceBuffer(project.workspacePath, safeName);
+    if (!ref) throw new Error(`Design reference not found: ${safeName}`);
+    return ref;
   }
 
   readScreenshotBuffer(runId: string, filename: string): Buffer {
@@ -1847,7 +2030,56 @@ export class PipelineOrchestrator extends EventEmitter {
         signal,
       });
       this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
-      return { summary: res.summary, artifacts: res.filesWritten };
+
+      const baseline = loadBrownfieldBaseline(project.workspacePath);
+      const isBrownfield = Boolean(
+        baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
+      );
+      const designOut = ensureDesignArtifactsForS2({
+        workspacePath: project.workspacePath,
+        projectName: project.name,
+        requirement: project.requirement,
+        requestedMode: project.designMode,
+        isBrownfield,
+        targetType: profile.targetType,
+      });
+      if (
+        designOut.spec.mode === 'imported' &&
+        designOut.spec.references.length > 0 &&
+        !designOut.spec.visualDna
+      ) {
+        const dna = await extractDesignVisualDnaWithVlm(project.workspacePath);
+        if (dna) {
+          attachVisualDnaToDesignSpec(project.workspacePath, project.name, dna);
+          this.recordAudit(
+            run,
+            'design_visual_dna_extracted',
+            stageId,
+            'visual-qa',
+            '已通过多模态 VLM 从导入设计稿中提取视觉 DNA 并写入 DESIGN.md',
+            { referenceCount: designOut.spec.references.length }
+          );
+        }
+      }
+      this.recordAudit(
+        run,
+        'design_spec_prepared',
+        stageId,
+        'design-system',
+        designOut.spec.summary,
+        {
+          mode: designOut.spec.mode,
+          isBrownfield,
+          hasPrototype: Boolean(designOut.spec.prototypeFile),
+          referenceCount: designOut.spec.references.length,
+        }
+      );
+
+      const allArtifacts = [...new Set([...res.filesWritten, ...designOut.filesWritten])];
+      return {
+        summary: `${res.summary}；${designOut.spec.summary}`,
+        artifacts: allArtifacts,
+      };
     }
 
     if (stageId === 'S3_TASKS_TESTS') {

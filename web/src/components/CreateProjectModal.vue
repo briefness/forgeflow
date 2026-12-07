@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type {
+  DesignMode,
+  DesignReferenceKind,
+  DesignUploadImageInput,
+} from '../../../src/core/design-system.js';
 import type { ProfileMeta } from '../../../src/core/profiles/types.js';
 import type { RunnerInfo } from '../../../src/core/runners/types.js';
 import type { SandboxMode } from '../../../src/core/sandbox.js';
@@ -34,6 +39,11 @@ const requestedProfileId = ref('auto');
 const runnerId = ref('builtin-sandbox');
 const sandboxMode = ref<SandboxMode>('host');
 const sandboxImage = ref('');
+const designMode = ref<DesignMode>('auto');
+const referenceKind = ref<DesignReferenceKind>('exact-mockup');
+const designNotes = ref('');
+const designImages = ref<DesignUploadImageInput[]>([]);
+const designUploadError = ref<string | null>(null);
 const customTestCmd = ref('');
 const customTypecheckCmd = ref('');
 const customBuildCmd = ref('');
@@ -110,6 +120,47 @@ function handleDialogClose() {
   emit('close');
 }
 
+async function handleDesignFilesSelected(ev: Event) {
+  designUploadError.value = null;
+  const input = ev.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = '';
+  if (files.length === 0) return;
+
+  for (const file of files) {
+    if (designImages.value.length >= 4) {
+      designUploadError.value = '最多支持导入 4 张设计稿参考图';
+      break;
+    }
+    if (!/^image\/(?:png|jpeg|webp)$/i.test(file.type)) {
+      designUploadError.value = `文件 ${file.name} 不受支持，仅支持 PNG / JPG / WebP 设计稿`;
+      continue;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      designUploadError.value = `文件 ${file.name} 超过 4MB 单张上限`;
+      continue;
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    designImages.value.push({
+      name: file.name,
+      label: file.name.replace(/\.[a-z0-9]+$/i, ''),
+      dataUrl,
+    });
+  }
+  if (designImages.value.length > 0 && designMode.value === 'auto') {
+    designMode.value = 'imported';
+  }
+}
+
+function removeDesignImage(idx: number) {
+  designImages.value.splice(idx, 1);
+}
+
 function handleSubmit() {
   const form = formRef.value;
   if (!form || !form.reportValidity()) return;
@@ -117,6 +168,8 @@ function handleSubmit() {
   if (customTestCmd.value.trim()) customCommands.test = customTestCmd.value.trim();
   if (customTypecheckCmd.value.trim()) customCommands.typecheck = customTypecheckCmd.value.trim();
   if (customBuildCmd.value.trim()) customCommands.build = customBuildCmd.value.trim();
+  const hasDesignImport =
+    designImages.value.length > 0 || designNotes.value.trim().length > 0;
   emit('submit', {
     name: name.value.trim(),
     requirement: requirement.value.trim(),
@@ -125,6 +178,15 @@ function handleSubmit() {
     sandboxMode: sandboxMode.value,
     sandboxImage: sandboxImage.value.trim() || null,
     customCommands: Object.keys(customCommands).length > 0 ? customCommands : null,
+    designMode: designMode.value,
+    designImport: hasDesignImport
+      ? {
+          designMode: designMode.value,
+          referenceKind: referenceKind.value,
+          designNotes: designNotes.value.trim() || null,
+          images: [...designImages.value],
+        }
+      : null,
     webhookUrl: webhookUrl.value.trim() || null,
     repoUrl: repoUrl.value.trim() || null,
     gitDeliveryMode: gitDeliveryMode.value,
@@ -145,6 +207,10 @@ function handleSubmit() {
   });
   name.value = '';
   requirement.value = '';
+  designMode.value = 'auto';
+  designNotes.value = '';
+  designImages.value = [];
+  designUploadError.value = null;
   webhookUrl.value = '';
   repoUrl.value = '';
   mobileDeviceEndpoint.value = '';
@@ -262,6 +328,83 @@ function handleSubmit() {
               Docker 容器断网沙箱 {{ dockerAvailable ? '· 就绪' : '· 未启动' }}
             </option>
           </select>
+        </div>
+      </div>
+
+      <div class="rounded-2xl p-4 surface-subtle space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <label for="design-mode-select" class="block text-sm font-semibold">
+              UI 设计策略 & 设计稿导入（可选）
+            </label>
+            <p class="text-xs text-[var(--text-muted)] mt-0.5">
+              新前端项目默认在 S2 自动生成可交互 HTML 原型供 Gate 1 拍板；存量旧仓库默认保持现有风格不重做设计稿；也支持直接导入 Figma/UI 截图。
+            </p>
+          </div>
+          <select id="design-mode-select" v-model="designMode" class="ff-input text-xs sm:w-56">
+            <option value="auto">智能自动（新项目出原型 / 旧项目保原风）</option>
+            <option value="generate">强制生成新项目设计原型</option>
+            <option value="preserve-existing">保持现有旧项目风格（不出新稿）</option>
+            <option value="imported">使用导入的设计稿基线</option>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="design-files-input" class="block text-xs font-medium mb-1">
+              导入设计稿参考图（PNG / JPG / WebP，最多 4 张，每张 ≤ 4MB）
+            </label>
+            <input
+              id="design-files-input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              class="block w-full text-xs text-[var(--text-muted)] file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-500/15 file:text-blue-700 dark:file:text-blue-300 hover:file:bg-blue-500/25"
+              @change="handleDesignFilesSelected"
+            />
+            <div v-if="designImages.length > 0" class="mt-2">
+              <label for="design-ref-kind" class="block text-[11px] text-[var(--text-muted)] mb-1">
+                参考图用途
+              </label>
+              <select id="design-ref-kind" v-model="referenceKind" class="ff-input text-xs">
+                <option value="exact-mockup">精确设计稿（按图还原布局、组件与配色）</option>
+                <option value="style-moodboard">风格情绪板（仅提取配色与气质，按新业务重构布局）</option>
+              </select>
+            </div>
+            <p v-if="designUploadError" class="text-xs text-rose-600 dark:text-rose-400 mt-1">
+              {{ designUploadError }}
+            </p>
+            <div v-if="designImages.length > 0" class="flex flex-wrap gap-2 mt-2">
+              <div
+                v-for="(img, idx) in designImages"
+                :key="`${img.name}-${idx}`"
+                class="relative group rounded-lg overflow-hidden ring-1 ring-slate-500/20 w-20 h-14 bg-slate-900/10"
+              >
+                <img :src="img.dataUrl" :alt="img.label || img.name" class="w-full h-full object-cover" />
+                <button
+                  type="button"
+                  aria-label="移除设计稿"
+                  class="absolute top-0.5 right-0.5 h-5 w-5 rounded-full bg-slate-900/80 text-white text-[10px] leading-none flex items-center justify-center"
+                  @click="removeDesignImage(idx)"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label for="design-notes-input" class="block text-xs font-medium mb-1">
+              设计规范 / 风格补充或 Design Tokens（可选）
+            </label>
+            <textarea
+              id="design-notes-input"
+              v-model="designNotes"
+              rows="2"
+              placeholder="例如：参考 Linear 深色风格，主色 #2563EB，圆角 12px，左侧固定 240px 导航栏..."
+              class="ff-input text-xs resize-y"
+            ></textarea>
+          </div>
         </div>
       </div>
 

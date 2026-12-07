@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import {
+  listDesignReferences,
+  loadDesignSpec,
+  readDesignReferenceBuffer,
+} from './design-system.js';
 import { fetchWithRetry } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { redactSecrets } from './security.js';
@@ -11,6 +16,7 @@ export type VisualQaCategory =
   | 'layout_overlap'
   | 'text_overflow'
   | 'missing_ui'
+  | 'design_mismatch'
   | 'visual_polish';
 
 export interface VisualQaFinding {
@@ -29,6 +35,7 @@ export interface VisualQaReport {
   score: number;
   summary: string;
   screenshotsInspected: string[];
+  designReferencesCompared?: string[];
   findings: VisualQaFinding[];
 }
 
@@ -159,6 +166,7 @@ function parseVlmJson(raw: string): {
     'layout_overlap',
     'text_overflow',
     'missing_ui',
+    'design_mismatch',
     'visual_polish',
   ]);
   const findings: VisualQaFinding[] = Array.isArray(parsed.findings)
@@ -195,16 +203,17 @@ function parseVlmJson(raw: string): {
 async function callVlmVisionApi(
   target: VlmProviderTarget,
   prompt: string,
-  images: { name: string; base64: string }[]
+  images: { name: string; base64: string; mimeType?: string }[]
 ): Promise<string> {
   if (target.provider === 'openai') {
     const base = target.baseUrl ?? 'https://api.openai.com/v1';
     const contentParts: Record<string, unknown>[] = [{ type: 'text', text: prompt }];
     for (const img of images) {
-      contentParts.push({ type: 'text', text: `Screenshot filename: ${img.name}` });
+      const mime = img.mimeType ?? 'image/png';
+      contentParts.push({ type: 'text', text: `Image label: ${img.name}` });
       contentParts.push({
         type: 'image_url',
-        image_url: { url: `data:image/png;base64,${img.base64}`, detail: 'low' },
+        image_url: { url: `data:${mime};base64,${img.base64}`, detail: 'low' },
       });
     }
     const res = await fetchWithRetry(
@@ -239,10 +248,11 @@ async function callVlmVisionApi(
     const base = target.baseUrl ?? 'https://api.anthropic.com/v1';
     const contentParts: Record<string, unknown>[] = [{ type: 'text', text: prompt }];
     for (const img of images) {
-      contentParts.push({ type: 'text', text: `Screenshot filename: ${img.name}` });
+      const mime = img.mimeType ?? 'image/png';
+      contentParts.push({ type: 'text', text: `Image label: ${img.name}` });
       contentParts.push({
         type: 'image',
-        source: { type: 'base64', media_type: 'image/png', data: img.base64 },
+        source: { type: 'base64', media_type: mime, data: img.base64 },
       });
     }
     const res = await fetchWithRetry(
@@ -271,8 +281,9 @@ async function callVlmVisionApi(
 
   const parts: Record<string, unknown>[] = [{ text: prompt }];
   for (const img of images) {
-    parts.push({ text: `Screenshot filename: ${img.name}` });
-    parts.push({ inlineData: { mimeType: 'image/png', data: img.base64 } });
+    const mime = img.mimeType ?? 'image/png';
+    parts.push({ text: `Image label: ${img.name}` });
+    parts.push({ inlineData: { mimeType: mime, data: img.base64 } });
   }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     target.model
@@ -381,17 +392,41 @@ export async function runVisualQa(
     };
   }
 
+  const designSpec = loadDesignSpec(workspacePath);
+  const designRefAssets = listDesignReferences(workspacePath).slice(0, 2);
+  const designRefImages: { name: string; base64: string; mimeType: string }[] = [];
+  for (const refAsset of designRefAssets) {
+    try {
+      const loaded = readDesignReferenceBuffer(workspacePath, refAsset.filename);
+      if (loaded) {
+        designRefImages.push({
+          name: `[DESIGN_REFERENCE] ${refAsset.label} (${refAsset.filename})`,
+          base64: loaded.buffer.toString('base64'),
+          mimeType: loaded.mimeType,
+        });
+      }
+    } catch {
+      // ignore corrupted optional reference
+    }
+  }
+  const designRefNames = designRefAssets.map((r) => r.filename);
+
   const provider = resolveVlmProvider();
   if (!provider) {
     const dims = validImages.map((i) => `${i.name}(${i.width}×${i.height})`).join(', ');
+    const refNote =
+      designRefNames.length > 0
+        ? `；已挂载 ${designRefNames.length} 张导入设计稿待 VLM 双图对比`
+        : '';
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(),
       mode: 'deterministic_fallback',
       provider: 'png-integrity-fallback',
       passed: true,
       score: 100,
-      summary: `已完成 ${validImages.length} 张真实截图 PNG 完整性校验（${dims}）；未配置视觉模型 API Key，已自动降级（配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 即可开启多模态 VLM 看图验收）`,
+      summary: `已完成 ${validImages.length} 张真实截图 PNG 完整性校验（${dims}）${refNote}；未配置视觉模型 API Key，已自动降级（配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 即可开启多模态 VLM 看图验收）`,
       screenshotsInspected: shotNames,
+      designReferencesCompared: designRefNames.length > 0 ? designRefNames : undefined,
       findings: [],
     };
     return {
@@ -412,20 +447,45 @@ export async function runVisualQa(
     ? redactSecrets(fs.readFileSync(prdPath, 'utf8')).slice(0, 1200)
     : '(no PRD summary)';
 
+  const designPromptLines: string[] = [];
+  if (designRefImages.length > 0) {
+    if (designSpec?.referenceKind === 'style-moodboard') {
+      designPromptLines.push(
+        'IMPORTED STYLE MOODBOARD COMPARISON: Images labeled [DESIGN_REFERENCE] are visual style moodboards (not exact wireframes). Verify that the runtime screenshots carry a coherent palette, typography craft, and spacing feel inspired by the moodboard without looking like generic purple/blue AI slop. Report severe style clash as category="design_mismatch" (warning).'
+      );
+    } else {
+      designPromptLines.push(
+        'IMPORTED DESIGN MOCKUP COMPARISON: Images labeled [DESIGN_REFERENCE] are the approved target design mockups. Compare the actual runtime screenshots against them for layout hierarchy, color palette, and key UI sections. Report severe structural/brand deviations as category="design_mismatch" (warning unless core UI is completely broken or missing).'
+      );
+    }
+  } else if (designSpec?.mode === 'preserve-existing') {
+    designPromptLines.push(
+      'BROWNFIELD LEGACY PROJECT: This project preserves its existing visual style. Do NOT penalize legacy aesthetics; focus on real visual regressions (blank screen, overlap, overflow, broken controls).'
+    );
+  } else if (designSpec?.mode === 'generate') {
+    designPromptLines.push(
+      `GREENFIELD ANTI-SLOP DESIGN CONTRACT: Primary=${designSpec.tokens.primaryColor}, Accent=${designSpec.tokens.accentColor}, Bg=${designSpec.tokens.backgroundColor}, StyleTone=${designSpec.tokens.styleTone}. Flag generic purple/blue AI-slop gradients or placeholder Lorem ipsum copy as warning (category="visual_polish").`
+    );
+  }
+  if (designSpec?.designNotes) {
+    designPromptLines.push(`Design Notes: ${redactSecrets(designSpec.designNotes).slice(0, 500)}`);
+  }
+
   const prompt = [
     'Inspect these real screenshots captured during staging verification.',
     'Check for: (1) blank/white crash screen, (2) severe layout overlap or clipped/occluded buttons, (3) garbled tofu boxes or overflowing text, (4) completely missing primary UI controls described in the requirement.',
-    'Respond ONLY with JSON: { "passed": boolean, "score": number (0-100), "summary": "string", "findings": [{ "screenshot": "filename.png", "severity": "critical"|"warning", "category": "blank_screen"|"layout_overlap"|"text_overflow"|"missing_ui"|"visual_polish", "title": "string", "detail": "string" }] }.',
+    ...designPromptLines,
+    'Respond ONLY with JSON: { "passed": boolean, "score": number (0-100), "summary": "string", "findings": [{ "screenshot": "filename.png", "severity": "critical"|"warning", "category": "blank_screen"|"layout_overlap"|"text_overflow"|"missing_ui"|"design_mismatch"|"visual_polish", "title": "string", "detail": "string" }] }.',
     'Set passed=false ONLY for critical visual regressions (blank screen, broken layout overlap, unreadable garbled text, missing core interactive UI). Clean minimal styling is acceptable.',
     `\nRequirement summary:\n${prdSnippet}`,
   ].join('\n');
 
   try {
-    const raw = await callVlmVisionApi(
-      provider,
-      prompt,
-      validImages.map((i) => ({ name: i.name, base64: i.base64 }))
-    );
+    const vlmImages = [
+      ...designRefImages,
+      ...validImages.map((i) => ({ name: i.name, base64: i.base64, mimeType: 'image/png' })),
+    ];
+    const raw = await callVlmVisionApi(provider, prompt, vlmImages);
     const parsed = parseVlmJson(raw);
     if (!parsed) {
       throw new Error('VLM 返回了无法解析的非 JSON 响应');
@@ -440,9 +500,10 @@ export async function runVisualQa(
       summary:
         parsed.summary ||
         (parsed.passed
-          ? `VLM 多模态视觉验收通过（${parsed.score}/100，检查 ${validImages.length} 张真实截图，零严重排版/白屏缺陷）`
+          ? `VLM 多模态视觉验收通过（${parsed.score}/100，检查 ${validImages.length} 张真实截图${designRefNames.length > 0 ? `并对比 ${designRefNames.length} 张设计稿` : ''}，零严重排版/白屏缺陷）`
           : `VLM 多模态视觉验收发现严重缺陷（${parsed.findings.filter((f) => f.severity === 'critical').length} 项 Critical）`),
       screenshotsInspected: shotNames,
+      designReferencesCompared: designRefNames.length > 0 ? designRefNames : undefined,
       findings: parsed.findings,
     };
 
@@ -493,5 +554,68 @@ export async function runVisualQa(
         detail: report.summary,
       },
     };
+  }
+}
+
+/**
+ * Uses any configured multimodal VLM to inspect imported design references / moodboards
+ * and extract structured Visual DNA (exact palette, typography feel, spacing density, grid,
+ * borders/shadows, and motion cues) into DESIGN.md for text-only S4 coding runners.
+ * Gracefully returns null when no VLM key is configured.
+ */
+export async function extractDesignVisualDnaWithVlm(workspacePath: string): Promise<string | null> {
+  const provider = resolveVlmProvider();
+  if (!provider) return null;
+
+  const refs = listDesignReferences(workspacePath).slice(0, 2);
+  if (refs.length === 0) return null;
+
+  const images: { name: string; base64: string; mimeType: string }[] = [];
+  for (const r of refs) {
+    try {
+      const loaded = readDesignReferenceBuffer(workspacePath, r.filename);
+      if (loaded) {
+        images.push({
+          name: `${r.label} (${r.filename})`,
+          base64: loaded.buffer.toString('base64'),
+          mimeType: loaded.mimeType,
+        });
+      }
+    } catch {
+      // ignore corrupted reference
+    }
+  }
+  if (images.length === 0) return null;
+
+  const spec = loadDesignSpec(workspacePath);
+  const modeNote =
+    spec?.referenceKind === 'style-moodboard'
+      ? 'These images are STYLE MOODBOARDS. Focus on color palette, typography pairing, whitespace rhythm, border/shadow craft, and micro-interaction feel.'
+      : 'These images are EXACT DESIGN MOCKUPS. Extract exact color hex codes, layout grid hierarchy, component proportions, typography scale, border/shadow treatment, and key interactive zones.';
+
+  const prompt = [
+    modeNote,
+    'Respond ONLY with JSON: { "palette": "string", "typography": "string", "layout": "string", "craftDetails": "string", "motionCues": "string" }.',
+  ].join('\n');
+
+  try {
+    const raw = await callVlmVisionApi(provider, prompt, images);
+    const cleaned = raw
+      .trim()
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/, '')
+      .trim();
+    const parsed = JSON.parse(cleaned) as Record<string, string>;
+    const lines = [
+      parsed.palette ? `- **提取色板**: ${parsed.palette}` : null,
+      parsed.typography ? `- **字体与层级**: ${parsed.typography}` : null,
+      parsed.layout ? `- **栅格与布局结构**: ${parsed.layout}` : null,
+      parsed.craftDetails ? `- **边框 / 阴影 / 留白工艺**: ${parsed.craftDetails}` : null,
+      parsed.motionCues ? `- **建议微动效气质**: ${parsed.motionCues}` : null,
+    ].filter(Boolean);
+    return lines.length > 0 ? lines.join('\n') : null;
+  } catch {
+    return null;
   }
 }

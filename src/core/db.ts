@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { LoopGuardVerdict } from './anti-loop.js';
 import type { UserRecord, UserRole } from './auth.js';
 import type { ProjectCustomCommands } from './brownfield.js';
+import { normalizeDesignMode } from './design-system.js';
 import type { SandboxMode } from './sandbox.js';
 import type {
   AuditEventRecord,
@@ -80,6 +81,7 @@ export class ForgeFlowDB {
         sandbox_mode TEXT NOT NULL DEFAULT 'host',
         sandbox_image TEXT,
         custom_commands_json TEXT,
+        design_mode TEXT NOT NULL DEFAULT 'auto',
         webhook_url TEXT,
         repo_url TEXT,
         git_delivery_mode TEXT NOT NULL DEFAULT 'direct-push',
@@ -211,6 +213,7 @@ export class ForgeFlowDB {
     this.ensureColumn('projects', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'host'");
     this.ensureColumn('projects', 'sandbox_image', 'TEXT');
     this.ensureColumn('projects', 'custom_commands_json', 'TEXT');
+    this.ensureColumn('projects', 'design_mode', "TEXT NOT NULL DEFAULT 'auto'");
     this.ensureColumn('projects', 'webhook_url', 'TEXT');
     this.ensureColumn('projects', 'repo_url', 'TEXT');
     this.ensureColumn('projects', 'git_delivery_mode', "TEXT NOT NULL DEFAULT 'direct-push'");
@@ -436,14 +439,14 @@ export class ForgeFlowDB {
       .prepare(
         `INSERT INTO projects (
           id, name, slug, requirement, requested_profile_id, resolved_profile_id,
-          workspace_path, runner_id, sandbox_mode, sandbox_image, custom_commands_json, webhook_url, repo_url,
+          workspace_path, runner_id, sandbox_mode, sandbox_image, custom_commands_json, design_mode, webhook_url, repo_url,
           git_delivery_mode, canary_enabled, freeze_windows,
           mobile_test_target, mobile_device_endpoint, mobile_strict_real_device,
           deploy_target, deploy_endpoint, app_start_command, app_health_path,
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
           require_gate_1, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -457,6 +460,7 @@ export class ForgeFlowDB {
         project.sandboxMode,
         project.sandboxImage,
         project.customCommands ? JSON.stringify(project.customCommands) : null,
+        project.designMode,
         project.webhookUrl,
         project.repoUrl,
         project.gitDeliveryMode,
@@ -534,6 +538,7 @@ export class ForgeFlowDB {
         | 'sandboxMode'
         | 'sandboxImage'
         | 'customCommands'
+        | 'designMode'
         | 'webhookUrl'
         | 'repoUrl'
         | 'gitDeliveryMode'
@@ -561,7 +566,7 @@ export class ForgeFlowDB {
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, sandbox_image = ?, custom_commands_json = ?, webhook_url = ?,
+         SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, sandbox_image = ?, custom_commands_json = ?, design_mode = ?, webhook_url = ?,
              repo_url = ?, git_delivery_mode = ?, canary_enabled = ?, freeze_windows = ?,
              mobile_test_target = ?, mobile_device_endpoint = ?,
              mobile_strict_real_device = ?, deploy_target = ?, deploy_endpoint = ?,
@@ -584,6 +589,7 @@ export class ForgeFlowDB {
           : current.customCommands
             ? JSON.stringify(current.customCommands)
             : null,
+        patch.designMode ?? current.designMode,
         patch.webhookUrl !== undefined ? patch.webhookUrl : current.webhookUrl,
         patch.repoUrl !== undefined ? patch.repoUrl : current.repoUrl,
         patch.gitDeliveryMode ?? current.gitDeliveryMode,
@@ -983,6 +989,7 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     customCommands: r.custom_commands_json
       ? (JSON.parse(String(r.custom_commands_json)) as ProjectCustomCommands)
       : null,
+    designMode: normalizeDesignMode(r.design_mode ? String(r.design_mode) : null),
     webhookUrl: r.webhook_url ? String(r.webhook_url) : null,
     repoUrl: r.repo_url ? String(r.repo_url) : null,
     gitDeliveryMode: r.git_delivery_mode === 'pull-request' ? 'pull-request' : 'direct-push',

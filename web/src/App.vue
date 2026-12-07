@@ -333,12 +333,27 @@ async function openWorkspaceFile(relPath: string, options?: { silent?: boolean }
 async function handleCreateProject(payload: CreateProjectInput & { autoStart: boolean }) {
   submitting.value = true;
   try {
-    const { project, run } = await api.createProject(payload);
+    const { designImport, ...basePayload } = payload;
+    const hasDesignAssets = Boolean(
+      designImport && ((designImport.images?.length ?? 0) > 0 || designImport.designNotes)
+    );
+    const created = await api.createProject({
+      ...basePayload,
+      autoStart: hasDesignAssets ? false : basePayload.autoStart,
+    });
+    let run = created.run;
+    if (hasDesignAssets && designImport) {
+      await api.updateProjectDesign(created.project.id, designImport);
+      if (basePayload.autoStart !== false) {
+        const started = await api.startRun(created.project.id);
+        run = started.run;
+      }
+    }
     modalOpen.value = false;
     await refreshSidebarOnly();
-    selectedProjectId.value = project.id;
-    selectedRunId.value = run?.id ?? project.latestRunId;
-    showToast(`项目「${project.name}」已创建并进入调度队列`);
+    selectedProjectId.value = created.project.id;
+    selectedRunId.value = run?.id ?? created.project.latestRunId;
+    showToast(`项目「${created.project.name}」已创建并进入调度队列`);
   } catch (err) {
     showToast(err instanceof Error ? err.message : '创建失败');
   } finally {
@@ -435,14 +450,40 @@ async function handleDeleteSecret(key: string) {
   showToast(`已删除环境变量 ${key}`);
 }
 
+async function handleUpdateDesignComposition(payload: {
+  directionId?: string;
+  aestheticElementIds?: string[];
+  motionPresetId?: string;
+}) {
+  if (!runDetail.value || gateBusy.value) return;
+  gateBusy.value = true;
+  try {
+    const { designSpec } = await api.selectDesignDirection(runDetail.value.run.id, payload);
+    runDetail.value = {
+      ...runDetail.value,
+      designSpec,
+      hasDesignPrototype: Boolean(designSpec.prototypeFile),
+    };
+    showToast(designSpec.summary);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '更新设计组合失败');
+  } finally {
+    gateBusy.value = false;
+  }
+}
+
 async function handleSaveProjectSettings(patch: UpdateProjectInput) {
   if (!selectedProject.value) return;
   settingsSaving.value = true;
   try {
-    await api.updateProject(selectedProject.value.id, patch);
+    const { designImport, ...settingsPatch } = patch;
+    await api.updateProject(selectedProject.value.id, settingsPatch);
+    if (designImport) {
+      await api.updateProjectDesign(selectedProject.value.id, designImport);
+    }
     settingsModalOpen.value = false;
     await refreshProjectsAndRun();
-    showToast('项目运行策略已更新');
+    showToast(designImport ? '项目配置与设计稿基线已更新' : '项目运行策略已更新');
   } catch (err) {
     showToast(err instanceof Error ? err.message : '保存配置失败');
   } finally {
@@ -1295,7 +1336,14 @@ onBeforeUnmount(() => {
           v-if="pendingGate && canWrite"
           :gate="pendingGate"
           :busy="gateBusy"
+          :run-id="runDetail?.run.id"
+          :design-spec="runDetail?.designSpec"
+          :has-design-prototype="runDetail?.hasDesignPrototype"
+          :design-refs="runDetail?.designRefs"
+          :available-aesthetic-elements="meta?.designCatalog?.aestheticElements"
+          :available-motion-presets="meta?.designCatalog?.motionPresets"
           @resolve="handleResolveGate"
+          @update-design="handleUpdateDesignComposition"
         />
 
         <section

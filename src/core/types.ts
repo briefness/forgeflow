@@ -1,6 +1,12 @@
 import type { LoopGuardVerdict } from './anti-loop.js';
 import type { ProjectCustomCommands } from './brownfield.js';
 import type { CodeReviewReport } from './code-reviewer.js';
+import type {
+  DesignMode,
+  DesignReferenceAsset,
+  DesignSpec,
+  DesignUploadInput,
+} from './design-system.js';
 import type { LessonRecord } from './lessons-memory.js';
 import type { LivePreviewInfo } from './preview-manager.js';
 import type { QualityScorecard } from './quality-gate.js';
@@ -38,12 +44,12 @@ export const PIPELINE_STAGES: readonly {
   {
     id: 'S2_ARCH_DB',
     order: 2,
-    label: '架构 & 数据库设计',
-    description: '生成系统架构、DDL 表结构、OpenAPI 契约与可量化验收标准',
+    label: '架构 & 设计规范',
+    description: '生成系统架构、DDL 表结构、OpenAPI 契约与 UI 设计规范/原型（旧项目自动保持原风格）',
     gateAfter: {
       id: 'GATE_1_SPEC',
-      title: '人工卡点 1：确认 PRD、数据库 Schema 与验收标准',
-      description: '冻结核心表结构与验收口径后再进入编码，避免后续返工与意图漂移。',
+      title: '人工卡点 1：确认 PRD、架构 Schema 与 UI 设计稿',
+      description: '冻结核心表结构、验收口径与前端设计原型/导入设计稿后再进入编码，避免返工与意图漂移。',
     },
   },
   {
@@ -222,6 +228,7 @@ export interface ProjectRecord {
   sandboxMode: SandboxMode;
   sandboxImage: string | null;
   customCommands: ProjectCustomCommands | null;
+  designMode: DesignMode;
   webhookUrl: string | null;
   repoUrl: string | null;
   gitDeliveryMode: GitDeliveryMode;
@@ -387,6 +394,8 @@ export interface CreateProjectInput {
   sandboxMode?: SandboxMode;
   sandboxImage?: string | null;
   customCommands?: ProjectCustomCommands | null;
+  designMode?: DesignMode;
+  designImport?: DesignUploadInput | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;
@@ -416,6 +425,8 @@ export interface UpdateProjectInput {
   sandboxMode?: SandboxMode;
   sandboxImage?: string | null;
   customCommands?: ProjectCustomCommands | null;
+  designMode?: DesignMode;
+  designImport?: DesignUploadInput | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
   gitDeliveryMode?: GitDeliveryMode;
@@ -469,6 +480,9 @@ export interface RunDetail {
   lessons: LessonRecord[];
   featureFlags: FeatureFlagRecord[];
   livePreview: LivePreviewInfo | null;
+  designSpec: DesignSpec | null;
+  hasDesignPrototype: boolean;
+  designRefs: DesignReferenceAsset[];
 }
 
 export interface PipelineStreamEvent {

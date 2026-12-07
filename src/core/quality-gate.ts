@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { runAntiSlopAudit } from './design-system.js';
 import type { TargetType } from './types.js';
 
 export interface QualityIssue {
@@ -303,6 +304,22 @@ export function evaluateWorkspaceQuality(
         ...issue,
         severity: 'warning',
         detail: isBrownfield ? `[存量仓库提示] ${issue.detail}` : issue.detail,
+      });
+    }
+  }
+
+  // Deterministic Anti-Slop design craft audit (non-blocking warnings for UI targets)
+  if (targetType !== 'api') {
+    const slopFindings = runAntiSlopAudit(workspacePath, {
+      onlyFiles: options?.changedFilesOnly ?? undefined,
+    });
+    for (const f of slopFindings) {
+      warnings.push({
+        severity: 'warning',
+        category: 'product_readiness',
+        file: f.file,
+        rule: f.rule,
+        detail: f.detail,
       });
     }
   }

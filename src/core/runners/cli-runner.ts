@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
+import { loadBrownfieldBaseline } from '../brownfield.js';
+import { loadDesignSpec } from '../design-system.js';
 import { buildRepoMap } from '../repo-map.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 
@@ -18,8 +20,12 @@ export interface CliRunnerOptions {
 const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
 const PRIORITY_CONTEXT_FILES = [
   '.pipeline/lessons-learned.md',
+  'DESIGN.md',
+  '.pipeline/DESIGN.md',
   '.pipeline/01-prd.md',
   '.pipeline/02-spec.md',
+  '.pipeline/design-spec.json',
+  '.pipeline/design-tokens.css',
   '.pipeline/schema.sql',
   '.pipeline/03-tasks.json',
   '.pipeline/acceptance-scenarios.json',
@@ -229,16 +235,44 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
       '\nWrite .pipeline/01-prd.md and .pipeline/stack.json detailing requirements, edge cases, and selected stack profile.'
     );
   } else if (ctx.stageId === 'S2_ARCH_DB') {
+    const existingDesign = loadDesignSpec(ctx.workspacePath);
+    const bf = loadBrownfieldBaseline(ctx.workspacePath);
+    const isBrownfield = Boolean(bf?.isBrownfield);
+    let designHint = '';
+    if (existingDesign?.mode === 'imported') {
+      designHint =
+        ' An imported design baseline already exists in .pipeline/design-spec.json (and .pipeline/design-refs/); reference and preserve it in .pipeline/02-spec.md.';
+    } else if (isBrownfield || existingDesign?.mode === 'preserve-existing') {
+      designHint =
+        ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
+    } else if (ctx.profile.targetType !== 'api') {
+      designHint =
+        ' For this greenfield UI project, you may also produce a self-contained interactive HTML prototype at .pipeline/design-prototype.html (covering ready/empty/loading/error states) aligned with .pipeline/02-spec.md.';
+    }
     lines.push(
-      '\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).'
+      `\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(
       '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items, and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios derived from the PRD.'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+    const designSpec = loadDesignSpec(ctx.workspacePath);
+    let designRule = '';
+    if (designSpec?.mode === 'preserve-existing') {
+      designRule =
+        ' UI Rule (Brownfield): STRICTLY preserve the existing repository visual style, CSS variables, DESIGN.md (if any), and component libraries documented in .pipeline/design-spec.json. Do NOT redesign existing pages or add conflicting UI frameworks.';
+    } else if (designSpec?.mode === 'imported') {
+      designRule =
+        designSpec.referenceKind === 'style-moodboard'
+          ? ' UI Rule (Style Moodboard): Extract the visual mood, palette, typography, and spacing craft from .pipeline/DESIGN.md & .pipeline/design-refs/, while designing a domain-authentic layout for the requirement. Anti-Slop: NO generic purple/blue gradients, NO emoji icons, NO Lorem ipsum/cliché copy.'
+          : ' UI Rule (Imported Exact Mockup): Closely match the imported mockup layout, hierarchy, and design tokens in .pipeline/DESIGN.md & .pipeline/design-refs/. Anti-Slop: NO placeholder copy or generic purple gradients.';
+    } else if (designSpec?.mode === 'generate') {
+      designRule =
+        ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
+    }
     lines.push(
-      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/02-spec.md and keep profile scripts working. Do NOT modify locked acceptance test files.`
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/02-spec.md and keep profile scripts working. Do NOT modify locked acceptance test files.${designRule}`
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
     lines.push(

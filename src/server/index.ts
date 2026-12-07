@@ -11,6 +11,11 @@ import {
   type UserRole,
 } from '../core/auth.js';
 import { handleChatOpsWebhook } from '../core/chatops.js';
+import {
+  listAllAestheticElements,
+  listAllMotionPresets,
+  type DesignUploadInput,
+} from '../core/design-system.js';
 import { ForgeFlowDB } from '../core/db.js';
 import { listReleaseTagsAsync } from '../core/git.js';
 import {
@@ -518,6 +523,10 @@ export function createForgeFlowServer(options?: {
             mobileToolchain: detectMobileToolchain(),
             mobileTestTargets: MOBILE_TEST_TARGETS,
             deployTargets: DEPLOY_TARGETS,
+            designCatalog: {
+              aestheticElements: listAllAestheticElements(),
+              motionPresets: listAllMotionPresets(),
+            },
             queue: orchestrator.getQueueStatus(),
             teamAuthActive: auth.isTeamAuthActive(),
             currentUser: actor,
@@ -636,6 +645,26 @@ export function createForgeFlowServer(options?: {
             }
             const deleted = orchestrator.deleteProject(projectId, actorTag);
             return sendJson(res, deleted ? 200 : 404, { deleted });
+          }
+        }
+
+        // ---- Project Design Spec & Mockup Import ----
+        const designMatch = pathname.match(/^\/api\/projects\/([^/]+)\/design$/);
+        if (designMatch) {
+          const projectId = decodeURIComponent(designMatch[1]!);
+          const project = db.getProject(projectId);
+          if (!project) return sendJson(res, 404, { error: 'Project not found' });
+          if (method === 'GET') {
+            return sendJson(res, 200, orchestrator.getProjectDesign(projectId));
+          }
+          if (method === 'POST') {
+            if (!canWriteProjects(actor.role)) {
+              return sendJson(res, 403, { error: '权限不足：viewer 角色不可上传或修改设计稿' });
+            }
+            const designMaxBytes = Math.max(maxBodyBytes, 16 * 1024 * 1024);
+            const body = await readJsonBody<DesignUploadInput>(req, designMaxBytes);
+            const updated = orchestrator.updateProjectDesign(projectId, body, actorTag);
+            return sendJson(res, 200, updated);
           }
         }
 
@@ -1018,6 +1047,69 @@ export function createForgeFlowServer(options?: {
             'content-length': String(png.length),
           });
           res.end(png);
+          return;
+        }
+
+        const designProtoMatch = pathname.match(/^\/api\/runs\/([^/]+)\/design-prototype$/);
+        if (designProtoMatch && method === 'GET') {
+          const runId = decodeURIComponent(designProtoMatch[1]!);
+          const directionId = url.searchParams.get('direction');
+          const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId);
+          const buf = Buffer.from(html, 'utf8');
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'x-frame-options': 'SAMEORIGIN',
+            'content-security-policy':
+              "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'content-length': String(buf.length),
+          });
+          res.end(buf);
+          return;
+        }
+
+        const designDirectionMatch = pathname.match(/^\/api\/runs\/([^/]+)\/design-direction$/);
+        if (designDirectionMatch && method === 'POST') {
+          if (!canWriteProjects(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：viewer 角色不可切换设计方向' });
+          }
+          const runId = decodeURIComponent(designDirectionMatch[1]!);
+          const body = await readJsonBody<{
+            directionId?: string;
+            aestheticElementIds?: string[];
+            motionPresetId?: string;
+          }>(req, maxBodyBytes);
+          const directionId = body.directionId?.trim() || undefined;
+          const aestheticElementIds = Array.isArray(body.aestheticElementIds)
+            ? body.aestheticElementIds
+            : undefined;
+          const motionPresetId = body.motionPresetId?.trim() || undefined;
+          if (!directionId && !aestheticElementIds && !motionPresetId) {
+            return sendJson(res, 400, {
+              error: 'Missing directionId, aestheticElementIds, or motionPresetId',
+            });
+          }
+          const designSpec = orchestrator.selectDesignDirectionForRun(
+            runId,
+            { directionId, aestheticElementIds, motionPresetId },
+            actorTag
+          );
+          return sendJson(res, 200, { designSpec });
+        }
+
+        const designRefMatch = pathname.match(/^\/api\/runs\/([^/]+)\/design-refs\/([^/]+)$/);
+        if (designRefMatch && method === 'GET') {
+          const runId = decodeURIComponent(designRefMatch[1]!);
+          const filename = decodeURIComponent(designRefMatch[2]!);
+          const ref = orchestrator.readDesignReferenceForRun(runId, filename);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': ref.mimeType,
+            'cache-control': 'no-store',
+            'content-length': String(ref.buffer.length),
+          });
+          res.end(ref.buffer);
           return;
         }
 

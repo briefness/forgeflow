@@ -21,6 +21,14 @@ import type {
   UserRecord,
   UserRole,
 } from '../../../src/core/auth.js';
+import type {
+  AestheticElement,
+  DesignMode,
+  DesignReferenceAsset,
+  DesignSpec,
+  DesignUploadInput,
+  MotionProfile,
+} from '../../../src/core/design-system.js';
 import type { MobileToolchainStatus } from '../../../src/core/mobile-verifier.js';
 import type { LessonCategory, LessonRecord } from '../../../src/core/lessons-memory.js';
 import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
@@ -60,6 +68,10 @@ export interface MetaPayload {
   mobileToolchain: MobileToolchainStatus;
   mobileTestTargets: MobileTestTargetMeta[];
   deployTargets: DeployTargetMeta[];
+  designCatalog?: {
+    aestheticElements: AestheticElement[];
+    motionPresets: MotionProfile[];
+  };
   queue: QueueStatus;
   teamAuthActive: boolean;
   currentUser: AuthenticatedActor;
@@ -406,6 +418,58 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/flags/${encodeURIComponent(key)}`,
       { method: 'DELETE' }
     );
+  },
+
+  getProjectDesign(projectId: string): Promise<{
+    designMode: DesignMode;
+    designSpec: DesignSpec | null;
+    hasDesignPrototype: boolean;
+    designRefs: DesignReferenceAsset[];
+  }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/design`);
+  },
+
+  updateProjectDesign(
+    projectId: string,
+    payload: DesignUploadInput
+  ): Promise<{
+    designMode: DesignMode;
+    designSpec: DesignSpec;
+    hasDesignPrototype: boolean;
+    designRefs: DesignReferenceAsset[];
+  }> {
+    return request(`/api/projects/${encodeURIComponent(projectId)}/design`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    });
+  },
+
+  designPrototypeUrl(runId: string, directionId?: string | null, rev?: string | number | null): string {
+    const base = `/api/runs/${encodeURIComponent(runId)}/design-prototype`;
+    const params = new URLSearchParams();
+    if (directionId) params.set('direction', directionId);
+    if (rev !== undefined && rev !== null) params.set('v', String(rev));
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
+  },
+
+  selectDesignDirection(
+    runId: string,
+    payload: {
+      directionId?: string;
+      aestheticElementIds?: string[];
+      motionPresetId?: string;
+    }
+  ): Promise<{ designSpec: DesignSpec }> {
+    return request(`/api/runs/${encodeURIComponent(runId)}/design-direction`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  designRefUrl(runId: string, filename: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/design-refs/${encodeURIComponent(filename)}`;
   },
 
   subscribeEvents(
