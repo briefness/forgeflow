@@ -703,6 +703,173 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       const exportedMd = srv.orchestrator.exportRunReportMarkdown(run2.id);
       expect(exportedMd).toContain('## 2.2 UI 设计契约与视觉方案');
       expect(exportedMd).toContain(v1Primary!);
+      expect(exportedMd).toContain('design-figma.svg');
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
+
+  it('exports Figma-ready multi-artboard layered vector SVG and W3C DTCG Figma Variables JSON via HTTP API', async () => {
+    const dataDir = makeTempDir('ff-figma-export-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => srv.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '北辰工单看板',
+        requirement: '打造极简敏捷团队看板拖拽与工单流转系统',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'builtin-sandbox',
+        requireGate1: true,
+        requireGate2: false,
+      });
+
+      const run = srv.orchestrator.startRun(proj.id);
+      await srv.orchestrator.waitForRunIdle(run.id);
+      const detail = srv.orchestrator.getRunDetail(run.id)!;
+      expect(detail.run.status).toBe('waiting_gate');
+      expect(detail.designSpec?.figmaSvgFile).toBe('.pipeline/design-figma.svg');
+      expect(detail.designSpec?.figmaTokensFile).toBe('.pipeline/design-tokens.figma.json');
+
+      // 1. Fetch Figma Layered Vector Artboards (.svg)
+      const svgRes = await fetch(`${base}/api/runs/${run.id}/design-figma.svg?download=1`);
+      expect(svgRes.status).toBe(200);
+      expect(svgRes.headers.get('content-type')).toContain('image/svg+xml');
+      expect(svgRes.headers.get('content-disposition')).toContain('-figma.svg');
+      const svgText = await svgRes.text();
+      expect(svgText).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+      expect(svgText).toContain('id="Artboard_1_Design_System_Tokens"');
+      expect(svgText).toContain('id="Artboard_2_Desktop_1440x900"');
+      expect(svgText).toContain('id="Artboard_3_Mobile_390x844"');
+      expect(svgText).not.toContain('<foreignObject');
+      expect(svgText.toLowerCase()).toContain(detail.designSpec!.tokens.primaryColor.toLowerCase());
+
+      // 2. Fetch W3C DTCG Figma Variables (.json)
+      const tokensRes = await fetch(
+        `${base}/api/runs/${run.id}/design-tokens.figma.json?download=1`
+      );
+      expect(tokensRes.status).toBe(200);
+      expect(tokensRes.headers.get('content-type')).toContain('application/json');
+      expect(tokensRes.headers.get('content-disposition')).toContain('-figma-tokens.json');
+      const tokensJson = (await tokensRes.json()) as {
+        color: { primary: { $type: string; $value: string } };
+        radius: { outer: { $type: string; $value: string }; inner: { $type: string; $value: string } };
+        motion: { easing: { $type: string; $value: number[] } };
+      };
+      expect(tokensJson.color.primary.$type).toBe('color');
+      expect(tokensJson.color.primary.$value).toBe(detail.designSpec!.tokens.primaryColor);
+      expect(tokensJson.radius.outer.$type).toBe('dimension');
+      expect(tokensJson.motion.easing.$type).toBe('cubicBezier');
+      expect(tokensJson.motion.easing.$value).toHaveLength(4);
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
+
+  it('supports optional GATE_0_PRD and GATE_1B_TESTS checkpoints with inline gateDigest and intercepts destructive SQL at GATE_DESTRUCTIVE_SQL', async () => {
+    const dataDir = makeTempDir('ff-human-gates-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+
+    try {
+      // Part A: Optional GATE_0_PRD (after S1) & GATE_1B_TESTS (after S3)
+      const projA = srv.orchestrator.createProject({
+        name: '严选供应链台账',
+        requirement: '开发企业采购订单台账与对账核销系统',
+        requestedProfileId: 'api-service',
+        runnerId: 'builtin-sandbox',
+        requirePrdGate: true,
+        requireGate1: false,
+        requireTestGate: true,
+        requireGate2: false,
+      });
+
+      const runA = srv.orchestrator.startRun(projA.id);
+      await srv.orchestrator.waitForRunIdle(runA.id);
+      let detailA = srv.orchestrator.getRunDetail(runA.id)!;
+      const gate0 = detailA.gates.find((g) => g.gateKey === 'GATE_0_PRD' && g.status === 'pending');
+      expect(gate0).toBeDefined();
+      expect(detailA.gateDigest?.prdExcerpt).toBeTruthy();
+
+      srv.orchestrator.resolveGate(gate0!.id, 'approve', 'PRD 范围确认无误');
+      await srv.orchestrator.waitForRunIdle(runA.id);
+      detailA = srv.orchestrator.getRunDetail(runA.id)!;
+      const gate1b = detailA.gates.find(
+        (g) => g.gateKey === 'GATE_1B_TESTS' && g.status === 'pending'
+      );
+      expect(gate1b).toBeDefined();
+      expect((detailA.gateDigest?.taskSlices.length ?? 0) > 0).toBe(true);
+      expect((detailA.gateDigest?.lockedTestFiles.length ?? 0) > 0).toBe(true);
+
+      srv.orchestrator.resolveGate(gate1b!.id, 'approve', '验收切片与测试锁确认通过');
+      await srv.orchestrator.waitForRunIdle(runA.id);
+      detailA = srv.orchestrator.getRunDetail(runA.id)!;
+      expect(detailA.run.status).toBe('completed');
+
+      // Part B: Smart GATE_DESTRUCTIVE_SQL pauses unattended runs before migrate executes
+      const builtin = srv.runners.get('builtin-sandbox');
+      let injectedDropSql = false;
+      srv.runners.register({
+        info: {
+          id: 'mock-destructive-sql-runner',
+          name: 'Destructive SQL Mock',
+          kind: 'builtin',
+          available: true,
+          description: 'Injects DROP TABLE migration once in S4',
+          detail: 'Mock runner for GATE_DESTRUCTIVE_SQL test',
+        },
+        async runTask(ctx) {
+          const res = await builtin.runTask(ctx);
+          if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder' && !injectedDropSql) {
+            injectedDropSql = true;
+            const migDir = path.join(ctx.workspacePath, 'migrations');
+            fs.mkdirSync(migDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(migDir, '999_cleanup_obsolete.sql'),
+              'DROP TABLE IF EXISTS obsolete_audit_tmp;\n',
+              'utf8'
+            );
+          }
+          return res;
+        },
+      });
+
+      const projB = srv.orchestrator.createProject({
+        name: '数据迁移审批演练',
+        requirement: '构建带历史表清理的后端接口服务',
+        requestedProfileId: 'api-service',
+        runnerId: 'mock-destructive-sql-runner',
+        requireGate1: false,
+        requireGate2: false,
+      });
+      const runB = srv.orchestrator.startRun(projB.id);
+      await srv.orchestrator.waitForRunIdle(runB.id);
+      let detailB = srv.orchestrator.getRunDetail(runB.id)!;
+      expect(detailB.run.status).toBe('waiting_gate');
+      const sqlGate = detailB.gates.find(
+        (g) => g.gateKey === 'GATE_DESTRUCTIVE_SQL' && g.status === 'pending'
+      );
+      expect(sqlGate).toBeDefined();
+      expect(detailB.gateDigest?.destructiveSqlFindings[0]?.rule).toBe('DROP_TABLE');
+
+      // Admin approves the intentional DROP TABLE -> pipeline resumes S4 and completes!
+      srv.orchestrator.resolveGate(sqlGate!.id, 'approve', 'DBA 已确认废弃临时表可清理', 'dba-admin');
+      await srv.orchestrator.waitForRunIdle(runB.id);
+      detailB = srv.orchestrator.getRunDetail(runB.id)!;
+      expect(detailB.run.status).toBe('completed');
+      expect(
+        detailB.events.some((e) => e.eventType === 'migration_guard_human_approved')
+      ).toBe(true);
     } finally {
       await srv.gracefulShutdown('test-done');
     }

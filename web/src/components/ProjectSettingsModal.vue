@@ -62,7 +62,9 @@ const autoRollbackOnIncident = ref(true);
 const autoHotfixOnIncident = ref(false);
 const maxRepairAttempts = ref(3);
 const maxBudgetUsd = ref(5);
+const requirePrdGate = ref(false);
 const requireGate1 = ref(true);
+const requireTestGate = ref(false);
 const requireGate2 = ref(true);
 
 const selectedMobileTargetMeta = computed(
@@ -106,7 +108,9 @@ function syncFromProject(p: ProjectRecord | null) {
   autoHotfixOnIncident.value = Boolean(p.autoHotfixOnIncident);
   maxRepairAttempts.value = p.maxRepairAttempts;
   maxBudgetUsd.value = p.maxBudgetUsd;
+  requirePrdGate.value = Boolean(p.requirePrdGate);
   requireGate1.value = p.requireGate1;
+  requireTestGate.value = Boolean(p.requireTestGate);
   requireGate2.value = p.requireGate2;
 }
 
@@ -226,7 +230,9 @@ function handleSubmit() {
     autoHotfixOnIncident: autoHotfixOnIncident.value,
     maxRepairAttempts: maxRepairAttempts.value,
     maxBudgetUsd: maxBudgetUsd.value,
+    requirePrdGate: requirePrdGate.value,
     requireGate1: requireGate1.value,
+    requireTestGate: requireTestGate.value,
     requireGate2: requireGate2.value,
   });
 }
@@ -623,11 +629,19 @@ function handleSubmit() {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-500/15">
           <label class="flex items-center gap-2 cursor-pointer text-sm">
             <input v-model="requireGate1" type="checkbox" class="h-4 w-4" />
-            <span>保留人工卡点 1（设计确认）</span>
+            <span>卡点 1：架构与 UI 设计稿确认</span>
           </label>
           <label class="flex items-center gap-2 cursor-pointer text-sm">
             <input v-model="requireGate2" type="checkbox" class="h-4 w-4" />
-            <span>保留人工卡点 2（上线放行）</span>
+            <span>卡点 2：预发验收与上线放行</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-sm">
+            <input v-model="requirePrdGate" type="checkbox" class="h-4 w-4" />
+            <span>卡点 0：S1 需求边界确认（可选）</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-sm">
+            <input v-model="requireTestGate" type="checkbox" class="h-4 w-4" />
+            <span>卡点 1.5：S3 锁定验收测试确认（可选）</span>
           </label>
         </div>
       </div>

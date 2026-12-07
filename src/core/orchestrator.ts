@@ -24,6 +24,8 @@ import {
   normalizeDesignMode,
   readDesignPrototypeHtml,
   readDesignReferenceBuffer,
+  renderFigmaSvgForDirection,
+  renderFigmaTokensForWorkspace,
   renderPrototypeHtmlForDirection,
   saveImportedDesignAssets,
   selectDesignDirectionForWorkspace,
@@ -69,7 +71,7 @@ import {
   type TestLockManifest,
 } from './git.js';
 import { listProjectLessons, recordProjectLesson } from './lessons-memory.js';
-import { scanDestructiveMigrations } from './migration-guard.js';
+import { scanDestructiveMigrations, type MigrationFinding } from './migration-guard.js';
 import {
   normalizeMobileTestTarget,
   validateMobileDeviceEndpoint,
@@ -110,6 +112,7 @@ import {
   type GateAction,
   type GateLayer,
   type GateRecord,
+  type GateReviewDigest,
   type IncidentRecord,
   type IncidentSeverity,
   type IncidentSource,
@@ -370,7 +373,9 @@ export class PipelineOrchestrator extends EventEmitter {
       createdBy: input.createdBy?.trim() || 'local',
       maxRepairAttempts,
       maxBudgetUsd,
+      requirePrdGate: Boolean(input.requirePrdGate),
       requireGate1: input.requireGate1 ?? true,
+      requireTestGate: Boolean(input.requireTestGate),
       requireGate2: input.requireGate2 ?? true,
       status: 'idle',
       latestRunId: null,
@@ -538,7 +543,9 @@ export class PipelineOrchestrator extends EventEmitter {
         input.maxBudgetUsd !== undefined
           ? Math.max(0.1, Math.min(200, Number(input.maxBudgetUsd)))
           : undefined,
+      requirePrdGate: input.requirePrdGate,
       requireGate1: input.requireGate1,
+      requireTestGate: input.requireTestGate,
       requireGate2: input.requireGate2,
     })!;
 
@@ -556,7 +563,9 @@ export class PipelineOrchestrator extends EventEmitter {
             sandboxMode: updated.sandboxMode,
             maxRepairAttempts: updated.maxRepairAttempts,
             maxBudgetUsd: updated.maxBudgetUsd,
+            requirePrdGate: updated.requirePrdGate,
             requireGate1: updated.requireGate1,
+            requireTestGate: updated.requireTestGate,
             requireGate2: updated.requireGate2,
           }
         );
@@ -1310,7 +1319,8 @@ export class PipelineOrchestrator extends EventEmitter {
       gate.gateKey === 'GATE_CIRCUIT_BREAKER' ||
       gate.gateKey === 'GATE_LOOP_GUARD' ||
       gate.gateKey === 'GATE_BUDGET_EXCEEDED' ||
-      gate.gateKey === 'GATE_FREEZE_WINDOW';
+      gate.gateKey === 'GATE_FREEZE_WINDOW' ||
+      gate.gateKey === 'GATE_DESTRUCTIVE_SQL';
 
     if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') {
       this.db.updateRun(run.id, { errorMessage: null });
@@ -1368,6 +1378,13 @@ export class PipelineOrchestrator extends EventEmitter {
     const designSpec = loadDesignSpec(project.workspacePath);
     const designProtoExists = hasDesignPrototype(project.workspacePath);
     const designRefs = listDesignReferences(project.workspacePath);
+    const gateDigest = this.buildGateReviewDigest(
+      project.workspacePath,
+      verificationReport,
+      qualityScorecard,
+      codeReviewReport,
+      repairs.length
+    );
 
     return {
       project,
@@ -1394,6 +1411,99 @@ export class PipelineOrchestrator extends EventEmitter {
       designSpec,
       hasDesignPrototype: designProtoExists,
       designRefs,
+      gateDigest,
+    };
+  }
+
+  private buildGateReviewDigest(
+    workspacePath: string,
+    verificationReport: RuntimeVerificationReport | null,
+    qualityScorecard: QualityScorecard | null,
+    codeReviewReport: CodeReviewReport | null,
+    repairCount: number
+  ): GateReviewDigest | null {
+    if (!fs.existsSync(workspacePath)) return null;
+    const readExcerpt = (rel: string, maxChars = 640): string | null => {
+      const abs = path.join(workspacePath, rel);
+      if (!fs.existsSync(abs)) return null;
+      try {
+        const raw = redactSecrets(fs.readFileSync(abs, 'utf8')).trim();
+        return raw.length > maxChars ? `${raw.slice(0, maxChars).trim()}…` : raw;
+      } catch {
+        return null;
+      }
+    };
+
+    let taskSlices: GateReviewDigest['taskSlices'] = [];
+    const tasksAbs = path.join(workspacePath, '.pipeline/03-tasks.json');
+    if (fs.existsSync(tasksAbs)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(tasksAbs, 'utf8')) as { tasks?: TaskSlice[] };
+        if (Array.isArray(parsed.tasks)) {
+          taskSlices = parsed.tasks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            scope: t.scope,
+            acCount: Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria.length : 0,
+            testFiles: Array.isArray(t.testFiles) ? t.testFiles : [],
+          }));
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    let lockedTestFiles: string[] = [];
+    const lockAbs = path.join(workspacePath, '.pipeline/test-lock.json');
+    if (fs.existsSync(lockAbs)) {
+      try {
+        const lock = JSON.parse(fs.readFileSync(lockAbs, 'utf8')) as TestLockManifest;
+        lockedTestFiles = Object.keys(lock.files ?? {});
+      } catch {
+        // non-fatal
+      }
+    }
+
+    let acceptanceScenarioTitles: string[] = [];
+    const scenAbs = path.join(workspacePath, ACCEPTANCE_SCENARIOS_FILE);
+    if (fs.existsSync(scenAbs)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(scenAbs, 'utf8')) as {
+          scenarios?: { title?: string; id?: string }[];
+        };
+        if (Array.isArray(parsed.scenarios)) {
+          acceptanceScenarioTitles = parsed.scenarios
+            .map((s) => String(s.title ?? s.id ?? '').trim())
+            .filter(Boolean);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const mig = scanDestructiveMigrations(workspacePath);
+    const hasReleaseEvidence = Boolean(verificationReport || qualityScorecard || codeReviewReport);
+    const releaseSummary: GateReviewDigest['releaseSummary'] = hasReleaseEvidence
+      ? {
+          verificationScore: verificationReport?.overallScore ?? null,
+          verificationPassed: verificationReport?.passed ?? null,
+          qualityScore: qualityScorecard?.overallScore ?? null,
+          acCoveragePercent: qualityScorecard?.acCoveragePercent ?? null,
+          codeReviewApproved: codeReviewReport?.approved ?? null,
+          codeReviewSummary: codeReviewReport?.summary ?? null,
+          warningFindingsCount: codeReviewReport?.findings.length ?? 0,
+          repairCount,
+        }
+      : null;
+
+    return {
+      prdExcerpt: readExcerpt('.pipeline/01-prd.md', 620),
+      archExcerpt: readExcerpt('.pipeline/02-spec.md', 680),
+      taskSlices,
+      lockedTestFiles,
+      acceptanceScenarioTitles,
+      destructiveSqlFindings: mig.findings,
+      releaseSummary,
     };
   }
 
@@ -1485,6 +1595,36 @@ export class PipelineOrchestrator extends EventEmitter {
         : readDesignPrototypeHtml(project.workspacePath);
     if (!html) throw new Error('Design prototype not found');
     return html;
+  }
+
+  readDesignFigmaSvgForRun(
+    runId: string,
+    directionId?: string | null,
+    topology?: string | null
+  ): string {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const svg = renderFigmaSvgForDirection({
+      workspacePath: project.workspacePath,
+      projectName: project.name,
+      requirement: project.requirement,
+      directionId,
+      topology,
+    });
+    if (!svg) throw new Error('Figma SVG design export not available for this run');
+    return svg;
+  }
+
+  readDesignFigmaTokensForRun(runId: string): string {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const json = renderFigmaTokensForWorkspace(project.workspacePath, project.name);
+    if (!json) throw new Error('Figma Variables JSON export not available for this run');
+    return json;
   }
 
   selectDesignDirectionForRun(
@@ -1626,6 +1766,7 @@ export class PipelineOrchestrator extends EventEmitter {
         '## 2.2 UI 设计契约与视觉方案',
         `- **生效模式**: \`${ds.mode}\`（来源: \`${ds.authoredBy ?? 'deterministic-engine'}\` · 拓扑: \`${ds.topology ?? '—'}\`）`,
         `- **主色 / 圆角 / 动效**: \`${ds.tokens.primaryColor}\` / \`${ds.tokens.borderRadius}\` / \`${ds.motionProfile?.name ?? '—'}\``,
+        `- **Figma 协同资产**: ${ds.figmaSvgFile ? `\`${ds.figmaSvgFile}\` (可编辑多画板矢量分层稿)` : '—'}${ds.figmaTokensFile ? ` · \`${ds.figmaTokensFile}\` (W3C Figma Variables)` : ''}`,
         `- **摘要**: ${ds.summary}`
       );
     }
@@ -1901,7 +2042,9 @@ export class PipelineOrchestrator extends EventEmitter {
       const gateSpec = stageMeta.gateAfter;
       const shouldPause =
         gateSpec &&
-        ((gateSpec.id === 'GATE_1_SPEC' && project.requireGate1) ||
+        ((gateSpec.id === 'GATE_0_PRD' && project.requirePrdGate) ||
+          (gateSpec.id === 'GATE_1_SPEC' && project.requireGate1) ||
+          (gateSpec.id === 'GATE_1B_TESTS' && project.requireTestGate) ||
           (gateSpec.id === 'GATE_2_RELEASE' && project.requireGate2));
 
       if (gateSpec && shouldPause) {
@@ -2826,7 +2969,11 @@ export class PipelineOrchestrator extends EventEmitter {
       const loopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
       let attempt = 0;
       let slicePassed = false;
-      let currentFailure: { layer: GateLayer; output: string } | null = null;
+      let currentFailure: {
+        layer: GateLayer;
+        output: string;
+        destructiveSqlFindings?: MigrationFinding[];
+      } | null = null;
 
       while (!slicePassed) {
         if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
@@ -2850,7 +2997,11 @@ export class PipelineOrchestrator extends EventEmitter {
           return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
         }
 
-        const gateFailure: { layer: GateLayer; output: string } | null =
+        const gateFailure: {
+          layer: GateLayer;
+          output: string;
+          destructiveSqlFindings?: MigrationFinding[];
+        } | null =
           currentFailure ?? (await this.runVerificationGates(project, run, profile, signal));
         if (!gateFailure) {
           slicePassed = true;
@@ -2863,6 +3014,21 @@ export class PipelineOrchestrator extends EventEmitter {
             { sliceId: slice.id, repairRounds: attempt }
           );
           break;
+        }
+
+        if (gateFailure.destructiveSqlFindings && gateFailure.destructiveSqlFindings.length > 0) {
+          const filesList = [
+            ...new Set(gateFailure.destructiveSqlFindings.map((f) => `${f.file} (${f.rule})`)),
+          ].join(', ');
+          const desc = `执行数据库迁移前拦截到高危破坏性 DDL：${filesList}。若属预期清理操作请由管理员批准放行；若属 AI 误写请打回修订为兼容迁移。`;
+          this.pauseAtGate(
+            run,
+            'S4_BUILD_HEAL',
+            'GATE_DESTRUCTIVE_SQL',
+            `高危变更拦截：检测到破坏性 SQL 迁移（${gateFailure.destructiveSqlFindings.length} 处）`,
+            desc
+          );
+          return { summary: desc, artifacts: allArtifacts, pausedForGate: true };
         }
 
         const failureFp =
@@ -2940,7 +3106,11 @@ export class PipelineOrchestrator extends EventEmitter {
           await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
         }
 
-        const recheck: { layer: GateLayer; output: string } | null = postLock.valid
+        const recheck: {
+          layer: GateLayer;
+          output: string;
+          destructiveSqlFindings?: MigrationFinding[];
+        } | null = postLock.valid
           ? await this.runVerificationGates(project, run, profile, signal)
           : {
               layer: gateFailure.layer,
@@ -3061,7 +3231,11 @@ export class PipelineOrchestrator extends EventEmitter {
     run: RunRecord,
     profile: StackProfile,
     signal: AbortSignal
-  ): Promise<{ layer: GateLayer; output: string } | null> {
+  ): Promise<{
+    layer: GateLayer;
+    output: string;
+    destructiveSqlFindings?: MigrationFinding[];
+  } | null> {
     const bf = this.resolveBrownfieldContext(project, profile);
 
     // 1. L1 Security Gate (secrets & dangerous code; Diff-Only for brownfield legacy repos)
@@ -3083,21 +3257,38 @@ export class PipelineOrchestrator extends EventEmitter {
       return { layer: 'L1_SECURITY', output: summary };
     }
 
-    // 2. L1 Destructive SQL Migration Guard
+    // 2. L1 Destructive SQL Migration Guard (pauses for human DBA/admin authorization before executing migrate)
     const mig = scanDestructiveMigrations(project.workspacePath);
     if (!mig.passed) {
-      const summary = mig.findings
-        .map((f) => `[DESTRUCTIVE_SQL ${f.rule}] ${f.file}: ${f.detail}`)
-        .join('\n');
+      const destructiveHumanApproved = this.db
+        .listGates(run.id)
+        .some((g) => g.gateKey === 'GATE_DESTRUCTIVE_SQL' && g.status === 'approved');
+      if (!destructiveHumanApproved) {
+        const summary = mig.findings
+          .map((f) => `[DESTRUCTIVE_SQL ${f.rule}] ${f.file}: ${f.detail}`)
+          .join('\n');
+        this.recordAudit(
+          run,
+          'migration_guard_failed',
+          'S4_BUILD_HEAL',
+          'migration-guard',
+          `[INTERCEPTED] 破坏性 SQL 迁移门禁拦截 ${mig.findings.length} 项危险 DDL，转入人工高危审批`,
+          { findings: mig.findings }
+        );
+        return {
+          layer: 'L1_SECURITY',
+          output: summary,
+          destructiveSqlFindings: mig.findings,
+        };
+      }
       this.recordAudit(
         run,
-        'migration_guard_failed',
+        'migration_guard_human_approved',
         'S4_BUILD_HEAL',
         'migration-guard',
-        `[FAIL] 破坏性 SQL 迁移门禁拦截 ${mig.findings.length} 项危险 DDL`,
+        `[APPROVED] 破坏性 SQL 迁移已获人工高危卡点授权放行（${mig.findings.length} 处）`,
         { findings: mig.findings }
       );
-      return { layer: 'L1_SECURITY', output: summary };
     }
 
     this.recordAudit(

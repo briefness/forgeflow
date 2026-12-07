@@ -447,13 +447,51 @@ export const api = {
     });
   },
 
-  designPrototypeUrl(runId: string, directionId?: string | null, rev?: string | number | null): string {
+  designPrototypeUrl(
+    runId: string,
+    directionId?: string | null,
+    rev?: string | number | null,
+    download?: boolean
+  ): string {
     const base = `/api/runs/${encodeURIComponent(runId)}/design-prototype`;
     const params = new URLSearchParams();
     if (directionId) params.set('direction', directionId);
-    if (rev !== undefined && rev !== null) params.set('v', String(rev));
+    if (rev !== undefined && rev !== null && rev !== '') params.set('v', String(rev));
+    if (download) params.set('download', '1');
     const qs = params.toString();
     return qs ? `${base}?${qs}` : base;
+  },
+
+  designFigmaSvgUrl(
+    runId: string,
+    options?: { directionId?: string | null; rev?: string | number | null; download?: boolean }
+  ): string {
+    const base = `/api/runs/${encodeURIComponent(runId)}/design-figma.svg`;
+    const params = new URLSearchParams();
+    if (options?.directionId) params.set('direction', options.directionId);
+    if (options?.rev !== undefined && options?.rev !== null && options?.rev !== '') {
+      params.set('v', String(options.rev));
+    }
+    if (options?.download) params.set('download', '1');
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
+  },
+
+  designFigmaTokensUrl(runId: string, download = true): string {
+    const base = `/api/runs/${encodeURIComponent(runId)}/design-tokens.figma.json`;
+    return download ? `${base}?download=1` : base;
+  },
+
+  async fetchDesignFigmaSvgText(runId: string, directionId?: string | null): Promise<string> {
+    const url = api.designFigmaSvgUrl(runId, { directionId, rev: Date.now() });
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      headers: { 'x-forgeflow-request': '1' },
+    });
+    if (!res.ok) {
+      throw new Error(`导出 Figma SVG 失败 (${res.status})`);
+    }
+    return res.text();
   },
 
   selectDesignDirection(

@@ -7,16 +7,20 @@ import type {
   InteractionTopologyMeta,
   MotionProfile,
 } from '../../../src/core/design-system.js';
-import type { GateAction, GateRecord } from '../../../src/core/types.js';
+import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
+import type { GateAction, GateRecord, GateReviewDigest } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
 
 const props = defineProps<{
   gate: GateRecord;
   busy: boolean;
+  previewBusy?: boolean;
   runId?: string | null;
   designSpec?: DesignSpec | null;
   hasDesignPrototype?: boolean;
   designRefs?: DesignReferenceAsset[];
+  gateDigest?: GateReviewDigest | null;
+  livePreview?: LivePreviewInfo | null;
   availableAestheticElements?: AestheticElement[];
   availableMotionPresets?: MotionProfile[];
   availableTopologies?: InteractionTopologyMeta[];
@@ -24,6 +28,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   resolve: [gateId: string, action: GateAction, note: string];
+  startPreview: [];
   updateDesign: [
     payload: {
       directionId?: string;
@@ -37,6 +42,8 @@ const emit = defineEmits<{
 const note = ref('');
 const protoViewport = ref<'desktop' | 'mobile'>('desktop');
 const activeDirectionId = ref<string | null>(props.designSpec?.selectedDirectionId ?? null);
+const figmaCopyStatus = ref<'idle' | 'copying' | 'copied' | 'error'>('idle');
+const figmaCopyHint = ref('');
 
 watch(
   () => props.designSpec?.selectedDirectionId,
@@ -45,11 +52,29 @@ watch(
   }
 );
 
+const isHighRiskGate = computed(
+  () =>
+    props.gate.gateKey === 'GATE_DESTRUCTIVE_SQL' ||
+    props.gate.gateKey === 'GATE_CIRCUIT_BREAKER' ||
+    props.gate.gateKey === 'GATE_BUDGET_EXCEEDED' ||
+    props.gate.gateKey === 'GATE_FREEZE_WINDOW'
+);
+
 const showDesignPanel = computed(
   () =>
     props.gate.gateKey === 'GATE_1_SPEC' &&
     Boolean(props.designSpec || props.hasDesignPrototype || (props.designRefs?.length ?? 0) > 0)
 );
+
+const canExportFigma = computed(
+  () =>
+    Boolean(
+      props.runId &&
+        props.designSpec &&
+        (props.designSpec.mode === 'generate' || props.designSpec.mode === 'imported')
+    )
+);
+
 const prototypeUrl = computed(() =>
   props.runId && props.hasDesignPrototype
     ? api.designPrototypeUrl(
@@ -58,6 +83,31 @@ const prototypeUrl = computed(() =>
         props.designSpec?.generatedAt ?? ''
       )
     : null
+);
+
+const prototypeDownloadUrl = computed(() =>
+  props.runId && props.hasDesignPrototype
+    ? api.designPrototypeUrl(
+        props.runId,
+        activeDirectionId.value,
+        props.designSpec?.generatedAt ?? '',
+        true
+      )
+    : null
+);
+
+const figmaSvgDownloadUrl = computed(() =>
+  props.runId && canExportFigma.value
+    ? api.designFigmaSvgUrl(props.runId, {
+        directionId: activeDirectionId.value,
+        rev: props.designSpec?.generatedAt ?? '',
+        download: true,
+      })
+    : null
+);
+
+const figmaTokensDownloadUrl = computed(() =>
+  props.runId && canExportFigma.value ? api.designFigmaTokensUrl(props.runId, true) : null
 );
 
 const activeElementIdSet = computed(
@@ -69,6 +119,31 @@ const displayedAestheticElements = computed(() =>
     ? props.availableAestheticElements
     : (props.designSpec?.aestheticElements ?? [])
 );
+
+async function copySvgForFigma() {
+  if (!props.runId || figmaCopyStatus.value === 'copying') return;
+  figmaCopyStatus.value = 'copying';
+  figmaCopyHint.value = '';
+  try {
+    const svg = await api.fetchDesignFigmaSvgText(props.runId, activeDirectionId.value);
+    await navigator.clipboard.writeText(svg);
+    figmaCopyStatus.value = 'copied';
+    figmaCopyHint.value = '已复制分层矢量画板！打开 Figma 直接按 ⌘V / Ctrl+V 即可粘贴为可编辑图层';
+    setTimeout(() => {
+      if (figmaCopyStatus.value === 'copied') figmaCopyStatus.value = 'idle';
+    }, 4500);
+  } catch (err) {
+    figmaCopyStatus.value = 'error';
+    figmaCopyHint.value =
+      err instanceof Error ? `${err.message}，请直接点击右侧「导出 Figma (.svg)」拖入 Figma` : '复制失败，请直接下载 .svg 拖入 Figma';
+  }
+}
+
+function prefillFeedbackPrefix(prefix: string) {
+  const cur = note.value.trim();
+  if (cur.startsWith(prefix)) return;
+  note.value = cur ? `${prefix} ${cur}` : `${prefix} `;
+}
 
 function pickDirection(directionId: string) {
   activeDirectionId.value = directionId;
@@ -109,6 +184,22 @@ function designModeLabel(mode?: DesignSpec['mode']): string {
   return '纯后端 API（无前端稿）';
 }
 
+function notePlaceholder(gateKey: string): string {
+  if (gateKey === 'GATE_0_PRD') {
+    return '例如：首期仅面向企业内部员工，暂不需要微信支付，请收敛需求边界并改用 Web 全栈 Profile。';
+  }
+  if (gateKey === 'GATE_1B_TESTS') {
+    return '例如：请补充“库存不足时并发扣减返回 409”的锁定验收用例，再进入 S4 编码。';
+  }
+  if (gateKey === 'GATE_DESTRUCTIVE_SQL') {
+    return '若拒绝删表，请填写：禁止 DROP TABLE，请改为新增归档状态字段的非破坏性兼容迁移。';
+  }
+  if (gateKey === 'GATE_2_RELEASE') {
+    return '例如：预发功能正常，但首页列表空状态文案需优化后再上线。';
+  }
+  return '例如：视觉改成温暖纸质感极简风，主操作区使用看板拖拽；或在 items 表补充 priority 字段。';
+}
+
 function trigger(gateId: string, action: GateAction) {
   emit('resolve', gateId, action, note.value.trim());
   note.value = '';
@@ -118,15 +209,25 @@ function trigger(gateId: string, action: GateAction) {
 <template>
   <section
     aria-label="人工审批卡点"
-    class="rounded-2xl p-4 sm:p-5 bg-amber-500/10 ring-1 ring-amber-500/35 space-y-3"
+    class="rounded-2xl p-4 sm:p-5 ring-1 space-y-3"
+    :class="
+      isHighRiskGate
+        ? 'bg-rose-500/10 ring-rose-500/40'
+        : 'bg-amber-500/10 ring-amber-500/35'
+    "
   >
     <div class="flex flex-wrap items-start justify-between gap-2">
       <div class="space-y-1">
         <div class="flex items-center gap-2">
           <span
-            class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300"
+            class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold"
+            :class="
+              isHighRiskGate
+                ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+            "
           >
-            等待人工介入 · {{ gate.gateKey }}
+            {{ isHighRiskGate ? '高危风险人工拦截' : '等待人工审阅' }} · {{ gate.gateKey }}
           </span>
           <span class="text-xs text-[var(--text-muted)] tabular-nums">
             触发阶段：{{ gate.stageId }}
@@ -137,6 +238,16 @@ function trigger(gateId: string, action: GateAction) {
       </div>
     </div>
 
+    <!-- Gate 0: PRD Scope & Stack Quick Digest -->
+    <div
+      v-if="gate.gateKey === 'GATE_0_PRD' && gateDigest?.prdExcerpt"
+      class="rounded-2xl p-3.5 bg-[var(--surface)]/90 ring-1 ring-slate-500/20 space-y-1.5"
+    >
+      <div class="text-xs font-semibold">S1 产出的 PRD 需求边界速览（<code>.pipeline/01-prd.md</code>）：</div>
+      <pre class="text-xs text-[var(--text-muted)] whitespace-pre-wrap break-words leading-relaxed max-h-44 overflow-y-auto scroller m-0">{{ gateDigest.prdExcerpt }}</pre>
+    </div>
+
+    <!-- Gate 1: Architecture + UI Design + Figma Direct Export -->
     <div
       v-if="showDesignPanel"
       class="rounded-2xl p-3.5 sm:p-4 bg-[var(--surface)]/90 ring-1 ring-slate-500/20 space-y-3"
@@ -178,6 +289,65 @@ function trigger(gateId: string, action: GateAction) {
           >
             新窗口预览 ↗
           </a>
+        </div>
+      </div>
+
+      <!-- Figma Handoff Bar: 1-Click Copy-Paste into Figma + Layered Vector SVG + Figma Variables JSON -->
+      <div
+        v-if="canExportFigma"
+        class="rounded-xl px-3 py-2.5 surface-subtle flex flex-wrap items-center justify-between gap-2"
+      >
+        <div class="text-xs text-[var(--text-muted)]">
+          <span class="font-semibold text-[var(--text-primary)]">Figma 协同导出：</span>
+          含设计系统色板 + Desktop (1440×900) + Mobile (390×844) 可编辑矢量分层画板与 W3C Variables
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            :disabled="figmaCopyStatus === 'copying'"
+            class="h-7 px-2.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 active:scale-[0.97] transition"
+            @click="copySvgForFigma"
+          >
+            {{
+              figmaCopyStatus === 'copied'
+                ? '✓ 已复制（切到 Figma 按 ⌘V）'
+                : figmaCopyStatus === 'copying'
+                  ? '生成中...'
+                  : '复制至 Figma (⌘V 粘贴图层)'
+            }}
+          </button>
+          <a
+            v-if="figmaSvgDownloadUrl"
+            :href="figmaSvgDownloadUrl"
+            download
+            class="h-7 px-2.5 rounded-lg text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center"
+          >
+            导出 Figma 分层稿 (.svg)
+          </a>
+          <a
+            v-if="figmaTokensDownloadUrl"
+            :href="figmaTokensDownloadUrl"
+            download
+            class="h-7 px-2.5 rounded-lg text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center"
+          >
+            导出 Figma Variables (.json)
+          </a>
+          <a
+            v-if="prototypeDownloadUrl"
+            :href="prototypeDownloadUrl"
+            download
+            title="兼容 Figma html.to.design 插件直接导入完整交互原型"
+            class="h-7 px-2.5 rounded-lg text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center"
+          >
+            下载 HTML 原型
+          </a>
+        </div>
+        <div
+          v-if="figmaCopyHint"
+          class="w-full text-[11px]"
+          :class="figmaCopyStatus === 'error' ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'"
+        >
+          {{ figmaCopyHint }}
         </div>
       </div>
 
@@ -233,6 +403,26 @@ function trigger(gateId: string, action: GateAction) {
           :class="protoViewport === 'mobile' ? 'w-[390px] h-[440px]' : 'w-full h-[420px]'"
         ></iframe>
       </div>
+
+      <!-- Inline PRD & Architecture Schema Quick Digest so reviewer doesn't need to leave Gate 1 -->
+      <details
+        v-if="gateDigest?.prdExcerpt || gateDigest?.archExcerpt"
+        class="rounded-xl surface-subtle px-3 py-2 text-xs"
+      >
+        <summary class="cursor-pointer font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] select-none">
+          同屏核对 PRD 需求边界与系统架构 / 数据库表结构摘要（<code>01-prd.md</code> &amp; <code>02-spec.md</code>）
+        </summary>
+        <div class="pt-2.5 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div v-if="gateDigest?.prdExcerpt" class="rounded-lg bg-[var(--surface)] p-2.5 ring-1 ring-slate-500/15">
+            <div class="font-semibold mb-1">PRD 核心边界</div>
+            <pre class="text-[11px] text-[var(--text-muted)] whitespace-pre-wrap break-words m-0 max-h-40 overflow-y-auto scroller">{{ gateDigest.prdExcerpt }}</pre>
+          </div>
+          <div v-if="gateDigest?.archExcerpt" class="rounded-lg bg-[var(--surface)] p-2.5 ring-1 ring-slate-500/15">
+            <div class="font-semibold mb-1">架构契约与 DDL 表结构</div>
+            <pre class="text-[11px] text-[var(--text-muted)] whitespace-pre-wrap break-words m-0 max-h-40 overflow-y-auto scroller">{{ gateDigest.archExcerpt }}</pre>
+          </div>
+        </div>
+      </details>
 
       <details
         v-if="
@@ -349,15 +539,152 @@ function trigger(gateId: string, action: GateAction) {
       </details>
     </div>
 
+    <!-- Gate 1.5: S3 Task Slices & SHA-256 Locked Acceptance Tests Digest -->
+    <div
+      v-if="gate.gateKey === 'GATE_1B_TESTS' && gateDigest"
+      class="rounded-2xl p-3.5 bg-[var(--surface)]/90 ring-1 ring-slate-500/20 space-y-2.5 text-xs"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold">
+          即将锁定的垂直任务切片（{{ gateDigest.taskSlices.length }} 个）与 SHA-256 防篡改测试文件（{{ gateDigest.lockedTestFiles.length }} 个）
+        </span>
+        <span class="text-[var(--text-muted)]">放行后 S4 编码严禁修改以下测试锁</span>
+      </div>
+      <div v-if="gateDigest.taskSlices.length" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div
+          v-for="sl in gateDigest.taskSlices"
+          :key="sl.id"
+          class="rounded-xl p-2.5 surface-subtle space-y-0.5"
+        >
+          <div class="font-semibold flex items-center justify-between gap-2">
+            <span class="truncate">{{ sl.id }} · {{ sl.title }}</span>
+            <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-500/15">{{ sl.scope }}</span>
+          </div>
+          <div class="text-[11px] text-[var(--text-muted)]">
+            {{ sl.acCount }} 条验收标准 · 测试：<code>{{ sl.testFiles.join(', ') || '—' }}</code>
+          </div>
+        </div>
+      </div>
+      <div v-if="gateDigest.acceptanceScenarioTitles.length" class="text-[11px] text-[var(--text-muted)]">
+        <span class="font-medium text-[var(--text-primary)]">业务验收剧本：</span>
+        {{ gateDigest.acceptanceScenarioTitles.join(' · ') }}
+      </div>
+    </div>
+
+    <!-- High-Risk Smart Gate: Destructive SQL Migration Intercepted Before DB Execution -->
+    <div
+      v-if="gate.gateKey === 'GATE_DESTRUCTIVE_SQL' && gateDigest?.destructiveSqlFindings?.length"
+      class="rounded-2xl p-3.5 bg-[var(--surface)]/95 ring-1 ring-rose-500/35 space-y-2 text-xs"
+    >
+      <div class="font-semibold text-rose-700 dark:text-rose-300">
+        已在执行 migrate 前自动拦截以下破坏性 SQL 语句（避免线上数据误删）：
+      </div>
+      <ul class="space-y-1.5">
+        <li
+          v-for="(item, idx) in gateDigest.destructiveSqlFindings"
+          :key="`${item.file}-${idx}`"
+          class="rounded-lg px-2.5 py-1.5 bg-rose-500/10 flex flex-wrap items-center gap-2"
+        >
+          <code class="font-semibold text-rose-700 dark:text-rose-300">[{{ item.rule }}] {{ item.file }}</code>
+          <span class="text-[var(--text-muted)]">{{ item.detail }}</span>
+        </li>
+      </ul>
+    </div>
+
+    <!-- Gate 2: Pre-Release Decision Cockpit Summary + 1-Click Live Preview -->
+    <div
+      v-if="gate.gateKey === 'GATE_2_RELEASE' && gateDigest?.releaseSummary"
+      class="rounded-2xl p-3.5 bg-[var(--surface)]/90 ring-1 ring-slate-500/20 space-y-2.5 text-xs"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold">S5 预发验收决策摘要（同屏核验通过后再放行生产 S6）：</span>
+        <div class="flex items-center gap-2">
+          <a
+            v-if="livePreview?.status === 'running' && livePreview.previewUrl"
+            :href="livePreview.previewUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="h-7 px-2.5 rounded-lg font-semibold bg-emerald-600 text-white hover:bg-emerald-500 inline-flex items-center"
+          >
+            打开实时预发环境 ↗
+          </a>
+          <button
+            v-else
+            type="button"
+            :disabled="previewBusy"
+            class="h-7 px-2.5 rounded-lg font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
+            @click="emit('startPreview')"
+          >
+            {{ previewBusy ? '启动预发实例中...' : '一键启动实时预发试玩 ↗' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div class="rounded-xl p-2.5 surface-subtle">
+          <div class="text-[11px] text-[var(--text-muted)]">四维运行时验证</div>
+          <div class="text-sm font-bold tabular-nums mt-0.5">
+            {{ gateDigest.releaseSummary.verificationScore ?? '—' }} / 100
+          </div>
+        </div>
+        <div class="rounded-xl p-2.5 surface-subtle">
+          <div class="text-[11px] text-[var(--text-muted)]">质量门禁 / AC 覆盖</div>
+          <div class="text-sm font-bold tabular-nums mt-0.5">
+            {{ gateDigest.releaseSummary.qualityScore ?? '—' }}分 · {{ gateDigest.releaseSummary.acCoveragePercent ?? 0 }}%
+          </div>
+        </div>
+        <div class="rounded-xl p-2.5 surface-subtle">
+          <div class="text-[11px] text-[var(--text-muted)]">对抗式代码审查</div>
+          <div
+            class="text-sm font-bold mt-0.5"
+            :class="
+              gateDigest.releaseSummary.codeReviewApproved
+                ? 'text-emerald-700 dark:text-emerald-300'
+                : 'text-rose-700 dark:text-rose-300'
+            "
+          >
+            {{ gateDigest.releaseSummary.codeReviewApproved ? '通过' : '发现风险' }}
+            <span class="text-xs font-normal text-[var(--text-muted)]">
+              ({{ gateDigest.releaseSummary.warningFindingsCount }} 项提示)
+            </span>
+          </div>
+        </div>
+        <div class="rounded-xl p-2.5 surface-subtle">
+          <div class="text-[11px] text-[var(--text-muted)]">自愈修复轮次</div>
+          <div class="text-sm font-bold tabular-nums mt-0.5">
+            {{ gateDigest.releaseSummary.repairCount }} 轮
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="space-y-2">
-      <label :for="`gate-note-${gate.id}`" class="block text-xs font-medium text-[var(--text-muted)]">
-        审阅批注（放行可选；打回修订时建议填写具体修改意见，将自动写入 .pipeline/human-feedback.md 并驱动 Agent 修订）
-      </label>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label :for="`gate-note-${gate.id}`" class="block text-xs font-medium text-[var(--text-muted)]">
+          审阅批注（放行可选；打回修订时填写的意见将写入 <code>.pipeline/human-feedback.md</code> 并驱动当前阶段精准重塑）
+        </label>
+        <div v-if="gate.gateKey === 'GATE_1_SPEC'" class="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-slate-500/15"
+            @click="prefillFeedbackPrefix('[仅重塑 UI 视觉与交互原型]')"
+          >
+            + 仅调整 UI 视觉/动效
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-slate-500/15"
+            @click="prefillFeedbackPrefix('[调整数据库 Schema 与接口契约]')"
+          >
+            + 调整表结构/接口
+          </button>
+        </div>
+      </div>
       <textarea
         :id="`gate-note-${gate.id}`"
         v-model="note"
         rows="2"
-        placeholder="例如：请在 items 表补充 priority 字段，并在验收标准中明确状态枚举值。"
+        :placeholder="notePlaceholder(gate.gateKey)"
         class="ff-input text-sm"
       ></textarea>
     </div>
@@ -366,10 +693,15 @@ function trigger(gateId: string, action: GateAction) {
       <button
         type="button"
         :disabled="busy"
-        class="h-10 px-4 rounded-xl text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
+        class="h-10 px-4 rounded-xl text-sm font-semibold text-white disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
+        :class="isHighRiskGate ? 'bg-rose-600 hover:bg-rose-500' : 'bg-emerald-600 hover:bg-emerald-500'"
         @click="trigger(gate.id, 'approve')"
       >
-        通过并继续下一阶段
+        {{
+          gate.gateKey === 'GATE_DESTRUCTIVE_SQL'
+            ? '管理员授权放行此迁移'
+            : '通过并继续下一阶段'
+        }}
       </button>
       <button
         type="button"

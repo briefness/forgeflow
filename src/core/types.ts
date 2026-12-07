@@ -30,9 +30,10 @@ export const PIPELINE_STAGES: readonly {
   label: string;
   description: string;
   gateAfter?: {
-    id: 'GATE_1_SPEC' | 'GATE_2_RELEASE';
+    id: 'GATE_0_PRD' | 'GATE_1_SPEC' | 'GATE_1B_TESTS' | 'GATE_2_RELEASE';
     title: string;
     description: string;
+    optionalByDefault?: boolean;
   };
 }[] = [
   {
@@ -40,6 +41,12 @@ export const PIPELINE_STAGES: readonly {
     order: 1,
     label: '需求分析 & 选型',
     description: '解析原始需求或迭代变更、澄清边界并匹配最优技术栈 Profile',
+    gateAfter: {
+      id: 'GATE_0_PRD',
+      title: '人工卡点 0：确认 PRD 需求边界与技术栈选型',
+      description: '在进入多轮架构与 UI 视觉生成前，确认业务范围、角色边界与选定技术栈无误。',
+      optionalByDefault: true,
+    },
   },
   {
     id: 'S2_ARCH_DB',
@@ -49,7 +56,7 @@ export const PIPELINE_STAGES: readonly {
     gateAfter: {
       id: 'GATE_1_SPEC',
       title: '人工卡点 1：确认 PRD、架构 Schema 与 UI 设计稿',
-      description: '冻结核心表结构、验收口径与前端设计原型/导入设计稿后再进入编码，避免返工与意图漂移。',
+      description: '冻结核心表结构、验收口径与前端设计原型（支持一键导出至 Figma）后再进入编码，避免返工与意图漂移。',
     },
   },
   {
@@ -57,6 +64,12 @@ export const PIPELINE_STAGES: readonly {
     order: 3,
     label: '任务切片 & 锁定测试',
     description: '初始化 Profile 契约骨架、拆解垂直切片并建立 SHA-256 验收测试锁',
+    gateAfter: {
+      id: 'GATE_1B_TESTS',
+      title: '人工卡点 1.5：确认任务切片与 SHA-256 锁定验收用例',
+      description: '在 AI 消耗主要编码预算前，审阅拆解切片、业务验收剧本与即将锁定的测试清单，防止锁定错误的验收口径。',
+      optionalByDefault: true,
+    },
   },
   {
     id: 'S4_BUILD_HEAL',
@@ -247,7 +260,9 @@ export interface ProjectRecord {
   createdBy: string;
   maxRepairAttempts: number;
   maxBudgetUsd: number;
+  requirePrdGate: boolean;
   requireGate1: boolean;
+  requireTestGate: boolean;
   requireGate2: boolean;
   status: RunStatus | 'idle';
   latestRunId: string | null;
@@ -414,7 +429,9 @@ export interface CreateProjectInput {
   createdBy?: string;
   maxRepairAttempts?: number;
   maxBudgetUsd?: number;
+  requirePrdGate?: boolean;
   requireGate1?: boolean;
+  requireTestGate?: boolean;
   requireGate2?: boolean;
 }
 
@@ -444,8 +461,35 @@ export interface UpdateProjectInput {
   autoHotfixOnIncident?: boolean;
   maxRepairAttempts?: number;
   maxBudgetUsd?: number;
+  requirePrdGate?: boolean;
   requireGate1?: boolean;
+  requireTestGate?: boolean;
   requireGate2?: boolean;
+}
+
+export interface GateReviewDigest {
+  prdExcerpt: string | null;
+  archExcerpt: string | null;
+  taskSlices: {
+    id: string;
+    title: string;
+    scope: string;
+    acCount: number;
+    testFiles: string[];
+  }[];
+  lockedTestFiles: string[];
+  acceptanceScenarioTitles: string[];
+  destructiveSqlFindings: { file: string; rule: string; detail: string }[];
+  releaseSummary: {
+    verificationScore: number | null;
+    verificationPassed: boolean | null;
+    qualityScore: number | null;
+    acCoveragePercent: number | null;
+    codeReviewApproved: boolean | null;
+    codeReviewSummary: string | null;
+    warningFindingsCount: number;
+    repairCount: number;
+  } | null;
 }
 
 export interface LiveLogEntry {
@@ -483,6 +527,7 @@ export interface RunDetail {
   designSpec: DesignSpec | null;
   hasDesignPrototype: boolean;
   designRefs: DesignReferenceAsset[];
+  gateDigest?: GateReviewDigest | null;
 }
 
 export interface PipelineStreamEvent {

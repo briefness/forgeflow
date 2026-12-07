@@ -1057,9 +1057,12 @@ export function createForgeFlowServer(options?: {
           const runId = decodeURIComponent(designProtoMatch[1]!);
           const directionId = url.searchParams.get('direction');
           const topology = url.searchParams.get('topology');
+          const wantDownload = url.searchParams.get('download') === '1';
           const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId, topology);
           const buf = Buffer.from(html, 'utf8');
-          res.writeHead(200, {
+          const runRec = db.getRun(runId);
+          const slug = (runRec ? db.getProject(runRec.projectId)?.slug : null) || runId.slice(0, 8);
+          const headers: Record<string, string> = {
             ...SECURITY_HEADERS,
             'x-frame-options': 'SAMEORIGIN',
             'content-security-policy':
@@ -1067,7 +1070,62 @@ export function createForgeFlowServer(options?: {
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
             'content-length': String(buf.length),
-          });
+          };
+          if (wantDownload) {
+            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-prototype.html"`;
+          }
+          res.writeHead(200, headers);
+          res.end(buf);
+          return;
+        }
+
+        const designFigmaSvgMatch = pathname.match(/^\/api\/runs\/([^/]+)\/design-figma\.svg$/);
+        if (designFigmaSvgMatch && method === 'GET') {
+          const runId = decodeURIComponent(designFigmaSvgMatch[1]!);
+          const directionId = url.searchParams.get('direction');
+          const topology = url.searchParams.get('topology');
+          const wantDownload = url.searchParams.get('download') === '1';
+          const svg = orchestrator.readDesignFigmaSvgForRun(runId, directionId, topology);
+          const buf = Buffer.from(svg, 'utf8');
+          const runRec = db.getRun(runId);
+          const slug = (runRec ? db.getProject(runRec.projectId)?.slug : null) || runId.slice(0, 8);
+          const headers: Record<string, string> = {
+            ...SECURITY_HEADERS,
+            'x-frame-options': 'SAMEORIGIN',
+            'content-security-policy':
+              "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
+            'content-type': 'image/svg+xml; charset=utf-8',
+            'cache-control': 'no-store',
+            'content-length': String(buf.length),
+          };
+          if (wantDownload) {
+            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-figma.svg"`;
+          }
+          res.writeHead(200, headers);
+          res.end(buf);
+          return;
+        }
+
+        const designFigmaTokensMatch = pathname.match(
+          /^\/api\/runs\/([^/]+)\/design-tokens\.figma\.json$/
+        );
+        if (designFigmaTokensMatch && method === 'GET') {
+          const runId = decodeURIComponent(designFigmaTokensMatch[1]!);
+          const wantDownload = url.searchParams.get('download') === '1';
+          const json = orchestrator.readDesignFigmaTokensForRun(runId);
+          const buf = Buffer.from(json, 'utf8');
+          const runRec = db.getRun(runId);
+          const slug = (runRec ? db.getProject(runRec.projectId)?.slug : null) || runId.slice(0, 8);
+          const headers: Record<string, string> = {
+            ...SECURITY_HEADERS,
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'content-length': String(buf.length),
+          };
+          if (wantDownload) {
+            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-figma-tokens.json"`;
+          }
+          res.writeHead(200, headers);
           res.end(buf);
           return;
         }
@@ -1157,11 +1215,13 @@ export function createForgeFlowServer(options?: {
             targetGate &&
             body.action === 'approve' &&
             (targetGate.gateKey === 'GATE_FREEZE_WINDOW' ||
-              targetGate.gateKey === 'GATE_BUDGET_EXCEEDED') &&
+              targetGate.gateKey === 'GATE_BUDGET_EXCEEDED' ||
+              targetGate.gateKey === 'GATE_DESTRUCTIVE_SQL') &&
             !canManageUsers(actor.role)
           ) {
             return sendJson(res, 403, {
-              error: '权限不足：发布冻结窗破窗与超预算熔断放行仅限 admin 管理员审批',
+              error:
+                '权限不足：发布冻结窗破窗、超预算熔断与破坏性 SQL 删表放行仅限 admin 管理员审批',
             });
           }
           const gate = orchestrator.resolveGate(gateId, body.action, body.note, actorTag);

@@ -62,7 +62,9 @@ const appStartCommand = ref('');
 const appHealthPath = ref('');
 const maxRepairAttempts = ref(3);
 const maxBudgetUsd = ref(5);
+const requirePrdGate = ref(false);
 const requireGate1 = ref(true);
+const requireTestGate = ref(false);
 const requireGate2 = ref(true);
 
 const selectedMobileTargetMeta = computed(
@@ -106,7 +108,9 @@ watch(
 );
 
 function applyUnattendedPreset() {
+  requirePrdGate.value = false;
   requireGate1.value = false;
+  requireTestGate.value = false;
   requireGate2.value = false;
   if (props.dockerAvailable) {
     sandboxMode.value = 'docker';
@@ -205,7 +209,9 @@ function handleSubmit() {
     appHealthPath: appHealthPath.value.trim() || null,
     maxRepairAttempts: maxRepairAttempts.value,
     maxBudgetUsd: maxBudgetUsd.value,
+    requirePrdGate: requirePrdGate.value,
     requireGate1: requireGate1.value,
+    requireTestGate: requireTestGate.value,
     requireGate2: requireGate2.value,
     autoStart: true,
   });
@@ -701,18 +707,35 @@ function handleSubmit() {
           <label class="flex items-start gap-2.5 cursor-pointer text-sm">
             <input v-model="requireGate1" type="checkbox" class="mt-0.5 h-4 w-4" />
             <span>
-              <span class="font-medium block">保留人工卡点 1（设计确认）</span>
-              <span class="text-xs text-[var(--text-muted)]">S2 产出 PRD 与表结构后暂停审阅</span>
+              <span class="font-medium block">卡点 1：架构与 UI 设计稿确认（推荐）</span>
+              <span class="text-xs text-[var(--text-muted)]">S2 产出表结构、交互原型与 Figma 稿后暂停审阅</span>
             </span>
           </label>
           <label class="flex items-start gap-2.5 cursor-pointer text-sm">
             <input v-model="requireGate2" type="checkbox" class="mt-0.5 h-4 w-4" />
             <span>
-              <span class="font-medium block">保留人工卡点 2（上线放行）</span>
-              <span class="text-xs text-[var(--text-muted)]">S5 预发验收报告生成后人工放行</span>
+              <span class="font-medium block">卡点 2：预发验收与上线放行（推荐）</span>
+              <span class="text-xs text-[var(--text-muted)]">S5 四维验证通过后人工试玩确认再发布生产</span>
+            </span>
+          </label>
+          <label class="flex items-start gap-2.5 cursor-pointer text-sm">
+            <input v-model="requirePrdGate" type="checkbox" class="mt-0.5 h-4 w-4" />
+            <span>
+              <span class="font-medium block">卡点 0：S1 需求边界与选型确认（可选）</span>
+              <span class="text-xs text-[var(--text-muted)]">适合复杂/模糊需求，先拍板 PRD 再生成架构与设计</span>
+            </span>
+          </label>
+          <label class="flex items-start gap-2.5 cursor-pointer text-sm">
+            <input v-model="requireTestGate" type="checkbox" class="mt-0.5 h-4 w-4" />
+            <span>
+              <span class="font-medium block">卡点 1.5：S3 锁定验收测试确认（可选）</span>
+              <span class="text-xs text-[var(--text-muted)]">在 S4 大规模编码前确认切片与 SHA-256 验收测试锁</span>
             </span>
           </label>
         </div>
+        <p class="text-[11px] text-[var(--text-muted)]">
+          注：即使开启无人值守，遇到破坏性删表 SQL（<code>DROP / TRUNCATE</code>）、超预算、发布冻结窗或死循环仍会自动熔断保护。
+        </p>
       </div>
 
       <div class="flex items-center justify-end gap-2.5 pt-2">

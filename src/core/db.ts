@@ -100,7 +100,9 @@ export class ForgeFlowDB {
         created_by TEXT NOT NULL DEFAULT 'local',
         max_repair_attempts INTEGER NOT NULL DEFAULT 3,
         max_budget_usd REAL NOT NULL DEFAULT 5.0,
+        require_prd_gate INTEGER NOT NULL DEFAULT 0,
         require_gate_1 INTEGER NOT NULL DEFAULT 1,
+        require_test_gate INTEGER NOT NULL DEFAULT 0,
         require_gate_2 INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'idle',
         latest_run_id TEXT,
@@ -231,6 +233,8 @@ export class ForgeFlowDB {
     this.ensureColumn('projects', 'auto_hotfix_on_incident', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('projects', 'created_by', "TEXT NOT NULL DEFAULT 'local'");
     this.ensureColumn('projects', 'max_budget_usd', 'REAL NOT NULL DEFAULT 5.0');
+    this.ensureColumn('projects', 'require_prd_gate', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('projects', 'require_test_gate', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'iteration_no', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('runs', 'change_request', 'TEXT');
     this.ensureColumn('runs', 'triggered_by', "TEXT NOT NULL DEFAULT 'local'");
@@ -445,8 +449,8 @@ export class ForgeFlowDB {
           deploy_target, deploy_endpoint, app_start_command, app_health_path,
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
-          require_gate_1, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          require_prd_gate, require_gate_1, require_test_gate, require_gate_2, status, latest_run_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -479,7 +483,9 @@ export class ForgeFlowDB {
         project.createdBy,
         project.maxRepairAttempts,
         project.maxBudgetUsd,
+        project.requirePrdGate ? 1 : 0,
         project.requireGate1 ? 1 : 0,
+        project.requireTestGate ? 1 : 0,
         project.requireGate2 ? 1 : 0,
         project.status,
         project.latestRunId,
@@ -556,7 +562,9 @@ export class ForgeFlowDB {
         | 'autoHotfixOnIncident'
         | 'maxRepairAttempts'
         | 'maxBudgetUsd'
+        | 'requirePrdGate'
         | 'requireGate1'
+        | 'requireTestGate'
         | 'requireGate2'
       >
     >
@@ -573,7 +581,7 @@ export class ForgeFlowDB {
              app_start_command = ?, app_health_path = ?,
              production_url = ?, auto_rollback_on_incident = ?, auto_hotfix_on_incident = ?,
              max_repair_attempts = ?, max_budget_usd = ?,
-             require_gate_1 = ?, require_gate_2 = ?, updated_at = ?
+             require_prd_gate = ?, require_gate_1 = ?, require_test_gate = ?, require_gate_2 = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -609,7 +617,9 @@ export class ForgeFlowDB {
         (patch.autoHotfixOnIncident ?? current.autoHotfixOnIncident) ? 1 : 0,
         patch.maxRepairAttempts ?? current.maxRepairAttempts,
         patch.maxBudgetUsd ?? current.maxBudgetUsd,
+        (patch.requirePrdGate ?? current.requirePrdGate) ? 1 : 0,
         (patch.requireGate1 ?? current.requireGate1) ? 1 : 0,
+        (patch.requireTestGate ?? current.requireTestGate) ? 1 : 0,
         (patch.requireGate2 ?? current.requireGate2) ? 1 : 0,
         new Date().toISOString(),
         id
@@ -1008,7 +1018,9 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     createdBy: String(r.created_by ?? 'local'),
     maxRepairAttempts: Number(r.max_repair_attempts),
     maxBudgetUsd: Number(r.max_budget_usd ?? 5),
+    requirePrdGate: Number(r.require_prd_gate ?? 0) === 1,
     requireGate1: Number(r.require_gate_1) === 1,
+    requireTestGate: Number(r.require_test_gate ?? 0) === 1,
     requireGate2: Number(r.require_gate_2) === 1,
     status: String(r.status) as ProjectRecord['status'],
     latestRunId: r.latest_run_id ? String(r.latest_run_id) : null,

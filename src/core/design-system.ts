@@ -150,6 +150,8 @@ export interface DesignSpec {
   prototypeFile: string | null;
   tokensCssFile: string | null;
   designMdFile: string | null;
+  figmaSvgFile?: string | null;
+  figmaTokensFile?: string | null;
 }
 
 export interface DesignUploadImageInput {
@@ -176,6 +178,8 @@ export interface AntiSlopFinding {
 export const DESIGN_SPEC_REL = '.pipeline/design-spec.json';
 export const DESIGN_PROTOTYPE_REL = '.pipeline/design-prototype.html';
 export const DESIGN_TOKENS_CSS_REL = '.pipeline/design-tokens.css';
+export const DESIGN_FIGMA_SVG_REL = '.pipeline/design-figma.svg';
+export const DESIGN_FIGMA_TOKENS_REL = '.pipeline/design-tokens.figma.json';
 export const PIPELINE_DESIGN_MD_REL = '.pipeline/DESIGN.md';
 export const ROOT_DESIGN_MD_REL = 'DESIGN.md';
 export const DESIGN_REFS_DIR_REL = '.pipeline/design-refs';
@@ -2135,21 +2139,700 @@ export function buildInteractivePrototypeHtml(params: {
 `;
 }
 
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function truncateSvgText(raw: string, maxUnits = 34): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  let units = 0;
+  let out = '';
+  for (const ch of clean) {
+    units += ch.charCodeAt(0) > 255 ? 1.85 : 1;
+    if (units > maxUnits) {
+      return `${out}…`;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseCubicBezierArray(easing: string): [number, number, number, number] {
+  const m = easing.match(
+    /cubic-bezier\(\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*\)/i
+  );
+  if (!m) return [0.2, 0, 0, 1];
+  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+}
+
+function decodeHtmlEntitiesPlain(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractPrototypeCopyForFigma(
+  html: string | null | undefined,
+  projectName: string,
+  requirement: string
+): {
+  headline: string;
+  subheadline: string;
+  ctaLabel: string;
+  navItems: string[];
+  records: { title: string; tag: string; meta: string }[];
+} {
+  const fallbackRecords = buildDomainSampleRecords(requirement);
+  if (!html || html.length < 60) {
+    return {
+      headline: projectName,
+      subheadline: requirement.slice(0, 140),
+      ctaLabel: '新建记录',
+      navItems: ['总览工作台', '业务流转', '审计留痕'],
+      records: fallbackRecords,
+    };
+  }
+
+  const h1Match = html.match(/<h1[^>]*>([\s\S]{1,220}?)<\/h1>/i);
+  const h2Matches = [...html.matchAll(/<h[23][^>]*>([\s\S]{1,180}?)<\/h[23]>/gi)]
+    .map((m) => decodeHtmlEntitiesPlain(m[1] ?? ''))
+    .filter((t) => t.length >= 2 && t.length <= 80);
+  const pMatches = [...html.matchAll(/<p[^>]*>([\s\S]{1,280}?)<\/p>/gi)]
+    .map((m) => decodeHtmlEntitiesPlain(m[1] ?? ''))
+    .filter((t) => t.length >= 6);
+  const btnMatches = [...html.matchAll(/<button[^>]*>([\s\S]{1,90}?)<\/button>/gi)]
+    .map((m) => decodeHtmlEntitiesPlain(m[1] ?? ''))
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        t.length <= 24 &&
+        !/^(?:全部|Ready|Empty|Loading|Error|关闭|✕|×)$/i.test(t)
+    );
+
+  const headline = decodeHtmlEntitiesPlain(h1Match?.[1] ?? '') || h2Matches[0] || projectName;
+  const subheadline = pMatches[0] || requirement.slice(0, 140);
+  const ctaLabel =
+    btnMatches.find((b) => /提交|创建|新建|预约|开始|探索|体验|保存|发布|立即/i.test(b)) ??
+    btnMatches[0] ??
+    '立即操作';
+  const navItems = btnMatches.slice(0, 4);
+  const extractedRecords =
+    h2Matches.length >= 3
+      ? h2Matches.slice(0, 3).map((title, idx) => ({
+          title,
+          tag: fallbackRecords[idx]?.tag ?? 'ACTIVE',
+          meta: fallbackRecords[idx]?.meta ?? `#0${idx + 1}`,
+        }))
+      : fallbackRecords;
+
+  return {
+    headline,
+    subheadline,
+    ctaLabel,
+    navItems: navItems.length >= 2 ? navItems : ['主工作台', '核心视图', '状态流转'],
+    records: extractedRecords,
+  };
+}
+
+/**
+ * Generates a W3C Design Tokens Community Group (DTCG) JSON file compatible with
+ * Figma native Variables import, Tokens Studio for Figma, and ForgeFlow token round-tripping.
+ */
+export function buildFigmaVariablesJson(spec: DesignSpec, projectName: string): string {
+  const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
+  const tokens = spec.tokens;
+  const motion = spec.motionProfile ?? MOTION_PRESETS['crisp-snappy'];
+  const onPrimary =
+    tokens.onPrimaryColor ??
+    (hexToRgb(tokens.primaryColor) && computeContrastRatio('#ffffff', tokens.primaryColor) >= 4.5
+      ? '#ffffff'
+      : '#0f172a');
+  const innerRadius = tokens.innerBorderRadius ?? computeConcentricInnerRadius(tokens.borderRadius);
+
+  const payload = {
+    $schema: 'https://tr.designtokens.org/format/',
+    $metadata: {
+      generator: 'ForgeFlow Design System',
+      projectName,
+      mode: spec.mode,
+      directionId: spec.selectedDirectionId,
+      directionName: activeDir?.name ?? 'Custom Bespoke Direction',
+      topology: spec.topology,
+      generatedAt: spec.generatedAt,
+      figmaImportGuide:
+        '可直接导入 Figma Variables / Tokens Studio for Figma；配合 design-figma.svg 拖入或复制粘贴到 Figma 画布即可获得完整分层矢量画板。',
+    },
+    color: {
+      primary: {
+        $type: 'color',
+        $value: tokens.primaryColor,
+        $description: 'Brand / Primary interactive action color (10% accent budget)',
+        $extensions: { 'com.figma': { scopes: ['ALL_FILLS', 'STROKE_COLOR'] } },
+      },
+      onPrimary: {
+        $type: 'color',
+        $value: onPrimary,
+        $description: 'Accessible foreground text/icon on primary fill (WCAG AA >= 4.5:1)',
+        $extensions: { 'com.figma': { scopes: ['TEXT_FILL', 'SHAPE_FILL'] } },
+      },
+      accent: {
+        $type: 'color',
+        $value: tokens.accentColor,
+        $description: 'Secondary semantic highlight / status beacon color',
+        $extensions: { 'com.figma': { scopes: ['ALL_FILLS', 'STROKE_COLOR'] } },
+      },
+      background: {
+        $type: 'color',
+        $value: tokens.backgroundColor,
+        $description: 'Primary page canvas background (60% neutral budget)',
+        $extensions: { 'com.figma': { scopes: ['FRAME_FILL', 'SHAPE_FILL'] } },
+      },
+      surface: {
+        $type: 'color',
+        $value: tokens.surfaceColor,
+        $description: 'Elevated card / panel / drawer surface (30% structural budget)',
+        $extensions: { 'com.figma': { scopes: ['FRAME_FILL', 'SHAPE_FILL'] } },
+      },
+      border: {
+        $type: 'color',
+        $value: tokens.borderColor,
+        $description: 'Hairline structural divider & container stroke',
+        $extensions: { 'com.figma': { scopes: ['STROKE_COLOR'] } },
+      },
+      text: {
+        $type: 'color',
+        $value: tokens.textColor,
+        $description: 'Primary reading & heading text color',
+        $extensions: { 'com.figma': { scopes: ['TEXT_FILL'] } },
+      },
+      textMuted: {
+        $type: 'color',
+        $value: tokens.mutedTextColor,
+        $description: 'Secondary metadata, caption & helper text color',
+        $extensions: { 'com.figma': { scopes: ['TEXT_FILL'] } },
+      },
+    },
+    radius: {
+      outer: {
+        $type: 'dimension',
+        $value: tokens.borderRadius,
+        $description: 'Outer card / modal / container corner radius (--ff-radius)',
+        $extensions: { 'com.figma': { scopes: ['CORNER_RADIUS'] } },
+      },
+      inner: {
+        $type: 'dimension',
+        $value: innerRadius,
+        $description: 'Concentric inner control / button / input corner radius (--ff-radius-inner)',
+        $extensions: { 'com.figma': { scopes: ['CORNER_RADIUS'] } },
+      },
+    },
+    typography: {
+      heading: {
+        $type: 'fontFamily',
+        $value: tokens.headingFontFamily,
+        $description: 'Display & section heading font stack (--ff-font-heading)',
+      },
+      body: {
+        $type: 'fontFamily',
+        $value: tokens.fontFamily,
+        $description: 'Body UI & tabular data font stack (--ff-font-body)',
+      },
+    },
+    motion: {
+      durationFast: {
+        $type: 'duration',
+        $value: motion.durationFast,
+        $description: 'Micro-interaction hover / press transition duration',
+      },
+      durationBase: {
+        $type: 'duration',
+        $value: motion.durationBase,
+        $description: 'Standard surface / drawer / list item transition duration',
+      },
+      durationSlow: {
+        $type: 'duration',
+        $value: motion.durationSlow,
+        $description: 'Focal stage / layout choreography transition duration',
+      },
+      easing: {
+        $type: 'cubicBezier',
+        $value: parseCubicBezierArray(motion.easing),
+        $description: `${motion.name} (${motion.easing})`,
+      },
+    },
+  };
+
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+/**
+ * Builds a pure vector, multi-artboard Figma-native SVG file (`.svg`) containing:
+ *   1. `Artboard_1_Design_System_Tokens` (Color swatches, WCAG ratios, Concentric Radii, Typography, Page IA)
+ *   2. `Artboard_2_Desktop_1440x900` (Topology-faithful Desktop wireframe/hi-fi artboard with editable text & groups)
+ *   3. `Artboard_3_Mobile_390x844` (Responsive Mobile viewport artboard)
+ *
+ * Uses zero `<foreignObject>` so dragging/dropping or pasting (`Cmd/Ctrl+V`) into Figma converts every
+ * `<g id="...">`, `<rect>`, `<text>`, `<circle>`, and `<line>` into native editable Figma Frames, Shapes, and Text layers.
+ */
+export function buildFigmaExportSvg(params: {
+  projectName: string;
+  requirement: string;
+  spec: DesignSpec;
+  prototypeHtml?: string | null;
+  directionOverride?: DesignDirectionCandidate | null;
+  topologyOverride?: InteractionTopologyId | null;
+}): string {
+  const { projectName, requirement, spec, prototypeHtml, directionOverride, topologyOverride } = params;
+  const activeDir =
+    directionOverride ??
+    spec.candidates.find((c) => c.id === spec.selectedDirectionId) ??
+    spec.candidates[0] ??
+    null;
+  const tokens = activeDir?.tokens ?? spec.tokens;
+  const topology: InteractionTopologyId =
+    topologyOverride ?? spec.topology ?? detectInteractionTopology(requirement);
+  const topoMeta = INTERACTION_TOPOLOGIES[topology];
+
+  const safeHex = (val: string | undefined, fallback: string) =>
+    val && /^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback;
+
+  const primary = safeHex(tokens.primaryColor, '#1e3a5f');
+  const onPrimary = safeHex(
+    tokens.onPrimaryColor,
+    computeContrastRatio('#ffffff', primary) >= 4.5 ? '#ffffff' : '#0f172a'
+  );
+  const accent = safeHex(tokens.accentColor, '#0d9488');
+  const bg = safeHex(tokens.backgroundColor, '#f6f6f4');
+  const surface = safeHex(tokens.surfaceColor, '#ffffff');
+  const border = safeHex(tokens.borderColor, '#e2e2dd');
+  const text = safeHex(tokens.textColor, '#18181b');
+  const muted = safeHex(tokens.mutedTextColor, '#52525b');
+  const outerR = Math.min(28, Math.max(0, Number.parseInt(tokens.borderRadius, 10) || 10));
+  const innerR = Math.min(
+    22,
+    Math.max(
+      0,
+      Number.parseInt(tokens.innerBorderRadius ?? computeConcentricInnerRadius(`${outerR}px`), 10) || 6
+    )
+  );
+  const fontHeading = escapeXml(tokens.headingFontFamily.replace(/"/g, "'"));
+  const fontBody = escapeXml(tokens.fontFamily.replace(/"/g, "'"));
+  const fontMono = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  const isNoir = (activeDir?.id ?? spec.selectedDirectionId) === 'technical-noir';
+
+  const copy = extractPrototypeCopyForFigma(prototypeHtml, projectName, requirement);
+  const safeProj = escapeXml(truncateSvgText(projectName, 26));
+  const safeHeadline = escapeXml(truncateSvgText(copy.headline, 28));
+  const safeSub = escapeXml(truncateSvgText(copy.subheadline, 58));
+  const safeSubShort = escapeXml(truncateSvgText(copy.subheadline, 28));
+  const safeCta = escapeXml(truncateSvgText(copy.ctaLabel, 12));
+  const safeDir = escapeXml(
+    truncateSvgText(
+      spec.authoredBy === 'ai-art-director'
+        ? 'AI Art Director Bespoke'
+        : (activeDir?.name ?? 'Custom Direction'),
+      26
+    )
+  );
+  const safeTopo = escapeXml(truncateSvgText(topoMeta.name, 22));
+  const primaryContrast = computeContrastRatio(onPrimary, primary).toFixed(1);
+  const textContrast = computeContrastRatio(text, surface).toFixed(1);
+
+  const swatches = [
+    { id: 'Primary', label: '--ff-color-primary', hex: primary, note: `AA ${primaryContrast}:1` },
+    { id: 'OnPrimary', label: '--ff-color-on-primary', hex: onPrimary, note: 'On Primary' },
+    { id: 'Accent', label: '--ff-color-accent', hex: accent, note: '10% Accent' },
+    { id: 'Background', label: '--ff-color-bg', hex: bg, note: '60% Canvas' },
+    { id: 'Surface', label: '--ff-color-surface', hex: surface, note: '30% Surface' },
+    { id: 'Border', label: '--ff-color-border', hex: border, note: '1px Hairline' },
+    { id: 'Text', label: '--ff-color-text', hex: text, note: `AA ${textContrast}:1` },
+    { id: 'TextMuted', label: '--ff-color-text-muted', hex: muted, note: 'Metadata' },
+  ];
+
+  const swatchesSvg = swatches
+    .map((sw, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const sx = 68 + col * 228;
+      const sy = 216 + row * 94;
+      return `      <g id="Token_Color_${sw.id}">
+        <rect x="${sx}" y="${sy}" width="212" height="80" rx="${innerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+        <rect x="${sx + 12}" y="${sy + 14}" width="52" height="52" rx="${Math.max(4, innerR - 2)}" fill="${sw.hex}" stroke="${border}" stroke-width="1" />
+        <text x="${sx + 76}" y="${sy + 32}" fill="${text}" font-family="${fontMono}" font-size="11" font-weight="600">${escapeXml(sw.label)}</text>
+        <text x="${sx + 76}" y="${sy + 50}" fill="${text}" font-family="${fontMono}" font-size="12" font-weight="700">${escapeXml(sw.hex.toUpperCase())}</text>
+        <text x="${sx + 76}" y="${sy + 66}" fill="${muted}" font-family="${fontBody}" font-size="10">${escapeXml(sw.note)}</text>
+      </g>`;
+    })
+    .join('\n');
+
+  const pagesSvg = (spec.pages.length > 0 ? spec.pages : buildDefaultPages(projectName, spec.targetType))
+    .slice(0, 3)
+    .map((p, idx) => {
+      const py = 782 + idx * 62;
+      return `      <g id="IA_Page_${idx + 1}">
+        <rect x="68" y="${py}" width="444" height="52" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+        <text x="84" y="${py + 22}" fill="${primary}" font-family="${fontMono}" font-size="11" font-weight="700">${escapeXml(truncateSvgText(p.route, 18))}</text>
+        <text x="196" y="${py + 22}" fill="${text}" font-family="${fontHeading}" font-size="12" font-weight="700">${escapeXml(truncateSvgText(p.name, 20))}</text>
+        <text x="84" y="${py + 40}" fill="${muted}" font-family="${fontBody}" font-size="11">${escapeXml(truncateSvgText(p.purpose, 36))}</text>
+      </g>`;
+    })
+    .join('\n');
+
+  // Desktop Artboard origin: x=580, y=72, width=1440, height=900
+  const dx = 580;
+  const dy = 72;
+  const contentX = isNoir ? dx + 228 : dx + 48;
+  const contentW = isNoir ? 1164 : 1344;
+
+  const noirRailSvg = isNoir
+    ? `      <g id="Desktop_Command_Rail">
+        <rect x="${dx + 32}" y="${dy + 96}" width="176" height="768" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+        <circle cx="${dx + 54}" cy="${dy + 124}" r="5" fill="${primary}" />
+        <text x="${dx + 68}" y="${dy + 128}" fill="${primary}" font-family="${fontMono}" font-size="11" font-weight="700">LIVE · ${escapeXml(topology.toUpperCase().slice(0, 12))}</text>
+        <rect x="${dx + 46}" y="${dy + 150}" width="148" height="34" rx="${innerR}" fill="${primary}" fill-opacity="0.16" />
+        <text x="${dx + 60}" y="${dy + 171}" fill="${text}" font-family="${fontBody}" font-size="12" font-weight="600">${escapeXml(truncateSvgText(copy.navItems[0] ?? '主工作台', 12))}</text>
+        <text x="${dx + 60}" y="${dy + 212}" fill="${muted}" font-family="${fontBody}" font-size="12">${escapeXml(truncateSvgText(copy.navItems[1] ?? '实时流', 12))}</text>
+        <text x="${dx + 60}" y="${dy + 248}" fill="${muted}" font-family="${fontBody}" font-size="12">${escapeXml(truncateSvgText(copy.navItems[2] ?? '审计规则', 12))}</text>
+      </g>`
+    : '';
+
+  const kpiStripSvg = `      <g id="Desktop_KPI_Metrics">
+        ${[
+          { label: '核心业务条目', val: String(copy.records.length), sub: '实时同步' },
+          { label: '主色 / 强调色', val: `${primary.toUpperCase()}`, sub: `Accent ${accent.toUpperCase()}` },
+          { label: '交互拓扑契约', val: safeTopo, sub: `${outerR}px / ${innerR}px 同心圆角` },
+        ]
+          .map((m, idx) => {
+            const cellW = Math.floor((contentW - 32) / 3);
+            const mx = contentX + idx * (cellW + 16);
+            return `<g id="KPI_Card_${idx + 1}">
+          <rect x="${mx}" y="${dy + 96}" width="${cellW}" height="96" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${mx + 20}" y="${dy + 124}" fill="${muted}" font-family="${fontMono}" font-size="11" font-weight="600">${escapeXml(m.label)}</text>
+          <text x="${mx + 20}" y="${dy + 156}" fill="${text}" font-family="${fontHeading}" font-size="22" font-weight="700">${m.val}</text>
+          <text x="${mx + 20}" y="${dy + 178}" fill="${muted}" font-family="${fontBody}" font-size="11">${escapeXml(m.sub)}</text>
+        </g>`;
+          })
+          .join('\n        ')}
+      </g>`;
+
+  let desktopStageSvg = '';
+  if (topology === 'scrollytelling-showcase') {
+    const colW = Math.floor((contentW - 32) / 3);
+    desktopStageSvg = `      <g id="Desktop_Showcase_Hero">
+        <text x="${dx + 720}" y="${dy + 138}" text-anchor="middle" fill="${primary}" font-family="${fontMono}" font-size="12" font-weight="700">${safeDir} · NARRATIVE STAGE</text>
+        <text x="${dx + 720}" y="${dy + 190}" text-anchor="middle" fill="${text}" font-family="${fontHeading}" font-size="42" font-weight="700">${safeHeadline}</text>
+        <text x="${dx + 720}" y="${dy + 226}" text-anchor="middle" fill="${muted}" font-family="${fontBody}" font-size="15">${safeSub}</text>
+        <g id="Showcase_Focal_Stage">
+          <rect x="${dx + 280}" y="${dy + 256}" width="880" height="296" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <line x1="${dx + 380}" y1="${dy + 404}" x2="${dx + 1060}" y2="${dy + 404}" stroke="${border}" stroke-width="1" stroke-dasharray="6 6" />
+          <circle cx="${dx + 720}" cy="${dy + 404}" r="108" fill="none" stroke="${border}" stroke-width="1.5" />
+          <circle cx="${dx + 720}" cy="${dy + 404}" r="68" fill="none" stroke="${primary}" stroke-width="2.5" stroke-dasharray="220 48" />
+          <circle cx="${dx + 720}" cy="${dy + 404}" r="22" fill="${primary}" />
+          <rect x="${dx + 644}" y="${dy + 498}" width="152" height="36" rx="18" fill="${primary}" />
+          <text x="${dx + 720}" y="${dy + 521}" text-anchor="middle" fill="${onPrimary}" font-family="${fontBody}" font-size="13" font-weight="700">${safeCta}</text>
+        </g>
+        <g id="Showcase_Story_Chapters">
+          ${copy.records
+            .slice(0, 3)
+            .map((rec, idx) => {
+              const cx = contentX + idx * (colW + 16);
+              return `<g id="Story_Chapter_${idx + 1}">
+            <rect x="${cx}" y="${dy + 584}" width="${colW}" height="260" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+            <rect x="${cx + 22}" y="${dy + 608}" width="72" height="24" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+            <text x="${cx + 58}" y="${dy + 624}" text-anchor="middle" fill="${accent}" font-family="${fontMono}" font-size="11" font-weight="700">${escapeXml(truncateSvgText(rec.tag, 10))}</text>
+            <text x="${cx + 22}" y="${dy + 668}" fill="${text}" font-family="${fontHeading}" font-size="17" font-weight="700">${escapeXml(truncateSvgText(rec.title, 22))}</text>
+            <text x="${cx + 22}" y="${dy + 700}" fill="${muted}" font-family="${fontBody}" font-size="12">模块焦点叙事与渐进交互展示章节 0${idx + 1}</text>
+            <line x1="${cx + 22}" y1="${dy + 796}" x2="${cx + colW - 22}" y2="${dy + 796}" stroke="${border}" stroke-width="1" />
+            <text x="${cx + 22}" y="${dy + 822}" fill="${muted}" font-family="${fontMono}" font-size="12">${escapeXml(truncateSvgText(rec.meta, 16))}</text>
+          </g>`;
+            })
+            .join('\n          ')}
+        </g>
+      </g>`;
+  } else if (topology === 'kanban') {
+    const laneW = Math.floor((contentW - 32) / 3);
+    const lanes = [
+      { id: 'Todo', title: 'TODO · 待处理', rec: copy.records[0] },
+      { id: 'Doing', title: 'IN PROGRESS · 进行中', rec: copy.records[1] ?? copy.records[0] },
+      { id: 'Done', title: 'DONE · 已完成', rec: copy.records[2] ?? copy.records[0] },
+    ];
+    desktopStageSvg = `${kpiStripSvg}
+      <g id="Desktop_Kanban_Board">
+        ${lanes
+          .map((lane, idx) => {
+            const lx = contentX + idx * (laneW + 16);
+            const rec = lane.rec!;
+            return `<g id="Kanban_Lane_${lane.id}">
+          <rect x="${lx}" y="${dy + 216}" width="${laneW}" height="648" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${lx + 20}" y="${dy + 248}" fill="${muted}" font-family="${fontMono}" font-size="12" font-weight="700">${lane.title}</text>
+          <g id="Kanban_Card_${idx + 1}">
+            <rect x="${lx + 16}" y="${dy + 268}" width="${laneW - 32}" height="136" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+            <text x="${lx + 32}" y="${dy + 300}" fill="${text}" font-family="${fontHeading}" font-size="15" font-weight="700">${escapeXml(truncateSvgText(rec.title, 22))}</text>
+            <text x="${lx + 32}" y="${dy + 328}" fill="${muted}" font-family="${fontBody}" font-size="12">${safeSubShort}</text>
+            <rect x="${lx + 32}" y="${dy + 362}" width="84" height="24" rx="${Math.max(4, innerR - 2)}" fill="${surface}" stroke="${border}" stroke-width="1" />
+            <text x="${lx + 74}" y="${dy + 378}" text-anchor="middle" fill="${accent}" font-family="${fontMono}" font-size="11" font-weight="600">${escapeXml(truncateSvgText(rec.tag, 10))}</text>
+            <text x="${lx + laneW - 36}" y="${dy + 378}" text-anchor="end" fill="${muted}" font-family="${fontMono}" font-size="12">${escapeXml(truncateSvgText(rec.meta, 12))}</text>
+          </g>
+        </g>`;
+          })
+          .join('\n        ')}
+      </g>`;
+  } else if (topology === 'reader-split') {
+    const listW = Math.floor(contentW * 0.38);
+    const detailW = contentW - listW - 20;
+    const detailX = contentX + listW + 20;
+    desktopStageSvg = `${kpiStripSvg}
+      <g id="Desktop_Reader_Split">
+        <g id="Reader_Master_List">
+          <rect x="${contentX}" y="${dy + 216}" width="${listW}" height="648" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${contentX + 20}" y="${dy + 250}" fill="${text}" font-family="${fontHeading}" font-size="16" font-weight="700">目录流 (${copy.records.length})</text>
+          ${copy.records
+            .slice(0, 3)
+            .map((rec, idx) => {
+              const iy = dy + 272 + idx * 106;
+              const activeStroke = idx === 0 ? primary : border;
+              return `<g id="Reader_List_Item_${idx + 1}">
+            <rect x="${contentX + 16}" y="${iy}" width="${listW - 32}" height="92" rx="${innerR}" fill="${bg}" stroke="${activeStroke}" stroke-width="${idx === 0 ? '1.5' : '1'}" />
+            <text x="${contentX + 30}" y="${iy + 34}" fill="${text}" font-family="${fontHeading}" font-size="14" font-weight="700">${escapeXml(truncateSvgText(rec.title, 22))}</text>
+            <text x="${contentX + 30}" y="${iy + 64}" fill="${muted}" font-family="${fontMono}" font-size="11">${escapeXml(truncateSvgText(rec.tag, 10))} · ${escapeXml(truncateSvgText(rec.meta, 12))}</text>
+          </g>`;
+            })
+            .join('\n          ')}
+        </g>
+        <g id="Reader_Detail_Pane">
+          <rect x="${detailX}" y="${dy + 216}" width="${detailW}" height="648" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${detailX + 36}" y="${dy + 264}" fill="${primary}" font-family="${fontMono}" font-size="11" font-weight="700">EDITORIAL READING VIEW · 65CH</text>
+          <text x="${detailX + 36}" y="${dy + 306}" fill="${text}" font-family="${fontHeading}" font-size="26" font-weight="700">${escapeXml(truncateSvgText(copy.records[0]?.title ?? copy.headline, 30))}</text>
+          <text x="${detailX + 36}" y="${dy + 344}" fill="${muted}" font-family="${fontBody}" font-size="14">${safeSub}</text>
+          <line x1="${detailX + 36}" y1="${dy + 372}" x2="${detailX + detailW - 36}" y2="${dy + 372}" stroke="${border}" stroke-width="1" />
+          <rect x="${detailX + 36}" y="${dy + 402}" width="${detailW - 120}" height="12" rx="4" fill="${border}" />
+          <rect x="${detailX + 36}" y="${dy + 430}" width="${detailW - 80}" height="12" rx="4" fill="${border}" />
+          <rect x="${detailX + 36}" y="${dy + 458}" width="${detailW - 180}" height="12" rx="4" fill="${border}" />
+        </g>
+      </g>`;
+  } else {
+    const formW = Math.floor(contentW * 0.33);
+    const listW = contentW - formW - 20;
+    const listX = contentX + formW + 20;
+    desktopStageSvg = `${kpiStripSvg}
+      <g id="Desktop_Workspace_Split">
+        <g id="Desktop_Quick_Form_Card">
+          <rect x="${contentX}" y="${dy + 216}" width="${formW}" height="648" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${contentX + 24}" y="${dy + 254}" fill="${text}" font-family="${fontHeading}" font-size="17" font-weight="700">快速录入</text>
+          <text x="${contentX + 24}" y="${dy + 280}" fill="${muted}" font-family="${fontBody}" font-size="12">${safeSubShort}</text>
+          <text x="${contentX + 24}" y="${dy + 324}" fill="${muted}" font-family="${fontBody}" font-size="12" font-weight="600">业务标题</text>
+          <rect x="${contentX + 24}" y="${dy + 336}" width="${formW - 48}" height="42" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+          <text x="${contentX + 38}" y="${dy + 362}" fill="${muted}" font-family="${fontBody}" font-size="12">输入真实业务条目名称…</text>
+          <rect x="${contentX + 24}" y="${dy + 400}" width="${formW - 48}" height="44" rx="${innerR}" fill="${primary}" />
+          <text x="${contentX + Math.floor(formW / 2)}" y="${dy + 427}" text-anchor="middle" fill="${onPrimary}" font-family="${fontBody}" font-size="14" font-weight="700">${safeCta}</text>
+        </g>
+        <g id="Desktop_Primary_Data_Stage">
+          <rect x="${listX}" y="${dy + 216}" width="${listW}" height="648" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+          <text x="${listX + 24}" y="${dy + 254}" fill="${text}" font-family="${fontHeading}" font-size="17" font-weight="700">${safeTopo}</text>
+          <rect x="${listX + listW - 224}" y="${dy + 232}" width="200" height="32" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+          <text x="${listX + listW - 210}" y="${dy + 252}" fill="${muted}" font-family="${fontBody}" font-size="11">按 / 检索条目…</text>
+          ${copy.records
+            .slice(0, 3)
+            .map((rec, idx) => {
+              const ry = dy + 288 + idx * 114;
+              return `<g id="Stage_Record_Row_${idx + 1}">
+            <rect x="${listX + 24}" y="${ry}" width="${listW - 48}" height="96" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+            ${
+              topology === 'timeline'
+                ? `<circle cx="${listX + 46}" cy="${ry + 48}" r="6" fill="${primary}" />`
+                : ''
+            }
+            <text x="${listX + (topology === 'timeline' ? 64 : 44)}" y="${ry + 40}" fill="${text}" font-family="${fontHeading}" font-size="15" font-weight="700">${escapeXml(truncateSvgText(rec.title, 34))}</text>
+            <text x="${listX + (topology === 'timeline' ? 64 : 44)}" y="${ry + 68}" fill="${muted}" font-family="${fontMono}" font-size="12">${escapeXml(truncateSvgText(rec.meta, 20))}</text>
+            <rect x="${listX + listW - 140}" y="${ry + 34}" width="92" height="28" rx="${Math.max(4, innerR - 2)}" fill="${surface}" stroke="${border}" stroke-width="1" />
+            <text x="${listX + listW - 94}" y="${ry + 52}" text-anchor="middle" fill="${accent}" font-family="${fontMono}" font-size="11" font-weight="700">${escapeXml(truncateSvgText(rec.tag, 10))}</text>
+          </g>`;
+            })
+            .join('\n          ')}
+        </g>
+      </g>`;
+  }
+
+  // Mobile Artboard origin: x=2060, y=72, width=390, height=844
+  const mx = 2060;
+  const my = 72;
+  const mobileCardsSvg = copy.records
+    .slice(0, 3)
+    .map((rec, idx) => {
+      const cy = my + 282 + idx * 134;
+      return `      <g id="Mobile_Card_${idx + 1}">
+        <rect x="${mx + 20}" y="${cy}" width="350" height="118" rx="${innerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+        <text x="${mx + 36}" y="${cy + 36}" fill="${text}" font-family="${fontHeading}" font-size="14" font-weight="700">${escapeXml(truncateSvgText(rec.title, 21))}</text>
+        <text x="${mx + 36}" y="${cy + 62}" fill="${muted}" font-family="${fontMono}" font-size="12">${escapeXml(truncateSvgText(rec.meta, 18))}</text>
+        <rect x="${mx + 36}" y="${cy + 78}" width="84" height="24" rx="${Math.max(4, innerR - 2)}" fill="${bg}" stroke="${border}" stroke-width="1" />
+        <text x="${mx + 78}" y="${cy + 94}" text-anchor="middle" fill="${accent}" font-family="${fontMono}" font-size="11" font-weight="700">${escapeXml(truncateSvgText(rec.tag, 10))}</text>
+      </g>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="1040" viewBox="0 0 2500 1040">
+  <title>${safeProj} — ForgeFlow Figma Editable Artboards</title>
+  <desc>Drag and drop or Cmd/Ctrl+V directly into Figma. Every group, shape, and text node is a native editable Figma layer.</desc>
+
+  <!-- Figma Canvas Backdrop -->
+  <rect id="Figma_Canvas_Backdrop" x="0" y="0" width="2500" height="1040" fill="#e5e7eb" />
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 1: DESIGN SYSTEM, COLOR TOKENS & INFORMATION ARCHITECTURE    -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_1_Design_System_Tokens">
+    <text x="40" y="52" fill="#374151" font-family="${fontMono}" font-size="13" font-weight="700">01 / DESIGN SYSTEM &amp; VARIABLES (500 × 900)</text>
+    <rect id="Frame_Design_Tokens" x="40" y="72" width="500" height="900" rx="16" fill="${surface}" stroke="#cbd5e1" stroke-width="1" />
+
+    <g id="Tokens_Header">
+      <circle cx="76" cy="112" r="8" fill="${primary}" />
+      <text x="94" y="118" fill="${text}" font-family="${fontHeading}" font-size="20" font-weight="700">${safeProj}</text>
+      <text x="68" y="148" fill="${muted}" font-family="${fontBody}" font-size="12">方向：${safeDir} · 拓扑：${safeTopo}</text>
+      <text x="68" y="170" fill="${muted}" font-family="${fontMono}" font-size="11">60-30-10 Color Budget · Concentric Radii ${outerR}px / ${innerR}px</text>
+      <line x1="68" y1="192" x2="512" y2="192" stroke="${border}" stroke-width="1" />
+    </g>
+
+    <g id="Tokens_Color_Palette">
+${swatchesSvg}
+    </g>
+
+    <g id="Tokens_Typography_And_Radius">
+      <rect x="68" y="602" width="444" height="148" rx="${outerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+      <text x="86" y="630" fill="${muted}" font-family="${fontMono}" font-size="11" font-weight="700">TYPOGRAPHY &amp; CONCENTRIC RADIUS SPECIMEN</text>
+      <text x="86" y="662" fill="${text}" font-family="${fontHeading}" font-size="20" font-weight="700">Aa 标题排版 ${safeProj}</text>
+      <text x="86" y="688" fill="${muted}" font-family="${fontBody}" font-size="12">正文与等宽数值 0123456789 · ¥48,200.00 (tabular-nums)</text>
+      <text x="86" y="716" fill="${muted}" font-family="${fontMono}" font-size="11">Motion: ${escapeXml(spec.motionProfile?.durationBase ?? '180ms')} · ${escapeXml(spec.motionProfile?.easing ?? 'cubic-bezier(0.2, 0, 0, 1)')}</text>
+      <rect x="420" y="640" width="72" height="72" rx="${outerR}" fill="${surface}" stroke="${primary}" stroke-width="1.5" />
+      <rect x="432" y="652" width="48" height="48" rx="${innerR}" fill="${primary}" fill-opacity="0.15" stroke="${primary}" stroke-width="1" />
+    </g>
+
+    <g id="Tokens_Page_Architecture">
+      <text x="68" y="770" fill="${muted}" font-family="${fontMono}" font-size="11" font-weight="700">PAGE ARCHITECTURE &amp; 4-STATE COVERAGE</text>
+${pagesSvg}
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 2: DESKTOP MAIN WORKSPACE (1440 × 900)                       -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_2_Desktop_1440x900">
+    <text x="${dx}" y="52" fill="#374151" font-family="${fontMono}" font-size="13" font-weight="700">02 / DESKTOP — 1440 × 900 (${safeTopo})</text>
+    <rect id="Frame_Desktop_1440" x="${dx}" y="${dy}" width="1440" height="900" fill="${bg}" stroke="#cbd5e1" stroke-width="1" />
+
+    <g id="Desktop_Topbar">
+      <rect x="${dx + 32}" y="${dy + 20}" width="1376" height="56" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+      <circle cx="${dx + 58}" cy="${dy + 48}" r="7" fill="${primary}" />
+      <text x="${dx + 76}" y="${dy + 54}" fill="${text}" font-family="${fontHeading}" font-size="16" font-weight="700">${safeHeadline}</text>
+      <rect x="${dx + 360}" y="${dy + 35}" width="190" height="26" rx="${innerR}" fill="${bg}" stroke="${border}" stroke-width="1" />
+      <text x="${dx + 455}" y="${dy + 52}" text-anchor="middle" fill="${muted}" font-family="${fontMono}" font-size="11">${safeTopo}</text>
+      <g id="Desktop_State_Pills">
+        <rect x="${dx + 1052}" y="${dy + 34}" width="68" height="28" rx="${innerR}" fill="${primary}" />
+        <text x="${dx + 1086}" y="${dy + 52}" text-anchor="middle" fill="${onPrimary}" font-family="${fontBody}" font-size="11" font-weight="700">Ready</text>
+        <rect x="${dx + 1128}" y="${dy + 34}" width="68" height="28" rx="${innerR}" fill="none" stroke="${border}" stroke-width="1" />
+        <text x="${dx + 1162}" y="${dy + 52}" text-anchor="middle" fill="${muted}" font-family="${fontBody}" font-size="11">Empty</text>
+        <rect x="${dx + 1204}" y="${dy + 34}" width="74" height="28" rx="${innerR}" fill="none" stroke="${border}" stroke-width="1" />
+        <text x="${dx + 1241}" y="${dy + 52}" text-anchor="middle" fill="${muted}" font-family="${fontBody}" font-size="11">Loading</text>
+        <rect x="${dx + 1286}" y="${dy + 34}" width="98" height="28" rx="${innerR}" fill="${primary}" fill-opacity="0.14" />
+        <text x="${dx + 1335}" y="${dy + 52}" text-anchor="middle" fill="${primary}" font-family="${fontBody}" font-size="11" font-weight="700">${safeCta}</text>
+      </g>
+    </g>
+
+${noirRailSvg}
+${desktopStageSvg}
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ARTBOARD 3: MOBILE RESPONSIVE VIEWPORT (390 × 844)                    -->
+  <!-- ===================================================================== -->
+  <g id="Artboard_3_Mobile_390x844">
+    <text x="${mx}" y="52" fill="#374151" font-family="${fontMono}" font-size="13" font-weight="700">03 / MOBILE — 390 × 844</text>
+    <rect id="Frame_Mobile_390" x="${mx}" y="${my}" width="390" height="844" rx="32" fill="${bg}" stroke="#cbd5e1" stroke-width="1.5" />
+
+    <g id="Mobile_Status_Bar">
+      <text x="${mx + 30}" y="${my + 30}" fill="${text}" font-family="${fontMono}" font-size="12" font-weight="700">9:41</text>
+      <rect x="${mx + 145}" y="${my + 14}" width="100" height="22" rx="11" fill="${text}" fill-opacity="0.12" />
+      <rect x="${mx + 336}" y="${my + 19}" width="24" height="12" rx="3" fill="none" stroke="${text}" stroke-width="1.2" />
+      <rect x="${mx + 339}" y="${my + 22}" width="16" height="6" rx="1.5" fill="${text}" />
+    </g>
+
+    <g id="Mobile_Header">
+      <rect x="${mx + 20}" y="${my + 52}" width="350" height="54" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+      <circle cx="${mx + 42}" cy="${my + 79}" r="6" fill="${primary}" />
+      <text x="${mx + 58}" y="${my + 84}" fill="${text}" font-family="${fontHeading}" font-size="15" font-weight="700">${escapeXml(truncateSvgText(copy.headline, 18))}</text>
+    </g>
+
+    <g id="Mobile_Summary_Card">
+      <rect x="${mx + 20}" y="${my + 122}" width="350" height="104" rx="${outerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+      <text x="${mx + 38}" y="${my + 150}" fill="${primary}" font-family="${fontMono}" font-size="11" font-weight="700">${safeTopo}</text>
+      <text x="${mx + 38}" y="${my + 178}" fill="${text}" font-family="${fontHeading}" font-size="20" font-weight="700">${copy.records.length} 条核心业务视图</text>
+      <text x="${mx + 38}" y="${my + 204}" fill="${muted}" font-family="${fontBody}" font-size="12">${safeSubShort}</text>
+    </g>
+
+    <g id="Mobile_Filter_Bar">
+      <rect x="${mx + 20}" y="${my + 240}" width="76" height="28" rx="${innerR}" fill="${primary}" />
+      <text x="${mx + 58}" y="${my + 258}" text-anchor="middle" fill="${onPrimary}" font-family="${fontBody}" font-size="11" font-weight="700">全部</text>
+      <rect x="${mx + 104}" y="${my + 240}" width="84" height="28" rx="${innerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+      <text x="${mx + 146}" y="${my + 258}" text-anchor="middle" fill="${muted}" font-family="${fontBody}" font-size="11">进行中</text>
+      <rect x="${mx + 196}" y="${my + 240}" width="174" height="28" rx="${innerR}" fill="${surface}" stroke="${border}" stroke-width="1" />
+      <text x="${mx + 210}" y="${my + 258}" fill="${muted}" font-family="${fontBody}" font-size="11">检索…</text>
+    </g>
+
+    <g id="Mobile_Record_List">
+${mobileCardsSvg}
+    </g>
+
+    <g id="Mobile_Bottom_CTA">
+      <rect x="${mx + 20}" y="${my + 772}" width="350" height="48" rx="${innerR}" fill="${primary}" />
+      <text x="${mx + 195}" y="${my + 801}" text-anchor="middle" fill="${onPrimary}" font-family="${fontBody}" font-size="14" font-weight="700">${safeCta}</text>
+    </g>
+  </g>
+</svg>
+`;
+}
+
 function writeDesignContractFiles(
   workspacePath: string,
   spec: DesignSpec,
   projectName: string,
-  options?: { preserveExistingFiles?: boolean }
-): { tokensCssFile: string | null; designMdFile: string | null; filesWritten: string[] } {
+  options?: { preserveExistingFiles?: boolean; requirement?: string }
+): {
+  tokensCssFile: string | null;
+  designMdFile: string | null;
+  figmaSvgFile: string | null;
+  figmaTokensFile: string | null;
+  filesWritten: string[];
+} {
   const filesWritten: string[] = [];
   if (spec.mode === 'none') {
-    return { tokensCssFile: null, designMdFile: null, filesWritten };
+    return {
+      tokensCssFile: null,
+      designMdFile: null,
+      figmaSvgFile: null,
+      figmaTokensFile: null,
+      filesWritten,
+    };
   }
 
   const preserve = Boolean(options?.preserveExistingFiles);
   const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
   let tokensCssFile: string | null = null;
   let designMdFile: string | null = null;
+  let figmaSvgFile: string | null = null;
+  let figmaTokensFile: string | null = null;
 
   const rootMdAbs = path.join(workspacePath, ROOT_DESIGN_MD_REL);
   const pipelineMdAbs = path.join(workspacePath, PIPELINE_DESIGN_MD_REL);
@@ -2183,7 +2866,30 @@ function writeDesignContractFiles(
     tokensCssFile = DESIGN_TOKENS_CSS_REL;
   }
 
-  return { tokensCssFile, designMdFile, filesWritten };
+  // Always emit W3C DTCG Figma Variables JSON & editable multi-artboard Figma SVG for generate / imported UI specs
+  if (spec.mode === 'generate' || spec.mode === 'imported') {
+    const figmaTokensAbs = path.join(workspacePath, DESIGN_FIGMA_TOKENS_REL);
+    fs.writeFileSync(figmaTokensAbs, buildFigmaVariablesJson(spec, projectName), 'utf8');
+    figmaTokensFile = DESIGN_FIGMA_TOKENS_REL;
+    filesWritten.push(DESIGN_FIGMA_TOKENS_REL);
+
+    const protoHtml = readDesignPrototypeHtml(workspacePath);
+    const figmaSvgAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
+    fs.writeFileSync(
+      figmaSvgAbs,
+      buildFigmaExportSvg({
+        projectName,
+        requirement: options?.requirement ?? spec.designNotes ?? spec.summary,
+        spec,
+        prototypeHtml: protoHtml,
+      }),
+      'utf8'
+    );
+    figmaSvgFile = DESIGN_FIGMA_SVG_REL;
+    filesWritten.push(DESIGN_FIGMA_SVG_REL);
+  }
+
+  return { tokensCssFile, designMdFile, figmaSvgFile, figmaTokensFile, filesWritten };
 }
 
 /**
@@ -2331,9 +3037,13 @@ export function saveImportedDesignAssets(
     designMdFile: null,
   };
 
-  const contract = writeDesignContractFiles(workspacePath, spec, context.projectName);
+  const contract = writeDesignContractFiles(workspacePath, spec, context.projectName, {
+    requirement: context.requirement,
+  });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
+  spec.figmaSvgFile = contract.figmaSvgFile;
+  spec.figmaTokensFile = contract.figmaTokensFile;
 
   const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
   fs.mkdirSync(path.dirname(specAbs), { recursive: true });
@@ -2517,9 +3227,12 @@ export function ensureDesignArtifactsForS2(params: {
   spec.prototypeFile = prototypeFile;
   const contract = writeDesignContractFiles(workspacePath, spec, projectName, {
     preserveExistingFiles: agentAuthoredCleanProto || hasAgentAuthoredCss,
+    requirement,
   });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
+  spec.figmaSvgFile = contract.figmaSvgFile;
+  spec.figmaTokensFile = contract.figmaTokensFile;
   filesWritten.push(...contract.filesWritten);
 
   const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
@@ -2558,6 +3271,61 @@ export function renderPrototypeHtmlForDirection(params: {
     }
   }
   return readDesignPrototypeHtml(workspacePath);
+}
+
+/**
+ * Renders the editable multi-artboard Figma SVG for a workspace (optionally overriding direction/topology),
+ * or falls back to `.pipeline/design-figma.svg` if already generated.
+ */
+export function renderFigmaSvgForDirection(params: {
+  workspacePath: string;
+  projectName: string;
+  requirement: string;
+  directionId?: string | null;
+  topology?: string | null;
+}): string | null {
+  const { workspacePath, projectName, requirement, directionId, topology } = params;
+  const spec = loadDesignSpec(workspacePath);
+  if (!spec || spec.mode === 'none') return null;
+  const validTopo =
+    topology && topology in INTERACTION_TOPOLOGIES ? (topology as InteractionTopologyId) : null;
+  const match = directionId ? spec.candidates.find((c) => c.id === directionId) ?? null : null;
+  if (match || validTopo) {
+    return buildFigmaExportSvg({
+      projectName,
+      requirement,
+      spec,
+      prototypeHtml: readDesignPrototypeHtml(workspacePath),
+      directionOverride: match,
+      topologyOverride: validTopo,
+    });
+  }
+  const savedAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
+  if (fs.existsSync(savedAbs)) {
+    return fs.readFileSync(savedAbs, 'utf8');
+  }
+  return buildFigmaExportSvg({
+    projectName,
+    requirement,
+    spec,
+    prototypeHtml: readDesignPrototypeHtml(workspacePath),
+  });
+}
+
+/**
+ * Renders or reads the W3C DTCG Figma Variables JSON for a workspace.
+ */
+export function renderFigmaTokensForWorkspace(
+  workspacePath: string,
+  projectName: string
+): string | null {
+  const spec = loadDesignSpec(workspacePath);
+  if (!spec || spec.mode === 'none') return null;
+  const savedAbs = path.join(workspacePath, DESIGN_FIGMA_TOKENS_REL);
+  if (fs.existsSync(savedAbs)) {
+    return fs.readFileSync(savedAbs, 'utf8');
+  }
+  return buildFigmaVariablesJson(spec, projectName);
 }
 
 /**
@@ -2646,9 +3414,11 @@ export function selectDesignDirectionForWorkspace(params: {
     spec.prototypeFile = DESIGN_PROTOTYPE_REL;
   }
 
-  const contract = writeDesignContractFiles(workspacePath, spec, projectName);
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName, { requirement });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
+  spec.figmaSvgFile = contract.figmaSvgFile;
+  spec.figmaTokensFile = contract.figmaTokensFile;
 
   const specAbs = path.join(workspacePath, DESIGN_SPEC_REL);
   fs.writeFileSync(specAbs, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
@@ -2669,6 +3439,8 @@ export function attachVisualDnaToDesignSpec(
   const contract = writeDesignContractFiles(workspacePath, spec, projectName);
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
+  spec.figmaSvgFile = contract.figmaSvgFile;
+  spec.figmaTokensFile = contract.figmaTokensFile;
   fs.writeFileSync(path.join(workspacePath, DESIGN_SPEC_REL), `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
   return spec;
 }

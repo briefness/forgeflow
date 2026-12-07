@@ -103,6 +103,19 @@ const isMarkdownFile = computed(() =>
 const isDesignPrototypeFile = computed(
   () => selectedFilePath.value === '.pipeline/design-prototype.html'
 );
+const isDesignFigmaSvgFile = computed(
+  () => selectedFilePath.value === '.pipeline/design-figma.svg'
+);
+
+async function handleCopyDesignToFigma(runId: string) {
+  try {
+    const svg = await api.fetchDesignFigmaSvgText(runId);
+    await navigator.clipboard.writeText(svg);
+    showToast('已复制分层矢量画板！打开 Figma 直接按 ⌘V / Ctrl+V 即可粘贴为可编辑图层');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '复制失败，请直接点击下载 .svg 文件拖入 Figma');
+  }
+}
 
 const openIncidentCount = computed(
   () => (runDetail.value?.incidents ?? []).filter((i) => i.status !== 'resolved').length
@@ -1344,14 +1357,18 @@ onBeforeUnmount(() => {
           v-if="pendingGate && canWrite"
           :gate="pendingGate"
           :busy="gateBusy"
+          :preview-busy="previewBusy"
           :run-id="runDetail?.run.id"
           :design-spec="runDetail?.designSpec"
           :has-design-prototype="runDetail?.hasDesignPrototype"
           :design-refs="runDetail?.designRefs"
+          :gate-digest="runDetail?.gateDigest"
+          :live-preview="runDetail?.livePreview"
           :available-aesthetic-elements="meta?.designCatalog?.aestheticElements"
           :available-motion-presets="meta?.designCatalog?.motionPresets"
           :available-topologies="meta?.designCatalog?.topologies"
           @resolve="handleResolveGate"
+          @start-preview="handleStartPreview"
           @update-design="handleUpdateDesignComposition"
         />
 
@@ -1416,9 +1433,9 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="lg:col-span-8 space-y-2">
-              <div v-if="selectedFilePath" class="flex items-center justify-between gap-2 px-1">
+              <div v-if="selectedFilePath" class="flex flex-wrap items-center justify-between gap-2 px-1">
                 <span class="font-mono text-xs text-[var(--text-muted)] truncate">{{ selectedFilePath }}</span>
-                <div v-if="isDesignPrototypeFile && runDetail" class="flex items-center gap-1 text-xs">
+                <div v-if="isDesignPrototypeFile && runDetail" class="flex flex-wrap items-center gap-1 text-xs">
                   <button
                     type="button"
                     class="h-7 px-2.5 rounded-lg font-medium"
@@ -1435,6 +1452,27 @@ onBeforeUnmount(() => {
                   >
                     HTML 源码
                   </button>
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15"
+                    @click="handleCopyDesignToFigma(runDetail.run.id)"
+                  >
+                    复制至 Figma (⌘V)
+                  </button>
+                  <a
+                    :href="api.designFigmaSvgUrl(runDetail.run.id, { download: true })"
+                    download
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    Figma (.svg)
+                  </a>
+                  <a
+                    :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
+                    download
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    Variables (.json)
+                  </a>
                   <a
                     :href="api.designPrototypeUrl(runDetail.run.id)"
                     target="_blank"
@@ -1442,6 +1480,38 @@ onBeforeUnmount(() => {
                     class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
                   >
                     新窗口 ↗
+                  </a>
+                </div>
+                <div v-else-if="isDesignFigmaSvgFile && runDetail" class="flex flex-wrap items-center gap-1 text-xs">
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-medium"
+                    :class="previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
+                    @click="previewDesignProto = true"
+                  >
+                    Figma 画板预览
+                  </button>
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-medium"
+                    :class="!previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
+                    @click="previewDesignProto = false"
+                  >
+                    SVG 源码
+                  </button>
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-semibold bg-blue-600 text-white hover:bg-blue-500"
+                    @click="handleCopyDesignToFigma(runDetail.run.id)"
+                  >
+                    复制至 Figma (⌘V)
+                  </button>
+                  <a
+                    :href="api.designFigmaSvgUrl(runDetail.run.id, { download: true })"
+                    download
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    下载 .svg
                   </a>
                 </div>
                 <div v-else-if="isMarkdownFile" class="flex items-center gap-1 text-xs">
@@ -1475,6 +1545,16 @@ onBeforeUnmount(() => {
                     sandbox="allow-scripts"
                     class="w-full h-[460px] rounded-xl border border-slate-500/20 bg-white"
                   ></iframe>
+                </div>
+                <div
+                  v-else-if="isDesignFigmaSvgFile && previewDesignProto && runDetail"
+                  class="w-full overflow-x-auto"
+                >
+                  <img
+                    :src="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '' })"
+                    alt="Figma 多画板矢量分层设计稿预览"
+                    class="min-w-[860px] w-full rounded-xl border border-slate-500/20 bg-slate-200"
+                  />
                 </div>
                 <div
                   v-else-if="fileContent && isMarkdownFile && previewMarkdown"
