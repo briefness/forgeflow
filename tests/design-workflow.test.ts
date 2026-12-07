@@ -22,7 +22,12 @@ import {
   selectDesignDirectionForWorkspace,
 } from '../src/core/design-system.js';
 import { webFullstackProfile } from '../src/core/profiles/web-fullstack.js';
-import { buildStagePrompt, buildWorkspaceContextSnapshot } from '../src/core/runners/cli-runner.js';
+import {
+  buildStagePrompt,
+  buildWorkspaceContextSnapshot,
+  deriveUxExpansionForRequirement,
+  parsePrdUxExpansionSections,
+} from '../src/core/runners/cli-runner.js';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult } from '../src/core/runners/types.js';
 import { runVisualQa } from '../src/core/visual-qa.js';
 import { createForgeFlowServer } from '../src/server/index.js';
@@ -870,6 +875,67 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       expect(
         detailB.events.some((e) => e.eventType === 'migration_guard_human_approved')
       ).toBe(true);
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
+
+  it('proactively completes implicit UX essentials for brief requirements while restraining unrequested login/payment bloat and exposing transparent Gate digest', async () => {
+    // 1. Brief requirement without auth/payment -> completes UX essentials & restrains login/payment walls
+    const brief = deriveUxExpansionForRequirement('做一个精品咖啡馆菜单与点单页面', 'web');
+    expect(brief.isBriefRequirement).toBe(true);
+    expect(brief.uxCompletions.some((c) => c.includes('示例数据'))).toBe(true);
+    expect(brief.uxCompletions.some((c) => c.includes('闭环'))).toBe(true);
+    expect(brief.restrainedNonGoals.some((n) => n.includes('免登录'))).toBe(true);
+    expect(brief.restrainedNonGoals.some((n) => n.includes('支付网关'))).toBe(true);
+
+    // 2. Explicit auth + payment requirement -> respects user intent and does NOT exclude auth/payment
+    const explicit = deriveUxExpansionForRequirement(
+      '开发一个支持账号注册登录、RBAC 角色鉴权与微信支付收银的企业采购商城',
+      'web'
+    );
+    expect(explicit.restrainedNonGoals.some((n) => n.includes('免登录'))).toBe(false);
+    expect(explicit.restrainedNonGoals.some((n) => n.includes('支付网关'))).toBe(false);
+
+    // 3. Parses custom LLM-authored UX sections from 01-prd.md and surfaces them in Gate 1 digest
+    const parsedCustom = parsePrdUxExpansionSections(
+      [
+        '# PRD',
+        '## 体验自动补全 (UX Experience Completions)',
+        '- 首屏预置 4 款精品手冲豆单，支持按烘焙度即时筛选',
+        '- 加入清单自动计算杯数与小计，提交时防连点并弹出取餐号反馈',
+        '## 首期克制边界 (Restrained Non-Goals)',
+        '- 免注册直接点单，不设强制手机号登录墙',
+      ].join('\n'),
+      '做一个咖啡点单页',
+      'web'
+    );
+    expect(parsedCustom.uxCompletions).toHaveLength(2);
+    expect(parsedCustom.uxCompletions[0]).toContain('手冲豆单');
+    expect(parsedCustom.restrainedNonGoals).toEqual(['免注册直接点单，不设强制手机号登录墙']);
+
+    const dataDir = makeTempDir('ff-ux-brief-gate-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '极简点单台',
+        requirement: '做一个精品咖啡点单页',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'builtin-sandbox',
+        requireGate1: true,
+        requireGate2: false,
+      });
+      const run = srv.orchestrator.startRun(proj.id);
+      await srv.orchestrator.waitForRunIdle(run.id);
+      const detail = srv.orchestrator.getRunDetail(run.id)!;
+      expect(detail.run.status).toBe('waiting_gate');
+      expect(detail.gateDigest?.isBriefRequirement).toBe(true);
+      expect((detail.gateDigest?.uxCompletions?.length ?? 0) >= 3).toBe(true);
+      expect(detail.gateDigest?.restrainedNonGoals?.some((n) => n.includes('免登录'))).toBe(true);
     } finally {
       await srv.gracefulShutdown('test-done');
     }

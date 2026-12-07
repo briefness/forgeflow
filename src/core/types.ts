@@ -470,6 +470,9 @@ export interface UpdateProjectInput {
 export interface GateReviewDigest {
   prdExcerpt: string | null;
   archExcerpt: string | null;
+  isBriefRequirement?: boolean;
+  uxCompletions?: string[];
+  restrainedNonGoals?: string[];
   taskSlices: {
     id: string;
     title: string;

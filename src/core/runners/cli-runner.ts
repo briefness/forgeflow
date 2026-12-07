@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { TargetType } from '../types.js';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
@@ -248,13 +249,26 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
   );
 
   if (ctx.stageId === 'S1_PRD_STACK') {
+    const uxDefaults = deriveUxExpansionForRequirement(ctx.requirement, ctx.profile.targetType);
     lines.push(
-      '\nWrite .pipeline/01-prd.md and .pipeline/stack.json detailing requirements, edge cases, and selected stack profile.'
+      '\nYou are the Lead Product Experience Analyst. Users often write brief or high-level requirements — NEVER reduce a brief prompt to a barebones half-finished CRUD toy, and NEVER bloat it with unrequested enterprise bureaucracy. Strictly apply the 3-Rule User-Experience-First Expansion Protocol:',
+      '1. Complete Implicit UX Essentials (必补用户体验闭环):',
+      '   - Infer and complete the natural end-to-end user journey for this domain (discovery/browse/filter → primary action & status transition → instant visual confirmation → detail view → safe edit/delete with confirmation or undo).',
+      '   - Zero Blank Cold-Start: Specify 3–5 realistic, domain-authentic initial seed items on first visit (or 1-click sample data load) so the product feels alive immediately, alongside a helpful Empty State when cleared or filtered.',
+      '   - Forgiving Micro-UX: Require inline human-readable validation (never expose raw JSON errors/stack traces to end users), loading/disabled submit states to prevent double-clicks, keyboard shortcuts (Enter/Esc), and mobile touch ergonomics.',
+      '2. Anti-Bloat Scope Restraint (严禁擅自加戏添堵):',
+      '   - Unless the user EXPLICITLY requested them, DO NOT invent mandatory login/registration walls (let users experience core value on the very first screen!), multi-tenant RBAC, real third-party payment gateways, or external email/SMS integrations.',
+      '3. Transparent Human Sign-Off Sections in `.pipeline/01-prd.md` (MANDATORY headings so the Gate review UI can extract them):',
+      '   - Include a section titled `## 体验自动补全 (UX Experience Completions)` with 3–5 concise `- ` bullet points listing the UX details you proactively completed for the user.',
+      '   - Include a section titled `## 首期克制边界 (Restrained Non-Goals)` with 2–4 concise `- ` bullet points listing heavy features intentionally left out so the user can opt-in with 1 click if desired.',
+      `   - Baseline domain UX baseline for reference: Completions=[${uxDefaults.uxCompletions.join('；')}] | Non-Goals=[${uxDefaults.restrainedNonGoals.join('；')}].`,
+      '\nWrite `.pipeline/01-prd.md` and `.pipeline/stack.json`.'
     );
   } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
     lines.push(
       '\nYou are the Lead Creative Art Director & Motion Choreographer (inspired by Apple Design, Linear, Pentagram, Anthropic frontend-design & Impeccable).',
       'Your SOLE focus in this pass is creating an unforgettable, bespoke, non-generic visual identity and interactive prototype for this specific product.',
+      'First-Second Usability Rule: Read `.pipeline/01-prd.md` first — let the user immediately interact with the core product flow and realistic domain items on first paint (NEVER block the prototype behind an unrequested login wall!).',
       '\n1. Design Thinking Blueprint (commit BEFORE coding):',
       '   - Sensory/Physical Metaphor: Anchor the design in a vivid real-world material or spatial world tailored to this product (e.g., machined aluminum & acoustic silence, tactile analog instrument, warm archival monograph, architectural blueprint, botanical apothecary). NEVER settle for a safe middle-ground SaaS look.',
       '   - Modular Aesthetic Composition: You do NOT need one uniform look across every section — combine complementary aesthetic primitives per zone (e.g., monumental editorial typography for narrative headers + crisp 1px tabular hairline grid for data/metrics + asymmetric Bento focus for highlights).',
@@ -284,11 +298,11 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
     }
     lines.push(
-      `\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`
+      `\nWrite .pipeline/02-spec.md (architecture, full user-journey API contracts supporting the UX completions in 01-prd.md — including filtering/status transitions/human-readable validation errors & non-Goal boundaries — plus measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(
-      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items, and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios derived from the PRD.'
+      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items, and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios verifying real user experience (usable first screen, core flow + reload persistence, and human-friendly invalid-input rejection).'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     const designSpec = loadDesignSpec(ctx.workspacePath);
@@ -306,7 +320,7 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
         ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
     }
     lines.push(
-      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/02-spec.md and keep profile scripts working. Do NOT modify locked acceptance test files.${designRule}`
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md and .pipeline/02-spec.md while keeping profile scripts and locked acceptance tests passing. User-Experience Polish Rule: deliver complete 4-state UX (ready/empty/loading/error), inline human-readable validation & double-submit protection, and first-second usability (do NOT add unrequested login walls; ensure empty state has clear guidance or sample quick-fill without breaking locked test assertions). Do NOT modify locked acceptance test files.${designRule}`
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
     lines.push(
@@ -340,4 +354,126 @@ function extractRootCause(output: string): string {
   if (match?.[1]) return match[1].trim();
   const firstLine = output.split('\n').find((l) => l.trim().length > 0);
   return firstLine ? firstLine.slice(0, 240) : '已通过 CLI Agent 分析报错并应用源码补丁';
+}
+
+export function deriveUxExpansionForRequirement(
+  requirement: string,
+  targetType: TargetType
+): {
+  isBriefRequirement: boolean;
+  uxCompletions: string[];
+  restrainedNonGoals: string[];
+} {
+  const clean = requirement.trim();
+  const isBriefRequirement = clean.length < 120 && !/\n.*\n/.test(clean);
+  const lower = clean.toLowerCase();
+
+  const mentionsAuth = /登录|注册|账号|鉴权|权限|角色|多租户|sso|oauth|login|signup|auth|rbac/.test(lower);
+  const mentionsPayment = /微信支付|支付宝|真实支付|收银|网关|stripe|paypal|payment gateway/.test(lower);
+  const mentionsExternalPush = /邮件通知|短信|飞书推送|企微通知|smtp|sendgrid|twilio|sms/.test(lower);
+
+  const uxCompletions: string[] = [];
+  if (targetType === 'api') {
+    uxCompletions.push(
+      '补齐统一结构化错误响应与人类可读校验提示（空值/超长/非法参数明确返回 400，不暴露内部堆栈）',
+      '列表查询默认按时间稳定排序，并保证写入后持久化重读一致性与迁移脚本幂等可重入',
+      '内置 GET /api/health 健康探针与并发读写安全（SQLite WAL / busy_timeout）'
+    );
+  } else if (/点单|商城|电商|咖啡|餐饮|预约|门店|shop|menu|order|booking/.test(lower)) {
+    uxCompletions.push(
+      '首屏预置贴合领域的真实商品/服务示例数据，打开即可浏览体验，拒绝冷启动白屏',
+      '补齐「分类筛选/检索 → 选择与状态汇总 → 提交反馈 → 记录状态查看」完整主流程闭环',
+      '补齐加载态防重复提交、空状态友好引导、删除/取消二次确认及桌面/移动端触控自适应'
+    );
+  } else if (/看板|任务|工单|周报|项目|待办|协作|todo|kanban|task|issue/.test(lower)) {
+    uxCompletions.push(
+      '首屏提供开箱可见的示例条目与清晰状态分区（待处理 / 进行中 / 已完成），零配置即可上手',
+      '补齐快速录入、按状态/关键词即时筛选、状态一键流转与详情抽屉查看闭环',
+      '补齐表单即时防呆校验、按钮防连点、键盘快捷操作（Enter 提交 / Esc 关闭）与误删保护'
+    );
+  } else if (/博客|文档|内容|知识库|笔记|阅读|wiki|blog|note|article/.test(lower)) {
+    uxCompletions.push(
+      '采用舒适阅读排版层级（65ch 行宽与清晰目录检索），首屏预置真实感示例文章避免空洞占位符',
+      '补齐「目录筛选/搜索 → 沉浸阅读详情 → 快速新建/编辑保存 → 刷新持久化」完整动线',
+      '补齐空搜索结果友好提示、草稿输入校验、响应式阅读布局与无障碍焦点导航'
+    );
+  } else {
+    uxCompletions.push(
+      '首屏提供贴合业务语境的真实感示例数据与清晰主操作入口，避免冷启动空白页',
+      '自动补齐「浏览/检索 → 核心新建或状态流转 → 即时视觉反馈 → 刷新持久化」完整用户体验闭环',
+      '补齐页面四态（正常/空态/加载/错误）、防重复提交、人类可读表单校验提示与桌面/移动双端自适应'
+    );
+  }
+
+  const restrainedNonGoals: string[] = [];
+  if (!mentionsAuth) {
+    restrainedNonGoals.push('默认免登录打开即用（不擅自增加注册/登录拦截墙阻挡首屏核心体验）');
+  }
+  if (!mentionsPayment) {
+    restrainedNonGoals.push('不擅自接入第三方真实资金支付网关（仅保留轻量业务状态闭环）');
+  }
+  if (!mentionsExternalPush) {
+    restrainedNonGoals.push('不擅自引入外部邮件/短信推送配置门槛（聚焦站内即时交互反馈）');
+  }
+  if (restrainedNonGoals.length === 0) {
+    restrainedNonGoals.push('聚焦当前描述的核心主流程，不额外堆砌未提及的后台报表与多级审批流');
+  }
+
+  return {
+    isBriefRequirement,
+    uxCompletions,
+    restrainedNonGoals,
+  };
+}
+
+export function parsePrdUxExpansionSections(
+  prdMarkdown: string | null | undefined,
+  fallbackRequirement: string,
+  targetType: TargetType
+): {
+  isBriefRequirement: boolean;
+  uxCompletions: string[];
+  restrainedNonGoals: string[];
+} {
+  const fallback = deriveUxExpansionForRequirement(fallbackRequirement, targetType);
+  if (!prdMarkdown || !prdMarkdown.trim()) {
+    return fallback;
+  }
+
+  const extractBulletsUnderHeading = (headingPattern: RegExp): string[] => {
+    const lines = prdMarkdown.split('\n');
+    let capturing = false;
+    const bullets: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (/^#{1,3}\s+/.test(line)) {
+        if (capturing) break;
+        if (headingPattern.test(line)) {
+          capturing = true;
+          continue;
+        }
+      }
+      if (capturing) {
+        const m = line.match(/^(?:[-*+]|\d+\.)\s+(.+)$/);
+        if (m?.[1]) {
+          const cleanItem = m[1].replace(/\*\*/g, '').trim();
+          if (cleanItem) bullets.push(cleanItem.slice(0, 180));
+        }
+      }
+    }
+    return bullets.slice(0, 6);
+  };
+
+  const parsedCompletions = extractBulletsUnderHeading(
+    /体验自动补全|UX\s*Experience\s*Completions|体验补全/i
+  );
+  const parsedNonGoals = extractBulletsUnderHeading(
+    /首期克制边界|Restrained\s*Non-Goals|默认不做|克制边界/i
+  );
+
+  return {
+    isBriefRequirement: fallback.isBriefRequirement,
+    uxCompletions: parsedCompletions.length > 0 ? parsedCompletions : fallback.uxCompletions,
+    restrainedNonGoals: parsedNonGoals.length > 0 ? parsedNonGoals : fallback.restrainedNonGoals,
+  };
 }

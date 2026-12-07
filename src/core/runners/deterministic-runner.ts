@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { deriveUxExpansionForRequirement } from './cli-runner.js';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import type { TaskSlice } from '../types.js';
 
@@ -36,11 +37,18 @@ export class DeterministicRunner implements AgentRunner {
     const zeroUsage = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
 
     if (ctx.stageId === 'S1_PRD_STACK') {
+      const uxPlan = deriveUxExpansionForRequirement(ctx.requirement, ctx.profile.targetType);
       const prd = `# 产品需求文档 (PRD) — ${ctx.projectName} (v${ctx.iterationNo})
 
 ## 1. 原始需求
 ${ctx.requirement}
 ${changeSection}
+## 体验自动补全 (UX Experience Completions)
+${uxPlan.uxCompletions.map((item) => `- ${item}`).join('\n')}
+
+## 首期克制边界 (Restrained Non-Goals)
+${uxPlan.restrainedNonGoals.map((item) => `- ${item}`).join('\n')}
+
 ## 2. 目标形态与技术栈决策
 - **目标类型**: ${ctx.profile.targetType}
 - **选定 Profile**: \`${ctx.profile.id}\` (${ctx.profile.name})
@@ -49,11 +57,11 @@ ${changeSection}
 - **自动化验证工具**: ${ctx.profile.e2eTool}
 - **发布目标**: ${ctx.profile.deployTarget}
 
-## 3. 核心业务范围
-1. 核心领域实体的增删改查与持久化存储（含迁移脚本）
-2. 服务端强参数校验（空值拦截 + 最大长度 120 字符边界控制）
+## 3. 核心业务范围与验收基线
+1. 核心领域实体的增删改查、状态流转与持久化存储（含幂等迁移脚本）
+2. 服务端强参数校验（空值拦截 + 最大长度 120 字符边界控制 + 人类可读错误反馈）
 3. 健康探针 \`GET /api/health\` 与核心业务接口契约
-4. 静态安全扫描（禁硬编码密钥 / 禁 eval）+ 端到端冒烟与容器部署契约
+4. 静态安全扫描（禁硬编码密钥 / 禁 eval）+ 端到端真浏览器/接口冒烟与部署契约
 ${feedbackSection}`;
 
       const stackJson = JSON.stringify(

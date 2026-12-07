@@ -92,6 +92,7 @@ import {
   type RuntimeVerificationReport,
 } from './runtime-verifier.js';
 import { RunConcurrencyQueue, type QueueStatus } from './queue.js';
+import { parsePrdUxExpansionSections } from './runners/cli-runner.js';
 import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import { runInSandbox } from './sandbox.js';
@@ -1378,8 +1379,11 @@ export class PipelineOrchestrator extends EventEmitter {
     const designSpec = loadDesignSpec(project.workspacePath);
     const designProtoExists = hasDesignPrototype(project.workspacePath);
     const designRefs = listDesignReferences(project.workspacePath);
+    const profile = this.resolveProjectProfile(project);
     const gateDigest = this.buildGateReviewDigest(
       project.workspacePath,
+      project.requirement,
+      profile.targetType,
       verificationReport,
       qualityScorecard,
       codeReviewReport,
@@ -1417,22 +1421,28 @@ export class PipelineOrchestrator extends EventEmitter {
 
   private buildGateReviewDigest(
     workspacePath: string,
+    requirement: string,
+    targetType: StackProfile['targetType'],
     verificationReport: RuntimeVerificationReport | null,
     qualityScorecard: QualityScorecard | null,
     codeReviewReport: CodeReviewReport | null,
     repairCount: number
   ): GateReviewDigest | null {
     if (!fs.existsSync(workspacePath)) return null;
-    const readExcerpt = (rel: string, maxChars = 640): string | null => {
+    const readRaw = (rel: string): string | null => {
       const abs = path.join(workspacePath, rel);
       if (!fs.existsSync(abs)) return null;
       try {
-        const raw = redactSecrets(fs.readFileSync(abs, 'utf8')).trim();
-        return raw.length > maxChars ? `${raw.slice(0, maxChars).trim()}…` : raw;
+        return redactSecrets(fs.readFileSync(abs, 'utf8')).trim();
       } catch {
         return null;
       }
     };
+    const clip = (raw: string | null, maxChars: number): string | null =>
+      raw ? (raw.length > maxChars ? `${raw.slice(0, maxChars).trim()}…` : raw) : null;
+
+    const fullPrd = readRaw('.pipeline/01-prd.md');
+    const uxPlan = parsePrdUxExpansionSections(fullPrd, requirement, targetType);
 
     let taskSlices: GateReviewDigest['taskSlices'] = [];
     const tasksAbs = path.join(workspacePath, '.pipeline/03-tasks.json');
@@ -1497,8 +1507,11 @@ export class PipelineOrchestrator extends EventEmitter {
       : null;
 
     return {
-      prdExcerpt: readExcerpt('.pipeline/01-prd.md', 620),
-      archExcerpt: readExcerpt('.pipeline/02-spec.md', 680),
+      prdExcerpt: clip(fullPrd, 620),
+      archExcerpt: clip(readRaw('.pipeline/02-spec.md'), 680),
+      isBriefRequirement: uxPlan.isBriefRequirement,
+      uxCompletions: uxPlan.uxCompletions,
+      restrainedNonGoals: uxPlan.restrainedNonGoals,
       taskSlices,
       lockedTestFiles,
       acceptanceScenarioTitles,

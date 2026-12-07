@@ -145,6 +145,13 @@ function prefillFeedbackPrefix(prefix: string) {
   note.value = cur ? `${prefix} ${cur}` : `${prefix} `;
 }
 
+function optInNonGoal(item: string) {
+  const clause = `请将此项纳入本次实现范围：${item}`;
+  const cur = note.value.trim();
+  if (cur.includes(item)) return;
+  note.value = cur ? `${cur}；${clause}` : clause;
+}
+
 function pickDirection(directionId: string) {
   activeDirectionId.value = directionId;
   emit('updateDesign', { directionId });
@@ -235,6 +242,74 @@ function trigger(gateId: string, action: GateAction) {
         </div>
         <h2 class="text-base font-semibold">{{ gate.title }}</h2>
         <p class="text-sm text-[var(--text-muted)]">{{ gate.description }}</p>
+      </div>
+    </div>
+
+    <!-- UX-First Requirement Expansion & Anti-Bloat Scope Transparency Card (Gate 0 & Gate 1) -->
+    <div
+      v-if="
+        (gate.gateKey === 'GATE_0_PRD' || gate.gateKey === 'GATE_1_SPEC') &&
+        ((gateDigest?.uxCompletions?.length ?? 0) > 0 ||
+          (gateDigest?.restrainedNonGoals?.length ?? 0) > 0)
+      "
+      class="rounded-2xl p-3.5 bg-[var(--surface)]/90 ring-1 ring-slate-500/20 space-y-2.5 text-xs"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span
+            class="inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+          >
+            {{ gateDigest?.isBriefRequirement ? '简略需求 · 已按用户体验智能补全' : '用户体验闭环与边界核对' }}
+          </span>
+          <span class="text-[var(--text-muted)]">
+            自动补齐好产品必备体验闭环，同时克制未提及的重型门槛
+          </span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        <div
+          v-if="gateDigest?.uxCompletions?.length"
+          class="rounded-xl p-2.5 surface-subtle space-y-1.5"
+        >
+          <div class="font-semibold text-emerald-700 dark:text-emerald-300">
+            ✓ 已为你自动补齐的体验细节
+          </div>
+          <ul class="space-y-1 text-[11px] text-[var(--text-muted)] leading-relaxed">
+            <li v-for="(item, idx) in gateDigest.uxCompletions" :key="`ux-${idx}`" class="flex gap-1.5">
+              <span class="text-emerald-600 dark:text-emerald-400 shrink-0">•</span>
+              <span>{{ item }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div
+          v-if="gateDigest?.restrainedNonGoals?.length"
+          class="rounded-xl p-2.5 surface-subtle space-y-1.5"
+        >
+          <div class="font-semibold text-[var(--text-primary)]">
+            ○ 默认保持轻量（未擅自加戏 · 需要可点右侧纳入）
+          </div>
+          <ul class="space-y-1.5 text-[11px] text-[var(--text-muted)] leading-relaxed">
+            <li
+              v-for="(item, idx) in gateDigest.restrainedNonGoals"
+              :key="`ng-${idx}`"
+              class="flex items-start justify-between gap-2"
+            >
+              <span class="flex gap-1.5">
+                <span class="shrink-0">–</span>
+                <span>{{ item }}</span>
+              </span>
+              <button
+                type="button"
+                class="shrink-0 px-1.5 py-0.5 rounded bg-[var(--surface)] ring-1 ring-slate-500/20 text-[10px] text-blue-600 dark:text-blue-400 hover:bg-blue-500/10"
+                @click="optInNonGoal(item)"
+              >
+                + 我需要这项
+              </button>
+            </li>
+          </ul>
+        </div>
       </div>
     </div>
 
