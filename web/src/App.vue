@@ -335,7 +335,10 @@ async function handleCreateProject(payload: CreateProjectInput & { autoStart: bo
   try {
     const { designImport, ...basePayload } = payload;
     const hasDesignAssets = Boolean(
-      designImport && ((designImport.images?.length ?? 0) > 0 || designImport.designNotes)
+      designImport &&
+        ((designImport.images?.length ?? 0) > 0 ||
+          designImport.designNotes ||
+          designImport.designTokensJson)
     );
     const created = await api.createProject({
       ...basePayload,
@@ -452,6 +455,7 @@ async function handleDeleteSecret(key: string) {
 
 async function handleUpdateDesignComposition(payload: {
   directionId?: string;
+  topology?: string;
   aestheticElementIds?: string[];
   motionPresetId?: string;
 }) {
@@ -1342,6 +1346,7 @@ onBeforeUnmount(() => {
           :design-refs="runDetail?.designRefs"
           :available-aesthetic-elements="meta?.designCatalog?.aestheticElements"
           :available-motion-presets="meta?.designCatalog?.motionPresets"
+          :available-topologies="meta?.designCatalog?.topologies"
           @resolve="handleResolveGate"
           @update-design="handleUpdateDesignComposition"
         />

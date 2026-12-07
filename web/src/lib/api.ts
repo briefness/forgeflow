@@ -27,6 +27,7 @@ import type {
   DesignReferenceAsset,
   DesignSpec,
   DesignUploadInput,
+  InteractionTopologyMeta,
   MotionProfile,
 } from '../../../src/core/design-system.js';
 import type { MobileToolchainStatus } from '../../../src/core/mobile-verifier.js';
@@ -71,6 +72,7 @@ export interface MetaPayload {
   designCatalog?: {
     aestheticElements: AestheticElement[];
     motionPresets: MotionProfile[];
+    topologies?: InteractionTopologyMeta[];
   };
   queue: QueueStatus;
   teamAuthActive: boolean;
@@ -458,6 +460,7 @@ export const api = {
     runId: string,
     payload: {
       directionId?: string;
+      topology?: string;
       aestheticElementIds?: string[];
       motionPresetId?: string;
     }

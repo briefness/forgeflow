@@ -247,7 +247,7 @@ export function buildStagePrompt(ctx: AgentTaskContext, options?: { includeWorks
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
     } else if (ctx.profile.targetType !== 'api') {
       designHint =
-        ' For this greenfield UI project, you may also produce a self-contained interactive HTML prototype at .pipeline/design-prototype.html (covering ready/empty/loading/error states) aligned with .pipeline/02-spec.md.';
+        ' A bespoke anti-slop design contract is already prepared in DESIGN.md, .pipeline/design-tokens.css, and .pipeline/design-prototype.html. Align .pipeline/02-spec.md with DESIGN.md. If you refine .pipeline/design-prototype.html, STRICTLY use the CSS variables from .pipeline/design-tokens.css — NEVER use indigo/purple AI-slop gradients, floating blur-3xl glow blobs, emoji icons, transition:all, or Lorem ipsum.';
     }
     lines.push(
       `\nWrite .pipeline/02-spec.md (architecture, API contracts, measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`

@@ -46,6 +46,19 @@ export interface AestheticElement {
 
 export type MotionPresetId = 'crisp-snappy' | 'fluid-spring' | 'editorial-calm' | 'minimal-instant';
 
+export type InteractionTopologyId =
+  | 'kanban'
+  | 'timeline'
+  | 'catalog-gallery'
+  | 'reader-split'
+  | 'data-ledger';
+
+export interface InteractionTopologyMeta {
+  id: InteractionTopologyId;
+  name: string;
+  description: string;
+}
+
 export interface MotionProfile {
   id: MotionPresetId;
   name: string;
@@ -68,6 +81,7 @@ export interface DesignReferenceAsset {
 
 export interface DesignTokens {
   primaryColor: string;
+  onPrimaryColor?: string;
   accentColor: string;
   surfaceColor: string;
   backgroundColor: string;
@@ -75,6 +89,7 @@ export interface DesignTokens {
   textColor: string;
   mutedTextColor: string;
   borderRadius: string;
+  innerBorderRadius?: string;
   shadowStyle: string;
   fontFamily: string;
   headingFontFamily: string;
@@ -121,6 +136,7 @@ export interface DesignSpec {
   designNotes: string | null;
   visualDna?: string | null;
   selectedDirectionId: DesignArchetypeId | null;
+  topology: InteractionTopologyId;
   candidates: DesignDirectionCandidate[];
   tokens: DesignTokens;
   aestheticElements: AestheticElement[];
@@ -610,11 +626,245 @@ export function readDesignReferenceBuffer(
   return { buffer: buf, mimeType: detected.mimeType };
 }
 
+const INTERACTION_TOPOLOGIES: Record<InteractionTopologyId, InteractionTopologyMeta & { keywords: RegExp }> = {
+  kanban: {
+    id: 'kanban',
+    name: '多泳道状态看板 (Kanban Board)',
+    description: '按状态分列流转（待处理 / 进行中 / 已完成），点击卡片可推进状态或滑出详情',
+    keywords: /工单|看板|任务|项目|招聘|需求|bug|缺陷|审批|流转|协作|kanban|ticket|issue|board|sprint|crm/,
+  },
+  timeline: {
+    id: 'timeline',
+    name: '时间轴与预约流 (Chrono Timeline)',
+    description: '按时间/节点纵向串联日程、预约槽位、物流轨迹或审计历史',
+    keywords: /预约|日程|排班|门诊|挂号|物流|快递|行程|旅行|活动|审计|历史|播客|timeline|schedule|booking|calendar|track/,
+  },
+  'catalog-gallery': {
+    id: 'catalog-gallery',
+    name: '胶囊筛选 + 视觉画廊 (Curated Gallery)',
+    description: '顶部分类筛选胶囊（带平滑过渡）+ 多列特色卡片网格，突出商品或作品质感',
+    keywords: /电商|商城|餐饮|咖啡|菜单|课程|宠物|门店|作品集|房源|租赁|运动|健身|shop|store|catalog|gallery|menu|portfolio|course/,
+  },
+  'reader-split': {
+    id: 'reader-split',
+    name: '目录树 + 沉浸阅读台 (Reader Workbench)',
+    description: '左侧章节大纲树 + 右侧 65ch 最佳行宽沉浸阅读与撰稿区',
+    keywords: /知识库|文档|博客|文章|笔记|写作|研报|百科|阅读|手册|wiki|docs|blog|note|reader|editorial|journal/,
+  },
+  'data-ledger': {
+    id: 'data-ledger',
+    name: '即时检索 + 精密台账 (Precision Ledger)',
+    description: '带快捷键 (/) 检索过滤工具栏 + 等宽对齐高密度数据台账',
+    keywords: /金融|财务|账单|结算|支付|交易|库存|erp|统计|报表|监控|运维|日志|finance|billing|ledger|table|inventory|metrics|ops/,
+  },
+};
+
+export function listAllInteractionTopologies(): InteractionTopologyMeta[] {
+  return Object.values(INTERACTION_TOPOLOGIES).map(({ id, name, description }) => ({
+    id,
+    name,
+    description,
+  }));
+}
+
+export function detectInteractionTopology(requirement: string): InteractionTopologyId {
+  const lower = requirement.toLowerCase();
+  const priorityOrder: InteractionTopologyId[] = [
+    'timeline',
+    'catalog-gallery',
+    'reader-split',
+    'kanban',
+    'data-ledger',
+  ];
+  for (const id of priorityOrder) {
+    if (INTERACTION_TOPOLOGIES[id].keywords.test(lower)) {
+      return id;
+    }
+  }
+  return 'kanban';
+}
+
+function hexToRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    return [
+      parseInt(clean[0]! + clean[0]!, 16),
+      parseInt(clean[1]! + clean[1]!, 16),
+      parseInt(clean[2]! + clean[2]!, 16),
+    ];
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return null;
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return `#${[clamp(r), clamp(g), clamp(b)].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, l * 100];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h * 60, s * 100, l * 100];
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const hn = ((h % 360) + 360) % 360;
+  const sn = Math.max(0, Math.min(100, s)) / 100;
+  const ln = Math.max(0, Math.min(100, l)) / 100;
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((hn / 60) % 2) - 1));
+  const m = ln - c / 2;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (hn < 60) [r1, g1, b1] = [c, x, 0];
+  else if (hn < 120) [r1, g1, b1] = [x, c, 0];
+  else if (hn < 180) [r1, g1, b1] = [0, c, x];
+  else if (hn < 240) [r1, g1, b1] = [0, x, c];
+  else if (hn < 300) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  return rgbToHex((r1 + m) * 255, (g1 + m) * 255, (b1 + m) * 255);
+}
+
+function relativeLuminance(hex: string): number {
+  const rgb = hexToRgb(hex) ?? [0, 0, 0];
+  const chan = rgb.map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * chan[0]! + 0.7152 * chan[1]! + 0.0722 * chan[2]!;
+}
+
+export function computeContrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function computeConcentricInnerRadius(outerRadius: string): string {
+  const m = outerRadius.match(/^(\d{1,2})px$/);
+  if (!m) return '6px';
+  const outer = Number(m[1]);
+  if (outer <= 6) return `${Math.max(2, outer - 2)}px`;
+  return `${Math.max(4, outer - 4)}px`;
+}
+
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+const SEMANTIC_BRAND_PALETTES: { regex: RegExp; primary: string; accent: string }[] = [
+  { regex: /咖啡|烘焙|茶|巧克力|木作|coffee|cafe|roast|tea|bakery/, primary: '#5c3a21', accent: '#b45309' },
+  { regex: /海洋|航海|潜水|海鲜|水务|旅游|航空|ocean|marine|travel|flight/, primary: '#0e4d64', accent: '#c2410c' },
+  { regex: /医疗|诊所|心理|药|护理|牙科|康复|clinic|medical|health|care|dental/, primary: '#1b5e5a', accent: '#2563eb' },
+  { regex: /森林|植物|园艺|环保|露营|户外|农业|forest|eco|outdoor|camp|farm/, primary: '#23533a', accent: '#a16207' },
+  { regex: /红酒|律所|拍卖|珠宝|剧院|博物馆|艺术|wine|legal|luxury|museum|gallery/, primary: '#6b1d2f', accent: '#92400e' },
+  { regex: /光伏|能源|电力|工业|制造|物流|重工|solar|energy|industrial|logistics/, primary: '#9a4b08', accent: '#0f766e' },
+];
+
+/**
+ * Synthesizes a bespoke, WCAG-AA-compliant color signature for a specific project so two projects
+ * sharing the same archetype still receive distinct, domain-authentic palettes without ever drifting
+ * into the banned neon indigo/purple AI-slop zone (hue 252°–296°).
+ */
+export function synthesizeBespokeTokens(
+  base: DesignTokens,
+  seedText: string,
+  contextText: string,
+  isDark = false
+): DesignTokens {
+  let primary = base.primaryColor;
+  let accent = base.accentColor;
+
+  // 1. Honor explicit hex color mentioned in requirement / designNotes / humanFeedback
+  const explicitHex = contextText.match(/#([0-9a-fA-F]{6})\b/);
+  if (explicitHex) {
+    primary = `#${explicitHex[1]!.toLowerCase()}`;
+  } else {
+    const matchedSemantic = SEMANTIC_BRAND_PALETTES.find((p) => p.regex.test(contextText.toLowerCase()));
+    if (matchedSemantic && !isDark) {
+      primary = matchedSemantic.primary;
+      accent = matchedSemantic.accent;
+    } else {
+      const rgb = hexToRgb(base.primaryColor);
+      if (rgb) {
+        const seed = hashSeed(seedText);
+        const [h0, s0, l0] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+        const hueDelta = ((seed % 37) - 18); // -18° .. +18° bespoke shift
+        let h = ((h0 + hueDelta) % 360 + 360) % 360;
+        // Physically avoid the cliché AI-slop neon indigo/purple band (252°..296°)
+        if (h >= 252 && h <= 296) {
+          h = h < 274 ? 236 : 318;
+        }
+        const s = Math.max(28, Math.min(76, s0 + (((seed >> 6) % 13) - 6)));
+        const l = isDark
+          ? Math.max(46, Math.min(62, l0 + (((seed >> 12) % 9) - 4)))
+          : Math.max(22, Math.min(36, l0 + (((seed >> 12) % 9) - 4)));
+        primary = hslToHex(h, s, l);
+      }
+    }
+  }
+
+  // 2. Enforce WCAG AA (>= 4.5:1) contrast for button foreground (--ff-color-on-primary)
+  let onPrimary = isDark ? '#0b0e13' : '#ffffff';
+  if (computeContrastRatio(onPrimary, primary) < 4.5) {
+    const alt = onPrimary === '#ffffff' ? '#0f172a' : '#ffffff';
+    if (computeContrastRatio(alt, primary) >= 4.5) {
+      onPrimary = alt;
+    } else {
+      // Darken or lighten primary until contrast with #ffffff or #0b0e13 >= 4.5
+      const rgb = hexToRgb(primary) ?? [30, 58, 95];
+      let [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+      while (l > 16 && computeContrastRatio('#ffffff', hslToHex(h, s, l)) < 4.5) {
+        l -= 3;
+      }
+      primary = hslToHex(h, s, l);
+      onPrimary = '#ffffff';
+    }
+  }
+
+  return {
+    ...base,
+    primaryColor: primary,
+    onPrimaryColor: onPrimary,
+    accentColor: accent,
+    innerBorderRadius: computeConcentricInnerRadius(base.borderRadius),
+  };
+}
+
 /**
  * Selects 3 visually distinct, domain-appropriate aesthetic directions (Diverge → Converge)
- * so the user can compare 3 non-slop design directions in Gate 1 and lock one.
+ * with bespoke per-project color synthesis so no two projects share a cookie-cutter palette.
  */
-export function selectDesignCandidates(requirement: string): DesignDirectionCandidate[] {
+export function selectDesignCandidates(
+  requirement: string,
+  projectName = ''
+): DesignDirectionCandidate[] {
   const lower = requirement.toLowerCase();
   const all = Object.values(ARCHETYPE_LIBRARY);
   const scored = all.map((arch) => {
@@ -625,7 +875,6 @@ export function selectDesignCandidates(requirement: string): DesignDirectionCand
   scored.sort((a, b) => b.score - a.score);
   const primary = scored[0]!.score > 0 ? scored[0]!.arch : ARCHETYPE_LIBRARY['calm-utility'];
 
-  // Pick 2 contrasting alternatives so the 3 options span genuinely different aesthetics
   const contrastMap: Record<DesignArchetypeId, [DesignArchetypeId, DesignArchetypeId]> = {
     'swiss-precision': ['technical-noir', 'calm-utility'],
     'editorial-paper': ['organic-craft', 'swiss-precision'],
@@ -638,17 +887,25 @@ export function selectDesignCandidates(requirement: string): DesignDirectionCand
   const [alt1Id, alt2Id] = contrastMap[primary.id];
   const picks = [primary, ARCHETYPE_LIBRARY[alt1Id], ARCHETYPE_LIBRARY[alt2Id]];
 
-  return picks.map((arch, idx) => ({
-    id: arch.id,
-    name: arch.name,
-    tagline: arch.tagline,
-    rationale:
-      idx === 0
-        ? `最贴合当前业务领域的推荐视觉方向：${arch.tokens.styleTone}`
-        : `差异化备选方向 ${idx}：${arch.tokens.styleTone}`,
-    tokens: { ...arch.tokens },
-    antiPatterns: [...arch.antiPatterns],
-  }));
+  return picks.map((arch, idx) => {
+    const bespokeTokens = synthesizeBespokeTokens(
+      arch.tokens,
+      `${projectName}:${requirement}:${arch.id}`,
+      requirement,
+      arch.id === 'technical-noir'
+    );
+    return {
+      id: arch.id,
+      name: arch.name,
+      tagline: arch.tagline,
+      rationale:
+        idx === 0
+          ? `最贴合当前业务领域的推荐视觉方向：${bespokeTokens.styleTone}`
+          : `差异化备选方向 ${idx}：${bespokeTokens.styleTone}`,
+      tokens: bespokeTokens,
+      antiPatterns: [...arch.antiPatterns],
+    };
+  });
 }
 
 /**
@@ -813,35 +1070,123 @@ export function resolveEffectiveDesignMode(params: {
   return 'generate';
 }
 
-function mergeCustomTokens(base: DesignTokens, rawJson?: string | null): DesignTokens {
-  if (!rawJson?.trim()) return base;
-  try {
-    const parsed = JSON.parse(rawJson) as Partial<DesignTokens>;
-    if (!parsed || typeof parsed !== 'object') return base;
-    const pick = (key: keyof DesignTokens): string => {
-      const val = parsed[key];
-      return typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 160
-        ? val.trim()
-        : base[key];
-    };
-    return {
-      primaryColor: pick('primaryColor'),
-      accentColor: pick('accentColor'),
-      surfaceColor: pick('surfaceColor'),
-      backgroundColor: pick('backgroundColor'),
-      borderColor: pick('borderColor'),
-      textColor: pick('textColor'),
-      mutedTextColor: pick('mutedTextColor'),
-      borderRadius: pick('borderRadius'),
-      shadowStyle: pick('shadowStyle'),
-      fontFamily: pick('fontFamily'),
-      headingFontFamily: pick('headingFontFamily'),
-      layoutGrammar: pick('layoutGrammar'),
-      styleTone: pick('styleTone'),
-    };
-  } catch {
-    return base;
+function extractW3cTokenValue(node: unknown): string | null {
+  if (typeof node === 'string' && node.trim()) return node.trim();
+  if (node && typeof node === 'object') {
+    const obj = node as Record<string, unknown>;
+    if (typeof obj.$value === 'string' && obj.$value.trim()) return obj.$value.trim();
+    if (typeof obj.value === 'string' && obj.value.trim()) return obj.value.trim();
   }
+  return null;
+}
+
+/**
+ * Supports 3 real-world token import formats:
+ *  1) Flat ForgeFlow JSON: `{ "primaryColor": "#0f766e", "borderRadius": "8px" }`
+ *  2) W3C / Figma Variables / Tokens Studio nested JSON: `{ "color": { "primary": { "$value": "#0f766e" } } }`
+ *  3) Pasted `:root` CSS Custom Properties: `:root { --primary: #0f766e; --bg: #faf8f5; --radius: 8px; }`
+ */
+export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null): DesignTokens {
+  const raw = rawInput?.trim();
+  if (!raw) return base;
+
+  const overrides: Partial<DesignTokens> = {};
+
+  // Case A: CSS Custom Properties block (`--primary: #...;`)
+  if (!raw.startsWith('{') && /--[a-zA-Z0-9_-]+\s*:/.test(raw)) {
+    const cssMap: Record<string, string> = {};
+    for (const m of raw.matchAll(/--([a-zA-Z0-9_-]+)\s*:\s*([^;\n}]+)/g)) {
+      cssMap[m[1]!.toLowerCase()] = m[2]!.trim();
+    }
+    const pickCss = (...keys: string[]) => {
+      for (const k of keys) {
+        for (const [ck, cv] of Object.entries(cssMap)) {
+          if (ck === k || ck.endsWith(`-${k}`)) return cv;
+        }
+      }
+      return undefined;
+    };
+    overrides.primaryColor = pickCss('primary', 'color-primary', 'brand');
+    overrides.accentColor = pickCss('accent', 'color-accent', 'secondary');
+    overrides.backgroundColor = pickCss('bg', 'background', 'color-bg', 'canvas');
+    overrides.surfaceColor = pickCss('surface', 'card', 'color-surface');
+    overrides.borderColor = pickCss('border', 'color-border');
+    overrides.textColor = pickCss('text', 'foreground', 'color-text');
+    overrides.mutedTextColor = pickCss('muted', 'text-muted', 'muted-foreground');
+    overrides.borderRadius = pickCss('radius', 'border-radius');
+  } else {
+    // Case B: Flat JSON or W3C Design Tokens (`$value` / `value`)
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        const flat: Record<string, string> = {};
+        const walk = (obj: Record<string, unknown>, prefix: string) => {
+          for (const [k, v] of Object.entries(obj)) {
+            if (k.startsWith('$')) continue;
+            const pathKey = prefix ? `${prefix}.${k}`.toLowerCase() : k.toLowerCase();
+            const leaf = extractW3cTokenValue(v);
+            if (leaf && leaf.length <= 160) {
+              flat[pathKey] = leaf;
+            } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+              walk(v as Record<string, unknown>, pathKey);
+            }
+          }
+        };
+        walk(parsed, '');
+
+        const findToken = (...patterns: string[]): string | undefined => {
+          for (const pat of patterns) {
+            if (flat[pat.toLowerCase()]) return flat[pat.toLowerCase()];
+          }
+          for (const pat of patterns) {
+            const hit = Object.entries(flat).find(([k]) => k.endsWith(`.${pat.toLowerCase()}`));
+            if (hit) return hit[1];
+          }
+          return undefined;
+        };
+
+        overrides.primaryColor = findToken('primaryColor', 'color.primary', 'primary', 'brand');
+        overrides.accentColor = findToken('accentColor', 'color.accent', 'accent', 'secondary');
+        overrides.surfaceColor = findToken('surfaceColor', 'color.surface', 'surface', 'card');
+        overrides.backgroundColor = findToken('backgroundColor', 'color.background', 'color.bg', 'background', 'bg');
+        overrides.borderColor = findToken('borderColor', 'color.border', 'border');
+        overrides.textColor = findToken('textColor', 'color.text', 'text', 'foreground');
+        overrides.mutedTextColor = findToken('mutedTextColor', 'color.muted', 'muted');
+        overrides.borderRadius = findToken('borderRadius', 'radius.base', 'radius.md', 'radius');
+        overrides.shadowStyle = findToken('shadowStyle', 'shadow.base', 'shadow');
+        overrides.fontFamily = findToken('fontFamily', 'font.body', 'typography.body');
+        overrides.headingFontFamily = findToken('headingFontFamily', 'font.heading', 'typography.heading');
+        overrides.layoutGrammar = findToken('layoutGrammar');
+        overrides.styleTone = findToken('styleTone');
+      }
+    } catch {
+      return base;
+    }
+  }
+
+  const merged: DesignTokens = {
+    primaryColor: overrides.primaryColor || base.primaryColor,
+    onPrimaryColor: base.onPrimaryColor,
+    accentColor: overrides.accentColor || base.accentColor,
+    surfaceColor: overrides.surfaceColor || base.surfaceColor,
+    backgroundColor: overrides.backgroundColor || base.backgroundColor,
+    borderColor: overrides.borderColor || base.borderColor,
+    textColor: overrides.textColor || base.textColor,
+    mutedTextColor: overrides.mutedTextColor || base.mutedTextColor,
+    borderRadius: overrides.borderRadius || base.borderRadius,
+    innerBorderRadius: computeConcentricInnerRadius(overrides.borderRadius || base.borderRadius),
+    shadowStyle: overrides.shadowStyle || base.shadowStyle,
+    fontFamily: overrides.fontFamily || base.fontFamily,
+    headingFontFamily: overrides.headingFontFamily || base.headingFontFamily,
+    layoutGrammar: overrides.layoutGrammar || base.layoutGrammar,
+    styleTone: overrides.styleTone || base.styleTone,
+  };
+
+  if (hexToRgb(merged.primaryColor)) {
+    merged.onPrimaryColor =
+      computeContrastRatio('#ffffff', merged.primaryColor) >= 4.5 ? '#ffffff' : '#0f172a';
+  }
+  return merged;
 }
 
 function escapeHtml(str: string): string {
@@ -933,10 +1278,17 @@ export function buildDesignTokensCss(
   motion?: MotionProfile
 ): string {
   const m = motion ?? MOTION_PRESETS['crisp-snappy'];
+  const onPrimary =
+    tokens.onPrimaryColor ??
+    (hexToRgb(tokens.primaryColor) && computeContrastRatio('#ffffff', tokens.primaryColor) >= 4.5
+      ? '#ffffff'
+      : '#0f172a');
+  const innerRadius = tokens.innerBorderRadius ?? computeConcentricInnerRadius(tokens.borderRadius);
   return `/* Auto-generated by ForgeFlow Design System (${directionName} · ${m.name}) */
 /* Single source of truth shared between S2 interactive prototype and S4 production UI */
 :root {
   --ff-color-primary: ${tokens.primaryColor};
+  --ff-color-on-primary: ${onPrimary};
   --ff-color-accent: ${tokens.accentColor};
   --ff-color-bg: ${tokens.backgroundColor};
   --ff-color-surface: ${tokens.surfaceColor};
@@ -944,6 +1296,7 @@ export function buildDesignTokensCss(
   --ff-color-text: ${tokens.textColor};
   --ff-color-text-muted: ${tokens.mutedTextColor};
   --ff-radius: ${tokens.borderRadius};
+  --ff-radius-inner: ${innerRadius};
   --ff-shadow: ${tokens.shadowStyle};
   --ff-font-body: ${tokens.fontFamily};
   --ff-font-heading: ${tokens.headingFontFamily};
@@ -996,8 +1349,10 @@ export function buildDesignMarkdown(spec: DesignSpec, projectName: string): stri
       `- **核心铁律**: 严禁推翻存量项目视觉风格、严禁引入冲突的新 UI 组件库。`
     );
   } else if (activeDir) {
+    const topoMeta = INTERACTION_TOPOLOGIES[spec.topology ?? 'kanban'];
     lines.push(
       `- **选定美学方向**: **${activeDir.name}** — ${activeDir.tagline}`,
+      `- **业务交互拓扑**: **${topoMeta.name}**（\`${topoMeta.id}\` — ${topoMeta.description}）`,
       `- **布局语法**: ${spec.tokens.layoutGrammar}`,
       `- **风格基调**: ${spec.tokens.styleTone}`
     );
@@ -1071,8 +1426,9 @@ export function buildInteractivePrototypeHtml(params: {
   requirement: string;
   spec: DesignSpec;
   directionOverride?: DesignDirectionCandidate | null;
+  topologyOverride?: InteractionTopologyId | null;
 }): string {
-  const { projectName, requirement, spec, directionOverride } = params;
+  const { projectName, requirement, spec, directionOverride, topologyOverride } = params;
   const activeDir =
     directionOverride ??
     spec.candidates.find((c) => c.id === spec.selectedDirectionId) ??
@@ -1080,14 +1436,23 @@ export function buildInteractivePrototypeHtml(params: {
     null;
   const tokens = activeDir?.tokens ?? spec.tokens;
   const archetypeId = activeDir?.id ?? 'calm-utility';
+  const topology: InteractionTopologyId =
+    topologyOverride ?? spec.topology ?? detectInteractionTopology(requirement);
+  const topoMeta = INTERACTION_TOPOLOGIES[topology];
 
   const safeName = escapeHtml(projectName);
   const safeReq = escapeHtml(requirement.slice(0, 260));
   const safeDirName = escapeHtml(activeDir?.name ?? '定制设计方向');
+  const safeTopoName = escapeHtml(topoMeta.name);
   const safeTone = escapeHtml(tokens.styleTone);
-  const safeHex = (val: string, fallback: string) => (/^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback);
+  const safeHex = (val: string | undefined, fallback: string) =>
+    val && /^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback;
 
   const primary = safeHex(tokens.primaryColor, '#1e3a5f');
+  const onPrimary = safeHex(
+    tokens.onPrimaryColor,
+    computeContrastRatio('#ffffff', primary) >= 4.5 ? '#ffffff' : '#0f172a'
+  );
   const accent = safeHex(tokens.accentColor, '#0d9488');
   const bg = safeHex(tokens.backgroundColor, '#f6f6f4');
   const surface = safeHex(tokens.surfaceColor, '#ffffff');
@@ -1095,6 +1460,10 @@ export function buildInteractivePrototypeHtml(params: {
   const text = safeHex(tokens.textColor, '#18181b');
   const muted = safeHex(tokens.mutedTextColor, '#52525b');
   const radius = /^\d{1,2}px$/.test(tokens.borderRadius) ? tokens.borderRadius : '10px';
+  const innerRadius =
+    tokens.innerBorderRadius && /^\d{1,2}px$/.test(tokens.innerBorderRadius)
+      ? tokens.innerBorderRadius
+      : computeConcentricInnerRadius(radius);
   const borderWidth = archetypeId === 'neo-brutalist-studio' ? '2px' : '1px';
   const isDark = archetypeId === 'technical-noir';
   const activeElementSet = new Set((spec.aestheticElements ?? []).map((e) => e.id));
@@ -1109,7 +1478,20 @@ export function buildInteractivePrototypeHtml(params: {
   const useOffsetFrame =
     archetypeId === 'neo-brutalist-studio' || activeElementSet.has('offset-hard-frame');
 
-  const sampleRecords = buildDomainSampleRecords(requirement);
+  // Subtle surface texture craft (pure CSS gradients, zero external requests, strict CSP safe)
+  const canvasTextureCss =
+    archetypeId === 'swiss-precision'
+      ? 'background-image: radial-gradient(rgba(17,19,18,0.08) 1px, transparent 1px); background-size: 24px 24px;'
+      : archetypeId === 'editorial-paper' || archetypeId === 'organic-craft'
+        ? 'background-image: radial-gradient(rgba(28,25,23,0.03) 1px, transparent 0); background-size: 14px 14px;'
+        : '';
+  const cardRimCss = isDark ? 'box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), var(--ff-shadow);' : 'box-shadow: var(--ff-shadow);';
+
+  const sampleRecords = buildDomainSampleRecords(requirement).map((r, i) => ({
+    ...r,
+    lane: i === 0 ? 'todo' : i === 1 ? 'doing' : 'done',
+    slot: i === 0 ? '09:30' : i === 1 ? '14:00' : '16:30',
+  }));
   const sampleRecordsJson = JSON.stringify(sampleRecords).replace(/</g, '\\u003c');
 
   const pagesHtml = spec.pages
@@ -1123,105 +1505,99 @@ export function buildInteractivePrototypeHtml(params: {
     )
     .join('');
 
+  const filterBarHtml = `<div class="toolbar">
+      <div class="filter-pills" role="tablist" aria-label="状态筛选">
+        <button type="button" class="pill active" data-lane="all">全部</button>
+        <button type="button" class="pill" data-lane="todo">待处理</button>
+        <button type="button" class="pill" data-lane="doing">进行中</button>
+        <button type="button" class="pill" data-lane="done">已完成</button>
+      </div>
+      <input id="search-input" class="search-box" type="search" placeholder="按 / 检索条目..." aria-label="检索业务条目" />
+    </div>`;
+
+  const createCardHtml = `<section class="card">
+      <h3 class="section-title">快速录入</h3>
+      <p class="meta-note">${safeReq}</p>
+      <form id="proto-form">
+        <label class="form-label" for="title-input">业务标题（1–120 字符）</label>
+        <input id="title-input" class="input" placeholder="输入真实业务记录标题..." maxlength="120" />
+        <button type="submit" class="btn-primary">提交记录</button>
+      </form>
+    </section>`;
+
   const mainBodyHtml =
     archetypeId === 'technical-noir'
       ? `<div class="noir-frame">
       <aside class="cmd-rail">
-        <div class="rail-head"><span class="beacon"></span><span>LIVE</span></div>
+        <div class="rail-head"><span class="beacon"></span><span>LIVE · ${escapeHtml(topology.toUpperCase())}</span></div>
         <div class="rail-nav">
-          <div class="rail-item active">总览工作台</div>
+          <div class="rail-item active">主工作台</div>
           <div class="rail-item">实时流</div>
-          <div class="rail-item">策略规则</div>
+          <div class="rail-item">审计规则</div>
         </div>
-        <div class="rail-kbd">⌘K 快速检索</div>
+        <div class="rail-kbd">按 / 快速检索 · Esc 关抽屉</div>
       </aside>
       <div class="noir-main">
         <section class="metrics">
           <div class="metric-cell"><div class="kpi-label">业务记录</div><div class="kpi-val" id="kpi-total">3</div></div>
-          <div class="metric-cell"><div class="kpi-label">主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
-          <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '160ms')}</div></div>
+          <div class="metric-cell"><div class="kpi-label">项目专属色板</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
+          <div class="metric-cell"><div class="kpi-label">交互拓扑</div><div class="kpi-val kpi-mono">${escapeHtml(topology)}</div></div>
         </section>
-        <main class="layout">
+        ${filterBarHtml}
+        <main class="layout ${topology === 'kanban' || topology === 'catalog-gallery' ? 'stack-layout' : ''}">
+          ${createCardHtml}
           <section class="card">
-            <h3 class="section-title">快速录入</h3>
-            <p class="meta-note">${safeReq}</p>
-            <form id="proto-form">
-              <label class="form-label" for="title-input">业务标题（1–120 字符）</label>
-              <input id="title-input" class="input" placeholder="输入真实业务记录标题..." maxlength="120" />
-              <button type="submit" class="btn-primary">提交记录</button>
-            </form>
-          </section>
-          <section class="card">
-            <h3 class="section-title">实时状态流（点击条目展开抽屉）</h3>
+            <h3 class="section-title">${safeTopoName}（点击条目滑出详情抽屉）</h3>
             <div id="state-container"></div>
           </section>
         </main>
       </div>
     </div>`
-      : archetypeId === 'editorial-paper'
+      : archetypeId === 'editorial-paper' || topology === 'reader-split'
         ? `<header class="masthead">
-      <div class="masthead-kicker">${safeDirName} · ${escapeHtml(spec.targetType.toUpperCase())}</div>
+      <div class="masthead-kicker">${safeDirName} · ${safeTopoName}</div>
       <h1 class="masthead-title">${safeName}</h1>
       <p class="masthead-deck">${safeReq}</p>
     </header>
-    <section class="metrics">
-      <div class="metric-cell"><div class="kpi-label">已收录条目</div><div class="kpi-val" id="kpi-total">3</div></div>
-      <div class="metric-cell"><div class="kpi-label">主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
-      <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '200ms')}</div></div>
-    </section>
+    ${filterBarHtml}
     <main class="layout editorial-layout">
       <section class="card reading-col">
-        <h3 class="section-title">精选业务内容流（点击条目展开阅读抽屉）</h3>
+        <h3 class="section-title">${safeTopoName}（点击条目展开阅读抽屉）</h3>
         <div id="state-container"></div>
       </section>
-      <section class="card">
-        <h3 class="section-title">撰稿 / 新增条目</h3>
-        <p class="meta-note">提交后实时写入阅读流并校验 1–120 字符边界</p>
-        <form id="proto-form">
-          <label class="form-label" for="title-input">条目标题</label>
-          <input id="title-input" class="input" placeholder="输入真实业务标题..." maxlength="120" />
-          <button type="submit" class="btn-primary">发布条目</button>
-        </form>
-      </section>
+      ${createCardHtml}
     </main>`
         : `${
             useBentoFocus
               ? `<section class="bento-hero">
       <div class="bento-spot">
-        <div class="kpi-label">核心业务焦点</div>
+        <div class="kpi-label">${safeTopoName}</div>
         <h2 class="bento-title">${safeName}</h2>
         <p class="meta-note" style="margin-top:6px;">${safeReq}</p>
       </div>
       <div class="bento-side">
         <div class="kpi-label">实时记录数</div>
         <div class="kpi-val" id="kpi-total" style="font-size:34px;">3</div>
-        <div class="meta-note" style="margin-top:6px;">点击下方任意条目可平滑滑出详情抽屉</div>
+        <div class="meta-note" style="margin-top:6px;">专属色签 ${primary} · 按 / 检索</div>
       </div>
     </section>`
               : `<section class="metrics">
       <div class="metric-cell"><div class="kpi-label">业务记录</div><div class="kpi-val" id="kpi-total">3</div></div>
-      <div class="metric-cell"><div class="kpi-label">视觉主色 / 辅色</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
-      <div class="metric-cell"><div class="kpi-label">动效节奏</div><div class="kpi-val kpi-mono">${escapeHtml(spec.motionProfile?.durationBase ?? '160ms')}</div></div>
+      <div class="metric-cell"><div class="kpi-label">项目专属色签</div><div class="kpi-val kpi-mono">${primary} · ${accent}</div></div>
+      <div class="metric-cell"><div class="kpi-label">交互拓扑</div><div class="kpi-val kpi-mono">${safeTopoName}</div></div>
     </section>`
           }
-    <main class="layout">
+    ${filterBarHtml}
+    <main class="layout ${topology === 'kanban' || topology === 'catalog-gallery' ? 'stack-layout' : ''}">
+      ${createCardHtml}
       <section class="card">
-        <h3 class="section-title">快速录入</h3>
-        <p class="meta-note">${safeReq}</p>
-        <form id="proto-form">
-          <label class="form-label" for="title-input">业务标题（1–120 字符）</label>
-          <input id="title-input" class="input" placeholder="输入真实业务记录标题..." maxlength="120" />
-          <button type="submit" class="btn-primary">提交记录</button>
-        </form>
-      </section>
-      <section class="card">
-        <h3 class="section-title">核心业务清单（点击条目展开详情抽屉）</h3>
+        <h3 class="section-title">${safeTopoName}（点击条目滑出详情抽屉）</h3>
         <div id="state-container"></div>
       </section>
     </main>`;
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-topology="${escapeHtml(topology)}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1229,6 +1605,7 @@ export function buildInteractivePrototypeHtml(params: {
   <style>
     :root {
       --ff-color-primary: ${primary};
+      --ff-color-on-primary: ${onPrimary};
       --ff-color-accent: ${accent};
       --ff-color-bg: ${bg};
       --ff-color-surface: ${surface};
@@ -1236,6 +1613,7 @@ export function buildInteractivePrototypeHtml(params: {
       --ff-color-text: ${text};
       --ff-color-text-muted: ${muted};
       --ff-radius: ${radius};
+      --ff-radius-inner: ${innerRadius};
       --ff-shadow: ${tokens.shadowStyle.replace(/[<>]/g, '')};
       --ff-font-body: ${tokens.fontFamily.replace(/[<>]/g, '')};
       --ff-font-heading: ${tokens.headingFontFamily.replace(/[<>]/g, '')};
@@ -1264,44 +1642,55 @@ export function buildInteractivePrototypeHtml(params: {
     body {
       margin: 0;
       font-family: var(--ff-font-body);
-      background: var(--ff-color-bg);
+      background-color: var(--ff-color-bg);
+      ${canvasTextureCss}
       color: var(--ff-color-text);
       line-height: ${useEditorialRhythm ? '1.65' : '1.55'};
       -webkit-font-smoothing: antialiased;
     }
     h1, h2, h3, .brand-title { font-family: var(--ff-font-heading); letter-spacing: -0.02em; }
-    .shell { max-width: 1080px; margin: 0 auto; padding: 18px; }
+    .shell { max-width: 1100px; margin: 0 auto; padding: 18px; }
     .topbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; padding: 12px 16px; background: var(--ff-color-surface);
       border: ${borderWidth} solid var(--ff-color-border); border-radius: var(--ff-radius);
-      box-shadow: var(--ff-shadow); margin-bottom: 14px;
+      ${cardRimCss} margin-bottom: 14px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     .swatch {
       width: 11px; height: 11px; border-radius: ${useHairlineGrid ? '2px' : '999px'};
       background: var(--ff-color-primary); flex-shrink: 0;
     }
     .brand-title { font-weight: 700; font-size: 16px; }
     .dir-pill {
-      font-size: 11px; padding: 2px 8px; border-radius: var(--ff-radius);
+      font-size: 11px; padding: 2px 8px; border-radius: var(--ff-radius-inner);
       border: 1px solid var(--ff-color-border); color: var(--ff-color-text-muted);
       font-family: ui-monospace, SFMono-Regular, monospace;
     }
     .state-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-    .state-btn {
+    .state-btn, .pill {
       border: ${borderWidth} solid var(--ff-color-border); background: transparent;
-      color: var(--ff-color-text-muted); padding: 5px 10px; border-radius: var(--ff-radius);
+      color: var(--ff-color-text-muted); padding: 5px 10px; border-radius: var(--ff-radius-inner);
       font-size: 12px; cursor: pointer; font-weight: 600;
       transition: transform var(--ff-duration-fast) var(--ff-ease), background-color var(--ff-duration-fast) var(--ff-ease), color var(--ff-duration-fast) var(--ff-ease);
     }
-    .state-btn:active { transform: scale(var(--ff-press-scale)); }
-    .state-btn:focus-visible, .btn-primary:focus-visible, .input:focus-visible {
+    .state-btn:active, .pill:active { transform: scale(var(--ff-press-scale)); }
+    .state-btn:focus-visible, .pill:focus-visible, .btn-primary:focus-visible, .input:focus-visible, .search-box:focus-visible {
       outline: 2px solid var(--ff-color-primary); outline-offset: 2px;
     }
-    .state-btn.active {
-      background: var(--ff-color-primary); color: ${isDark ? '#0b0e13' : '#ffffff'};
+    .state-btn.active, .pill.active {
+      background: var(--ff-color-primary); color: var(--ff-color-on-primary);
       border-color: var(--ff-color-primary);
+    }
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 14px;
+    }
+    .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .search-box {
+      min-width: 200px; padding: 6px 11px; border-radius: var(--ff-radius-inner);
+      border: ${borderWidth} solid var(--ff-color-border); background: var(--ff-color-surface);
+      color: var(--ff-color-text); font-size: 12px; outline: none;
     }
     .noir-frame { display: grid; grid-template-columns: 168px 1fr; gap: 14px; }
     @media (max-width: 720px) { .noir-frame { grid-template-columns: 1fr; } }
@@ -1312,10 +1701,10 @@ export function buildInteractivePrototypeHtml(params: {
     .rail-head { display: flex; align-items: center; gap: 8px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--ff-color-primary); font-weight: 700; }
     .beacon { width: 7px; height: 7px; border-radius: 999px; background: var(--ff-color-primary); box-shadow: 0 0 0 3px rgba(16,185,129,0.2); }
     .rail-nav { display: flex; flex-direction: column; gap: 4px; }
-    .rail-item { padding: 7px 10px; border-radius: 6px; font-size: 12px; color: var(--ff-color-text-muted); }
+    .rail-item { padding: 7px 10px; border-radius: var(--ff-radius-inner); font-size: 12px; color: var(--ff-color-text-muted); }
     .rail-item.active { background: rgba(16,185,129,0.14); color: var(--ff-color-text); font-weight: 600; }
-    .rail-kbd { font-family: ui-monospace, monospace; font-size: 11px; color: var(--ff-color-text-muted); border: 1px solid var(--ff-color-border); border-radius: 6px; padding: 5px 8px; text-align: center; }
-    .masthead { padding: 16px 4px 18px; border-bottom: 1px solid var(--ff-color-border); margin-bottom: 16px; }
+    .rail-kbd { font-family: ui-monospace, monospace; font-size: 10px; color: var(--ff-color-text-muted); border: 1px solid var(--ff-color-border); border-radius: var(--ff-radius-inner); padding: 5px 8px; text-align: center; }
+    .masthead { padding: 16px 4px 18px; border-bottom: 1px solid var(--ff-color-border); margin-bottom: 14px; }
     .masthead-kicker { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ff-color-primary); font-weight: 700; }
     .masthead-title { font-size: 30px; margin: 6px 0 8px; line-height: 1.15; }
     .masthead-deck { font-size: 14px; color: var(--ff-color-text-muted); max-width: 65ch; margin: 0; }
@@ -1323,7 +1712,7 @@ export function buildInteractivePrototypeHtml(params: {
     @media (max-width: 640px) { .bento-hero { grid-template-columns: 1fr; } }
     .bento-spot, .bento-side {
       background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
-      border-radius: var(--ff-radius); box-shadow: var(--ff-shadow); padding: 18px;
+      border-radius: var(--ff-radius); ${cardRimCss} padding: 18px;
     }
     .bento-title { margin: 6px 0 0; font-size: 22px; }
     .metrics {
@@ -1336,48 +1725,58 @@ export function buildInteractivePrototypeHtml(params: {
     .metric-cell {
       background: var(--ff-color-surface);
       border: ${useHairlineGrid ? '0' : `${borderWidth} solid var(--ff-color-border)`};
-      ${useHairlineGrid ? `border-right: 1px solid var(--ff-color-border);` : `border-radius: var(--ff-radius); box-shadow: var(--ff-shadow);`}
+      ${useHairlineGrid ? `border-right: 1px solid var(--ff-color-border);` : `border-radius: var(--ff-radius); ${cardRimCss}`}
       padding: 13px 15px;
     }
     .metric-cell:last-child { border-right: 0; }
     .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ff-color-text-muted); }
     .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .kpi-mono { font-size: 13px; padding-top: 6px; font-family: ui-monospace, monospace; }
-    .layout {
-      display: grid;
-      grid-template-columns: 1fr 1.8fr;
-      gap: 14px;
-    }
-    .editorial-layout { grid-template-columns: 1.65fr 1fr; }
+    .layout { display: grid; grid-template-columns: 1fr 1.85fr; gap: 14px; }
+    .stack-layout { grid-template-columns: 1fr; }
+    .editorial-layout { grid-template-columns: 1.7fr 1fr; }
     @media (max-width: 760px) { .layout, .editorial-layout { grid-template-columns: 1fr; } }
     .card {
       background: var(--ff-color-surface); border: ${borderWidth} solid var(--ff-color-border);
-      border-radius: var(--ff-radius); box-shadow: var(--ff-shadow); padding: 16px;
+      border-radius: var(--ff-radius); ${cardRimCss} padding: 16px;
     }
     .reading-col .item-title { font-family: var(--ff-font-heading); font-size: 15px; }
     .section-title { margin: 0 0 6px; font-size: 15px; font-weight: 700; }
     .meta-note { font-size: 12px; color: var(--ff-color-text-muted); margin: 0; }
     .form-label { display: block; font-size: 12px; font-weight: 600; margin: 12px 0 6px; color: var(--ff-color-text-muted); }
     .input {
-      width: 100%; padding: 9px 12px; border-radius: var(--ff-radius);
+      width: 100%; padding: 9px 12px; border-radius: var(--ff-radius-inner);
       border: ${borderWidth} solid var(--ff-color-border); font-size: 14px;
       outline: none; margin-bottom: 10px; background: var(--ff-color-bg); color: var(--ff-color-text);
     }
     .input:focus { border-color: var(--ff-color-primary); }
     .btn-primary {
       width: 100%; padding: 10px 14px; border: ${borderWidth} solid var(--ff-color-primary);
-      border-radius: var(--ff-radius); background: var(--ff-color-primary);
-      color: ${isDark ? '#0b0e13' : '#ffffff'}; font-weight: 600; font-size: 14px; cursor: pointer;
+      border-radius: var(--ff-radius-inner); background: var(--ff-color-primary);
+      color: var(--ff-color-on-primary); font-weight: 600; font-size: 14px; cursor: pointer;
       ${useOffsetFrame ? 'box-shadow: 3px 3px 0 #18181b;' : ''}
       transition: transform var(--ff-duration-fast) var(--ff-ease), opacity var(--ff-duration-fast) var(--ff-ease);
     }
     .btn-primary:hover { opacity: 0.94; ${useOffsetFrame ? 'transform: translate(-1px, -1px);' : ''} }
     .btn-primary:active { transform: ${useOffsetFrame ? 'translate(2px, 2px)' : 'scale(var(--ff-press-scale))'}; }
     .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+    .kanban-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+    @media (max-width: 720px) { .kanban-grid { grid-template-columns: 1fr; } }
+    .kanban-col { border: 1px solid var(--ff-color-border); border-radius: var(--ff-radius-inner); padding: 10px; background: var(--ff-color-bg); }
+    .kanban-head { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ff-color-text-muted); margin-bottom: 8px; display: flex; justify-content: space-between; }
+    .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+    .timeline-list { position: relative; padding-left: 20px; border-left: 2px solid var(--ff-color-border); display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+    .timeline-node { position: relative; }
+    .timeline-node::before { content: ''; position: absolute; left: -25px; top: 14px; width: 8px; height: 8px; border-radius: 999px; background: var(--ff-color-primary); border: 2px solid var(--ff-color-surface); }
+    .ledger-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+    .ledger-table th { text-align: left; font-size: 11px; text-transform: uppercase; color: var(--ff-color-text-muted); padding: 8px 10px; border-bottom: 1px solid var(--ff-color-border); }
+    .ledger-table td { padding: 10px; border-bottom: 1px solid var(--ff-color-border); font-variant-numeric: tabular-nums; }
+    .ledger-row { cursor: pointer; transition: background-color var(--ff-duration-fast) var(--ff-ease); }
+    .ledger-row:hover { background: var(--ff-color-bg); }
     .item {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 12px 14px; border-radius: var(--ff-radius); cursor: pointer;
-      border: 1px solid var(--ff-color-border); background: var(--ff-color-bg);
+      padding: 12px 14px; border-radius: var(--ff-radius-inner); cursor: pointer;
+      border: 1px solid var(--ff-color-border); background: var(--ff-color-surface);
       animation: ff-fade-up var(--ff-duration-base) var(--ff-ease) both;
       transition: transform var(--ff-duration-fast) var(--ff-ease), border-color var(--ff-duration-fast) var(--ff-ease);
     }
@@ -1386,23 +1785,23 @@ export function buildInteractivePrototypeHtml(params: {
     .item-meta { font-size: 12px; color: var(--ff-color-text-muted); font-variant-numeric: tabular-nums; margin-top: 2px; }
     .badge {
       display: inline-flex; align-items: center; gap: 6px;
-      font-size: 11px; padding: 2px 9px; border-radius: var(--ff-radius);
+      font-size: 11px; padding: 2px 9px; border-radius: var(--ff-radius-inner);
       border: 1px solid var(--ff-color-border); color: var(--ff-color-accent);
       font-weight: 600; white-space: nowrap;
     }
     .badge-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ff-color-accent); }
     .banner-err {
-      padding: 12px; border-radius: var(--ff-radius);
+      padding: 12px; border-radius: var(--ff-radius-inner);
       background: ${isDark ? 'rgba(220,38,38,0.16)' : '#fef2f2'};
       color: ${isDark ? '#fca5a5' : '#991b1b'};
       border: 1px solid ${isDark ? 'rgba(248,113,113,0.4)' : '#fecaca'}; font-size: 13px;
     }
     .empty-box {
       padding: 28px 16px; text-align: center; color: var(--ff-color-text-muted);
-      border: 1px dashed var(--ff-color-border); border-radius: var(--ff-radius); font-size: 13px;
+      border: 1px dashed var(--ff-color-border); border-radius: var(--ff-radius-inner); font-size: 13px;
     }
     .skeleton {
-      height: 52px; border-radius: var(--ff-radius);
+      height: 52px; border-radius: var(--ff-radius-inner);
       background: linear-gradient(90deg, ${isDark ? 'rgba(255,255,255,0.04) 25%, rgba(255,255,255,0.1) 50%, rgba(255,255,255,0.04) 75%' : 'rgba(24,24,27,0.05) 25%, rgba(24,24,27,0.11) 50%, rgba(24,24,27,0.05) 75%'});
       background-size: 200% 100%;
       animation: ff-shimmer 1.4s linear infinite;
@@ -1432,8 +1831,16 @@ export function buildInteractivePrototypeHtml(params: {
     .drawer-backdrop.open .drawer { transform: translateX(0); }
     .drawer-close {
       align-self: flex-end; border: 1px solid var(--ff-color-border); background: transparent;
-      color: var(--ff-color-text-muted); border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+      color: var(--ff-color-text-muted); border-radius: var(--ff-radius-inner); padding: 4px 10px; cursor: pointer; font-size: 12px;
     }
+    .toast {
+      position: fixed; bottom: 16px; right: 16px; padding: 9px 14px;
+      background: var(--ff-color-primary); color: var(--ff-color-on-primary);
+      border-radius: var(--ff-radius-inner); font-size: 12px; font-weight: 600;
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: opacity var(--ff-duration-base) var(--ff-ease), transform var(--ff-duration-base) var(--ff-ease);
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
 <body>
@@ -1444,6 +1851,7 @@ export function buildInteractivePrototypeHtml(params: {
           <span class="swatch"></span>
           <span class="brand-title">${safeName}</span>
           <span class="dir-pill">${safeDirName}</span>
+          <span class="dir-pill">${safeTopoName}</span>
         </div>
         <p class="meta-note" style="margin-top:4px;">${safeTone}</p>
       </div>
@@ -1462,32 +1870,53 @@ export function buildInteractivePrototypeHtml(params: {
 
   <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true">
     <aside class="drawer" role="dialog" aria-label="条目详情抽屉">
-      <button id="drawer-close" class="drawer-close" type="button">关闭 ✕</button>
-      <div class="kpi-label">详情预览（平滑滑入微动效）</div>
+      <button id="drawer-close" class="drawer-close" type="button">关闭 (Esc) ✕</button>
+      <div class="kpi-label">详情抽屉（平滑滑入微动效）</div>
       <h3 id="drawer-title" class="section-title" style="font-size:18px;"></h3>
       <p id="drawer-meta" class="meta-note"></p>
       <div id="drawer-badge"></div>
-      <p class="meta-note" style="margin-top:8px;line-height:1.65;">
-        当前抽屉遵循 design-tokens.css 中的 GPU transform 滑入曲线，并在 prefers-reduced-motion 下自动降级为零位移。
+      <button id="drawer-advance" type="button" class="btn-primary" style="margin-top:6px;">推进流转状态 →</button>
+      <p class="meta-note" style="margin-top:6px;line-height:1.65;">
+        同心圆角（外 ${radius} / 内 ${innerRadius}）与 WCAG AA 对比度已物理锁定至 design-tokens.css。
       </p>
     </aside>
   </div>
 
+  <div id="proto-toast" class="toast" role="status" aria-live="polite"></div>
+
   <script>
     const items = ${sampleRecordsJson};
+    const topology = ${JSON.stringify(topology)};
     const showBeaconDot = ${useStatusBeacons ? 'true' : 'false'};
     let currentState = 'ready';
+    let filterLane = 'all';
+    let searchQuery = '';
+    let activeItemRef = null;
+    let toastTimer = null;
+
     const container = document.getElementById('state-container');
     const totalEl = document.getElementById('kpi-total');
     const backdrop = document.getElementById('drawer-backdrop');
     const drawerTitle = document.getElementById('drawer-title');
     const drawerMeta = document.getElementById('drawer-meta');
     const drawerBadge = document.getElementById('drawer-badge');
+    const toastEl = document.getElementById('proto-toast');
+    const searchInput = document.getElementById('search-input');
+
+    function esc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+    function notify(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2000);
+    }
 
     function openDrawer(it) {
+      activeItemRef = it;
       drawerTitle.textContent = it.title;
-      drawerMeta.textContent = it.meta;
-      drawerBadge.innerHTML = '<span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + it.tag.replace(/</g, '&lt;') + '</span>';
+      drawerMeta.textContent = it.meta + ' · 时段 ' + (it.slot || '即时');
+      drawerBadge.innerHTML = '<span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + esc(it.tag) + '</span>';
       backdrop.classList.add('open');
       backdrop.setAttribute('aria-hidden', 'false');
     }
@@ -1498,7 +1927,51 @@ export function buildInteractivePrototypeHtml(params: {
     }
 
     document.getElementById('drawer-close').addEventListener('click', closeDrawer);
+    document.getElementById('drawer-advance').addEventListener('click', function () {
+      if (!activeItemRef) return;
+      activeItemRef.lane = activeItemRef.lane === 'todo' ? 'doing' : 'done';
+      activeItemRef.tag = activeItemRef.lane === 'doing' ? '进行中' : '已完成';
+      openDrawer(activeItemRef);
+      render();
+      notify('状态已推进为：' + activeItemRef.tag);
+    });
     backdrop.addEventListener('click', function (e) { if (e.target === backdrop) closeDrawer(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') closeDrawer();
+      if (e.key === '/' && document.activeElement !== searchInput && document.activeElement.tagName !== 'INPUT') {
+        e.preventDefault();
+        if (searchInput) searchInput.focus();
+      }
+    });
+
+    if (searchInput) {
+      searchInput.addEventListener('input', function () {
+        searchQuery = (searchInput.value || '').trim().toLowerCase();
+        render();
+      });
+    }
+
+    document.querySelectorAll('.pill').forEach(function (p) {
+      p.addEventListener('click', function () {
+        filterLane = p.getAttribute('data-lane') || 'all';
+        document.querySelectorAll('.pill').forEach(function (b) { b.classList.remove('active'); });
+        p.classList.add('active');
+        render();
+      });
+    });
+
+    function renderCardHtml(it, idx) {
+      return '<div class="item" data-idx="' + idx + '" style="animation-delay:calc(var(--ff-stagger-ms) * ' + idx + ')"><div><div class="item-title">' + esc(it.title) + '</div><div class="item-meta">' + esc(it.meta) + '</div></div><span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + esc(it.tag) + '</span></div>';
+    }
+
+    function bindItemClicks() {
+      container.querySelectorAll('[data-idx]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          const i = Number(el.getAttribute('data-idx'));
+          if (items[i]) openDrawer(items[i]);
+        });
+      });
+    }
 
     function render() {
       if (totalEl) totalEl.textContent = String(items.length);
@@ -1507,22 +1980,48 @@ export function buildInteractivePrototypeHtml(params: {
         return;
       }
       if (currentState === 'error') {
-        container.innerHTML = '<div class="banner-err">服务连接超时（模拟报错态），请保留输入内容后点击重试。</div>';
+        container.innerHTML = '<div class="banner-err">服务连接超时（模拟报错态），输入内容已保留，请点击正常态恢复。</div>';
         return;
       }
-      if (currentState === 'empty' || items.length === 0) {
-        container.innerHTML = '<div class="empty-box">当前暂无记录，请在表单区录入第一条真实业务数据。</div>';
-        return;
-      }
-      container.innerHTML = '<div class="list">' + items.map(function (it, idx) {
-        return '<div class="item" data-idx="' + idx + '" style="animation-delay:calc(var(--ff-stagger-ms) * ' + idx + ')"><div><div class="item-title">' + it.title.replace(/</g, '&lt;') + '</div><div class="item-meta">' + it.meta.replace(/</g, '&lt;') + '</div></div><span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + it.tag.replace(/</g, '&lt;') + '</span></div>';
-      }).join('') + '</div>';
-      container.querySelectorAll('.item').forEach(function (el) {
-        el.addEventListener('click', function () {
-          const i = Number(el.getAttribute('data-idx'));
-          if (items[i]) openDrawer(items[i]);
+      const visible = items
+        .map(function (it, idx) { return { it: it, idx: idx }; })
+        .filter(function (row) {
+          if (filterLane !== 'all' && row.it.lane !== filterLane) return false;
+          if (searchQuery && row.it.title.toLowerCase().indexOf(searchQuery) === -1) return false;
+          return true;
         });
-      });
+
+      if (currentState === 'empty' || visible.length === 0) {
+        container.innerHTML = '<div class="empty-box"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="margin:0 auto 8px;display:block;opacity:0.55"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 13h6"/></svg><div>当前筛选条件下暂无记录，可在表单区录入新业务数据。</div></div>';
+        return;
+      }
+
+      if (topology === 'kanban') {
+        const lanes = [
+          { key: 'todo', label: '待处理' },
+          { key: 'doing', label: '进行中' },
+          { key: 'done', label: '已完成' }
+        ];
+        container.innerHTML = '<div class="kanban-grid">' + lanes.map(function (ln) {
+          const colRows = visible.filter(function (r) { return r.it.lane === ln.key; });
+          return '<div class="kanban-col"><div class="kanban-head"><span>' + ln.label + '</span><span>' + colRows.length + '</span></div><div class="list" style="margin-top:0">' + (colRows.map(function (r) { return renderCardHtml(r.it, r.idx); }).join('') || '<div class="meta-note">空泳道</div>') + '</div></div>';
+        }).join('') + '</div>';
+      } else if (topology === 'timeline') {
+        container.innerHTML = '<div class="timeline-list">' + visible.map(function (r) {
+          return '<div class="timeline-node"><div class="meta-note" style="font-family:ui-monospace,monospace;margin-bottom:4px;">' + esc(r.it.slot || '10:00') + '</div>' + renderCardHtml(r.it, r.idx) + '</div>';
+        }).join('') + '</div>';
+      } else if (topology === 'catalog-gallery') {
+        container.innerHTML = '<div class="gallery-grid">' + visible.map(function (r) {
+          return '<div class="item" data-idx="' + r.idx + '" style="flex-direction:column;align-items:flex-start;animation-delay:calc(var(--ff-stagger-ms) * ' + r.idx + ')"><span class="badge">' + esc(r.it.tag) + '</span><div class="item-title" style="margin-top:6px;">' + esc(r.it.title) + '</div><div class="item-meta">' + esc(r.it.meta) + '</div></div>';
+        }).join('') + '</div>';
+      } else if (topology === 'data-ledger') {
+        container.innerHTML = '<table class="ledger-table"><thead><tr><th>业务标题</th><th>指标 / 金额</th><th>状态</th></tr></thead><tbody>' + visible.map(function (r) {
+          return '<tr class="ledger-row" data-idx="' + r.idx + '"><td style="font-weight:600">' + esc(r.it.title) + '</td><td>' + esc(r.it.meta) + '</td><td><span class="badge">' + (showBeaconDot ? '<span class="badge-dot"></span>' : '') + esc(r.it.tag) + '</span></td></tr>';
+        }).join('') + '</tbody></table>';
+      } else {
+        container.innerHTML = '<div class="list">' + visible.map(function (r) { return renderCardHtml(r.it, r.idx); }).join('') + '</div>';
+      }
+      bindItemClicks();
     }
 
     document.querySelectorAll('.state-btn').forEach(function (btn) {
@@ -1539,13 +2038,18 @@ export function buildInteractivePrototypeHtml(params: {
       const input = document.getElementById('title-input');
       const val = (input.value || '').trim();
       if (!val) return;
-      items.unshift({ title: val, tag: '新建', meta: '刚刚录入' });
+      items.unshift({ title: val, tag: '新建', meta: '刚刚录入', lane: 'todo', slot: '刚刚' });
       input.value = '';
       currentState = 'ready';
+      filterLane = 'all';
       document.querySelectorAll('.state-btn').forEach(function (b) {
         b.classList.toggle('active', b.getAttribute('data-state') === 'ready');
       });
+      document.querySelectorAll('.pill').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-lane') === 'all');
+      });
       render();
+      notify('已录入新业务记录');
     });
 
     render();
@@ -1691,8 +2195,9 @@ export function saveImportedDesignAssets(
   const candidates =
     existingSpec?.candidates?.length
       ? existingSpec.candidates
-      : selectDesignCandidates(context.requirement);
+      : selectDesignCandidates(context.requirement, context.projectName);
   const selectedDirectionId = existingSpec?.selectedDirectionId ?? candidates[0]!.id;
+  const topology = existingSpec?.topology ?? detectInteractionTopology(context.requirement);
   const baseTokens = existingSpec?.tokens ?? candidates[0]!.tokens;
   const tokens = mergeCustomTokens(baseTokens, input.designTokensJson);
   const existingStyle = context.isBrownfield ? scanExistingProjectStyle(workspacePath) : null;
@@ -1717,14 +2222,19 @@ export function saveImportedDesignAssets(
     generatedAt: now,
     summary,
     designNotes,
+    visualDna: existingSpec?.visualDna ?? null,
     selectedDirectionId: effectiveMode === 'none' ? null : selectedDirectionId,
+    topology,
     candidates: effectiveMode === 'generate' ? candidates : [],
     tokens,
     aestheticElements:
       effectiveMode === 'none'
         ? []
-        : selectAestheticElements(context.requirement, selectedDirectionId),
-    motionProfile: selectMotionProfile(context.requirement, selectedDirectionId),
+        : existingSpec?.aestheticElements?.length
+          ? existingSpec.aestheticElements
+          : selectAestheticElements(context.requirement, selectedDirectionId),
+    motionProfile:
+      existingSpec?.motionProfile ?? selectMotionProfile(context.requirement, selectedDirectionId),
     antiSlopRules: [...CORE_ANTI_SLOP_RULES],
     pages: existingSpec?.pages ?? buildDefaultPages(context.projectName, context.targetType),
     existingStyle,
@@ -1756,12 +2266,26 @@ export function ensureDesignArtifactsForS2(params: {
   requestedMode: DesignMode;
   isBrownfield: boolean;
   targetType: TargetType;
-}): { spec: DesignSpec; filesWritten: string[] } {
-  const { workspacePath, projectName, requirement, requestedMode, isBrownfield, targetType } = params;
+  humanFeedback?: string | null;
+  forceRefreshPrototype?: boolean;
+}): { spec: DesignSpec; filesWritten: string[]; healedSlopPrototype?: boolean } {
+  const {
+    workspacePath,
+    projectName,
+    requirement,
+    requestedMode,
+    isBrownfield,
+    targetType,
+    humanFeedback,
+    forceRefreshPrototype,
+  } = params;
   const existingSpec = loadDesignSpec(workspacePath);
   const refs = listDesignReferences(workspacePath);
   const designNotes = existingSpec?.designNotes ?? null;
   const referenceKind = existingSpec?.referenceKind ?? 'exact-mockup';
+  const combinedContext = [requirement, designNotes ?? '', humanFeedback ?? '']
+    .filter(Boolean)
+    .join('\n');
 
   const effectiveMode = resolveEffectiveDesignMode({
     requestedMode,
@@ -1778,9 +2302,9 @@ export function ensureDesignArtifactsForS2(params: {
 
   const candidates =
     effectiveMode === 'generate'
-      ? existingSpec?.candidates?.length
+      ? existingSpec?.candidates?.length && !humanFeedback
         ? existingSpec.candidates
-        : selectDesignCandidates(requirement)
+        : selectDesignCandidates(combinedContext, projectName)
       : [];
 
   const selectedDirectionId: DesignArchetypeId | null =
@@ -1791,24 +2315,41 @@ export function ensureDesignArtifactsForS2(params: {
         : candidates[0]!.id
       : null;
 
+  const topology: InteractionTopologyId =
+    humanFeedback && INTERACTION_TOPOLOGIES[detectInteractionTopology(humanFeedback)].keywords.test(humanFeedback.toLowerCase())
+      ? detectInteractionTopology(humanFeedback)
+      : (existingSpec?.topology ?? detectInteractionTopology(combinedContext));
+
   const activeCandidate = candidates.find((c) => c.id === selectedDirectionId) ?? candidates[0] ?? null;
-  const tokens =
+  let tokens =
     activeCandidate?.tokens ??
     existingSpec?.tokens ??
-    selectDesignCandidates(requirement)[0]!.tokens;
+    selectDesignCandidates(combinedContext, projectName)[0]!.tokens;
+
+  if (humanFeedback?.trim()) {
+    tokens = synthesizeBespokeTokens(
+      tokens,
+      `${projectName}:${combinedContext}`,
+      humanFeedback,
+      selectedDirectionId === 'technical-noir'
+    );
+  }
+
   const pages = existingSpec?.pages ?? buildDefaultPages(projectName, targetType);
   const filesWritten: string[] = [];
 
   let prototypeFile: string | null = hasDesignPrototype(workspacePath) ? DESIGN_PROTOTYPE_REL : null;
+  let healedSlopPrototype = false;
 
   const refKindLabel = referenceKind === 'style-moodboard' ? '风格情绪板' : '精确设计稿';
+  const topoName = INTERACTION_TOPOLOGIES[topology].name;
   const summary =
     effectiveMode === 'imported'
       ? `采用已导入${refKindLabel}（${refs.length} 张参考图${designNotes ? ' + 设计说明' : ''}），S4 与 S5 视觉 QA 将按此对齐`
       : effectiveMode === 'preserve-existing'
         ? existingStyle?.summary || '存量旧项目保持现有风格，不生成新设计稿'
         : effectiveMode === 'generate'
-          ? `已生成 3 套差异化反 AI 味视觉方向（默认推荐：${activeCandidate?.name ?? '定制方向'}），可在 Gate 1 一键切换并锁定`
+          ? `已生成专属反 AI 味视觉方案（方向：${activeCandidate?.name ?? '定制方向'} · 拓扑：${topoName} · 专属主色 ${tokens.primaryColor}）`
           : '纯后端 API 服务，跳过前端设计稿生成';
 
   const spec: DesignSpec = {
@@ -1821,14 +2362,20 @@ export function ensureDesignArtifactsForS2(params: {
     generatedAt: new Date().toISOString(),
     summary,
     designNotes,
+    visualDna: existingSpec?.visualDna ?? null,
     selectedDirectionId,
+    topology,
     candidates,
     tokens,
     aestheticElements:
       effectiveMode === 'none'
         ? []
-        : selectAestheticElements(requirement, selectedDirectionId ?? 'calm-utility'),
-    motionProfile: selectMotionProfile(requirement, selectedDirectionId ?? 'calm-utility'),
+        : existingSpec?.aestheticElements?.length
+          ? existingSpec.aestheticElements
+          : selectAestheticElements(combinedContext, selectedDirectionId ?? 'calm-utility'),
+    motionProfile:
+      existingSpec?.motionProfile ??
+      selectMotionProfile(combinedContext, selectedDirectionId ?? 'calm-utility'),
     antiSlopRules: [...CORE_ANTI_SLOP_RULES],
     pages: effectiveMode === 'none' ? [] : pages,
     existingStyle,
@@ -1839,9 +2386,16 @@ export function ensureDesignArtifactsForS2(params: {
   };
 
   if (effectiveMode === 'generate') {
-    if (!prototypeFile) {
+    const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+    let existingProtoHasSlop = false;
+    if (prototypeFile && fs.existsSync(protoAbs)) {
+      const existingHtml = fs.readFileSync(protoAbs, 'utf8');
+      existingProtoHasSlop = ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
+      if (existingProtoHasSlop) healedSlopPrototype = true;
+    }
+
+    if (!prototypeFile || Boolean(forceRefreshPrototype) || Boolean(humanFeedback?.trim()) || existingProtoHasSlop) {
       const html = buildInteractivePrototypeHtml({ projectName, requirement, spec });
-      const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
       fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
       fs.writeFileSync(protoAbs, html, 'utf8');
       prototypeFile = DESIGN_PROTOTYPE_REL;
@@ -1862,7 +2416,7 @@ export function ensureDesignArtifactsForS2(params: {
   fs.writeFileSync(specAbs, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
   filesWritten.push(DESIGN_SPEC_REL);
 
-  return { spec, filesWritten: [...new Set(filesWritten)] };
+  return { spec, filesWritten: [...new Set(filesWritten)], healedSlopPrototype };
 }
 
 /**
@@ -1874,17 +2428,21 @@ export function renderPrototypeHtmlForDirection(params: {
   projectName: string;
   requirement: string;
   directionId?: string | null;
+  topology?: string | null;
 }): string | null {
-  const { workspacePath, projectName, requirement, directionId } = params;
+  const { workspacePath, projectName, requirement, directionId, topology } = params;
   const spec = loadDesignSpec(workspacePath);
-  if (directionId && spec?.candidates?.length) {
-    const match = spec.candidates.find((c) => c.id === directionId);
-    if (match) {
+  const validTopo =
+    topology && topology in INTERACTION_TOPOLOGIES ? (topology as InteractionTopologyId) : null;
+  if (spec && (directionId || validTopo)) {
+    const match = directionId ? spec.candidates.find((c) => c.id === directionId) ?? null : null;
+    if (match || validTopo) {
       return buildInteractivePrototypeHtml({
         projectName,
         requirement,
         spec,
         directionOverride: match,
+        topologyOverride: validTopo,
       });
     }
   }
@@ -1892,19 +2450,28 @@ export function renderPrototypeHtmlForDirection(params: {
 }
 
 /**
- * Locks a user-selected aesthetic direction, modular aesthetic element mix, and/or motion preset
- * in Gate 1, regenerating `.pipeline/design-prototype.html`, `.pipeline/design-tokens.css`,
- * `DESIGN.md`, and `.pipeline/design-spec.json`.
+ * Locks a user-selected aesthetic direction, interaction topology, modular aesthetic element mix,
+ * and/or motion preset in Gate 1, regenerating `.pipeline/design-prototype.html`,
+ * `.pipeline/design-tokens.css`, `DESIGN.md`, and `.pipeline/design-spec.json`.
  */
 export function selectDesignDirectionForWorkspace(params: {
   workspacePath: string;
   projectName: string;
   requirement: string;
   directionId?: string | null;
+  topology?: string | null;
   aestheticElementIds?: string[] | null;
   motionPresetId?: string | null;
 }): DesignSpec {
-  const { workspacePath, projectName, requirement, directionId, aestheticElementIds, motionPresetId } = params;
+  const {
+    workspacePath,
+    projectName,
+    requirement,
+    directionId,
+    topology,
+    aestheticElementIds,
+    motionPresetId,
+  } = params;
   const spec = loadDesignSpec(workspacePath);
   if (!spec) {
     throw new Error('当前项目尚未生成设计规范');
@@ -1928,6 +2495,13 @@ export function selectDesignDirectionForWorkspace(params: {
     }
   }
 
+  if (topology) {
+    if (!(topology in INTERACTION_TOPOLOGIES)) {
+      throw new Error(`未知的交互拓扑：${topology}`);
+    }
+    spec.topology = topology as InteractionTopologyId;
+  }
+
   if (Array.isArray(aestheticElementIds)) {
     const valid = aestheticElementIds
       .filter((id): id is AestheticElementId => id in AESTHETIC_ELEMENTS_LIBRARY)
@@ -1942,10 +2516,11 @@ export function selectDesignDirectionForWorkspace(params: {
     spec.motionProfile = MOTION_PRESETS[motionPresetId as MotionPresetId];
   }
 
+  const topoName = INTERACTION_TOPOLOGIES[spec.topology ?? 'kanban'].name;
   spec.generatedAt = new Date().toISOString();
   spec.summary = activeDir
-    ? `已锁定美学方向「${activeDir.name}」+ ${spec.aestheticElements.length} 个模块化原语 + ${spec.motionProfile.name}，已同步至 DESIGN.md 与 design-tokens.css`
-    : `已更新模块化美学原语（${spec.aestheticElements.length} 个）与动效节奏（${spec.motionProfile.name}）`;
+    ? `已锁定「${activeDir.name}」· ${topoName} + ${spec.aestheticElements.length} 个模块化原语 + ${spec.motionProfile.name}`
+    : `已更新拓扑（${topoName}）、原语（${spec.aestheticElements.length} 个）与动效（${spec.motionProfile.name}）`;
 
   if (spec.mode === 'generate' || hasDesignPrototype(workspacePath)) {
     const html = buildInteractivePrototypeHtml({
@@ -2012,6 +2587,16 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
     rule: 'SLOP_TRANSITION_ALL',
     regex: /\btransition\s*:\s*all\b|\btransition-all\b/i,
     detail: '检测到 transition: all / transition-all，动效请明确限定 GPU 合成属性（transform / opacity）并遵循 design-tokens.css 动效时长',
+  },
+  {
+    rule: 'SLOP_FLOATING_GLOW_BLOBS',
+    regex: /\bblur-3xl\b[\s\S]{0,120}\b(?:rounded-full|opacity-(?:20|30|40))\b/i,
+    detail: '检测到典型 AI Landing Page 彩色悬浮发光球（blur-3xl + rounded-full），请改用克制网格/纸纹表面肌理',
+  },
+  {
+    rule: 'SLOP_NAKED_OUTLINE_NONE',
+    regex: /\boutline-none\b(?![^\n>]{0,120}\bfocus(?:-visible)?:(?:ring|outline|border))/,
+    detail: '检测到移除焦点轮廓（outline-none）却未提供 focus-visible 替代高亮，破坏键盘无障碍体验',
   },
 ];
 

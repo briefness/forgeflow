@@ -4,6 +4,7 @@ import type {
   AestheticElement,
   DesignReferenceAsset,
   DesignSpec,
+  InteractionTopologyMeta,
   MotionProfile,
 } from '../../../src/core/design-system.js';
 import type { GateAction, GateRecord } from '../../../src/core/types.js';
@@ -18,6 +19,7 @@ const props = defineProps<{
   designRefs?: DesignReferenceAsset[];
   availableAestheticElements?: AestheticElement[];
   availableMotionPresets?: MotionProfile[];
+  availableTopologies?: InteractionTopologyMeta[];
 }>();
 
 const emit = defineEmits<{
@@ -25,6 +27,7 @@ const emit = defineEmits<{
   updateDesign: [
     payload: {
       directionId?: string;
+      topology?: string;
       aestheticElementIds?: string[];
       motionPresetId?: string;
     },
@@ -85,6 +88,10 @@ function toggleAestheticElement(id: string) {
 
 function pickMotionPreset(motionPresetId: string) {
   emit('updateDesign', { motionPresetId });
+}
+
+function pickTopology(topology: string) {
+  emit('updateDesign', { topology });
 }
 
 function designModeLabel(mode?: DesignSpec['mode']): string {
@@ -302,6 +309,25 @@ function trigger(gateId: string, action: GateAction) {
           >
             <span class="font-semibold text-blue-700 dark:text-blue-300">[{{ el.scopeLabel }}]</span>
             <span>{{ el.name }}</span>
+          </button>
+        </div>
+        <div v-if="availableTopologies?.length && designSpec?.mode === 'generate'" class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-500/15">
+          <span class="text-[11px] text-[var(--text-muted)] mr-1">业务交互拓扑：</span>
+          <button
+            v-for="tp in availableTopologies"
+            :key="tp.id"
+            type="button"
+            :disabled="busy"
+            :title="tp.description"
+            class="h-6 px-2.5 rounded-md text-[11px] font-medium transition"
+            :class="
+              designSpec?.topology === tp.id
+                ? 'bg-blue-600 text-white'
+                : 'bg-[var(--surface)] text-[var(--text-muted)] ring-1 ring-slate-500/15 hover:text-[var(--text-primary)]'
+            "
+            @click="pickTopology(tp.id)"
+          >
+            {{ tp.name.split(' ')[0] }}
           </button>
         </div>
       </div>

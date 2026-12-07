@@ -1461,19 +1461,25 @@ export class PipelineOrchestrator extends EventEmitter {
     };
   }
 
-  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null): string {
+  readDesignPrototypeHtmlForRun(
+    runId: string,
+    directionId?: string | null,
+    topology?: string | null
+  ): string {
     const run = this.db.getRun(runId);
     if (!run) throw new Error('Run not found');
     const project = this.db.getProject(run.projectId);
     if (!project) throw new Error('Project not found');
-    const html = directionId
-      ? renderPrototypeHtmlForDirection({
-          workspacePath: project.workspacePath,
-          projectName: project.name,
-          requirement: project.requirement,
-          directionId,
-        })
-      : readDesignPrototypeHtml(project.workspacePath);
+    const html =
+      directionId || topology
+        ? renderPrototypeHtmlForDirection({
+            workspacePath: project.workspacePath,
+            projectName: project.name,
+            requirement: project.requirement,
+            directionId,
+            topology,
+          })
+        : readDesignPrototypeHtml(project.workspacePath);
     if (!html) throw new Error('Design prototype not found');
     return html;
   }
@@ -1482,6 +1488,7 @@ export class PipelineOrchestrator extends EventEmitter {
     runId: string,
     options: {
       directionId?: string | null;
+      topology?: string | null;
       aestheticElementIds?: string[] | null;
       motionPresetId?: string | null;
     },
@@ -1496,6 +1503,7 @@ export class PipelineOrchestrator extends EventEmitter {
       projectName: project.name,
       requirement: project.requirement,
       directionId: options.directionId,
+      topology: options.topology,
       aestheticElementIds: options.aestheticElementIds,
       motionPresetId: options.motionPresetId,
     });
@@ -1508,6 +1516,7 @@ export class PipelineOrchestrator extends EventEmitter {
       updated.summary,
       {
         directionId: updated.selectedDirectionId,
+        topology: updated.topology,
         aestheticElements: updated.aestheticElements.map((e) => e.id),
         motionPresetId: updated.motionProfile.id,
       }
@@ -2018,6 +2027,41 @@ export class PipelineOrchestrator extends EventEmitter {
     }
 
     if (stageId === 'S2_ARCH_DB') {
+      const baseline = loadBrownfieldBaseline(project.workspacePath);
+      const isBrownfield = Boolean(
+        baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
+      );
+
+      // 1. Pre-seed bespoke design contract (DESIGN.md, design-tokens.css, prototype) BEFORE invoking S2 runner
+      const preDesign = ensureDesignArtifactsForS2({
+        workspacePath: project.workspacePath,
+        projectName: project.name,
+        requirement: project.requirement,
+        requestedMode: project.designMode,
+        isBrownfield,
+        targetType: profile.targetType,
+        humanFeedback,
+      });
+      if (
+        preDesign.spec.mode === 'imported' &&
+        preDesign.spec.references.length > 0 &&
+        !preDesign.spec.visualDna
+      ) {
+        const dna = await extractDesignVisualDnaWithVlm(project.workspacePath);
+        if (dna) {
+          attachVisualDnaToDesignSpec(project.workspacePath, project.name, dna);
+          this.recordAudit(
+            run,
+            'design_visual_dna_extracted',
+            stageId,
+            'visual-qa',
+            '已通过多模态 VLM 从导入设计稿中提取视觉 DNA 并写入 DESIGN.md',
+            { referenceCount: preDesign.spec.references.length }
+          );
+        }
+      }
+
+      // 2. Run S2 Solution Architect with full awareness of DESIGN.md & bespoke tokens
       const res = await this.invokeRunner(project, run, {
         role: 'solution-architect',
         stageId,
@@ -2031,10 +2075,7 @@ export class PipelineOrchestrator extends EventEmitter {
       });
       this.assertRequiredFiles(project.workspacePath, ['.pipeline/02-spec.md']);
 
-      const baseline = loadBrownfieldBaseline(project.workspacePath);
-      const isBrownfield = Boolean(
-        baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
-      );
+      // 3. Post-runner validation: heal if LLM accidentally overwrote prototype with AI-slop patterns
       const designOut = ensureDesignArtifactsForS2({
         workspacePath: project.workspacePath,
         projectName: project.name,
@@ -2043,24 +2084,6 @@ export class PipelineOrchestrator extends EventEmitter {
         isBrownfield,
         targetType: profile.targetType,
       });
-      if (
-        designOut.spec.mode === 'imported' &&
-        designOut.spec.references.length > 0 &&
-        !designOut.spec.visualDna
-      ) {
-        const dna = await extractDesignVisualDnaWithVlm(project.workspacePath);
-        if (dna) {
-          attachVisualDnaToDesignSpec(project.workspacePath, project.name, dna);
-          this.recordAudit(
-            run,
-            'design_visual_dna_extracted',
-            stageId,
-            'visual-qa',
-            '已通过多模态 VLM 从导入设计稿中提取视觉 DNA 并写入 DESIGN.md',
-            { referenceCount: designOut.spec.references.length }
-          );
-        }
-      }
       this.recordAudit(
         run,
         'design_spec_prepared',
@@ -2069,13 +2092,17 @@ export class PipelineOrchestrator extends EventEmitter {
         designOut.spec.summary,
         {
           mode: designOut.spec.mode,
+          topology: designOut.spec.topology,
           isBrownfield,
           hasPrototype: Boolean(designOut.spec.prototypeFile),
+          healedSlopPrototype: Boolean(designOut.healedSlopPrototype),
           referenceCount: designOut.spec.references.length,
         }
       );
 
-      const allArtifacts = [...new Set([...res.filesWritten, ...designOut.filesWritten])];
+      const allArtifacts = [
+        ...new Set([...preDesign.filesWritten, ...res.filesWritten, ...designOut.filesWritten]),
+      ];
       return {
         summary: `${res.summary}；${designOut.spec.summary}`,
         artifacts: allArtifacts,

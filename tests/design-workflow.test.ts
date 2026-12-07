@@ -10,13 +10,18 @@ import {
   DESIGN_TOKENS_CSS_REL,
   ROOT_DESIGN_MD_REL,
   attachVisualDnaToDesignSpec,
+  computeContrastRatio,
+  detectInteractionTopology,
   ensureDesignArtifactsForS2,
   listDesignReferences,
   loadDesignSpec,
+  mergeCustomTokens,
   runAntiSlopAudit,
   saveImportedDesignAssets,
   scanExistingProjectStyle,
+  selectDesignDirectionForWorkspace,
 } from '../src/core/design-system.js';
+import { webFullstackProfile } from '../src/core/profiles/web-fullstack.js';
 import { runVisualQa } from '../src/core/visual-qa.js';
 import { createForgeFlowServer } from '../src/server/index.js';
 
@@ -388,6 +393,8 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       path.join(ws, 'src', 'Hero.vue'),
       `<template>
   <section class="bg-gradient-to-r from-indigo-500 to-purple-600 transition-all">
+    <div class="blur-3xl rounded-full opacity-30"></div>
+    <input class="outline-none" />
     <h1>Revolutionize your workflow with Lorem ipsum</h1>
     <button>🚀 Launch</button>
   </section>
@@ -401,5 +408,104 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     expect(rules).toContain('SLOP_GENERIC_AI_COPY');
     expect(rules).toContain('SLOP_EMOJI_UI_ICONS');
     expect(rules).toContain('SLOP_TRANSITION_ALL');
+    expect(rules).toContain('SLOP_FLOATING_GLOW_BLOBS');
+    expect(rules).toContain('SLOP_NAKED_OUTLINE_NONE');
+  });
+
+  it('synthesizes bespoke WCAG-AA palettes, 5 domain topologies, W3C/CSS token imports, S2 slop-healing, and live app token injection', async () => {
+    // 1. Two projects in the same lifestyle/commerce archetype get distinct bespoke color signatures & WCAG AA >= 4.5
+    const coffeeWs = makeTempDir('ff-bespoke-coffee-');
+    const oceanWs = makeTempDir('ff-bespoke-ocean-');
+    const coffeeOut = ensureDesignArtifactsForS2({
+      workspacePath: coffeeWs,
+      projectName: '山谷精品咖啡烘焙坊',
+      requirement: '精品咖啡豆商城与风味展示目录',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+    });
+    const oceanOut = ensureDesignArtifactsForS2({
+      workspacePath: oceanWs,
+      projectName: '深蓝航海潜水俱乐部',
+      requirement: '潜水预约日程与航海排班系统',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+    });
+
+    expect(coffeeOut.spec.tokens.primaryColor).not.toBe(oceanOut.spec.tokens.primaryColor);
+    expect(coffeeOut.spec.topology).toBe('catalog-gallery');
+    expect(oceanOut.spec.topology).toBe('timeline');
+    expect(detectInteractionTopology('企业工单看板与缺陷流转')).toBe('kanban');
+    expect(detectInteractionTopology('跨境财务结算对账单系统')).toBe('data-ledger');
+    expect(detectInteractionTopology('团队技术知识库与研报文档')).toBe('reader-split');
+
+    const contrast = computeContrastRatio(
+      coffeeOut.spec.tokens.onPrimaryColor ?? '#ffffff',
+      coffeeOut.spec.tokens.primaryColor
+    );
+    expect(contrast).toBeGreaterThanOrEqual(4.5);
+
+    // 2. W3C Figma Design Tokens ($value) and raw :root CSS Custom Properties import
+    const w3cMerged = mergeCustomTokens(
+      coffeeOut.spec.tokens,
+      JSON.stringify({
+        color: { primary: { $value: '#1b5e5a' }, background: { $value: '#f3f7f6' } },
+        radius: { base: { $value: '14px' } },
+      })
+    );
+    expect(w3cMerged.primaryColor).toBe('#1b5e5a');
+    expect(w3cMerged.borderRadius).toBe('14px');
+    expect(w3cMerged.innerBorderRadius).toBe('10px');
+
+    const cssMerged = mergeCustomTokens(
+      coffeeOut.spec.tokens,
+      ':root { --primary: #6b1d2f; --bg: #fffaf5; --radius: 8px; }'
+    );
+    expect(cssMerged.primaryColor).toBe('#6b1d2f');
+    expect(cssMerged.backgroundColor).toBe('#fffaf5');
+    expect(cssMerged.innerBorderRadius).toBe('4px');
+
+    // 3. Gate 1 customization survives S2 re-run & sloppy LLM prototype is automatically healed
+    selectDesignDirectionForWorkspace({
+      workspacePath: coffeeWs,
+      projectName: '山谷精品咖啡烘焙坊',
+      requirement: '精品咖啡豆商城与风味展示目录',
+      topology: 'kanban',
+      aestheticElementIds: ['offset-hard-frame'],
+      motionPresetId: 'minimal-instant',
+    });
+    // Simulate an S2 LLM writing a sloppy indigo-purple prototype
+    fs.writeFileSync(
+      path.join(coffeeWs, DESIGN_PROTOTYPE_REL),
+      '<html><body class="from-indigo-500 to-purple-600">Lorem ipsum</body></html>',
+      'utf8'
+    );
+    const healed = ensureDesignArtifactsForS2({
+      workspacePath: coffeeWs,
+      projectName: '山谷精品咖啡烘焙坊',
+      requirement: '精品咖啡豆商城与风味展示目录',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+    });
+    expect(healed.healedSlopPrototype).toBe(true);
+    expect(healed.spec.topology).toBe('kanban');
+    expect(healed.spec.motionProfile.id).toBe('minimal-instant');
+    expect(healed.spec.aestheticElements.map((e) => e.id)).toEqual(['offset-hard-frame']);
+    const healedHtml = fs.readFileSync(path.join(coffeeWs, DESIGN_PROTOTYPE_REL), 'utf8');
+    expect(healedHtml).toContain('data-topology="kanban"');
+    expect(healedHtml).not.toContain('Lorem ipsum');
+
+    // 4. Scaffolded web-fullstack live server physically consumes .pipeline/design-tokens.css
+    webFullstackProfile.scaffold(coffeeWs, {
+      projectName: '山谷精品咖啡烘焙坊',
+      slug: 'valley-coffee',
+      requirement: '精品咖啡豆商城',
+    });
+    const serverModPath = path.join(coffeeWs, 'src', 'server.mjs');
+    const serverSrc = fs.readFileSync(serverModPath, 'utf8');
+    expect(serverSrc).toContain('.pipeline/design-tokens.css');
+    expect(serverSrc).toContain('--ff-radius-inner');
   });
 });

@@ -42,6 +42,7 @@ const sandboxImage = ref('');
 const designMode = ref<DesignMode>('auto');
 const referenceKind = ref<DesignReferenceKind>('exact-mockup');
 const designNotes = ref('');
+const designTokensJson = ref('');
 const designImages = ref<DesignUploadImageInput[]>([]);
 const designUploadError = ref<string | null>(null);
 const customTestCmd = ref('');
@@ -169,7 +170,9 @@ function handleSubmit() {
   if (customTypecheckCmd.value.trim()) customCommands.typecheck = customTypecheckCmd.value.trim();
   if (customBuildCmd.value.trim()) customCommands.build = customBuildCmd.value.trim();
   const hasDesignImport =
-    designImages.value.length > 0 || designNotes.value.trim().length > 0;
+    designImages.value.length > 0 ||
+    designNotes.value.trim().length > 0 ||
+    designTokensJson.value.trim().length > 0;
   emit('submit', {
     name: name.value.trim(),
     requirement: requirement.value.trim(),
@@ -184,6 +187,7 @@ function handleSubmit() {
           designMode: designMode.value,
           referenceKind: referenceKind.value,
           designNotes: designNotes.value.trim() || null,
+          designTokensJson: designTokensJson.value.trim() || null,
           images: [...designImages.value],
         }
       : null,
@@ -209,6 +213,7 @@ function handleSubmit() {
   requirement.value = '';
   designMode.value = 'auto';
   designNotes.value = '';
+  designTokensJson.value = '';
   designImages.value = [];
   designUploadError.value = null;
   webhookUrl.value = '';
@@ -393,17 +398,31 @@ function handleSubmit() {
             </div>
           </div>
 
-          <div>
-            <label for="design-notes-input" class="block text-xs font-medium mb-1">
-              设计规范 / 风格补充或 Design Tokens（可选）
-            </label>
-            <textarea
-              id="design-notes-input"
-              v-model="designNotes"
-              rows="2"
-              placeholder="例如：参考 Linear 深色风格，主色 #2563EB，圆角 12px，左侧固定 240px 导航栏..."
-              class="ff-input text-xs resize-y"
-            ></textarea>
+          <div class="space-y-2">
+            <div>
+              <label for="design-notes-input" class="block text-xs font-medium mb-1">
+                设计规范 / 风格补充（可选）
+              </label>
+              <textarea
+                id="design-notes-input"
+                v-model="designNotes"
+                rows="2"
+                placeholder="例如：精品咖啡温暖手作风，主色 #5C3A21，左侧目录树 + 右侧阅读区..."
+                class="ff-input text-xs resize-y"
+              ></textarea>
+            </div>
+            <div>
+              <label for="design-tokens-input" class="block text-[11px] text-[var(--text-muted)] mb-1">
+                粘贴 Figma W3C Design Tokens JSON 或 :root CSS 变量（可选）
+              </label>
+              <textarea
+                id="design-tokens-input"
+                v-model="designTokensJson"
+                rows="2"
+                placeholder='{"color":{"primary":{"$value":"#1B5E5A"}}} 或 :root { --primary: #1B5E5A; }'
+                class="ff-input text-xs font-mono resize-y"
+              ></textarea>
+            </div>
           </div>
         </div>
       </div>

@@ -13,6 +13,7 @@ import {
 import { handleChatOpsWebhook } from '../core/chatops.js';
 import {
   listAllAestheticElements,
+  listAllInteractionTopologies,
   listAllMotionPresets,
   type DesignUploadInput,
 } from '../core/design-system.js';
@@ -526,6 +527,7 @@ export function createForgeFlowServer(options?: {
             designCatalog: {
               aestheticElements: listAllAestheticElements(),
               motionPresets: listAllMotionPresets(),
+              topologies: listAllInteractionTopologies(),
             },
             queue: orchestrator.getQueueStatus(),
             teamAuthActive: auth.isTeamAuthActive(),
@@ -1054,7 +1056,8 @@ export function createForgeFlowServer(options?: {
         if (designProtoMatch && method === 'GET') {
           const runId = decodeURIComponent(designProtoMatch[1]!);
           const directionId = url.searchParams.get('direction');
-          const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId);
+          const topology = url.searchParams.get('topology');
+          const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId, topology);
           const buf = Buffer.from(html, 'utf8');
           res.writeHead(200, {
             ...SECURITY_HEADERS,
@@ -1077,22 +1080,24 @@ export function createForgeFlowServer(options?: {
           const runId = decodeURIComponent(designDirectionMatch[1]!);
           const body = await readJsonBody<{
             directionId?: string;
+            topology?: string;
             aestheticElementIds?: string[];
             motionPresetId?: string;
           }>(req, maxBodyBytes);
           const directionId = body.directionId?.trim() || undefined;
+          const topology = body.topology?.trim() || undefined;
           const aestheticElementIds = Array.isArray(body.aestheticElementIds)
             ? body.aestheticElementIds
             : undefined;
           const motionPresetId = body.motionPresetId?.trim() || undefined;
-          if (!directionId && !aestheticElementIds && !motionPresetId) {
+          if (!directionId && !topology && !aestheticElementIds && !motionPresetId) {
             return sendJson(res, 400, {
-              error: 'Missing directionId, aestheticElementIds, or motionPresetId',
+              error: 'Missing directionId, topology, aestheticElementIds, or motionPresetId',
             });
           }
           const designSpec = orchestrator.selectDesignDirectionForRun(
             runId,
-            { directionId, aestheticElementIds, motionPresetId },
+            { directionId, topology, aestheticElementIds, motionPresetId },
             actorTag
           );
           return sendJson(res, 200, { designSpec });

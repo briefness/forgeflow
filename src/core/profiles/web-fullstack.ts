@@ -240,7 +240,9 @@ export function updateItemStatus(db, id, status) {
       writeFileEnsure(
         workspacePath,
         'src/server.mjs',
-        `import http from 'node:http';
+        `import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import { openAppDb, createItem, listItems, getItem, updateItemStatus } from './domain.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -249,6 +251,50 @@ const SEC_HEADERS = {
   'x-frame-options': 'DENY',
   'referrer-policy': 'strict-origin-when-cross-origin',
 };
+
+function loadDesignStyles() {
+  const tokenPath = path.resolve(process.cwd(), '.pipeline/design-tokens.css');
+  const tokensCss = fs.existsSync(tokenPath)
+    ? fs.readFileSync(tokenPath, 'utf8')
+    : \`:root {
+  --ff-color-primary: #1e3a5f;
+  --ff-color-on-primary: #ffffff;
+  --ff-color-accent: #0d9488;
+  --ff-color-bg: #f6f6f4;
+  --ff-color-surface: #ffffff;
+  --ff-color-border: #e2e2dd;
+  --ff-color-text: #18181b;
+  --ff-color-text-muted: #52525b;
+  --ff-radius: 10px;
+  --ff-radius-inner: 6px;
+  --ff-shadow: 0 1px 3px rgba(24,24,27,0.06);
+  --ff-font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  --ff-font-heading: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --ff-duration-fast: 120ms;
+  --ff-duration-base: 180ms;
+  --ff-ease: cubic-bezier(0.2, 0, 0, 1);
+  --ff-press-scale: 0.97;
+}\`;
+  return \`\${tokensCss}
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--ff-font-body);background:var(--ff-color-bg);color:var(--ff-color-text);line-height:1.55;-webkit-font-smoothing:antialiased}
+main{max-width:760px;margin:28px auto;padding:22px;background:var(--ff-color-surface);border:1px solid var(--ff-color-border);border-radius:var(--ff-radius);box-shadow:var(--ff-shadow)}
+h1{font-family:var(--ff-font-heading);letter-spacing:-0.02em;margin:0 0 14px;font-size:22px}
+form{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:14px 0 18px}
+label{font-size:12px;font-weight:600;color:var(--ff-color-text-muted);display:block;width:100%}
+input{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);color:var(--ff-color-text);font-size:14px}
+button{padding:9px 16px;border:1px solid var(--ff-color-primary);border-radius:var(--ff-radius-inner);background:var(--ff-color-primary);color:var(--ff-color-on-primary);font-weight:600;font-size:14px;cursor:pointer;transition:transform var(--ff-duration-fast) var(--ff-ease),opacity var(--ff-duration-fast) var(--ff-ease)}
+button:active{transform:scale(var(--ff-press-scale))}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--ff-color-primary);outline-offset:2px}
+ul{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}
+li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);transition:border-color var(--ff-duration-fast) var(--ff-ease)}
+li:hover{border-color:var(--ff-color-primary)}
+.item-link,#back-link{color:var(--ff-color-text);font-weight:600;text-decoration:none}
+.item-link:hover,#back-link:hover{color:var(--ff-color-primary);text-decoration:underline}
+.item-status,#detail-status{font-size:12px;color:var(--ff-color-accent);font-weight:600;font-variant-numeric:tabular-nums}
+#net-status,#detail-feedback{font-size:13px;color:var(--ff-color-accent);min-height:18px;margin-bottom:6px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:0.01ms !important}}\`;
+}
 
 function escapeHtml(str) {
   return String(str)
@@ -355,6 +401,7 @@ export function createAppServer(dbPath) {
     }
 
     if (req.method === 'GET' && url.pathname === '/') {
+      const css = loadDesignStyles();
       res.writeHead(200, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
       res.end(\`<!doctype html>
 <html lang="zh-CN">
@@ -362,6 +409,7 @@ export function createAppServer(dbPath) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>\${safeTitle}</title>
+  <style>\${css}</style>
 </head>
 <body>
   <main>
@@ -442,6 +490,7 @@ export function createAppServer(dbPath) {
         res.end('<!doctype html><html lang="zh-CN"><body><main><h1>记录不存在</h1><a id="back-link" href="/">返回列表</a></main></body></html>');
         return;
       }
+      const css = loadDesignStyles();
       res.writeHead(200, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
       res.end(\`<!doctype html>
 <html lang="zh-CN">
@@ -449,6 +498,7 @@ export function createAppServer(dbPath) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>\${escapeHtml(found.title)} - \${safeTitle}</title>
+  <style>\${css}</style>
 </head>
 <body>
   <main>
