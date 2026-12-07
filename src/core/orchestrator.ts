@@ -1432,9 +1432,9 @@ export class PipelineOrchestrator extends EventEmitter {
     }
     const profile = this.resolveProjectProfile(project);
     const baseline = loadBrownfieldBaseline(project.workspacePath);
-    const isBrownfield = Boolean(
-      baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
-    );
+    const isBrownfield = baseline
+      ? baseline.isBrownfield
+      : Boolean(project.repoUrl || hasExistingCodebase(project.workspacePath));
     const spec = saveImportedDesignAssets(project.workspacePath, input, {
       projectName: project.name,
       requirement: project.requirement,
@@ -1616,6 +1616,17 @@ export class PipelineOrchestrator extends EventEmitter {
     for (const s of detail.stages) {
       lines.push(
         `| ${s.stageId} | ${s.status} | \`${s.commitSha?.slice(0, 7) ?? '—'}\` | ${(s.summary ?? '—').replace(/\|/g, '\\|')} |`
+      );
+    }
+
+    if (detail.designSpec) {
+      const ds = detail.designSpec;
+      lines.push(
+        '',
+        '## 2.2 UI 设计契约与视觉方案',
+        `- **生效模式**: \`${ds.mode}\`（来源: \`${ds.authoredBy ?? 'deterministic-engine'}\` · 拓扑: \`${ds.topology ?? '—'}\`）`,
+        `- **主色 / 圆角 / 动效**: \`${ds.tokens.primaryColor}\` / \`${ds.tokens.borderRadius}\` / \`${ds.motionProfile?.name ?? '—'}\``,
+        `- **摘要**: ${ds.summary}`
       );
     }
 
@@ -2031,9 +2042,9 @@ export class PipelineOrchestrator extends EventEmitter {
 
     if (stageId === 'S2_ARCH_DB') {
       const baseline = loadBrownfieldBaseline(project.workspacePath);
-      const isBrownfield = Boolean(
-        baseline?.isBrownfield || project.repoUrl || hasExistingCodebase(project.workspacePath)
-      );
+      const isBrownfield = baseline
+        ? baseline.isBrownfield
+        : Boolean(project.repoUrl || hasExistingCodebase(project.workspacePath));
       const runnerInfo = this.runners.get(project.runnerId).info;
       const isGenerativeRunner = runnerInfo.kind !== 'builtin';
 
@@ -2058,9 +2069,20 @@ export class PipelineOrchestrator extends EventEmitter {
         }
       }
 
+      const asksForVisualChange = Boolean(
+        humanFeedback?.trim() ||
+          (run.changeRequest &&
+            /界面|视觉|设计|配色|风格|主题|动画|动效|布局|改版|ui|ux|design|theme|layout|style|animation/i.test(
+              run.changeRequest
+            ))
+      );
+      const hasPriorGreenfieldPrototype =
+        run.iterationNo > 1 && hasDesignPrototype(project.workspacePath) && !asksForVisualChange;
+
       const wantsCreativeDirectorPass =
         isGenerativeRunner &&
         !isBrownfield &&
+        !hasPriorGreenfieldPrototype &&
         profile.targetType !== 'api' &&
         project.designMode !== 'preserve-existing' &&
         project.designMode !== 'imported' &&
@@ -2155,7 +2177,7 @@ export class PipelineOrchestrator extends EventEmitter {
         isBrownfield,
         targetType: profile.targetType,
         humanFeedback: wantsCreativeDirectorPass ? null : humanFeedback,
-        preserveAgentAuthored: wantsCreativeDirectorPass,
+        preserveAgentAuthored: wantsCreativeDirectorPass || hasPriorGreenfieldPrototype,
       });
       this.recordAudit(
         run,

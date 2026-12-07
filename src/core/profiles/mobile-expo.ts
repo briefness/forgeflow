@@ -328,6 +328,7 @@ import path from 'node:path';
 const dbPath = path.resolve(process.cwd(), 'data/mobile-backend.sqlite');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
+db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
 const sql = fs.readFileSync(path.resolve(process.cwd(), 'backend/migrations/001_init.sql'), 'utf8');
 db.exec(sql);
 db.close();
@@ -348,6 +349,7 @@ import path from 'node:path';
 export function openMobileDb(dbPath = path.resolve(process.cwd(), 'data/mobile-backend.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   const sql = fs.readFileSync(path.resolve(process.cwd(), 'backend/migrations/001_init.sql'), 'utf8');
   db.exec(sql);
   return db;

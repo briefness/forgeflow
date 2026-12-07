@@ -11,12 +11,12 @@ ForgeFlow 是一个可本地单机运行、也可直接部署至云端服务器�
 
 ```mermaid
 flowchart LR
-  S1["S1 需求与栈识别"] --> S2["S2 架构规范与 Schema"]
-  S2 --> G1{"Gate 1 人工审阅（可选）"}
+  S1["S1 需求与栈识别"] --> S2["S2 架构 Schema & AI 创意主创设计"]
+  S2 --> G1{"Gate 1 架构 + 交互设计原型拍板（可选）"}
   G1 -->|通过| S3["S3 任务拆解与测试锁定"]
   G1 -->|退回修订| S2
   S3 --> S4["S4 编码与 6 层防死循环自愈"]
-  S4 --> S5["S5 四维真实验收（Chrome CDP / 移动真机 / DAST / 弱网 / 压测）"]
+  S4 --> S5["S5 四维真实验收（Chrome CDP / VLM 视觉对齐 / DAST / 弱网 / 压测）"]
   S5 --> G2{"Gate 2 上线审批（可选）"}
   G2 -->|准予发布| S6["S6 多目标部署与 Release Tag"]
   S6 --> WD["Day-2 Watchdog 巡检 / Sentry & Alertmanager 接警"]
@@ -33,9 +33,10 @@ flowchart LR
 - **6 层防死循环引擎**（`src/core/anti-loop.ts`）：爆炸半径拦截（`stop_blast_radius`）、空补丁拦截（`stop_no_op`）、归一化错误指纹去重（`stop_duplicate_error`）、工作区 Git 哈希 A↔B 振荡检测（`stop_oscillation`）、门禁倒退自动回滚（`revert_regression`）+ 失败记忆注入、SHA-256 锁定测试防篡改。
 - **破坏性 SQL 迁移门禁**（`src/core/migration-guard.ts`）：自动拦截 `DROP TABLE`、`DROP COLUMN`、`TRUNCATE` 与无 `WHERE` 全表 `DELETE`。
 - **多模型 / CLI Runner 接入**（`src/core/runners/`, `src/core/repo-map.ts`）：默认内置零成本 `builtin-sandbox` 用于演练验证；配置 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 或本机 `claude` / `codex` CLI 后即可切换真实大模型写业务代码——支持 **Aider 式 `SEARCH/REPLACE` 精准局部补丁**、**结构化 Repo Map 符号索引**、自动读取仓库内 `AGENTS.md` / `CLAUDE.md`，并内置 `429`/`5xx` 指数退避重试与超时保护。
-- **新旧项目双模开箱即用（Greenfield & Brownfield 存量老仓库）**（`src/core/brownfield.ts`, `src/core/git.ts`）：
-  - **新项目**：按选中的 Profile 自动初始化完整架构、数据库迁移与验收骨架；
-  - **存量旧项目**：克隆 `repoUrl` 后自动记录初始基线 Commit，**零配置自动探测** Node.js (`pnpm`/`yarn`/`npm`)、Python (`pytest`)、Go (`go test/vet/build`)、Rust (`cargo`)、Java (`mvn`/`gradle`) 原生命令（支持在项目设置中覆写 `customCommands` 与自定义多语言 Docker 沙箱镜像 `sandboxImage`）；自动切换 **Diff-Only 增量质量与安全门禁**（存量未改动的历史 `TODO`/`@ts-ignore` 仅记为 Warning 不误伤阻断，改动文件依然严格拦截）；增量变异测试自动从 `git diff` 选取本次修改的业务文件执行变异验证；交付支持「直接推送 Release Tag」或 **「隔离分支 + 自动创建 GitHub PR（`gitDeliveryMode: pull-request`）」**，无缝兼容公司 `main` 分支保护规范。
+- **新旧项目双模与反 AI 味创意设计系统（Creative Art Director & Design Contract）**（`src/core/design-system.ts`, `src/core/brownfield.ts`, `src/core/git.ts`）：
+  - **新项目千人千面创意设计**：接入真实大模型时，S2 拆分独立 `creative-director` 艺术主创轮次（从产品本质推导感官隐喻与专属招牌交互载体，从零原创产出 `DESIGN.md`、物理同源 `.pipeline/design-tokens.css` 与沙箱可交互原型 `.pipeline/design-prototype.html`），并支持 **S2 无头 Chrome 真机渲染 → 多模态 VLM 艺术总监自审打磨闭环**；离线 `$0` 沙箱内置业务语义色彩衍生（强制 WCAG AA ≥ 4.5:1）、同心圆角、表面肌理、6 种业务/叙事官网拓扑、按区域混搭的模块化美学原语与 GPU 物理动效（含 `prefers-reduced-motion` 降级）；Gate 1 与文件浏览器支持全程沙箱 `<iframe sandbox="allow-scripts">` 实时交互预览。
+  - **新旧项目通用设计稿 & 情绪板导入**：支持上传最多 4 张 PNG / JPG / WebP（魔数校验）并区分「精确设计稿（按图还原）」与「风格情绪板（提取配色与气质）」，原生兼容粘贴 Figma Variables / W3C `$value` Design Tokens JSON 与 `:root` CSS 变量，配置 VLM 时自动提取视觉 DNA 写入 `DESIGN.md`，S5 自动执行双图还原度比对；同时内置 Anti-Slop 静态审美门禁（拦截廉价紫蓝渐变、悬浮光球、裸 `outline-none`、`transition: all` 与空泛占位文案）。
+  - **存量旧项目（Brownfield）零打扰保原风**：克隆 `repoUrl` 后自动识别为 `preserve-existing`（扫描既有 UI 组件库、CSS 变量与根 `DESIGN.md`，**绝不乱出新设计稿或破坏原有视觉风格**）；**零配置自动探测** Node.js (`pnpm`/`yarn`/`npm`)、Python (`pytest`)、Go (`go test/vet/build`)、Rust (`cargo`)、Java (`mvn`/`gradle`) 原生命令（支持在项目设置中覆写 `customCommands` 与自定义多语言 Docker 沙箱镜像 `sandboxImage`）；自动切换 **Diff-Only 增量质量与安全门禁**；交付支持「直接推送 Release Tag」或 **「隔离分支 + 自动创建 GitHub PR（`gitDeliveryMode: pull-request`）」**。
 - **独立对抗式 Code Review Agent**（`src/core/code-reviewer.ts`）：在 S5 验收阶段以完全独立的只读上下文审查 `git diff` 与规范（拦截 SQL 拼接、命令注入、DOM XSS、无条件全表删库及 AI 发现的越权/幂等/竞态高危问题），发现 Critical 漏洞直接自动回流 S4 修复重验。
 
 ### 2. 多端真实验收门禁（S5）

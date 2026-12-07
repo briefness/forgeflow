@@ -662,4 +662,49 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       await srv.gracefulShutdown('test-done');
     }
   });
+
+  it('preserves greenfield classification & approved brand identity across v1 → v2 iterations and exports design contract in audit report', async () => {
+    const dataDir = makeTempDir('ff-v1-v2-continuity-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '山海咖啡会员工作台',
+        requirement: '做一个精品咖啡会员管理与烘焙订单网站',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'builtin-sandbox',
+        requireGate1: false,
+        requireGate2: false,
+      });
+
+      const run1 = srv.orchestrator.startRun(proj.id);
+      await srv.orchestrator.waitForRunIdle(run1.id);
+      const detail1 = srv.orchestrator.getRunDetail(run1.id)!;
+      expect(detail1.run.status).toBe('completed');
+      expect(detail1.designSpec?.isBrownfield).toBe(false);
+      expect(detail1.designSpec?.mode).toBe('generate');
+      const v1Primary = detail1.designSpec?.tokens.primaryColor;
+
+      // Start Iteration v2 (non-visual backend change): must NOT flip to brownfield even though package.json now exists
+      const run2 = srv.orchestrator.startRun(proj.id, {
+        changeRequest: '补充订单批量导出 CSV 能力',
+      });
+      await srv.orchestrator.waitForRunIdle(run2.id);
+      const detail2 = srv.orchestrator.getRunDetail(run2.id)!;
+      expect(detail2.run.status).toBe('completed');
+      expect(detail2.designSpec?.isBrownfield).toBe(false);
+      expect(detail2.designSpec?.mode).toBe('generate');
+      expect(detail2.designSpec?.tokens.primaryColor).toBe(v1Primary);
+
+      const exportedMd = srv.orchestrator.exportRunReportMarkdown(run2.id);
+      expect(exportedMd).toContain('## 2.2 UI 设计契约与视觉方案');
+      expect(exportedMd).toContain(v1Primary!);
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
 });

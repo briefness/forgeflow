@@ -42,6 +42,7 @@ const selectedFilePath = ref<string | null>(null);
 const fileContent = ref<string>('');
 const fileLoading = ref(false);
 const previewMarkdown = ref(true);
+const previewDesignProto = ref(true);
 
 const liveLogs = ref<LiveLogEntry[]>([]);
 const settingsModalOpen = ref(false);
@@ -98,6 +99,9 @@ const canCancel = computed(() =>
 
 const isMarkdownFile = computed(() =>
   Boolean(selectedFilePath.value && selectedFilePath.value.toLowerCase().endsWith('.md'))
+);
+const isDesignPrototypeFile = computed(
+  () => selectedFilePath.value === '.pipeline/design-prototype.html'
 );
 
 const openIncidentCount = computed(
@@ -1414,7 +1418,33 @@ onBeforeUnmount(() => {
             <div class="lg:col-span-8 space-y-2">
               <div v-if="selectedFilePath" class="flex items-center justify-between gap-2 px-1">
                 <span class="font-mono text-xs text-[var(--text-muted)] truncate">{{ selectedFilePath }}</span>
-                <div v-if="isMarkdownFile" class="flex items-center gap-1 text-xs">
+                <div v-if="isDesignPrototypeFile && runDetail" class="flex items-center gap-1 text-xs">
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-medium"
+                    :class="previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
+                    @click="previewDesignProto = true"
+                  >
+                    交互沙箱预览
+                  </button>
+                  <button
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-medium"
+                    :class="!previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
+                    @click="previewDesignProto = false"
+                  >
+                    HTML 源码
+                  </button>
+                  <a
+                    :href="api.designPrototypeUrl(runDetail.run.id)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    新窗口 ↗
+                  </a>
+                </div>
+                <div v-else-if="isMarkdownFile" class="flex items-center gap-1 text-xs">
                   <button
                     type="button"
                     class="h-7 px-2.5 rounded-lg font-medium"
@@ -1435,6 +1465,17 @@ onBeforeUnmount(() => {
               </div>
               <div class="surface-subtle rounded-2xl p-4 min-h-[340px] max-h-[540px] overflow-auto scroller">
                 <div v-if="fileLoading" class="text-xs text-[var(--text-muted)]">加载文件内容中...</div>
+                <div
+                  v-else-if="isDesignPrototypeFile && previewDesignProto && runDetail"
+                  class="w-full"
+                >
+                  <iframe
+                    :src="api.designPrototypeUrl(runDetail.run.id)"
+                    title="交互设计原型预览"
+                    sandbox="allow-scripts"
+                    class="w-full h-[460px] rounded-xl border border-slate-500/20 bg-white"
+                  ></iframe>
+                </div>
                 <div
                   v-else-if="fileContent && isMarkdownFile && previewMarkdown"
                   class="space-y-1.5"
