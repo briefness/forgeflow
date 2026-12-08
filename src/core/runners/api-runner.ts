@@ -1362,16 +1362,17 @@ export class DirectApiAgentRunner implements AgentRunner {
 }
 
 function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
-  if (!/<<<FILE:\s*[^\r\n>]+>>>/.test(text)) {
+  if (!/<<<\s*FILE\b[:\s]*[^\r\n>]+>>>/i.test(text)) {
     return null;
   }
-  const summaryMatch = text.match(/^\s*SUMMARY:\s*(.+)$/m);
-  const rootCauseMatch = text.match(/^\s*ROOT_CAUSE:\s*(.+)$/m);
+  const summaryMatch = text.match(/^\s*SUMMARY:\s*(.+)$/im);
+  const rootCauseMatch = text.match(/^\s*ROOT_CAUSE:\s*(.+)$/im);
   const files: { path: string; content: string }[] = [];
-  const blockRegex = /<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n([\s\S]*?)(?:<<<END_FILE>>>|$)/g;
+  const blockRegex =
+    /<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>[ \t]*\r?\n([\s\S]*?)(?:<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>|(?=<<<\s*FILE\b)|$)/gi;
   let match: RegExpExecArray | null = blockRegex.exec(text);
   while (match) {
-    const filePath = match[1]?.trim() ?? '';
+    const filePath = (match[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim();
     let body = match[2] ?? '';
     if (!filePath.toLowerCase().endsWith('.md')) {
       const strippedFence = body.trim().match(/^```[\w-]*\r?\n([\s\S]*?)\r?\n```$/);
@@ -1399,6 +1400,30 @@ function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
     rootCause: rootCauseMatch?.[1]?.trim(),
     files,
     patches,
+  };
+}
+
+function parseMarkdownLabeledFileBlocks(text: string): StructuredFileResponse | null {
+  const files: { path: string; content: string }[] = [];
+  const mdFileRegex =
+    /(?:^|\n)(?:#{1,4}\s*|\*\*|File:\s*|文件[:：]\s*)`?((?:\.pipeline\/|[a-zA-Z0-9_-]+\/)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+|DESIGN\.md|package\.json)`?\*\*?[ \t]*\r?\n+```[\w-]*\r?\n([\s\S]*?)\r?\n```/g;
+  let m: RegExpExecArray | null = mdFileRegex.exec(text);
+  while (m) {
+    const filePath = (m[1] ?? '').trim();
+    const body = m[2] ?? '';
+    if (filePath && body.trim().length > 0) {
+      const idx = files.findIndex((f) => f.path === filePath);
+      const formatted = `${body}\n`;
+      if (idx >= 0) files[idx] = { path: filePath, content: formatted };
+      else files.push({ path: filePath, content: formatted });
+    }
+    m = mdFileRegex.exec(text);
+  }
+  if (files.length === 0) return null;
+  return {
+    summary: `Extracted ${files.length} file(s) from labeled code blocks`,
+    files,
+    patches: parseSearchReplaceBlocks(text),
   };
 }
 
@@ -1485,6 +1510,8 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
       } catch {
         const salvaged = salvageFilesFromTruncatedJson(cleaned);
         if (salvaged) return salvaged;
+        const mdBlocks = parseMarkdownLabeledFileBlocks(withoutThinking);
+        if (mdBlocks) return mdBlocks;
         const blockPatches = parseSearchReplaceBlocks(withoutThinking);
         if (blockPatches.length > 0) {
           return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
@@ -1496,6 +1523,8 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
     } else {
       const salvaged = salvageFilesFromTruncatedJson(cleaned);
       if (salvaged) return salvaged;
+      const mdBlocks = parseMarkdownLabeledFileBlocks(withoutThinking);
+      if (mdBlocks) return mdBlocks;
       const blockPatches = parseSearchReplaceBlocks(withoutThinking);
       if (blockPatches.length > 0) {
         return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
