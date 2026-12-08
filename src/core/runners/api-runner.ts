@@ -48,9 +48,57 @@ export interface FetchRetryOptions {
   maxRetries?: number;
   baseDelayMs?: number;
   timeoutMs?: number;
+  /** If true, clears the initial connect/first-byte timeout as soon as HTTP headers arrive so long SSE streams are governed by per-chunk idle timeout instead of a fixed wall-clock cutoff. */
+  streamMode?: boolean;
   signal?: AbortSignal;
   onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   label?: string;
+}
+
+export interface LlmConnectivityTestResult {
+  ok: boolean;
+  runnerId: string;
+  vendor: string;
+  protocol: 'openai' | 'anthropic' | 'gemini' | 'ollama';
+  endpointUrl: string;
+  model: string;
+  latencyMs: number;
+  replySnippet?: string;
+  error?: string;
+}
+
+export function normalizeOpenAiCompatibleBaseUrl(rawBaseUrl: string): string {
+  const clean = validateLlmBaseUrl(rawBaseUrl)
+    .replace(/\/chat\/completions\/?$/i, '')
+    .replace(/\/+$/, '');
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return `${clean}/v1`;
+    }
+  } catch {
+    // keep validated url
+  }
+  return clean;
+}
+
+export function buildAnthropicMessagesUrl(rawBaseUrl: string): string {
+  const clean = validateLlmBaseUrl(rawBaseUrl)
+    .replace(/\/v1\/messages\/?$/i, '')
+    .replace(/\/messages\/?$/i, '')
+    .replace(/\/+$/, '');
+  if (/\/v\d+$/i.test(clean)) {
+    return `${clean}/messages`;
+  }
+  return `${clean}/v1/messages`;
+}
+
+export function isAnthropicProtocolUrl(baseUrl: string): boolean {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  return (
+    /\/(?:api\/|apps\/)?anthropic(?:\/v\d+)?$/i.test(clean) ||
+    /volces\.com\/api\/(?:plan|coding)$/i.test(clean)
+  );
 }
 
 export async function fetchWithRetry(
@@ -62,7 +110,7 @@ export async function fetchWithRetry(
   const baseDelayMs = Math.max(10, options?.baseDelayMs ?? 600);
   const timeoutMs = Math.max(
     1000,
-    options?.timeoutMs ?? (Number(process.env.FORGEFLOW_LLM_TIMEOUT_MS ?? 120_000) || 120_000)
+    options?.timeoutMs ?? (Number(process.env.FORGEFLOW_LLM_TIMEOUT_MS ?? 240_000) || 240_000)
   );
   const label = options?.label ?? 'LLM API';
 
@@ -71,13 +119,35 @@ export async function fetchWithRetry(
     if (options?.signal?.aborted) {
       throw new Error('RUN_CANCELLED');
     }
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(() => {
+      connectAbort.abort(
+        new Error(
+          `${label} 等待首字节响应超时 (${Math.round(timeoutMs / 1000)}s)：请检查 Base URL、网络连通性或模型名称是否正确`
+        )
+      );
+    }, timeoutMs);
     const combinedSignal = options?.signal
-      ? AbortSignal.any([options.signal, timeoutSignal])
-      : timeoutSignal;
+      ? AbortSignal.any([options.signal, connectAbort.signal])
+      : connectAbort.signal;
 
     try {
       const res = await fetch(url, { ...init, signal: combinedSignal });
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (options?.streamMode && res.ok && ct.includes('text/event-stream')) {
+        // Headers & SSE stream established: release connect timer so long reasoning/coding streams are never cut off at fixed 120s!
+        clearTimeout(connectTimer);
+      } else {
+        // Non-SSE response: keep timer alive slightly only if caller hasn't consumed body, or clear after body settles;
+        // clear connectTimer on retryable status before sleeping.
+        if (!res.ok && RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+          clearTimeout(connectTimer);
+        } else {
+          // Allow up to timeoutMs for non-SSE body consumption, unref so it never blocks Node exit
+          connectTimer.unref?.();
+        }
+      }
+
       if (res.ok || !RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === maxRetries) {
         return res;
       }
@@ -92,10 +162,17 @@ export async function fetchWithRetry(
       );
       await waitWithSignal(backoffMs, options?.signal);
     } catch (err) {
+      clearTimeout(connectTimer);
       if (options?.signal?.aborted) {
         throw new Error('RUN_CANCELLED');
       }
-      lastError = err instanceof Error ? err : new Error(String(err));
+      const rawErr =
+        connectAbort.signal.aborted && connectAbort.signal.reason instanceof Error
+          ? connectAbort.signal.reason
+          : err instanceof Error
+            ? err
+            : new Error(String(err));
+      lastError = rawErr;
       if (attempt === maxRetries) {
         throw lastError;
       }
@@ -138,19 +215,23 @@ function maskKeyHint(key: string | null | undefined): string | null {
 function inferVendorLabel(provider: ApiRunnerConfig['provider'], baseUrl: string): string {
   const lower = baseUrl.toLowerCase();
   if (provider === 'ollama') return 'Ollama / Local';
-  if (provider === 'anthropic') return 'Anthropic Claude';
-  if (provider === 'gemini') return 'Google Gemini';
+  if (lower.includes('volces.com/api/plan')) return '火山方舟 · Agent Plan';
+  if (lower.includes('volces.com/api/coding')) return '火山方舟 · Coding Plan';
+  if (lower.includes('volces.com')) return '火山方舟 · 豆包';
   if (lower.includes('deepseek.com')) return 'DeepSeek 官方';
   if (lower.includes('siliconflow.cn')) return '硅基流动';
+  if (lower.includes('coding.dashscope.aliyuncs.com')) return '阿里云百炼 · Coding Plan';
   if (lower.includes('dashscope.aliyuncs.com')) return '阿里云百炼 · 通义千问';
+  if (lower.includes('bigmodel.cn/api/coding')) return '智谱 GLM · Coding Plan';
   if (lower.includes('bigmodel.cn')) return '智谱 GLM';
   if (lower.includes('moonshot.cn')) return '月之暗面 Kimi';
-  if (lower.includes('volces.com')) return '火山方舟 · 豆包';
   if (lower.includes('hunyuan.cloud.tencent.com') || lower.includes('lkeap.cloud.tencent.com')) {
     return '腾讯混元';
   }
   if (lower.includes('baidubce.com')) return '百度千帆';
   if (lower.includes('openrouter.ai')) return 'OpenRouter';
+  if (provider === 'anthropic') return 'Anthropic Claude';
+  if (provider === 'gemini') return 'Google Gemini';
   return 'OpenAI 兼容接口';
 }
 
@@ -186,11 +267,22 @@ class LiveStreamLogBuffer {
 
 async function readSseDataLines(
   res: Response,
-  onEventData: (data: string, eventType: string) => void
+  onEventData: (data: string, eventType: string) => void,
+  options?: { signal?: AbortSignal; idleTimeoutMs?: number; maxTotalStreamMs?: number }
 ): Promise<void> {
   if (!res.body) return;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  const idleTimeoutMs = Math.max(
+    5000,
+    options?.idleTimeoutMs ??
+      (Number(process.env.FORGEFLOW_LLM_STREAM_IDLE_MS ?? 180_000) || 180_000)
+  );
+  const maxTotalStreamMs = Math.max(
+    idleTimeoutMs,
+    options?.maxTotalStreamMs ?? 20 * 60_000
+  );
+  const streamStartMs = Date.now();
   let carry = '';
   let currentEvent = 'message';
   let dataParts: string[] = [];
@@ -203,9 +295,46 @@ async function readSseDataLines(
     currentEvent = 'message';
   };
 
+  const readNextChunkWithIdleGuard = async (): ReturnType<typeof reader.read> => {
+    if (options?.signal?.aborted) {
+      void reader.cancel().catch(() => {});
+      throw new Error('RUN_CANCELLED');
+    }
+    if (Date.now() - streamStartMs > maxTotalStreamMs) {
+      void reader.cancel().catch(() => {});
+      throw new Error(`模型单次流式生成超过安全上限 (${Math.round(maxTotalStreamMs / 60_000)} 分钟)`);
+    }
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          idleTimer = setTimeout(() => {
+            void reader.cancel().catch(() => {});
+            reject(
+              new Error(
+                `模型流式连接连续 ${Math.round(idleTimeoutMs / 1000)}s 无新 Token 输出（流空闲超时）`
+              )
+            );
+          }, idleTimeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(idleTimer);
+      options?.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readNextChunkWithIdleGuard();
     if (done) break;
+    if (options?.signal?.aborted) {
+      throw new Error('RUN_CANCELLED');
+    }
     carry += decoder.decode(value, { stream: true });
     let nlIdx = carry.indexOf('\n');
     while (nlIdx >= 0) {
@@ -478,6 +607,260 @@ export class DirectApiAgentRunner implements AgentRunner {
     };
   }
 
+  async testConnection(override?: {
+    apiKey?: string | null;
+    baseUrl?: string | null;
+    model?: string | null;
+  }): Promise<LlmConnectivityTestResult> {
+    const eff = this.resolveEffective();
+    const apiKey = override?.apiKey?.trim() || eff.apiKey || (eff.requiresApiKey ? '' : 'ollama');
+    const rawBaseUrl = override?.baseUrl?.trim() || eff.baseUrl;
+    const model = override?.model?.trim() || eff.model;
+    const effectiveProtocol: ApiRunnerConfig['provider'] =
+      this.config.provider === 'openai' && isAnthropicProtocolUrl(rawBaseUrl)
+        ? 'anthropic'
+        : this.config.provider;
+    const vendor = inferVendorLabel(effectiveProtocol, rawBaseUrl);
+    const startMs = Date.now();
+
+    if (eff.requiresApiKey && !apiKey) {
+      return {
+        ok: false,
+        runnerId: this.config.id,
+        vendor,
+        protocol: effectiveProtocol,
+        endpointUrl: rawBaseUrl,
+        model,
+        latencyMs: 0,
+        error: '请先填入 API Key 再测试连通性',
+      };
+    }
+
+    let endpointUrl = rawBaseUrl;
+    try {
+      if (effectiveProtocol === 'openai' || effectiveProtocol === 'ollama') {
+        const cleanBase = normalizeOpenAiCompatibleBaseUrl(rawBaseUrl);
+        endpointUrl = `${cleanBase}/chat/completions`;
+        const res = await fetchWithRetry(
+          endpointUrl,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              stream: true,
+              messages: [{ role: 'user', content: 'Reply with OK' }],
+            }),
+          },
+          { maxRetries: 0, timeoutMs: 25_000, streamMode: true, label: `${this.config.id}:ping` }
+        );
+        if (!res.ok) {
+          const errBody = redactSecrets(await res.text()).slice(0, 320);
+          return {
+            ok: false,
+            runnerId: this.config.id,
+            vendor,
+            protocol: effectiveProtocol,
+            endpointUrl,
+            model,
+            latencyMs: Date.now() - startMs,
+            error: `HTTP ${res.status}: ${errBody}`,
+          };
+        }
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        let snippet = '';
+        if (ct.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          try {
+            while (!snippet) {
+              const { done, value } = await Promise.race([
+                reader.read(),
+                new Promise<never>((_, rej) =>
+                  setTimeout(() => rej(new Error('等待首个流式 Token 超时 (20s)')), 20_000)
+                ),
+              ]);
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+              for (const line of buf.split('\n')) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) continue;
+                const payload = trimmed.slice(5).trim();
+                if (!payload || payload === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(payload) as {
+                    error?: { message?: string };
+                    choices?: {
+                      delta?: { content?: string; reasoning_content?: string };
+                      message?: { content?: string };
+                    }[];
+                  };
+                  if (parsed.error?.message) {
+                    throw new Error(parsed.error.message);
+                  }
+                  const tok =
+                    parsed.choices?.[0]?.delta?.content ||
+                    parsed.choices?.[0]?.delta?.reasoning_content ||
+                    parsed.choices?.[0]?.message?.content ||
+                    '';
+                  if (tok.trim()) {
+                    snippet = tok.trim().slice(0, 60);
+                    break;
+                  }
+                } catch (e) {
+                  if (e instanceof Error && !e.message.includes('JSON')) throw e;
+                }
+              }
+            }
+          } finally {
+            void reader.cancel().catch(() => {});
+          }
+        } else {
+          const json = (await res.json()) as {
+            error?: { message?: string };
+            choices?: { message?: { content?: string; reasoning_content?: string } }[];
+          };
+          if (json.error?.message) {
+            throw new Error(json.error.message);
+          }
+          snippet = (
+            json.choices?.[0]?.message?.content ||
+            json.choices?.[0]?.message?.reasoning_content ||
+            'OK'
+          )
+            .trim()
+            .slice(0, 60);
+        }
+
+        return {
+          ok: true,
+          runnerId: this.config.id,
+          vendor,
+          protocol: effectiveProtocol,
+          endpointUrl,
+          model,
+          latencyMs: Date.now() - startMs,
+          replySnippet: snippet || 'SSE Stream Connected',
+        };
+      }
+
+      if (effectiveProtocol === 'anthropic') {
+        endpointUrl = buildAnthropicMessagesUrl(rawBaseUrl);
+        const isOfficialAnthropic = /anthropic\.com/i.test(endpointUrl);
+        let res = await fetchWithRetry(
+          endpointUrl,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify({
+              model,
+              max_tokens: 32,
+              messages: [{ role: 'user', content: 'Reply with OK' }],
+            }),
+          },
+          { maxRetries: 0, timeoutMs: 25_000, label: `${this.config.id}:ping` }
+        );
+        if ((res.status === 401 || res.status === 403) && !isOfficialAnthropic) {
+          res = await fetchWithRetry(
+            endpointUrl,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                authorization: `Bearer ${apiKey}`,
+                'x-api-key': apiKey,
+                'anthropic-version': '2023-06-01',
+              },
+              body: JSON.stringify({
+                model,
+                max_tokens: 32,
+                messages: [{ role: 'user', content: 'Reply with OK' }],
+              }),
+            },
+            { maxRetries: 0, timeoutMs: 25_000, label: `${this.config.id}:ping` }
+          );
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            runnerId: this.config.id,
+            vendor,
+            protocol: effectiveProtocol,
+            endpointUrl,
+            model,
+            latencyMs: Date.now() - startMs,
+            error: `HTTP ${res.status}: ${redactSecrets(await res.text()).slice(0, 320)}`,
+          };
+        }
+        return {
+          ok: true,
+          runnerId: this.config.id,
+          vendor,
+          protocol: effectiveProtocol,
+          endpointUrl,
+          model,
+          latencyMs: Date.now() - startMs,
+          replySnippet: 'Anthropic Messages Connected',
+        };
+      }
+
+      const cleanGeminiBase = validateLlmBaseUrl(rawBaseUrl).replace(/\/+$/, '');
+      endpointUrl = `${cleanGeminiBase}/models/${encodeURIComponent(model)}:generateContent`;
+      const res = await fetchWithRetry(
+        `${endpointUrl}?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+          }),
+        },
+        { maxRetries: 0, timeoutMs: 25_000, label: `${this.config.id}:ping` }
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          runnerId: this.config.id,
+          vendor,
+          protocol: effectiveProtocol,
+          endpointUrl,
+          model,
+          latencyMs: Date.now() - startMs,
+          error: `HTTP ${res.status}: ${redactSecrets(await res.text()).slice(0, 320)}`,
+        };
+      }
+      return {
+        ok: true,
+        runnerId: this.config.id,
+        vendor,
+        protocol: effectiveProtocol,
+        endpointUrl,
+        model,
+        latencyMs: Date.now() - startMs,
+        replySnippet: 'Gemini Connected',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        runnerId: this.config.id,
+        vendor,
+        protocol: effectiveProtocol,
+        endpointUrl,
+        model,
+        latencyMs: Date.now() - startMs,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
   private async callProvider(
     apiKey: string,
     baseUrl: string,
@@ -488,11 +871,15 @@ export class DirectApiAgentRunner implements AgentRunner {
     onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void
   ): Promise<{ text: string; usage: AgentUsageMetrics }> {
     const isLocalZeroCost = this.config.provider === 'ollama';
+    const effectiveProtocol: ApiRunnerConfig['provider'] =
+      this.config.provider === 'openai' && isAnthropicProtocolUrl(baseUrl)
+        ? 'anthropic'
+        : this.config.provider;
 
-    if (this.config.provider === 'openai' || this.config.provider === 'ollama') {
-      const cleanBase = validateLlmBaseUrl(baseUrl);
-      const vendor = inferVendorLabel(this.config.provider, cleanBase);
-      const isReasoningModel = /reasoner|\br1\b|qwq|thinking/i.test(model);
+    if (effectiveProtocol === 'openai' || effectiveProtocol === 'ollama') {
+      const cleanBase = normalizeOpenAiCompatibleBaseUrl(baseUrl);
+      const vendor = inferVendorLabel(effectiveProtocol, cleanBase);
+      const isReasoningModel = /reasoner|\br1\b|qwq|thinking|ark-code/i.test(model);
       const baseMessages = [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -519,7 +906,7 @@ export class DirectApiAgentRunner implements AgentRunner {
           },
           body: JSON.stringify(bodyPayload),
         },
-        { signal, onLog, label: this.config.id }
+        { signal, onLog, streamMode: true, label: this.config.id }
       );
 
       // Compatibility fallback for domestic OpenAI-compatible gateways (Volcengine Ark / Zhipu / Hunyuan / custom reasoning models)
@@ -542,7 +929,7 @@ export class DirectApiAgentRunner implements AgentRunner {
               messages: baseMessages,
             }),
           },
-          { signal, onLog, label: this.config.id }
+          { signal, onLog, streamMode: true, label: this.config.id }
         );
       }
 
@@ -557,36 +944,49 @@ export class DirectApiAgentRunner implements AgentRunner {
         let fullText = '';
         let inputTokens = 0;
         let outputTokens = 0;
+        let streamApiError: string | null = null;
         const logBuf = new LiveStreamLogBuffer(onLog);
 
-        await readSseDataLines(res, (data) => {
-          if (!data || data === '[DONE]') return;
-          try {
-            const chunk = JSON.parse(data) as {
-              choices?: {
-                delta?: { content?: string; reasoning_content?: string };
-                message?: { content?: string };
-              }[];
-              usage?: { prompt_tokens?: number; completion_tokens?: number };
-            };
-            const delta = chunk.choices?.[0]?.delta;
-            if (delta?.reasoning_content) {
-              logBuf.push(delta.reasoning_content);
+        await readSseDataLines(
+          res,
+          (data) => {
+            if (!data || data === '[DONE]') return;
+            try {
+              const chunk = JSON.parse(data) as {
+                error?: { message?: string; code?: string };
+                choices?: {
+                  delta?: { content?: string; reasoning_content?: string };
+                  message?: { content?: string };
+                }[];
+                usage?: { prompt_tokens?: number; completion_tokens?: number };
+              };
+              if (chunk.error?.message) {
+                streamApiError = `${vendor} stream error: ${redactSecrets(chunk.error.message)}`;
+                return;
+              }
+              const delta = chunk.choices?.[0]?.delta;
+              if (delta?.reasoning_content) {
+                logBuf.push(delta.reasoning_content);
+              }
+              const piece = delta?.content ?? chunk.choices?.[0]?.message?.content ?? '';
+              if (piece) {
+                fullText += piece;
+                logBuf.push(piece);
+              }
+              if (chunk.usage) {
+                inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+                outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+              }
+            } catch {
+              // ignore non-JSON keepalive frame
             }
-            const piece = delta?.content ?? chunk.choices?.[0]?.message?.content ?? '';
-            if (piece) {
-              fullText += piece;
-              logBuf.push(piece);
-            }
-            if (chunk.usage) {
-              inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
-              outputTokens = chunk.usage.completion_tokens ?? outputTokens;
-            }
-          } catch {
-            // ignore non-JSON keepalive frame
-          }
-        });
+          },
+          { signal }
+        );
         logBuf.flush(true);
+        if (streamApiError) {
+          throw new Error(streamApiError);
+        }
 
         if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
         if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
@@ -604,9 +1004,13 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
 
       const json = (await res.json()) as {
+        error?: { message?: string };
         choices?: { message?: { content?: string } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
+      if (json.error?.message) {
+        throw new Error(`${vendor} API error: ${redactSecrets(json.error.message)}`);
+      }
       const inputTokens = json.usage?.prompt_tokens ?? Math.ceil((system.length + user.length) / 4);
       const outputTokens = json.usage?.completion_tokens ?? 0;
       return {
@@ -621,11 +1025,20 @@ export class DirectApiAgentRunner implements AgentRunner {
       };
     }
 
-    if (this.config.provider === 'anthropic') {
-      const cleanBase = validateLlmBaseUrl(baseUrl);
+    if (effectiveProtocol === 'anthropic') {
+      const messagesUrl = buildAnthropicMessagesUrl(baseUrl);
+      const isOfficialAnthropic = /anthropic\.com/i.test(messagesUrl);
+      const vendor = inferVendorLabel('anthropic', baseUrl);
       const maxTokens = Math.max(4096, Number(process.env.ANTHROPIC_MAX_TOKENS ?? 16384) || 16384);
-      const res = await fetchWithRetry(
-        `${cleanBase}/messages`,
+      const payloadBody = JSON.stringify({
+        model,
+        max_tokens: maxTokens,
+        stream: true,
+        system,
+        messages: [{ role: 'user', content: user }],
+      });
+      let res = await fetchWithRetry(
+        messagesUrl,
         {
           method: 'POST',
           headers: {
@@ -633,18 +1046,29 @@ export class DirectApiAgentRunner implements AgentRunner {
             'x-api-key': apiKey,
             'anthropic-version': '2023-06-01',
           },
-          body: JSON.stringify({
-            model,
-            max_tokens: maxTokens,
-            stream: true,
-            system,
-            messages: [{ role: 'user', content: user }],
-          }),
+          body: payloadBody,
         },
-        { signal, onLog, label: this.config.id }
+        { signal, onLog, streamMode: true, label: this.config.id }
       );
+      // Domestic Anthropic-compatible plans (Volcengine /api/plan, Zhipu /api/anthropic, Bailian) also support Bearer auth
+      if ((res.status === 401 || res.status === 403) && !isOfficialAnthropic) {
+        res = await fetchWithRetry(
+          messagesUrl,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${apiKey}`,
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: payloadBody,
+          },
+          { signal, onLog, streamMode: true, label: this.config.id }
+        );
+      }
       if (!res.ok) {
-        throw new Error(`Anthropic API error ${res.status}: ${redactSecrets(await res.text())}`);
+        throw new Error(`${vendor} API error ${res.status}: ${redactSecrets(await res.text())}`);
       }
 
       const ct = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -654,27 +1078,36 @@ export class DirectApiAgentRunner implements AgentRunner {
         let outputTokens = 0;
         const logBuf = new LiveStreamLogBuffer(onLog);
 
-        await readSseDataLines(res, (data) => {
-          if (!data || data === '[DONE]') return;
-          try {
-            const ev = JSON.parse(data) as {
-              type?: string;
-              message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-              delta?: { type?: string; text?: string };
-              usage?: { output_tokens?: number };
-            };
-            if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) {
-              inputTokens = ev.message.usage.input_tokens;
-            } else if (ev.type === 'content_block_delta' && ev.delta?.text) {
-              fullText += ev.delta.text;
-              logBuf.push(ev.delta.text);
-            } else if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
-              outputTokens = ev.usage.output_tokens;
+        await readSseDataLines(
+          res,
+          (data) => {
+            if (!data || data === '[DONE]') return;
+            try {
+              const ev = JSON.parse(data) as {
+                type?: string;
+                message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+                delta?: { type?: string; text?: string; thinking?: string };
+                usage?: { output_tokens?: number };
+              };
+              if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) {
+                inputTokens = ev.message.usage.input_tokens;
+              } else if (ev.type === 'content_block_delta') {
+                if (ev.delta?.thinking) {
+                  logBuf.push(ev.delta.thinking);
+                }
+                if (ev.delta?.text) {
+                  fullText += ev.delta.text;
+                  logBuf.push(ev.delta.text);
+                }
+              } else if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
+                outputTokens = ev.usage.output_tokens;
+              }
+            } catch {
+              // ignore malformed SSE chunk
             }
-          } catch {
-            // ignore malformed SSE chunk
-          }
-        });
+          },
+          { signal }
+        );
         logBuf.flush(true);
 
         if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
@@ -706,7 +1139,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       };
     }
 
-    const cleanGeminiBase = validateLlmBaseUrl(baseUrl);
+    const cleanGeminiBase = validateLlmBaseUrl(baseUrl).replace(/\/+$/, '');
     const url = `${cleanGeminiBase}/models/${encodeURIComponent(
       model
     )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
@@ -721,7 +1154,7 @@ export class DirectApiAgentRunner implements AgentRunner {
           generationConfig: { responseMimeType: 'application/json' },
         }),
       },
-      { signal, onLog, label: this.config.id }
+      { signal, onLog, streamMode: true, label: this.config.id }
     );
     if (!res.ok) {
       throw new Error(`Gemini API error ${res.status}: ${redactSecrets(await res.text())}`);
@@ -734,27 +1167,31 @@ export class DirectApiAgentRunner implements AgentRunner {
       let outputTokens = 0;
       const logBuf = new LiveStreamLogBuffer(onLog);
 
-      await readSseDataLines(res, (data) => {
-        if (!data || data === '[DONE]') return;
-        try {
-          const chunk = JSON.parse(data) as {
-            candidates?: { content?: { parts?: { text?: string }[] } }[];
-            usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
-          };
-          const piece =
-            chunk.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
-          if (piece) {
-            fullText += piece;
-            logBuf.push(piece);
+      await readSseDataLines(
+        res,
+        (data) => {
+          if (!data || data === '[DONE]') return;
+          try {
+            const chunk = JSON.parse(data) as {
+              candidates?: { content?: { parts?: { text?: string }[] } }[];
+              usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+            };
+            const piece =
+              chunk.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+            if (piece) {
+              fullText += piece;
+              logBuf.push(piece);
+            }
+            if (chunk.usageMetadata) {
+              inputTokens = chunk.usageMetadata.promptTokenCount ?? inputTokens;
+              outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
+            }
+          } catch {
+            // ignore malformed SSE chunk
           }
-          if (chunk.usageMetadata) {
-            inputTokens = chunk.usageMetadata.promptTokenCount ?? inputTokens;
-            outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
-          }
-        } catch {
-          // ignore malformed SSE chunk
-        }
-      });
+        },
+        { signal }
+      );
       logBuf.flush(true);
 
       if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);

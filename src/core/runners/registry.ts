@@ -1,10 +1,14 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DeterministicRunner } from './deterministic-runner.js';
 import { CliAgentRunner, type CliRunnerReadiness } from './cli-runner.js';
-import { DirectApiAgentRunner, probeOllamaModels } from './api-runner.js';
+import {
+  DirectApiAgentRunner,
+  probeOllamaModels,
+  type LlmConnectivityTestResult,
+} from './api-runner.js';
 import type {
   AgentRunner,
   RunnerConfigSummary,
@@ -35,11 +39,13 @@ function probeClaudeCliLoggedIn(binary: string): boolean | null {
   }
   let loggedIn: boolean | null = null;
   try {
-    const raw = execFileSync(binary, ['auth', 'status'], {
+    // Note: `claude auth status` exits with code 1 when loggedIn=false while still writing JSON to stdout!
+    const proc = spawnSync(binary, ['auth', 'status'], {
       encoding: 'utf8',
       timeout: 1500,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const raw = `${proc.stdout ?? ''}\n${proc.stderr ?? ''}`.trim();
     const start = raw.indexOf('{');
     const end = raw.lastIndexOf('}');
     if (start >= 0 && end > start) {
@@ -347,6 +353,17 @@ export class RunnerRegistry {
 
   isConfigurableRunner(runnerId: string): boolean {
     return this.apiRunners.has(runnerId);
+  }
+
+  async testApiRunnerConnection(
+    runnerId: string,
+    override?: { apiKey?: string | null; baseUrl?: string | null; model?: string | null }
+  ): Promise<LlmConnectivityTestResult> {
+    const runner = this.apiRunners.get(runnerId);
+    if (!runner) {
+      throw new Error(`不支持在线连通性测试的 Runner: ${runnerId}`);
+    }
+    return runner.testConnection(override);
   }
 
   get(id: string): AgentRunner {

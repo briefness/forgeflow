@@ -17,7 +17,12 @@ import {
   buildRepoMap,
   parseSearchReplaceBlocks,
 } from '../src/core/repo-map.js';
-import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import {
+  buildAnthropicMessagesUrl,
+  isAnthropicProtocolUrl,
+  normalizeOpenAiCompatibleBaseUrl,
+  parseStructuredJson,
+} from '../src/core/runners/api-runner.js';
 import { CliAgentRunner, detectCliFailureFromOutput } from '../src/core/runners/cli-runner.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
@@ -798,6 +803,115 @@ server.listen(port, '127.0.0.1');
       );
     } finally {
       strictDomesticGateway.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
+
+  it('keeps active reasoning SSE streams alive past initial first-byte timeout, normalizes Agent/Coding Plan URLs, and supports /api/settings/runners/test', async () => {
+    // 1. URL & protocol auto-normalization for domestic Agent/Coding Plans
+    expect(normalizeOpenAiCompatibleBaseUrl('https://api.deepseek.com')).toBe(
+      'https://api.deepseek.com/v1'
+    );
+    expect(
+      normalizeOpenAiCompatibleBaseUrl(
+        'https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions'
+      )
+    ).toBe('https://ark.cn-beijing.volces.com/api/plan/v3');
+    expect(isAnthropicProtocolUrl('https://ark.cn-beijing.volces.com/api/plan')).toBe(true);
+    expect(buildAnthropicMessagesUrl('https://ark.cn-beijing.volces.com/api/plan')).toBe(
+      'https://ark.cn-beijing.volces.com/api/plan/v1/messages'
+    );
+
+    // 2. Slow-thinking SSE server (streams chunks for 1.6s total while FORGEFLOW_LLM_TIMEOUT_MS is 1.05s)
+    const thinkingSseServer = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+      });
+      const frames = [
+        { choices: [{ delta: { reasoning_content: 'Thinking step 1... ' } }] },
+        { choices: [{ delta: { reasoning_content: 'Thinking step 2... ' } }] },
+        { choices: [{ delta: { reasoning_content: 'Thinking step 3... ' } }] },
+        {
+          choices: [
+            {
+              delta: {
+                content: JSON.stringify({
+                  summary: 'ark-code-latest long stream succeeded',
+                  files: [{ path: '.pipeline/01-prd.md', content: '# Volcengine Agent Plan PRD\n' }],
+                }),
+              },
+            },
+          ],
+        },
+      ];
+      let idx = 0;
+      const timer = setInterval(() => {
+        if (idx < frames.length) {
+          res.write(`data: ${JSON.stringify(frames[idx])}\n\n`);
+          idx += 1;
+        } else {
+          clearInterval(timer);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+      }, 380);
+    });
+
+    await new Promise<void>((resolve) => thinkingSseServer.listen(0, '127.0.0.1', resolve));
+    const ssePort = (thinkingSseServer.address() as { port: number }).port;
+
+    const prevTimeout = process.env.FORGEFLOW_LLM_TIMEOUT_MS;
+    process.env.FORGEFLOW_LLM_TIMEOUT_MS = '1050';
+
+    const dataRoot = makeTempDir('ff-ark-stream-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataRoot, 'ff.sqlite'),
+      workspacesRoot: path.join(dataRoot, 'ws'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const apiPort = (app.server.address() as { port: number }).port;
+
+    try {
+      app.db.upsertRunnerConfig({
+        runnerId: 'api-cn',
+        apiKey: 'ark-plan-test-key',
+        baseUrl: `http://127.0.0.1:${ssePort}/api/plan/v3`,
+        model: 'ark-code-latest',
+        enabled: true,
+      });
+
+      // Live connectivity test endpoint returns fast upon first reasoning token (~380ms)
+      const pingRes = await fetch(`http://127.0.0.1:${apiPort}/api/settings/runners/test`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({ runnerId: 'api-cn' }),
+      });
+      expect(pingRes.status).toBe(200);
+      const pingJson = (await pingRes.json()) as {
+        result: { ok: boolean; model: string; replySnippet?: string };
+      };
+      expect(pingJson.result.ok).toBe(true);
+      expect(pingJson.result.model).toBe('ark-code-latest');
+
+      // Full streaming task (>1.5s total > 1.05s first-byte timeout) completes without timeout abort!
+      const ws = makeTempDir('ff-ark-ws-');
+      const out = await app.runners.get('api-cn').runTask({
+        role: 'product-analyst',
+        stageId: 'S1_PRD_STACK',
+        projectName: '虚拟币官网',
+        slug: 'crypto-site',
+        requirement: '虚拟币官网，web端，纯页面即可',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: ws,
+      });
+      expect(out.filesWritten).toContain('.pipeline/01-prd.md');
+    } finally {
+      if (prevTimeout === undefined) delete process.env.FORGEFLOW_LLM_TIMEOUT_MS;
+      else process.env.FORGEFLOW_LLM_TIMEOUT_MS = prevTimeout;
+      thinkingSseServer.close();
       await app.gracefulShutdown('test-done');
     }
   });

@@ -265,6 +265,31 @@ export const api = {
     });
   },
 
+  testRunnerConnection(payload: {
+    runnerId: string;
+    apiKey?: string | null;
+    baseUrl?: string | null;
+    model?: string | null;
+  }): Promise<{
+    result: {
+      ok: boolean;
+      runnerId: string;
+      vendor: string;
+      protocol: string;
+      endpointUrl: string;
+      model: string;
+      latencyMs: number;
+      replySnippet?: string;
+      error?: string;
+    };
+  }> {
+    return request('/api/settings/runners/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    });
+  },
+
   listProjects(): Promise<{ projects: ProjectRecord[] }> {
     return request<{ projects: ProjectRecord[] }>('/api/projects');
   },

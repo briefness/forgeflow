@@ -329,7 +329,7 @@ export function buildStagePrompt(
       '   - Include a section titled `## 体验自动补全 (UX Experience Completions)` with 3–5 concise `- ` bullet points listing the UX details you proactively completed for the user.',
       '   - Include a section titled `## 首期克制边界 (Restrained Non-Goals)` with 2–4 concise `- ` bullet points listing heavy features intentionally left out so the user can opt-in with 1 click if desired.',
       `   - Baseline domain UX baseline for reference: Completions=[${uxDefaults.uxCompletions.join('；')}] | Non-Goals=[${uxDefaults.restrainedNonGoals.join('；')}].`,
-      '\nWrite `.pipeline/01-prd.md` and `.pipeline/stack.json`.'
+      '\nKeep `.pipeline/01-prd.md` crisp, high-signal, and concise (80–150 lines max; focus on user experience, core modules, UX completions, and non-goals — leave detailed SQL DDL and low-level API schemas to S2!). Write `.pipeline/01-prd.md` and `.pipeline/stack.json`.'
     );
   } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
     lines.push(

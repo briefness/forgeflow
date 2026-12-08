@@ -18,9 +18,19 @@ const configs = ref<RunnerConfigSummary[]>([]);
 const ollamaModels = ref<string[]>([]);
 const loading = ref(false);
 const savingId = ref<string | null>(null);
+const testingId = ref<string | null>(null);
 const probingOllama = ref(false);
 const errorMsg = ref<string | null>(null);
 const infoMsg = ref<string | null>(null);
+const testResults = reactive<
+  Record<
+    string,
+    {
+      ok: boolean;
+      summary: string;
+    }
+  >
+>({});
 
 const drafts = reactive<
   Record<
@@ -66,23 +76,35 @@ const PRESETS_BY_RUNNER: Readonly<Record<string, readonly ProviderPreset[]>> = {
   ],
   'api-cn': [
     {
+      label: '火山方舟 · Agent Plan 套餐 (ark-code-latest)',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+      model: 'ark-code-latest',
+      hint: '已匹配火山 Agent Plan 专属免按量计费端点（亦兼容 /api/plan Anthropic 协议地址）',
+    },
+    {
+      label: '火山方舟 · Coding Plan 套餐',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+      model: 'ark-code-latest',
+      hint: '火山 Coding Plan 专属端点（模型固定填 ark-code-latest 或你在控制台选定的模型）',
+    },
+    {
       label: '阿里云百炼 · 通义千问 Plus',
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       model: 'qwen-plus',
     },
     {
-      label: '阿里云百炼 · Qwen3-Coder 编程旗舰',
-      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      label: '阿里云百炼 · Coding Plan 套餐',
+      baseUrl: 'https://coding.dashscope.aliyuncs.com/v1',
       model: 'qwen3-coder-plus',
     },
     {
-      label: '智谱清言 · GLM-4.7',
-      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      label: '智谱 GLM · Coding Plan 套餐',
+      baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
       model: 'glm-4.7',
     },
     {
-      label: '智谱 Coding Plan 专属套餐',
-      baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+      label: '智谱清言 · GLM-4.7 标准版',
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
       model: 'glm-4.7',
     },
     {
@@ -91,10 +113,10 @@ const PRESETS_BY_RUNNER: Readonly<Record<string, readonly ProviderPreset[]>> = {
       model: 'kimi-k3.1-pro',
     },
     {
-      label: '字节火山方舟 · 豆包',
+      label: '火山方舟 · 豆包按量版',
       baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
       model: 'doubao-seed-2-0-pro',
-      hint: '火山方舟亦可在「模型名称」填入推理接入点 ID（如 ep-xxxxxx）',
+      hint: '注意：若购买了 Agent/Coding 套餐请选上方套餐端点，避免 /api/v3 产生按量计费',
     },
     {
       label: '腾讯混元',
@@ -148,6 +170,40 @@ function applyRunnerPreset(runnerId: string, preset: ProviderPreset) {
   target.baseUrl = preset.baseUrl;
   target.model = preset.model;
   presetHints[runnerId] = preset.hint ?? '';
+}
+
+async function handleTestConnection(cfg: RunnerConfigSummary) {
+  const draft = drafts[cfg.runnerId];
+  if (!draft) return;
+  testingId.value = cfg.runnerId;
+  delete testResults[cfg.runnerId];
+  errorMsg.value = null;
+  try {
+    const { result } = await api.testRunnerConnection({
+      runnerId: cfg.runnerId,
+      apiKey: draft.apiKey.trim() || undefined,
+      baseUrl: draft.baseUrl.trim() || null,
+      model: draft.model.trim() || cfg.defaultModel,
+    });
+    if (result.ok) {
+      testResults[cfg.runnerId] = {
+        ok: true,
+        summary: `✓ 连通正常（${result.vendor} · ${result.model} · 首包耗时 ${result.latencyMs}ms · 协议 ${result.protocol}）`,
+      };
+    } else {
+      testResults[cfg.runnerId] = {
+        ok: false,
+        summary: `✕ 连接失败（${result.endpointUrl}）：${result.error ?? '未知错误'}`,
+      };
+    }
+  } catch (err) {
+    testResults[cfg.runnerId] = {
+      ok: false,
+      summary: `✕ 测试请求异常：${err instanceof Error ? err.message : '未知错误'}`,
+    };
+  } finally {
+    testingId.value = null;
+  }
 }
 
 async function handleSave(cfg: RunnerConfigSummary) {
@@ -419,15 +475,23 @@ watch(
             <span class="text-[var(--text-muted)]">启用该引擎</span>
           </label>
 
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <button
               v-if="cfg.source === 'web-ui'"
               type="button"
-              :disabled="savingId === cfg.runnerId"
+              :disabled="savingId === cfg.runnerId || testingId === cfg.runnerId"
               class="h-8 px-3 rounded-lg text-xs surface-card hover:bg-slate-500/10"
               @click="handleClearOverride(cfg)"
             >
               恢复默认
+            </button>
+            <button
+              type="button"
+              :disabled="testingId === cfg.runnerId || savingId === cfg.runnerId"
+              class="h-8 px-3 rounded-lg text-xs font-medium surface-card ring-1 ring-slate-500/20 hover:bg-slate-500/10 disabled:opacity-50"
+              @click="handleTestConnection(cfg)"
+            >
+              {{ testingId === cfg.runnerId ? '正在握手测试...' : '测试连通性' }}
             </button>
             <button
               type="button"
@@ -438,6 +502,18 @@ watch(
               {{ savingId === cfg.runnerId ? '保存中...' : cfg.runnerId === 'api-ollama' ? '保存并启用本地模型' : '保存并立即启用' }}
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="testResults[cfg.runnerId]"
+          class="rounded-xl px-3 py-2 text-xs font-mono break-all"
+          :class="
+            testResults[cfg.runnerId]!.ok
+              ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
+              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+          "
+        >
+          {{ testResults[cfg.runnerId]!.summary }}
         </div>
       </div>
     </div>

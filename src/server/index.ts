@@ -653,6 +653,30 @@ export function createForgeFlowServer(options?: {
           });
         }
 
+        if (pathname === '/api/settings/runners/test' && method === 'POST') {
+          if (!canManageUsers(actor.role)) {
+            return sendJson(res, 403, { error: '权限不足：仅 admin 管理员可测试模型连通性' });
+          }
+          const body = await readJsonBody<{
+            runnerId?: string;
+            apiKey?: string | null;
+            baseUrl?: string | null;
+            model?: string | null;
+          }>(req, maxBodyBytes);
+          const runnerId = String(body.runnerId ?? '').trim();
+          if (!runnerId || !runners.isConfigurableRunner(runnerId)) {
+            return sendJson(res, 400, { error: `不支持在线连通性测试的 Runner: ${runnerId}` });
+          }
+          const cleanBaseUrl =
+            body.baseUrl && body.baseUrl.trim() ? validateLlmBaseUrl(body.baseUrl) : null;
+          const result = await runners.testApiRunnerConnection(runnerId, {
+            apiKey: body.apiKey,
+            baseUrl: cleanBaseUrl,
+            model: body.model,
+          });
+          return sendJson(res, 200, { result });
+        }
+
         // ---- Personal API Tokens ----
         if (pathname === '/api/auth/tokens') {
           if (method === 'GET') {
