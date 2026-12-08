@@ -613,37 +613,151 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const systemPrompt = [
       'You are an autonomous software engineering agent inside ForgeFlow.',
+      'CRITICAL RUNTIME CONSTRAINT: You are running in a stateless direct-API completion pipeline with NO external tool or function execution runtime.',
+      '- NEVER emit XML/JSON tool calls such as <seed:tool_call>, <tool_call>, <function>, file_view, bash, cat, or <read/>.',
+      '- NEVER output empty <<<FILE: ...>>><<<END_FILE>>> blocks.',
+      '- All relevant workspace source files, locked acceptance tests, and specifications are ALREADY included inline in the user prompt below.',
       'Output your deliverables directly using zero-escape fenced file blocks (write raw file contents verbatim without JSON escaping):',
       'SUMMARY: <one concise sentence summarizing what you produced>',
       'ROOT_CAUSE: <optional one-line root cause when repairing a bug>',
       '<<<FILE: relative/path/to/file.ext>>>',
-      '<full raw file content — NEVER use placeholders like "// TODO" or "// rest unchanged", and do NOT wrap inside triple backticks>',
+      '<complete raw file content — NEVER use placeholders like "// TODO" or "// rest unchanged", do NOT wrap inside triple backticks, and do NOT put <<<<<<< SEARCH markers inside <<<FILE>>> blocks>',
       '<<<END_FILE>>>',
-      'When modifying a small region of an existing file, you may use Aider SEARCH/REPLACE blocks (`FILE: existing/file.ts` followed by `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`).',
+      'Alternatively, when modifying a small region of an existing file, output standalone Aider SEARCH/REPLACE blocks (`FILE: existing/file.ts` followed by `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`) OUTSIDE of <<<FILE>>> blocks.',
     ].join('\n');
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
     const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
+    const reasoningEffort: 'low' | 'medium' =
+      ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL' ? 'medium' : 'low';
     const taskStartMs = Date.now();
     ctx.onLog?.(
       `▶ 调用模型 ${eff.model}（${vendor}）执行 ${ctx.stageId} (${ctx.role} · 上下文 ${(userPrompt.length / 1024).toFixed(1)} KB)\n`,
       'stdout'
     );
 
-    const { text: rawText, usage } = await this.callProvider(
+    const lockedSet = new Set<string>([
+      ...(ctx.lockedTestFiles ?? []),
+      ...(ctx.repairContext?.lockedTestFiles ?? []),
+    ]);
+    if (ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S5_STAGE_VERIFY') {
+      const lockFileAbs = path.join(ctx.workspacePath, '.pipeline/test-lock.json');
+      if (fs.existsSync(lockFileAbs)) {
+        try {
+          const lockJson = JSON.parse(fs.readFileSync(lockFileAbs, 'utf8')) as {
+            files?: Record<string, string>;
+          };
+          for (const lf of Object.keys(lockJson.files ?? {})) {
+            lockedSet.add(lf);
+          }
+        } catch {
+          // ignore unreadable lock file
+        }
+      }
+    }
+    const isLockedRelPath = (rawRel: string): boolean => {
+      const norm = path.normalize(rawRel).replace(/^(\.\.[/\\])+/, '').replace(/\\/g, '/').replace(/^\.\//, '');
+      const lower = norm.toLowerCase();
+      for (const lf of lockedSet) {
+        const cleanLf = path.normalize(lf).replace(/\\/g, '/').replace(/^\.\//, '');
+        if (cleanLf === norm || cleanLf.toLowerCase() === lower) return true;
+      }
+      return false;
+    };
+    const filterLockedDeliverables = (
+      candidate: StructuredFileResponse,
+      emitLog: boolean
+    ): StructuredFileResponse => {
+      if (lockedSet.size === 0) return candidate;
+      const files = candidate.files.filter((f) => {
+        if (isLockedRelPath(f.path)) {
+          if (emitLog) {
+            ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件修改：${f.path}\n`, 'stdout');
+          }
+          return false;
+        }
+        return true;
+      });
+      const patches = candidate.patches.filter((p) => {
+        if (isLockedRelPath(p.path)) {
+          if (emitLog) {
+            ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件补丁：${p.path}\n`, 'stdout');
+          }
+          return false;
+        }
+        return true;
+      });
+      return { ...candidate, files, patches };
+    };
+
+    let { text: rawText, usage } = await this.callProvider(
       effectiveKey,
       eff.baseUrl,
       eff.model,
       systemPrompt,
       userPrompt,
       ctx.signal,
-      ctx.onLog
+      ctx.onLog,
+      { reasoningEffort }
     );
 
-    const parsed = parseStructuredJson(rawText);
+    let parsed: StructuredFileResponse | null = null;
+    let firstParseError: Error | null = null;
+    try {
+      const candidate = filterLockedDeliverables(parseStructuredJson(rawText), false);
+      if (candidate.files.length > 0 || candidate.patches.length > 0) {
+        parsed = filterLockedDeliverables(parseStructuredJson(rawText), true);
+      }
+    } catch (err) {
+      firstParseError = err instanceof Error ? err : new Error(String(err));
+    }
+
+    if (!parsed) {
+      const lockedHint =
+        lockedSet.size > 0
+          ? ` Do NOT output locked files (${[...lockedSet].join(', ')}) — only modify editable implementation files (e.g. src/*, public/*, migrations/*).`
+          : '';
+      ctx.onLog?.(
+        '⚠ 模型首轮输出包含工具调用标签或空文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n',
+        'stderr'
+      );
+      const correctionPrompt = [
+        userPrompt,
+        '',
+        `[SYSTEM AUTO-CORRECTION]: Your previous output could not be applied (${firstParseError ? firstParseError.message.slice(0, 180) : 'no editable source files or patches were produced'}).`,
+        `Remember: NO tool execution runtime exists (<seed:tool_call>, <tool_call>, file_view, and <read/> DO NOT WORK here), and empty <<<FILE>>><<<END_FILE>>> blocks are invalid.${lockedHint}`,
+        'All workspace file contents are ALREADY provided in the snapshot above. Output the complete deliverable file(s) directly right now using:',
+        'SUMMARY: <concise summary>',
+        '<<<FILE: relative/path/to/target-file>>>',
+        '<complete runnable file content>',
+        '<<<END_FILE>>>',
+      ].join('\n');
+
+      const retryRes = await this.callProvider(
+        effectiveKey,
+        eff.baseUrl,
+        eff.model,
+        systemPrompt,
+        correctionPrompt,
+        ctx.signal,
+        ctx.onLog,
+        { reasoningEffort }
+      );
+      rawText = retryRes.text;
+      usage = {
+        inputTokens: usage.inputTokens + retryRes.usage.inputTokens,
+        outputTokens: usage.outputTokens + retryRes.usage.outputTokens,
+        estimatedCostUsd: Number((usage.estimatedCostUsd + retryRes.usage.estimatedCostUsd).toFixed(4)),
+      };
+      parsed = filterLockedDeliverables(parseStructuredJson(rawText), true);
+      if (parsed.files.length === 0 && parsed.patches.length === 0) {
+        throw new Error(
+          `模型纠偏后仍未产出可写源码文件（可能仅尝试修改了锁定的验收测试文件：${[...lockedSet].join(', ')}）`
+        );
+      }
+    }
 
     const written: string[] = [];
-    const lockedSet = new Set(ctx.repairContext?.lockedTestFiles ?? []);
     if (parsed.patches.length > 0) {
       const patched = applySearchReplacePatches(ctx.workspacePath, parsed.patches, lockedSet);
       for (const p of patched) {
@@ -942,7 +1056,7 @@ export class DirectApiAgentRunner implements AgentRunner {
     user: string,
     signal?: AbortSignal,
     onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void,
-    options?: { jsonMode?: boolean }
+    options?: { jsonMode?: boolean; reasoningEffort?: 'low' | 'medium' }
   ): Promise<{ text: string; usage: AgentUsageMetrics }> {
     const conversation: { role: 'user' | 'assistant'; content: string }[] = [
       { role: 'user', content: user },
@@ -1009,7 +1123,7 @@ export class DirectApiAgentRunner implements AgentRunner {
     conversation: { role: 'user' | 'assistant'; content: string }[],
     signal?: AbortSignal,
     onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void,
-    options?: { jsonMode?: boolean }
+    options?: { jsonMode?: boolean; reasoningEffort?: 'low' | 'medium' }
   ): Promise<{ text: string; finishReason: string | null; usage: AgentUsageMetrics }> {
     const isLocalZeroCost = this.config.provider === 'ollama';
     const effectiveProtocol: ApiRunnerConfig['provider'] =
@@ -1038,7 +1152,7 @@ export class DirectApiAgentRunner implements AgentRunner {
         bodyPayload.stream_options = { include_usage: true };
       }
       if (!isLocalZeroCost && (cleanBase.includes('volces.com') || isReasoningModel)) {
-        bodyPayload.reasoning_effort = 'low';
+        bodyPayload.reasoning_effort = options?.reasoningEffort ?? 'low';
       }
       if (options?.jsonMode && !isReasoningModel) {
         bodyPayload.response_format = { type: 'json_object' };
@@ -1429,6 +1543,33 @@ export class DirectApiAgentRunner implements AgentRunner {
   }
 }
 
+function isBogusToolPlaceholderContent(rawBody: string): boolean {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return true;
+  if (
+    /^<(?:seed:tool_call|tool_call|function_calls|invoke)\b/i.test(trimmed) ||
+    /<\/(?:seed:tool_call|tool_call|function_calls)>/i.test(trimmed)
+  ) {
+    return true;
+  }
+  if (/^(?:<(?:read|view|cat|open|file_view|noop|placeholder)\b[^>]*\/?>\s*)+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function extractSearchReplaceHunksFromBody(rawBody: string): { search: string; replace: string }[] {
+  const edits: { search: string; replace: string }[] = [];
+  const hunkRe =
+    /<<<<<<< SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n=======[ \t]*\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/g;
+  let m: RegExpExecArray | null = hunkRe.exec(rawBody);
+  while (m) {
+    edits.push({ search: m[1] ?? '', replace: m[2] ?? '' });
+    m = hunkRe.exec(rawBody);
+  }
+  return edits;
+}
+
 function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
   if (!/<<<\s*FILE\b[:\s]*[^\r\n>]+>>>/i.test(text)) {
     return null;
@@ -1436,6 +1577,7 @@ function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
   const summaryMatch = text.match(/^\s*SUMMARY:\s*(.+)$/im);
   const rootCauseMatch = text.match(/^\s*ROOT_CAUSE:\s*(.+)$/im);
   const files: { path: string; content: string }[] = [];
+  const patchMap = new Map<string, { search: string; replace: string }[]>();
   const blockRegex =
     /<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>[ \t]*\r?\n([\s\S]*?)(?:<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>|(?=<<<\s*FILE\b)|$)/gi;
   let match: RegExpExecArray | null = blockRegex.exec(text);
@@ -1448,23 +1590,48 @@ function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
         body = `${strippedFence[1]}\n`;
       }
     }
-    if (filePath && body.trim().length > 0) {
-      const existingIdx = files.findIndex((f) => f.path === filePath);
-      if (existingIdx >= 0) {
-        files[existingIdx] = { path: filePath, content: body };
+    if (filePath && !isBogusToolPlaceholderContent(body)) {
+      if (body.includes('<<<<<<< SEARCH')) {
+        // Model placed Aider SEARCH/REPLACE diff hunks inside <<<FILE>>>: convert to patches instead of writing conflict markers!
+        const embeddedEdits = extractSearchReplaceHunksFromBody(body);
+        if (embeddedEdits.length > 0) {
+          const prev = patchMap.get(filePath) ?? [];
+          prev.push(...embeddedEdits);
+          patchMap.set(filePath, prev);
+        }
       } else {
-        files.push({ path: filePath, content: body });
+        const existingIdx = files.findIndex((f) => f.path === filePath);
+        if (existingIdx >= 0) {
+          files[existingIdx] = { path: filePath, content: body };
+        } else {
+          files.push({ path: filePath, content: body });
+        }
       }
     }
     match = blockRegex.exec(text);
   }
 
-  const patches = parseSearchReplaceBlocks(text);
+  const textOutsideFenced = text.replace(
+    /<<<\s*FILE\b[:\s]*[^\r\n>]+?\s*>>>[ \t]*\r?\n[\s\S]*?(?:<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>|$)/gi,
+    '\n'
+  );
+  for (const standalone of parseSearchReplaceBlocks(textOutsideFenced)) {
+    const prev = patchMap.get(standalone.path) ?? [];
+    prev.push(...standalone.edits);
+    patchMap.set(standalone.path, prev);
+  }
+
+  const patches: FilePatchOperation[] = [...patchMap.entries()].map(([p, edits]) => ({
+    path: p,
+    edits,
+  }));
   if (files.length === 0 && patches.length === 0) {
     return null;
   }
   return {
-    summary: summaryMatch?.[1]?.trim() || `Generated ${files.length} file(s)`,
+    summary:
+      summaryMatch?.[1]?.trim() ||
+      `Generated ${files.length} file(s)${patches.length > 0 ? ` and ${patches.length} patch(es)` : ''}`,
     rootCause: rootCauseMatch?.[1]?.trim(),
     files,
     patches,
@@ -1631,10 +1798,23 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
     }
   }
 
+  const safeFiles: { path: string; content: string }[] = [];
+  for (const f of normalizedFiles) {
+    if (!f.path.trim() || isBogusToolPlaceholderContent(f.content)) continue;
+    if (f.content.includes('<<<<<<< SEARCH')) {
+      const embedded = extractSearchReplaceHunksFromBody(f.content);
+      if (embedded.length > 0) {
+        patches.push({ path: f.path.trim(), edits: embedded });
+      }
+      continue;
+    }
+    safeFiles.push(f);
+  }
+
   return {
     summary: String(parsed.summary ?? ''),
     rootCause: parsed.rootCause ? String(parsed.rootCause) : undefined,
-    files: normalizedFiles,
+    files: safeFiles,
     patches,
   };
 }

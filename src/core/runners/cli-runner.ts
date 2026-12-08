@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TargetType } from '../types.js';
-import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
+import type { StageId, TargetType } from '../types.js';
+import type { AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { loadDesignSpec } from '../design-system.js';
@@ -27,21 +27,41 @@ export interface CliRunnerOptions {
 }
 
 const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
-const PRIORITY_CONTEXT_FILES = [
+const CONTEXT_SKIPPED_PIPELINE_FILES = new Set([
+  '.pipeline/design-spec.json',
+  '.pipeline/test-lock.json',
+  '.pipeline/quality-scorecard.json',
+  '.pipeline/code-review.json',
+  '.pipeline/verification-report.json',
+  '.pipeline/brownfield-baseline.json',
+]);
+const DOC_STAGE_PRIORITY_FILES = [
   '.pipeline/lessons-learned.md',
-  'DESIGN.md',
-  '.pipeline/DESIGN.md',
+  '.pipeline/human-feedback.md',
+  '.pipeline/changelog-requests.md',
   '.pipeline/01-prd.md',
   '.pipeline/02-spec.md',
-  '.pipeline/design-spec.json',
+  'DESIGN.md',
   '.pipeline/design-tokens.css',
   '.pipeline/design-prototype.html',
   '.pipeline/schema.sql',
   '.pipeline/03-tasks.json',
   '.pipeline/acceptance-scenarios.json',
+  'package.json',
+];
+const CODE_STAGE_PRIORITY_FILES = [
+  'package.json',
+  '.pipeline/03-tasks.json',
+  '.pipeline/acceptance-scenarios.json',
+  '.pipeline/lessons-learned.md',
   '.pipeline/human-feedback.md',
   '.pipeline/changelog-requests.md',
-  'package.json',
+  '.pipeline/schema.sql',
+  'DESIGN.md',
+  '.pipeline/design-tokens.css',
+  '.pipeline/02-spec.md',
+  '.pipeline/01-prd.md',
+  '.pipeline/design-prototype.html',
 ];
 
 export function detectCliFailureFromOutput(
@@ -215,7 +235,11 @@ export class CliAgentRunner implements AgentRunner {
  * Builds a bounded, secret-redacted workspace snapshot (file tree + key pipeline artifacts & source files)
  * so stateless Direct API runners have full awareness of upstream specs and existing code.
  */
-export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 28_000): string {
+export function buildWorkspaceContextSnapshot(
+  workspacePath: string,
+  maxChars = 72_000,
+  options?: { stageId?: StageId; role?: AgentRole }
+): string {
   if (!fs.existsSync(workspacePath)) return '';
 
   const allFiles: string[] = [];
@@ -224,7 +248,7 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
       if (CONTEXT_IGNORED_DIRS.has(entry.name)) continue;
       if (entry.name.startsWith('.env') && entry.name !== '.env.example') continue;
       const abs = path.join(dir, entry.name);
-      const rel = path.relative(workspacePath, abs);
+      const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
       if (entry.isDirectory()) {
         walk(abs);
       } else if (entry.isFile()) {
@@ -237,7 +261,7 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
 
   if (allFiles.length === 0) return '';
 
-  const repoMap = buildRepoMap(workspacePath, Math.min(8000, Math.floor(maxChars * 0.3)));
+  const repoMap = buildRepoMap(workspacePath, Math.min(8000, Math.floor(maxChars * 0.2)));
   const lines: string[] = [];
   if (repoMap) {
     lines.push(`\n${repoMap}`);
@@ -245,10 +269,7 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
   lines.push('\nWorkspace File Tree:', ...allFiles.map((f) => `- ${f}`));
   let budget = maxChars - lines.join('\n').length;
 
-  const prioritized: string[] = [];
-  for (const pf of PRIORITY_CONTEXT_FILES) {
-    if (allFiles.includes(pf)) prioritized.push(pf);
-  }
+  const hasRootDesignMd = allFiles.includes('DESIGN.md');
   const sourceExts = new Set([
     '.ts',
     '.tsx',
@@ -263,12 +284,59 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
     '.json',
     '.yaml',
     '.yml',
+    '.md',
   ]);
+  const isCodeStage =
+    options?.stageId === 'S3_TASKS_TESTS' ||
+    options?.stageId === 'S4_BUILD_HEAL' ||
+    options?.stageId === 'S5_STAGE_VERIFY' ||
+    options?.stageId === 'S6_DEPLOY_VERIFY';
+
+  const prioritized: string[] = [];
+  const pushUnique = (rel: string) => {
+    if (!allFiles.includes(rel) || prioritized.includes(rel)) return;
+    if (rel === '.pipeline/DESIGN.md' && hasRootDesignMd) return;
+    if (CONTEXT_SKIPPED_PIPELINE_FILES.has(rel)) return;
+    if (
+      rel.startsWith('.pipeline/run-log') ||
+      rel.startsWith('.pipeline/logs/') ||
+      rel.startsWith('.pipeline/design-refs/') ||
+      rel.startsWith('.pipeline/visual-')
+    ) {
+      return;
+    }
+    prioritized.push(rel);
+  };
+
+  if (isCodeStage) {
+    for (const head of ['package.json', '.pipeline/03-tasks.json', '.pipeline/acceptance-scenarios.json']) {
+      pushUnique(head);
+    }
+    for (const f of allFiles) {
+      if (f.startsWith('tests/') || f.includes('.test.') || f.includes('.spec.')) pushUnique(f);
+    }
+    for (const f of allFiles) {
+      if (f.startsWith('migrations/') || f === '.pipeline/schema.sql') pushUnique(f);
+    }
+    for (const f of allFiles) {
+      if (!f.startsWith('.pipeline/') && sourceExts.has(path.extname(f).toLowerCase())) {
+        pushUnique(f);
+      }
+    }
+    for (const pf of CODE_STAGE_PRIORITY_FILES) {
+      pushUnique(pf);
+    }
+    if (!hasRootDesignMd) pushUnique('.pipeline/DESIGN.md');
+  } else {
+    for (const pf of DOC_STAGE_PRIORITY_FILES) {
+      pushUnique(pf);
+    }
+    if (!hasRootDesignMd) pushUnique('.pipeline/DESIGN.md');
+  }
+
   for (const f of allFiles) {
-    if (prioritized.includes(f)) continue;
-    if (f.startsWith('.pipeline/run-log') || f.startsWith('.pipeline/logs/')) continue;
     if (sourceExts.has(path.extname(f).toLowerCase())) {
-      prioritized.push(f);
+      pushUnique(f);
     }
   }
 
@@ -276,9 +344,15 @@ export function buildWorkspaceContextSnapshot(workspacePath: string, maxChars = 
     if (budget <= 400) break;
     const abs = path.join(workspacePath, rel);
     const stat = fs.statSync(abs);
-    if (stat.size > 64 * 1024) continue;
+    if (stat.size > 96 * 1024) continue;
     const content = redactSecrets(fs.readFileSync(abs, 'utf8'));
-    const maxClip = rel === '.pipeline/design-prototype.html' ? 14_000 : 6000;
+    let maxClip = 10_000;
+    if (rel === '.pipeline/design-prototype.html') {
+      maxClip = options?.role === 'repair-engineer' ? 10_000 : 20_000;
+    } else if (!rel.startsWith('.pipeline/')) {
+      // Never truncate runnable source, migration, or locked acceptance test files mid-file during coding/repair!
+      maxClip = 36_000;
+    }
     const clipped =
       content.length > maxClip ? `${content.slice(0, maxClip)}\n/* ...truncated... */` : content;
     const block = `\n--- FILE: ${rel} ---\n${clipped}\n--- END FILE ---`;
@@ -419,7 +493,10 @@ export function buildStagePrompt(
   }
 
   if (options?.includeWorkspaceSnapshot) {
-    const snapshot = buildWorkspaceContextSnapshot(ctx.workspacePath);
+    const snapshot = buildWorkspaceContextSnapshot(ctx.workspacePath, 72_000, {
+      stageId: ctx.stageId,
+      role: ctx.role,
+    });
     if (snapshot) {
       lines.push(snapshot);
     }

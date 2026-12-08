@@ -24,6 +24,7 @@ export interface AgentTaskContext {
   humanFeedback?: string | null;
   visualCritique?: string | null;
   slice?: TaskSlice;
+  lockedTestFiles?: string[];
   signal?: AbortSignal;
   onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   repairContext?: {

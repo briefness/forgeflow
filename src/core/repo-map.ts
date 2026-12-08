@@ -125,7 +125,7 @@ function extractFileSymbols(source: string): string[] {
 export function parseSearchReplaceBlocks(raw: string): FilePatchOperation[] {
   const ops = new Map<string, SearchReplaceEdit[]>();
   const blockRe =
-    /(?:^|\n)([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)\s*\n(?:```[a-zA-Z0-9]*\n)?<<<<<<< SEARCH\n([\s\S]*?)\n=======\n([\s\S]*?)\n>>>>>>> REPLACE/g;
+    /(?:^|\r?\n)[ \t]*(?:FILE:\s*|#{1,4}\s*|\*\*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?(?:\*\*)?[ \t]*\r?\n(?:```[a-zA-Z0-9_-]*\r?\n)?<<<<<<< SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n=======[ \t]*\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/g;
   let m: RegExpExecArray | null;
   while ((m = blockRe.exec(raw)) !== null) {
     const filePath = m[1]!.trim();

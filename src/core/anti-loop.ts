@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { GateLayer } from './types.js';
 
 export type LoopGuardVerdict =
@@ -120,27 +121,51 @@ export function normalizeErrorFingerprint(layer: GateLayer, rawError: string): s
     .slice(0, 16);
 }
 
+const STATE_HASH_IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'data',
+  '.pipeline',
+  'coverage',
+]);
+
 /**
- * Computes a deterministic hash of all source changes in the workspace (excluding .pipeline/)
- * to detect A -> B -> A state oscillation across repair attempts.
+ * Computes a deterministic content-addressed hash of all workspace source files (excluding .pipeline/)
+ * to detect A -> B -> A state oscillation across repair attempts regardless of intermediate git commits.
  */
 export function computeWorkspaceStateHash(workspacePath: string): string {
   try {
-    const diff = execFileSync(
-      'git',
-      ['diff', 'HEAD', '--no-color', '--', '.', ':(exclude).pipeline'],
-      { cwd: workspacePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    const untracked = execFileSync(
-      'git',
-      ['ls-files', '--others', '--exclude-standard', '--', '.', ':(exclude).pipeline'],
-      { cwd: workspacePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    return crypto
-      .createHash('sha256')
-      .update(`${diff}\n--UNTRACKED--\n${untracked}`)
-      .digest('hex')
-      .slice(0, 16);
+    if (!fs.existsSync(workspacePath)) {
+      return crypto.randomBytes(8).toString('hex');
+    }
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (STATE_HASH_IGNORED_DIRS.has(entry.name)) continue;
+        if (entry.name.startsWith('.env') && entry.name !== '.env.example') continue;
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(abs);
+        } else if (entry.isFile()) {
+          files.push(path.relative(workspacePath, abs).replace(/\\/g, '/'));
+        }
+      }
+    };
+    walk(workspacePath);
+    files.sort();
+
+    const hasher = crypto.createHash('sha256');
+    for (const rel of files) {
+      const abs = path.join(workspacePath, rel);
+      const stat = fs.statSync(abs);
+      hasher.update(`FILE:${rel}:${stat.size}\n`);
+      if (stat.size <= 512 * 1024) {
+        hasher.update(fs.readFileSync(abs));
+      }
+      hasher.update('\n');
+    }
+    return hasher.digest('hex').slice(0, 16);
   } catch {
     return crypto.randomBytes(8).toString('hex');
   }

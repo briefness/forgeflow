@@ -23,7 +23,11 @@ import {
   normalizeOpenAiCompatibleBaseUrl,
   parseStructuredJson,
 } from '../src/core/runners/api-runner.js';
-import { CliAgentRunner, detectCliFailureFromOutput } from '../src/core/runners/cli-runner.js';
+import {
+  buildWorkspaceContextSnapshot,
+  CliAgentRunner,
+  detectCliFailureFromOutput,
+} from '../src/core/runners/cli-runner.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { runRuntimeVerification } from '../src/core/runtime-verifier.js';
 import type { ProjectRecord, RunRecord } from '../src/core/types.js';
@@ -1035,6 +1039,149 @@ server.listen(port, '127.0.0.1');
       expect(specText).toContain('## Part 2 Acceptance Criteria');
     } finally {
       continuationServer.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
+
+  it('prevents S4 context starvation, embedded SEARCH/REPLACE corruption, <read/> stubs, and <seed:tool_call> crashes via self-correction', async () => {
+    // 1. Verify S4 context snapshot prioritizes tests/ & src/ over bulky .pipeline docs and deduplicates .pipeline/DESIGN.md
+    const ctxWs = makeTempDir('ff-s4-ctx-');
+    fs.mkdirSync(path.join(ctxWs, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(ctxWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ctxWs, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(ctxWs, 'DESIGN.md'), `# Root Design\n${'A'.repeat(7000)}\n`);
+    fs.writeFileSync(path.join(ctxWs, '.pipeline/DESIGN.md'), `# Duplicate Design\n${'B'.repeat(7000)}\n`);
+    fs.writeFileSync(path.join(ctxWs, '.pipeline/design-spec.json'), JSON.stringify({ noise: 'C'.repeat(9000) }));
+    fs.writeFileSync(path.join(ctxWs, '.pipeline/01-prd.md'), `# PRD\n${'D'.repeat(8000)}\n`);
+    fs.writeFileSync(path.join(ctxWs, '.pipeline/02-spec.md'), `# Spec\n${'E'.repeat(8000)}\n`);
+    fs.writeFileSync(path.join(ctxWs, '.pipeline/design-prototype.html'), `<html>${'F'.repeat(25000)}</html>`);
+    fs.writeFileSync(path.join(ctxWs, 'src/server.mjs'), 'export function createAppServer() { return 42; }\n');
+    fs.writeFileSync(path.join(ctxWs, 'tests/acceptance.test.mjs'), 'import assert from "node:assert";\nassert.ok(true);\n');
+
+    const snap = buildWorkspaceContextSnapshot(ctxWs, 36_000, {
+      stageId: 'S4_BUILD_HEAL',
+      role: 'repair-engineer',
+    });
+    expect(snap).toContain('--- FILE: tests/acceptance.test.mjs ---');
+    expect(snap).toContain('--- FILE: src/server.mjs ---');
+    expect(snap).toContain('export function createAppServer()');
+    expect(snap).not.toContain('--- FILE: .pipeline/DESIGN.md ---');
+    expect(snap).not.toContain('--- FILE: .pipeline/design-spec.json ---');
+
+    // 2. Verify parseStructuredJson converts embedded <<<<<<< SEARCH inside <<<FILE>>> into patches and drops <read/> stubs
+    const mixedFenced = [
+      'SUMMARY: Patched server catch block cleanly',
+      'ROOT_CAUSE: Empty catch swallowed errors',
+      '<<<FILE: src/domain.mjs>>>',
+      '<read/>',
+      '<<<END_FILE>>>',
+      '<<<FILE: src/server.mjs>>>',
+      '<<<<<<< SEARCH',
+      '  } catch {}',
+      '=======',
+      '  } catch (err) { console.error(err); }',
+      '>>>>>>> REPLACE',
+      '<<<END_FILE>>>',
+    ].join('\n');
+    const parsedMixed = parseStructuredJson(mixedFenced);
+    expect(parsedMixed.files).toHaveLength(0);
+    expect(parsedMixed.patches).toHaveLength(1);
+    expect(parsedMixed.patches[0]?.path).toBe('src/server.mjs');
+    expect(parsedMixed.patches[0]?.edits[0]?.replace).toContain('console.error(err)');
+
+    // 3. Verify DirectApiAgentRunner self-corrects <seed:tool_call> on turn 1, uses medium reasoning_effort in S4, and skips locked test echoes
+    let callCount = 0;
+    const seenEfforts: unknown[] = [];
+    const selfHealServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += String(c);
+      });
+      req.on('end', () => {
+        callCount += 1;
+        const parsedReq = JSON.parse(body) as { reasoning_effort?: string };
+        seenEfforts.push(parsedReq.reasoning_effort);
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        if (callCount === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      '<seed:tool_call><function name="file_view"><parameter name="path">tests/acceptance.test.mjs</parameter></function></seed:tool_call>',
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        const validTurn2 = [
+          'SUMMARY: Implemented full crypto landing server',
+          '<<<FILE: tests/acceptance.test.mjs>>>',
+          '// accidental locked test echo that must be safely ignored',
+          '<<<END_FILE>>>',
+          '<<<FILE: src/server.mjs>>>',
+          'export function createAppServer() { return "crypto-portal-ok"; }\n',
+          '<<<END_FILE>>>',
+        ].join('\n');
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: validTurn2 }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 180, completion_tokens: 95 },
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => selfHealServer.listen(0, '127.0.0.1', resolve));
+    const port = (selfHealServer.address() as { port: number }).port;
+    const dataRoot = makeTempDir('ff-s4-heal-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataRoot, 'ff.sqlite'),
+      workspacesRoot: path.join(dataRoot, 'ws'),
+    });
+
+    try {
+      app.db.upsertRunnerConfig({
+        runnerId: 'api-cn',
+        apiKey: 'ark-s4-key',
+        baseUrl: `http://127.0.0.1:${port}/api/plan/v3`,
+        model: 'ark-code-latest',
+        enabled: true,
+      });
+
+      const lockedOriginal = fs.readFileSync(path.join(ctxWs, 'tests/acceptance.test.mjs'), 'utf8');
+      const taskRes = await app.runners.get('api-cn').runTask({
+        role: 'fullstack-coder',
+        stageId: 'S4_BUILD_HEAL',
+        projectName: '虚拟币官网',
+        slug: 'crypto-site',
+        requirement: '虚拟币官网',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: ctxWs,
+        lockedTestFiles: ['tests/acceptance.test.mjs'],
+      });
+
+      expect(callCount).toBe(2);
+      expect(seenEfforts[0]).toBe('medium');
+      expect(taskRes.filesWritten).toEqual(['src/server.mjs']);
+      expect(fs.readFileSync(path.join(ctxWs, 'src/server.mjs'), 'utf8')).toContain(
+        'crypto-portal-ok'
+      );
+      // Locked acceptance test must remain 100% untouched!
+      expect(fs.readFileSync(path.join(ctxWs, 'tests/acceptance.test.mjs'), 'utf8')).toBe(
+        lockedOriginal
+      );
+    } finally {
+      selfHealServer.close();
       await app.gracefulShutdown('test-done');
     }
   });

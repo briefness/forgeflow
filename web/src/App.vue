@@ -132,6 +132,13 @@ const canCancel = computed(() =>
   ['running', 'queued'].includes(runDetail.value?.run.status ?? '')
 );
 
+const isAppCodeBuiltForPreview = computed(() => {
+  const detail = runDetail.value;
+  if (!detail) return false;
+  if (detail.run.iterationNo > 1) return true;
+  return detail.stages.some((s) => s.stageId === 'S4_BUILD_HEAL' && s.status === 'completed');
+});
+
 const currentRunningStageLabel = computed(() => {
   const stageId = runDetail.value?.run.currentStage;
   if (!stageId) return '队列调度中';
@@ -1443,25 +1450,36 @@ onBeforeUnmount(() => {
 
               <template v-if="runDetail && canWrite">
                 <a
-                  v-if="runDetail.livePreview?.active"
-                  :href="runDetail.livePreview.previewUrl"
+                  v-if="!isAppCodeBuiltForPreview && runDetail.hasDesignPrototype"
+                  :href="api.designPrototypeUrl(runDetail.run.id)"
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="inline-flex items-center h-10 px-4 rounded-xl text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 active:scale-[0.96] transition-[transform,background-color]"
+                  title="S4 正式应用仍在构建或待续跑，点击直接预览 S2 生成的完整交互设计原型"
+                  class="inline-flex items-center h-10 px-4 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 active:scale-[0.96] transition-[transform,background-color]"
                 >
-                  打开实时预览 ↗
+                  预览 S2 交互设计稿 ↗
                 </a>
+                <template v-if="runDetail.livePreview?.active">
+                  <a
+                    v-if="isAppCodeBuiltForPreview"
+                    :href="runDetail.livePreview.previewUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center h-10 px-4 rounded-xl text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 active:scale-[0.96] transition-[transform,background-color]"
+                  >
+                    打开实时预览 ↗
+                  </a>
+                  <button
+                    type="button"
+                    :disabled="previewBusy"
+                    class="h-10 px-3 rounded-xl text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20"
+                    @click="handleStopPreview"
+                  >
+                    回收预览
+                  </button>
+                </template>
                 <button
-                  v-if="runDetail.livePreview?.active"
-                  type="button"
-                  :disabled="previewBusy"
-                  class="h-10 px-3 rounded-xl text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20"
-                  @click="handleStopPreview"
-                >
-                  回收预览
-                </button>
-                <button
-                  v-else
+                  v-else-if="isAppCodeBuiltForPreview"
                   type="button"
                   :disabled="previewBusy"
                   class="h-10 px-4 rounded-xl text-sm font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 active:scale-[0.96] transition-[transform,background-color]"
@@ -1469,6 +1487,13 @@ onBeforeUnmount(() => {
                 >
                   {{ previewBusy ? '启动预览中...' : '启动在线预览' }}
                 </button>
+                <span
+                  v-else-if="!runDetail.hasDesignPrototype"
+                  title="S1–S3 阶段正在生成需求、高保真设计原型与锁定测试，S2 完成后可预览设计稿，S4 完成后可启动全栈在线预览"
+                  class="inline-flex items-center h-10 px-3.5 rounded-xl text-xs font-medium text-[var(--text-muted)] surface-subtle cursor-not-allowed select-none"
+                >
+                  待 S2/S4 产出后预览
+                </span>
               </template>
 
               <a

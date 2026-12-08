@@ -3015,6 +3015,41 @@ export class PipelineOrchestrator extends EventEmitter {
     return { summary: `${res.summary} (Tag: ${tagName})`, artifacts: res.filesWritten };
   }
 
+  private async healCorruptedWorkingFilesFromHead(workspacePath: string): Promise<string[]> {
+    if (!fs.existsSync(workspacePath)) return [];
+    const corrupted: string[] = [];
+    const checkDirs = ['src', 'public', 'app', 'migrations'];
+    const walk = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(abs);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(abs);
+          if (stat.size > 256 * 1024) continue;
+          const raw = fs.readFileSync(abs, 'utf8').trim();
+          const isToolTagStub =
+            /^<(?:read|view|cat|open|file_view|tool_call|seed:tool_call)\b[\s\S]*>$/i.test(raw) &&
+            raw.length < 512;
+          const hasUnresolvedSearchMarker =
+            raw.includes('<<<<<<< SEARCH') && raw.includes('>>>>>>> REPLACE');
+          if (isToolTagStub || hasUnresolvedSearchMarker) {
+            corrupted.push(path.relative(workspacePath, abs).replace(/\\/g, '/'));
+          }
+        }
+      }
+    };
+    for (const sub of checkDirs) {
+      walk(path.join(workspacePath, sub));
+    }
+    if (corrupted.length > 0) {
+      await restoreFilesFromHeadAsync(workspacePath, corrupted);
+      this.invalidateWorkspaceView(workspacePath);
+    }
+    return corrupted;
+  }
+
   private async runBuildAndSelfHealStage(
     project: ProjectRecord,
     run: RunRecord,
@@ -3022,6 +3057,18 @@ export class PipelineOrchestrator extends EventEmitter {
     humanFeedback: string | null,
     signal: AbortSignal
   ): Promise<{ summary: string; artifacts: string[]; pausedForGate?: boolean }> {
+    const healedFiles = await this.healCorruptedWorkingFilesFromHead(project.workspacePath);
+    if (healedFiles.length > 0) {
+      this.recordAudit(
+        run,
+        'corrupted_files_healed',
+        'S4_BUILD_HEAL',
+        'guardrail',
+        `已自动从最近一次干净 Git 基线恢复受损源码文件：${healedFiles.join(', ')}`,
+        { healedFiles }
+      );
+    }
+
     const tasks = this.loadTaskSlices(project.workspacePath);
     const lockManifest = this.loadTestLock(project.workspacePath);
     const lockedTestFiles = Object.keys(lockManifest.files);
@@ -3040,9 +3087,39 @@ export class PipelineOrchestrator extends EventEmitter {
         workspacePath: project.workspacePath,
         humanFeedback,
         slice,
+        lockedTestFiles,
         signal,
       });
       allArtifacts.push(...buildRes.filesWritten);
+
+      const postCoderLock = verifyTestLock(project.workspacePath, lockManifest);
+      if (!postCoderLock.valid) {
+        const tamperDiff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
+        await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
+        const msg = `检测到锁定测试文件被篡改（已自动从 Git 还原测试文件并熔断）：${postCoderLock.tamperedFiles.join(', ')}`;
+        this.recordAudit(run, 'test_lock_violation', 'S4_BUILD_HEAL', 'guardrail', msg, {
+          tamperedFiles: postCoderLock.tamperedFiles,
+          evidenceDiff: tamperDiff.slice(0, 1200),
+        });
+        this.pauseAtGate(
+          run,
+          'S4_BUILD_HEAL',
+          'GATE_CIRCUIT_BREAKER',
+          '安全熔断：锁定测试文件被篡改（已自动还原）',
+          msg
+        );
+        return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+      }
+
+      // Commit fullstack-coder's initial slice implementation BEFORE entering repair-engineer loop
+      // so repair blast-radius measures ONLY the repair delta (never fullstack-coder's greenfield code)
+      // and any repair rollback preserves fullstack-coder's implementation rather than reverting to S3 scaffold!
+      await this.flushRunLogWrites(run.id);
+      await commitAllAsync(
+        project.workspacePath,
+        `feat(s4): initial implementation for ${slice.id}`
+      );
+      this.invalidateWorkspaceView(project.workspacePath);
 
       const loopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
       let attempt = 0;
@@ -3268,6 +3345,7 @@ export class PipelineOrchestrator extends EventEmitter {
         if (evaluation.verdict === 'revert_regression') {
           // Revert bad patch back to HEAD so the next attempt doesn't compound syntax/security breakage
           await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.invalidateWorkspaceView(project.workspacePath);
           this.recordAudit(
             run,
             'regression_reverted',
@@ -3278,6 +3356,13 @@ export class PipelineOrchestrator extends EventEmitter {
           );
           currentFailure = gateFailure;
         } else {
+          // Non-regressing forward progress: checkpoint this step so next round's diff & rollback are isolated to round attempt+1
+          await this.flushRunLogWrites(run.id);
+          await commitAllAsync(
+            project.workspacePath,
+            `fix(s4): automated repair round ${attempt} for ${slice.id} (${failureFp})`
+          );
+          this.invalidateWorkspaceView(project.workspacePath);
           currentFailure = recheck;
         }
       }
