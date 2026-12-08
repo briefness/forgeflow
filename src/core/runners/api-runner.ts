@@ -236,56 +236,94 @@ function inferVendorLabel(provider: ApiRunnerConfig['provider'], baseUrl: string
 }
 
 class LiveStreamLogBuffer {
-  private buf = '';
-  private lastFlushMs = Date.now();
-  private emittedAny = false;
-  private phase: 'idle' | 'reasoning' | 'content' = 'idle';
+  private readonly startMs = Date.now();
+  private lastHeartbeatMs = Date.now();
+  private reasoningStarted = false;
+  private reasoningChars = 0;
+  private contentChars = 0;
+  private scanWindow = '';
+  private loggedSummary = false;
+  private loggedRootCause = false;
+  private readonly loggedFiles = new Set<string>();
 
   constructor(private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void) {}
 
   pushReasoning(text: string): void {
     if (!text || !this.onLog) return;
-    if (this.phase === 'idle') {
-      this.phase = 'reasoning';
-      this.buf += '💭 [AI 思考过程]\n';
+    this.reasoningChars += text.length;
+    const now = Date.now();
+    if (!this.reasoningStarted) {
+      this.reasoningStarted = true;
+      this.lastHeartbeatMs = now;
+      this.onLog('💭 模型正在进行任务分析与方案推理...\n', 'stdout');
+      return;
     }
-    this.pushRaw(text);
+    if (now - this.lastHeartbeatMs >= 15_000) {
+      this.lastHeartbeatMs = now;
+      const sec = Math.round((now - this.startMs) / 1000);
+      this.onLog(`⏳ 模型持续推理中（已耗时 ${sec}s）...\n`, 'stdout');
+    }
   }
 
   pushContent(text: string): void {
     if (!text || !this.onLog) return;
-    if (this.phase === 'reasoning') {
-      this.phase = 'content';
-      this.buf += '\n\n📝 [开始输出阶段产物]\n';
-    } else if (this.phase === 'idle') {
-      this.phase = 'content';
+    this.contentChars += text.length;
+    this.scanWindow = (this.scanWindow + text).slice(-1200);
+    const now = Date.now();
+
+    if (!this.loggedSummary) {
+      const sumMatch = this.scanWindow.match(/(?:^|\n)\s*SUMMARY:\s*([^\r\n]+)\r?\n/i);
+      const jsonSumMatch = this.scanWindow.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)+)"/);
+      const rawSum = sumMatch?.[1]?.trim() ?? jsonSumMatch?.[1]?.trim();
+      if (rawSum) {
+        this.loggedSummary = true;
+        this.lastHeartbeatMs = now;
+        this.onLog(`📋 方案摘要：${redactSecrets(rawSum).slice(0, 220)}\n`, 'stdout');
+      }
     }
-    this.pushRaw(text);
+
+    if (!this.loggedRootCause) {
+      const rcMatch = this.scanWindow.match(/(?:^|\n)\s*ROOT_CAUSE:\s*([^\r\n]+)\r?\n/i);
+      if (rcMatch?.[1]?.trim()) {
+        this.loggedRootCause = true;
+        this.lastHeartbeatMs = now;
+        this.onLog(`🔍 根因诊断：${redactSecrets(rcMatch[1].trim()).slice(0, 220)}\n`, 'stdout');
+      }
+    }
+
+    const fencedMatches = this.scanWindow.matchAll(/<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>/gi);
+    for (const m of fencedMatches) {
+      const fp = (m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim();
+      if (fp && !this.loggedFiles.has(fp)) {
+        this.loggedFiles.add(fp);
+        this.lastHeartbeatMs = now;
+        this.onLog(`📄 正在生成文件：${fp}\n`, 'stdout');
+      }
+    }
+
+    const jsonFileMatches = this.scanWindow.matchAll(/"path"\s*:\s*"([^"\r\n]+)"/g);
+    for (const m of jsonFileMatches) {
+      const fp = (m[1] ?? '').trim();
+      if (fp && !this.loggedFiles.has(fp)) {
+        this.loggedFiles.add(fp);
+        this.lastHeartbeatMs = now;
+        this.onLog(`📄 正在生成文件：${fp}\n`, 'stdout');
+      }
+    }
+
+    if (now - this.lastHeartbeatMs >= 15_000) {
+      this.lastHeartbeatMs = now;
+      const kb = (this.contentChars / 1024).toFixed(1);
+      this.onLog(`⏳ 正在持续生成产物（已接收 ${kb} KB）...\n`, 'stdout');
+    }
   }
 
   push(text: string): void {
     this.pushContent(text);
   }
 
-  private pushRaw(text: string): void {
-    this.buf += text;
-    const now = Date.now();
-    if (this.buf.includes('\n') || this.buf.length >= 160 || now - this.lastFlushMs >= 160) {
-      this.flush();
-    }
-  }
-
-  flush(ensureTrailingNewline = false): void {
-    if (!this.onLog) return;
-    if (this.buf.length > 0) {
-      this.onLog(redactSecrets(this.buf), 'stdout');
-      this.emittedAny = true;
-      this.buf = '';
-      this.lastFlushMs = Date.now();
-    }
-    if (ensureTrailingNewline && this.emittedAny) {
-      this.onLog('\n', 'stdout');
-    }
+  flush(_ensureTrailingNewline = false): void {
+    // Operational events are emitted line-by-line upon milestone detection; raw file source code is never dumped to logs.
   }
 }
 
@@ -585,8 +623,10 @@ export class DirectApiAgentRunner implements AgentRunner {
     ].join('\n');
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
+    const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
+    const taskStartMs = Date.now();
     ctx.onLog?.(
-      `[${this.config.id}] Streaming ${ctx.stageId} (${ctx.role}) via ${eff.model} (${userPrompt.length} chars prompt)...\n`,
+      `▶ 调用模型 ${eff.model}（${vendor}）执行 ${ctx.stageId} (${ctx.role} · 上下文 ${(userPrompt.length / 1024).toFixed(1)} KB)\n`,
       'stdout'
     );
 
@@ -599,10 +639,6 @@ export class DirectApiAgentRunner implements AgentRunner {
       ctx.signal,
       ctx.onLog
     );
-    ctx.onLog?.(
-      `[${this.config.id}] Completed (${usage.inputTokens} in / ${usage.outputTokens} out, $${usage.estimatedCostUsd.toFixed(4)})\n`,
-      'stdout'
-    );
 
     const parsed = parseStructuredJson(rawText);
 
@@ -610,6 +646,9 @@ export class DirectApiAgentRunner implements AgentRunner {
     const lockedSet = new Set(ctx.repairContext?.lockedTestFiles ?? []);
     if (parsed.patches.length > 0) {
       const patched = applySearchReplacePatches(ctx.workspacePath, parsed.patches, lockedSet);
+      for (const p of patched) {
+        ctx.onLog?.(`✎ 已应用增量补丁：${p}\n`, 'stdout');
+      }
       written.push(...patched);
     }
     for (const file of parsed.files) {
@@ -620,12 +659,17 @@ export class DirectApiAgentRunner implements AgentRunner {
       );
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, file.content, 'utf8');
+      const lineCount = file.content.split(/\r?\n/).length;
+      const sizeKb = (Buffer.byteLength(file.content, 'utf8') / 1024).toFixed(1);
+      ctx.onLog?.(`✓ 已写入文件：${normalized}（${lineCount} 行 · ${sizeKb} KB）\n`, 'stdout');
       if (!written.includes(normalized)) written.push(normalized);
     }
 
-    if (written.length > 0) {
-      ctx.onLog?.(`[${this.config.id}] Written files: ${written.join(', ')}\n`, 'stdout');
-    }
+    const elapsedSec = ((Date.now() - taskStartMs) / 1000).toFixed(1);
+    ctx.onLog?.(
+      `✓ 阶段生成完成（耗时 ${elapsedSec}s · Token ${usage.inputTokens} in / ${usage.outputTokens} out · $${usage.estimatedCostUsd.toFixed(4)}）\n`,
+      'stdout'
+    );
 
     return {
       summary: parsed.summary || `[${this.config.id}] 完成 ${ctx.stageId}`,

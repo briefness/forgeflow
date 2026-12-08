@@ -165,11 +165,36 @@ function formatLogStageLabel(stageId: StageId): string {
 }
 
 function normalizeLogDisplayText(raw: string): string {
-  // Clean up historical JSON-escaped "\\n" / "\\\"" blocks from earlier JSON-wrapped runs so they render as readable multi-line text
-  if (raw.includes('"files"') && (raw.includes('\\n#') || raw.includes('\\n- ') || raw.includes('\\n\\n'))) {
-    return raw.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\t/g, '  ');
+  // Collapse any historical raw <<<FILE>>> or JSON "files" source-code dumps from older runs into concise 1-line operational receipts
+  let out = raw;
+  if (/<<<\s*FILE\b/i.test(out)) {
+    const firstMarkerIdx = out.search(/SUMMARY:|<<<\s*FILE\b/i);
+    if (firstMarkerIdx > 120) {
+      const prefix = out.slice(0, firstMarkerIdx);
+      const keptLines = prefix
+        .split(/\r?\n/)
+        .filter((l) => /^\s*(?:\[|▶|💭|⏳|📋|🔍|📄|✎|✓|✕|\$)/.test(l));
+      out = `${keptLines.join('\n')}${keptLines.length ? '\n' : ''}💭 模型已完成方案推理分析\n${out.slice(firstMarkerIdx)}`;
+    }
+    out = out.replace(
+      /<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>[ \t]*\r?\n([\s\S]*?)(?:<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>|(?=<<<\s*FILE\b)|$)/gi,
+      (_all, filePath: string, body: string) => {
+        const cleanPath = String(filePath).trim().replace(/^[`"']+|[`"']+$/g, '');
+        const lines = String(body).split(/\r?\n/).length;
+        return `✓ 已生成文件：${cleanPath}（${lines} 行 · 源码请切至「产物与源码」查看）\n`;
+      }
+    );
+  } else if (out.includes('"files"') && /"path"\s*:\s*"/.test(out)) {
+    const filePaths = [...out.matchAll(/"path"\s*:\s*"([^"\r\n]+)"/g)].map((m) => m[1]);
+    const kept = out
+      .split(/\r?\n/)
+      .filter((l) => /^\s*(?:\[|▶|💭|⏳|📋|🔍|📄|✎|✓|✕|\$)/.test(l));
+    const fileLines = filePaths.map(
+      (fp) => `✓ 已生成文件：${fp}（源码请切至「产物与源码」查看）`
+    );
+    out = [...kept, ...fileLines].join('\n');
   }
-  return raw;
+  return out;
 }
 
 interface MergedLogSection {
@@ -1662,7 +1687,7 @@ onBeforeUnmount(() => {
             <button
               v-for="tab in [
                 { id: 'files', label: `产物与源码 (${runDetail?.workspaceFiles.length ?? 0})` },
-                { id: 'logs', label: `AI 与终端实时流 (${mergedLogSections.length})` },
+                { id: 'logs', label: `运行日志 (${mergedLogSections.length})` },
                 { id: 'quality', label: `质量与四维验证${runDetail?.verificationReport ? ` (${runDetail.verificationReport.overallScore})` : runDetail?.qualityScorecard ? ` (${runDetail.qualityScorecard.overallScore})` : ''}` },
                 { id: 'ops', label: `线上运维与止损${openIncidentCount > 0 ? ` (${openIncidentCount})` : ''}` },
                 { id: 'repairs', label: `防死循环修复环 (${runDetail?.repairs.length ?? 0})` },
@@ -1915,11 +1940,11 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- Tab 1.5: Live Execution & AI Token Stream -->
+          <!-- Tab 1.5: Execution & Command Logs -->
           <div v-else-if="activeTab === 'logs'" class="space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs text-[var(--text-muted)]">
-                此处实时展示 <strong>AI 模型思考/写代码流</strong> 与 <strong>沙箱命令终端输出</strong>（若需查看结构化阶段步骤日志，请点右侧「全程留痕回放」）
+                记录阶段任务动作、文件生成回执、沙箱测试/构建命令输出与报错堆栈（生成的代码全文统一在「产物与源码」中查看，不在此堆砌）
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button

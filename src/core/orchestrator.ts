@@ -2184,7 +2184,7 @@ export class PipelineOrchestrator extends EventEmitter {
       },
     });
     this.invalidateWorkspaceView(project.workspacePath);
-    if (res.rawOutput) {
+    if (res.rawOutput && runner.info.kind === 'builtin') {
       this.appendLiveLog(
         run,
         ctx.stageId,
