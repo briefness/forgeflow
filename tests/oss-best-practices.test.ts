@@ -715,4 +715,90 @@ server.listen(port, '127.0.0.1');
       await app.gracefulShutdown('test-done');
     }
   });
+
+  it('registers first-class domestic LLM runners (api-deepseek & api-cn) and auto-falls back when strict domestic gateways reject response_format/stream_options', async () => {
+    let requestCount = 0;
+    const strictDomesticGateway = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c: Buffer) => {
+        body += c.toString('utf8');
+      });
+      req.on('end', () => {
+        requestCount += 1;
+        const parsed = JSON.parse(body) as {
+          response_format?: unknown;
+          stream_options?: unknown;
+        };
+        if (parsed.response_format || parsed.stream_options) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unsupported stream_options/response_format' } }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: '国内大模型直连成功生成 PRD',
+                    files: [{ path: '.pipeline/01-prd.md', content: '# 国内大模型 PRD\n' }],
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 120, completion_tokens: 60 },
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => strictDomesticGateway.listen(0, '127.0.0.1', resolve));
+    const gwPort = (strictDomesticGateway.address() as { port: number }).port;
+
+    const dataRoot = makeTempDir('ff-cn-llm-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataRoot, 'ff.sqlite'),
+      workspacesRoot: path.join(dataRoot, 'ws'),
+    });
+
+    try {
+      const summaries = app.runners.listConfigurableSummaries();
+      expect(summaries.map((s) => s.runnerId)).toEqual(
+        expect.arrayContaining(['api-deepseek', 'api-cn', 'api-openai', 'api-ollama'])
+      );
+
+      app.db.upsertRunnerConfig({
+        runnerId: 'api-cn',
+        apiKey: 'sk-cn-domestic-test-key',
+        baseUrl: `http://127.0.0.1:${gwPort}/v1`,
+        model: 'qwen-plus',
+        enabled: true,
+      });
+
+      const taskWs = makeTempDir('ff-cn-ws-');
+      const cnRunner = app.runners.get('api-cn');
+      expect(cnRunner.info.available).toBe(true);
+
+      const res = await cnRunner.runTask({
+        role: 'product-analyst',
+        stageId: 'S1_PRD_STACK',
+        projectName: '通义千问测试项目',
+        slug: 'qwen-test',
+        requirement: '做一个极简企业官网展示页',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: taskWs,
+      });
+
+      expect(requestCount).toBe(2);
+      expect(res.filesWritten).toContain('.pipeline/01-prd.md');
+      expect(fs.readFileSync(path.join(taskWs, '.pipeline/01-prd.md'), 'utf8')).toContain(
+        '# 国内大模型 PRD'
+      );
+    } finally {
+      strictDomesticGateway.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
 });

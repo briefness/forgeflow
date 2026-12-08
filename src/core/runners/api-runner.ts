@@ -135,6 +135,25 @@ function maskKeyHint(key: string | null | undefined): string | null {
   return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
 }
 
+function inferVendorLabel(provider: ApiRunnerConfig['provider'], baseUrl: string): string {
+  const lower = baseUrl.toLowerCase();
+  if (provider === 'ollama') return 'Ollama / Local';
+  if (provider === 'anthropic') return 'Anthropic Claude';
+  if (provider === 'gemini') return 'Google Gemini';
+  if (lower.includes('deepseek.com')) return 'DeepSeek 官方';
+  if (lower.includes('siliconflow.cn')) return '硅基流动';
+  if (lower.includes('dashscope.aliyuncs.com')) return '阿里云百炼 · 通义千问';
+  if (lower.includes('bigmodel.cn')) return '智谱 GLM';
+  if (lower.includes('moonshot.cn')) return '月之暗面 Kimi';
+  if (lower.includes('volces.com')) return '火山方舟 · 豆包';
+  if (lower.includes('hunyuan.cloud.tencent.com') || lower.includes('lkeap.cloud.tencent.com')) {
+    return '腾讯混元';
+  }
+  if (lower.includes('baidubce.com')) return '百度千帆';
+  if (lower.includes('openrouter.ai')) return 'OpenRouter';
+  return 'OpenAI 兼容接口';
+}
+
 class LiveStreamLogBuffer {
   private buf = '';
   private lastFlushMs = Date.now();
@@ -314,16 +333,17 @@ export class DirectApiAgentRunner implements AgentRunner {
 
   get info(): RunnerInfo {
     const eff = this.resolveEffective();
+    const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
     const detail = !eff.enabled
       ? '已在模型配置面板中手动停用'
       : eff.available
         ? eff.source === 'web-ui'
-          ? `已由控制台在线配置 (${eff.model})`
+          ? `已由控制台在线配置 (${vendor} · ${eff.model})`
           : eff.source === 'auto-detected'
             ? `已自动探测到本机在线服务 (${eff.baseUrl})`
-            : `已加载环境变量 ${this.config.envKey || this.config.baseUrlEnvKey} (${eff.model})`
+            : `已加载环境变量 ${this.config.envKey || this.config.baseUrlEnvKey} (${vendor} · ${eff.model})`
         : eff.requiresApiKey
-          ? `可在右上角「AI 模型配置」免重启填入密钥，或设置 ${this.config.envKey}`
+          ? `可在「AI 模型配置」免重启填入密钥，或设置 ${this.config.envKey}`
           : `启动本机 Ollama (11434) 或在「AI 模型配置」指定地址即可免 Key 使用`;
 
     return {
@@ -334,7 +354,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       description:
         this.config.provider === 'ollama'
           ? `免 API Key 直连本地 Ollama / vLLM / LM Studio (${eff.model})，流式实时输出代码`
-          : `直连 ${this.config.provider.toUpperCase()} 流式 API (${eff.model})，支持 Aider 式精准补丁与实时成本计量`,
+          : `直连 ${vendor} 流式 API (${eff.model})，支持 Aider 式精准补丁与实时成本计量`,
       detail,
       configurable: true,
       requiresApiKey: eff.requiresApiKey,
@@ -471,20 +491,25 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     if (this.config.provider === 'openai' || this.config.provider === 'ollama') {
       const cleanBase = validateLlmBaseUrl(baseUrl);
+      const vendor = inferVendorLabel(this.config.provider, cleanBase);
+      const isReasoningModel = /reasoner|\br1\b|qwq|thinking/i.test(model);
+      const baseMessages = [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ];
       const bodyPayload: Record<string, unknown> = {
         model,
         stream: true,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user },
-        ],
+        messages: baseMessages,
       };
+      if (!isReasoningModel) {
+        bodyPayload.response_format = { type: 'json_object' };
+      }
       if (!isLocalZeroCost) {
         bodyPayload.stream_options = { include_usage: true };
       }
 
-      const res = await fetchWithRetry(
+      let res = await fetchWithRetry(
         `${cleanBase}/chat/completions`,
         {
           method: 'POST',
@@ -496,9 +521,34 @@ export class DirectApiAgentRunner implements AgentRunner {
         },
         { signal, onLog, label: this.config.id }
       );
+
+      // Compatibility fallback for domestic OpenAI-compatible gateways (Volcengine Ark / Zhipu / Hunyuan / custom reasoning models)
+      // that reject response_format or stream_options with HTTP 400 / 422
+      if (
+        (res.status === 400 || res.status === 422) &&
+        (bodyPayload.response_format !== undefined || bodyPayload.stream_options !== undefined)
+      ) {
+        res = await fetchWithRetry(
+          `${cleanBase}/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              stream: true,
+              messages: baseMessages,
+            }),
+          },
+          { signal, onLog, label: this.config.id }
+        );
+      }
+
       if (!res.ok) {
         throw new Error(
-          `${isLocalZeroCost ? 'Ollama/Local' : 'OpenAI'} API error ${res.status}: ${redactSecrets(await res.text())}`
+          `${isLocalZeroCost ? 'Ollama/Local' : vendor} API error ${res.status}: ${redactSecrets(await res.text())}`
         );
       }
 

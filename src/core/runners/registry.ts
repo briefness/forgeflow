@@ -223,8 +223,36 @@ export class RunnerRegistry {
 
     this.registerApiRunner(
       new DirectApiAgentRunner({
+        id: 'api-deepseek',
+        name: 'DeepSeek / 硅基流动 API（国内直连）',
+        provider: 'openai',
+        envKey: 'DEEPSEEK_API_KEY',
+        modelEnvKey: 'DEEPSEEK_MODEL',
+        baseUrlEnvKey: 'DEEPSEEK_BASE_URL',
+        defaultModel: 'deepseek-chat',
+        defaultBaseUrl: 'https://api.deepseek.com/v1',
+        getRuntimeConfig,
+      })
+    );
+
+    this.registerApiRunner(
+      new DirectApiAgentRunner({
+        id: 'api-cn',
+        name: '通义千问 / 豆包 / 智谱 GLM / Kimi（国内大模型）',
+        provider: 'openai',
+        envKey: 'DASHSCOPE_API_KEY',
+        modelEnvKey: 'CN_LLM_MODEL',
+        baseUrlEnvKey: 'CN_LLM_BASE_URL',
+        defaultModel: 'qwen-plus',
+        defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        getRuntimeConfig,
+      })
+    );
+
+    this.registerApiRunner(
+      new DirectApiAgentRunner({
         id: 'api-openai',
-        name: 'OpenAI / DeepSeek / OpenRouter API',
+        name: 'OpenAI / OpenRouter API（海外直连）',
         provider: 'openai',
         envKey: 'OPENAI_API_KEY',
         modelEnvKey: 'OPENAI_MODEL',

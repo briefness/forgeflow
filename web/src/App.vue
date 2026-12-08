@@ -1163,9 +1163,9 @@ onBeforeUnmount(() => {
           @click="runnerModalOpen = true"
         >
           <div class="min-w-0">
-            <div class="text-xs font-semibold truncate">AI 模型与本地 Ollama</div>
+            <div class="text-xs font-semibold truncate">国内外大模型与本地 Ollama</div>
             <div class="text-[11px] text-[var(--text-muted)] truncate">
-              免重启配 Key · DeepSeek / OpenRouter / Ollama
+              DeepSeek / 千问 / 豆包 / 智谱 / Kimi / Ollama
             </div>
           </div>
           <span class="text-xs text-blue-600 dark:text-blue-400 shrink-0">配置</span>

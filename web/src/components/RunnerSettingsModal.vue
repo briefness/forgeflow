@@ -34,16 +34,85 @@ const drafts = reactive<
   >
 >({});
 
-const OPENAI_COMPAT_PRESETS: readonly {
+interface ProviderPreset {
   label: string;
   baseUrl: string;
   model: string;
-}[] = [
-  { label: 'OpenAI 官方', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
-  { label: 'DeepSeek 官方', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
-  { label: '硅基流动 SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
-];
+  hint?: string;
+}
+
+const PRESETS_BY_RUNNER: Readonly<Record<string, readonly ProviderPreset[]>> = {
+  'api-deepseek': [
+    {
+      label: 'DeepSeek-V3 官方 (deepseek-chat)',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+    },
+    {
+      label: 'DeepSeek-R1 深度推理 (deepseek-reasoner)',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-reasoner',
+    },
+    {
+      label: '硅基流动 · DeepSeek-V3',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'deepseek-ai/DeepSeek-V3',
+    },
+    {
+      label: '硅基流动 · Qwen2.5-Coder-32B',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'Qwen/Qwen2.5-Coder-32B-Instruct',
+    },
+  ],
+  'api-cn': [
+    {
+      label: '阿里云百炼 · 通义千问 Plus',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+    },
+    {
+      label: '阿里云百炼 · Qwen3-Coder 编程旗舰',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen3-coder-plus',
+    },
+    {
+      label: '智谱清言 · GLM-4.7',
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      model: 'glm-4.7',
+    },
+    {
+      label: '智谱 Coding Plan 专属套餐',
+      baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+      model: 'glm-4.7',
+    },
+    {
+      label: '月之暗面 · Kimi',
+      baseUrl: 'https://api.moonshot.cn/v1',
+      model: 'kimi-k3.1-pro',
+    },
+    {
+      label: '字节火山方舟 · 豆包',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      model: 'doubao-seed-2-0-pro',
+      hint: '火山方舟亦可在「模型名称」填入推理接入点 ID（如 ep-xxxxxx）',
+    },
+    {
+      label: '腾讯混元',
+      baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
+      model: 'hunyuan-turbos-latest',
+    },
+  ],
+  'api-openai': [
+    { label: 'OpenAI 官方 (gpt-4.1)', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
+    {
+      label: 'OpenRouter 全球聚合',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'anthropic/claude-sonnet-4',
+    },
+  ],
+};
+
+const presetHints = reactive<Record<string, string>>({});
 
 let cleanupDismiss: (() => void) | null = null;
 
@@ -73,11 +142,12 @@ async function loadSettings() {
   }
 }
 
-function applyOpenAiPreset(preset: { baseUrl: string; model: string }) {
-  const target = drafts['api-openai'];
+function applyRunnerPreset(runnerId: string, preset: ProviderPreset) {
+  const target = drafts[runnerId];
   if (!target) return;
   target.baseUrl = preset.baseUrl;
   target.model = preset.model;
+  presetHints[runnerId] = preset.hint ?? '';
 }
 
 async function handleSave(cfg: RunnerConfigSummary) {
@@ -193,10 +263,10 @@ watch(
     <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
       <div>
         <h1 id="runner-settings-title" class="text-lg font-semibold tracking-tight">
-          AI 模型与本地 Ollama 免重启配置
+          国内外大模型 API 与本地 Ollama 免重启配置
         </h1>
         <p class="text-xs text-[var(--text-muted)] mt-0.5">
-          在线配置 OpenAI / DeepSeek / OpenRouter / Claude / Gemini 或免 Key 本地 Ollama（密钥落盘自动加密，即时生效且支持实时流式输出）
+          原生直连国内主流厂商（DeepSeek / 阿里云通义千问 / 字节豆包 / 智谱 GLM / Kimi / 硅基流动 / 混元）、海外官方 API 与免 Key 本地 Ollama
         </p>
       </div>
       <button
@@ -262,18 +332,29 @@ watch(
           </div>
         </div>
 
-        <!-- Quick Presets for OpenAI-compatible providers (DeepSeek / OpenRouter / SiliconFlow) -->
-        <div v-if="cfg.runnerId === 'api-openai'" class="flex flex-wrap items-center gap-1.5 text-xs">
-          <span class="text-[11px] text-[var(--text-muted)]">一键填入兼容厂商：</span>
-          <button
-            v-for="preset in OPENAI_COMPAT_PRESETS"
-            :key="preset.label"
-            type="button"
-            class="h-6 px-2 rounded-md text-[11px] bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10"
-            @click="applyOpenAiPreset(preset)"
-          >
-            {{ preset.label }}
-          </button>
+        <!-- Quick Presets for Domestic & OpenAI-compatible providers -->
+        <div v-if="PRESETS_BY_RUNNER[cfg.runnerId]" class="space-y-1">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="text-[11px] text-[var(--text-muted)]">一键切换厂商预设：</span>
+            <button
+              v-for="preset in PRESETS_BY_RUNNER[cfg.runnerId]"
+              :key="preset.label"
+              type="button"
+              class="h-6 px-2 rounded-md text-[11px] ring-1 transition"
+              :class="
+                drafts[cfg.runnerId]?.baseUrl === preset.baseUrl &&
+                drafts[cfg.runnerId]?.model === preset.model
+                  ? 'bg-blue-600 text-white ring-blue-600 font-medium'
+                  : 'bg-[var(--surface)] ring-slate-500/20 hover:bg-slate-500/10'
+              "
+              @click="applyRunnerPreset(cfg.runnerId, preset)"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+          <div v-if="presetHints[cfg.runnerId]" class="text-[11px] text-amber-700 dark:text-amber-300">
+            {{ presetHints[cfg.runnerId] }}
+          </div>
         </div>
 
         <div v-if="drafts[cfg.runnerId]" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
