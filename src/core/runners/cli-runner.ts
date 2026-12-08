@@ -364,8 +364,14 @@ export function buildStagePrompt(
       designHint =
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
     }
+    const isVisualShowcaseOnly = /纯页面|纯前端|静态页|只是看样式|只看样式|看效果|landing\s*page|ui\s*only/i.test(
+      ctx.requirement
+    );
+    const showcaseHint = isVisualShowcaseOnly
+      ? ' Note: The user explicitly requested a lightweight visual/UI showcase ("纯页面/看样式效果") — keep backend endpoints and SQLite DDL ultra-minimal (1–2 simple tables max) instead of over-engineering complex backend matching engines!'
+      : '';
     lines.push(
-      `\nWrite .pipeline/02-spec.md (architecture, full user-journey API contracts supporting the UX completions in 01-prd.md — including filtering/status transitions/human-readable validation errors & non-Goal boundaries — plus measurable acceptance criteria AC-1..AC-N) and .pipeline/schema.sql (DDL).${designHint}`
+      `\nWrite .pipeline/02-spec.md (keep it crisp and focused at 80–160 lines max: architecture overview, concise API contracts supporting 01-prd.md, non-goal boundaries, and measurable acceptance criteria AC-1..AC-8) and .pipeline/schema.sql (clean, concise DDL).${showcaseHint}${designHint}`
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(

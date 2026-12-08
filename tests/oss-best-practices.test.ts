@@ -915,4 +915,124 @@ server.listen(port, '127.0.0.1');
       await app.gracefulShutdown('test-done');
     }
   });
+
+  it('parses zero-escape <<<FILE>>> blocks, salvages truncated JSON streams, and auto-continues on finish_reason=length', async () => {
+    // 1. Zero-escape fenced file blocks with raw HTML quotes & JS template literals
+    const rawFenced = [
+      'SUMMARY: 输出 S2 架构契约与赛博交易原型',
+      '<<<FILE: .pipeline/02-spec.md>>>',
+      '# 虚拟币官网 S2 架构规格',
+      '- AC-1: 首屏展示 BTC/USDT 行情与K线',
+      '<<<END_FILE>>>',
+      '<<<FILE: .pipeline/design-prototype.html>>>',
+      '<!DOCTYPE html><html><body><h1 data-pair="BTC/USDT">Crypto "Pro"</h1></body></html>',
+      '<<<END_FILE>>>',
+    ].join('\n');
+    const parsedFenced = parseStructuredJson(rawFenced);
+    expect(parsedFenced.summary).toBe('输出 S2 架构契约与赛博交易原型');
+    expect(parsedFenced.files).toHaveLength(2);
+    expect(parsedFenced.files[1]!.content).toContain('data-pair="BTC/USDT"');
+
+    // 2. Salvage partial/truncated JSON when an upstream model ran out of max_tokens mid-string
+    const truncatedJson =
+      '{\n  "summary": "S2 Spec",\n  "files": [\n    {\n      "path": ".pipeline/02-spec.md",\n      "content": "# 虚拟币交易官网 S2 架构与数据库规格\\n\\n## 1. 核心架构概览\\n采用前后端一体轻量架构，内置 5 个热门币种与实时 K 线展示，满足 AC-1..AC-6 全部验收标准。\\n\\n### 7.5 K线接口：`openTime`、`high`、';
+    const salvaged = parseStructuredJson(truncatedJson);
+    expect(salvaged.files).toHaveLength(1);
+    expect(salvaged.files[0]!.path).toBe('.pipeline/02-spec.md');
+    expect(salvaged.files[0]!.content).toContain('AC-1..AC-6');
+
+    // 3. Auto-continuation when SSE returns finish_reason="length" on turn 1
+    let turnNo = 0;
+    const seenPayloads: { max_tokens?: number; reasoning_effort?: string }[] = [];
+    const continuationServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c: Buffer) => {
+        body += c.toString('utf8');
+      });
+      req.on('end', () => {
+        turnNo += 1;
+        seenPayloads.push(JSON.parse(body) as { max_tokens?: number; reasoning_effort?: string });
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        if (turnNo === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      'SUMMARY: Auto-stitched S2 spec\n<<<FILE: .pipeline/02-spec.md>>>\n# Part 1 Architecture\n',
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: {}, finish_reason: 'length' }],
+              usage: { prompt_tokens: 100, completion_tokens: 4096 },
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: { content: '## Part 2 Acceptance Criteria\n- AC-1: Ready\n<<<END_FILE>>>\n' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 200, completion_tokens: 120 },
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => continuationServer.listen(0, '127.0.0.1', resolve));
+    const port = (continuationServer.address() as { port: number }).port;
+
+    const dataRoot = makeTempDir('ff-cont-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataRoot, 'ff.sqlite'),
+      workspacesRoot: path.join(dataRoot, 'ws'),
+    });
+
+    try {
+      app.db.upsertRunnerConfig({
+        runnerId: 'api-cn',
+        apiKey: 'ark-cont-key',
+        baseUrl: `http://127.0.0.1:${port}/api/plan/v3`,
+        model: 'ark-code-latest',
+        enabled: true,
+      });
+
+      const ws = makeTempDir('ff-cont-ws-');
+      const res = await app.runners.get('api-cn').runTask({
+        role: 'solution-architect',
+        stageId: 'S2_ARCH_DB',
+        projectName: '虚拟币官网',
+        slug: 'crypto-site',
+        requirement: '虚拟币官网，web端，纯页面即可，我只是看样式和效果',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: ws,
+      });
+
+      expect(turnNo).toBe(2);
+      expect(seenPayloads[0]?.max_tokens).toBe(16384);
+      expect(seenPayloads[0]?.reasoning_effort).toBe('low');
+      expect(res.filesWritten).toContain('.pipeline/02-spec.md');
+      const specText = fs.readFileSync(path.join(ws, '.pipeline/02-spec.md'), 'utf8');
+      expect(specText).toContain('# Part 1 Architecture');
+      expect(specText).toContain('## Part 2 Acceptance Criteria');
+    } finally {
+      continuationServer.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
 });

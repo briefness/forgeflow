@@ -1529,7 +1529,16 @@ onBeforeUnmount(() => {
             class="flex flex-wrap items-center gap-2 pt-0.5"
           >
             <button
-              v-if="alternateReadyRealRunner"
+              v-if="selectedProjectRunnerInfo?.available"
+              type="button"
+              :disabled="actionBusy"
+              class="h-8 px-3 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 transition"
+              @click="handleResumeRun"
+            >
+              使用当前引擎（{{ selectedProjectRunnerInfo.name }}）从 {{ runDetail.run.currentStage }} 重试续跑
+            </button>
+            <button
+              v-else-if="alternateReadyRealRunner"
               type="button"
               :disabled="actionBusy"
               class="h-8 px-3 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 transition"

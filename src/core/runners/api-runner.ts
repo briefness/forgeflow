@@ -538,7 +538,8 @@ export class DirectApiAgentRunner implements AgentRunner {
         'You are an independent read-only adversarial code reviewer. Output valid JSON only.',
         reviewPrompt,
         ctx.signal,
-        ctx.onLog
+        ctx.onLog,
+        { jsonMode: true }
       );
       return {
         summary: `[${this.config.id}] 独立对抗式代码审查完成`,
@@ -550,9 +551,13 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const systemPrompt = [
       'You are an autonomous software engineering agent inside ForgeFlow.',
-      'Respond ONLY with a valid JSON object matching this exact schema:',
-      '{ "summary": "string", "rootCause": "optional string", "patches": [{ "path": "existing/file.ts", "edits": [{ "search": "exact existing snippet", "replace": "new snippet" }] }], "files": [{ "path": "new/file.ts", "content": "full file content" }] }',
-      'Prefer "patches" (Aider-style exact SEARCH/REPLACE edits) when modifying existing files to minimize tokens and avoid accidental truncation. Use "files" for newly created files. Never use placeholders like "// TODO" or "// rest unchanged".',
+      'Output your deliverables directly using zero-escape fenced file blocks (write raw file contents verbatim without JSON escaping):',
+      'SUMMARY: <one concise sentence summarizing what you produced>',
+      'ROOT_CAUSE: <optional one-line root cause when repairing a bug>',
+      '<<<FILE: relative/path/to/file.ext>>>',
+      '<full raw file content — NEVER use placeholders like "// TODO" or "// rest unchanged", and do NOT wrap inside triple backticks>',
+      '<<<END_FILE>>>',
+      'When modifying a small region of an existing file, you may use Aider SEARCH/REPLACE blocks (`FILE: existing/file.ts` followed by `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`).',
     ].join('\n');
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
@@ -868,32 +873,107 @@ export class DirectApiAgentRunner implements AgentRunner {
     system: string,
     user: string,
     signal?: AbortSignal,
-    onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void
+    onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void,
+    options?: { jsonMode?: boolean }
   ): Promise<{ text: string; usage: AgentUsageMetrics }> {
+    const conversation: { role: 'user' | 'assistant'; content: string }[] = [
+      { role: 'user', content: user },
+    ];
+    let combinedText = '';
+    const totalUsage: AgentUsageMetrics = {
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    const maxContinuations = 2;
+
+    for (let turn = 0; turn <= maxContinuations; turn += 1) {
+      const turnRes = await this.callProviderSingleTurn(
+        apiKey,
+        baseUrl,
+        model,
+        system,
+        conversation,
+        signal,
+        onLog,
+        options
+      );
+      combinedText += turnRes.text;
+      totalUsage.inputTokens += turnRes.usage.inputTokens;
+      totalUsage.outputTokens += turnRes.usage.outputTokens;
+      totalUsage.estimatedCostUsd = Number(
+        (totalUsage.estimatedCostUsd + turnRes.usage.estimatedCostUsd).toFixed(4)
+      );
+
+      const hitLengthCeiling =
+        turnRes.finishReason === 'length' ||
+        turnRes.finishReason === 'max_tokens' ||
+        turnRes.finishReason === 'MAX_TOKENS';
+      if (!hitLengthCeiling || !turnRes.text.trim() || turn === maxContinuations) {
+        break;
+      }
+
+      onLog?.(
+        `\n[${this.config.id}] 单轮输出达到 max_tokens 上限，正在自动无缝续写 (${turn + 1}/${maxContinuations})...\n`,
+        'stdout'
+      );
+      conversation.push(
+        { role: 'assistant', content: turnRes.text },
+        {
+          role: 'user',
+          content:
+            'Your previous output reached max_tokens and was cut off mid-stream. Continue outputting IMMEDIATELY from the exact character where you stopped. Do NOT repeat earlier text and do NOT add any preamble.',
+        }
+      );
+    }
+
+    return {
+      text: combinedText || '{}',
+      usage: totalUsage,
+    };
+  }
+
+  private async callProviderSingleTurn(
+    apiKey: string,
+    baseUrl: string,
+    model: string,
+    system: string,
+    conversation: { role: 'user' | 'assistant'; content: string }[],
+    signal?: AbortSignal,
+    onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void,
+    options?: { jsonMode?: boolean }
+  ): Promise<{ text: string; finishReason: string | null; usage: AgentUsageMetrics }> {
     const isLocalZeroCost = this.config.provider === 'ollama';
     const effectiveProtocol: ApiRunnerConfig['provider'] =
       this.config.provider === 'openai' && isAnthropicProtocolUrl(baseUrl)
         ? 'anthropic'
         : this.config.provider;
+    const totalPromptChars =
+      system.length + conversation.reduce((acc, m) => acc + m.content.length, 0);
 
     if (effectiveProtocol === 'openai' || effectiveProtocol === 'ollama') {
       const cleanBase = normalizeOpenAiCompatibleBaseUrl(baseUrl);
       const vendor = inferVendorLabel(effectiveProtocol, cleanBase);
       const isReasoningModel = /reasoner|\br1\b|qwq|thinking|ark-code/i.test(model);
-      const baseMessages = [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ];
+      const maxOutputTokens = Math.max(
+        4096,
+        Number(process.env.OPENAI_MAX_TOKENS ?? 16384) || 16384
+      );
+      const baseMessages = [{ role: 'system', content: system }, ...conversation];
       const bodyPayload: Record<string, unknown> = {
         model,
         stream: true,
         messages: baseMessages,
       };
-      if (!isReasoningModel) {
-        bodyPayload.response_format = { type: 'json_object' };
-      }
       if (!isLocalZeroCost) {
+        bodyPayload.max_tokens = maxOutputTokens;
         bodyPayload.stream_options = { include_usage: true };
+      }
+      if (!isLocalZeroCost && (cleanBase.includes('volces.com') || isReasoningModel)) {
+        bodyPayload.reasoning_effort = 'low';
+      }
+      if (options?.jsonMode && !isReasoningModel) {
+        bodyPayload.response_format = { type: 'json_object' };
       }
 
       let res = await fetchWithRetry(
@@ -909,12 +989,29 @@ export class DirectApiAgentRunner implements AgentRunner {
         { signal, onLog, streamMode: true, label: this.config.id }
       );
 
-      // Compatibility fallback for domestic OpenAI-compatible gateways (Volcengine Ark / Zhipu / Hunyuan / custom reasoning models)
-      // that reject response_format or stream_options with HTTP 400 / 422
-      if (
-        (res.status === 400 || res.status === 422) &&
-        (bodyPayload.response_format !== undefined || bodyPayload.stream_options !== undefined)
-      ) {
+      // Tier-1 fallback: strip optional parameters (stream_options / reasoning_effort / response_format) & clamp max_tokens to 8192
+      if (res.status === 400 || res.status === 422) {
+        res = await fetchWithRetry(
+          `${cleanBase}/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              stream: true,
+              ...(isLocalZeroCost ? {} : { max_tokens: 8192 }),
+              messages: baseMessages,
+            }),
+          },
+          { signal, onLog, streamMode: true, label: this.config.id }
+        );
+      }
+
+      // Tier-2 fallback: pure minimal OpenAI Chat Completions payload (for o-series / strict gateways rejecting max_tokens)
+      if (res.status === 400 || res.status === 422) {
         res = await fetchWithRetry(
           `${cleanBase}/chat/completions`,
           {
@@ -942,6 +1039,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       const ct = (res.headers.get('content-type') ?? '').toLowerCase();
       if (ct.includes('text/event-stream')) {
         let fullText = '';
+        let finishReason: string | null = null;
         let inputTokens = 0;
         let outputTokens = 0;
         let streamApiError: string | null = null;
@@ -955,6 +1053,7 @@ export class DirectApiAgentRunner implements AgentRunner {
               const chunk = JSON.parse(data) as {
                 error?: { message?: string; code?: string };
                 choices?: {
+                  finish_reason?: string | null;
                   delta?: { content?: string; reasoning_content?: string };
                   message?: { content?: string };
                 }[];
@@ -964,11 +1063,15 @@ export class DirectApiAgentRunner implements AgentRunner {
                 streamApiError = `${vendor} stream error: ${redactSecrets(chunk.error.message)}`;
                 return;
               }
-              const delta = chunk.choices?.[0]?.delta;
+              const choice = chunk.choices?.[0];
+              if (choice?.finish_reason) {
+                finishReason = choice.finish_reason;
+              }
+              const delta = choice?.delta;
               if (delta?.reasoning_content) {
                 logBuf.push(delta.reasoning_content);
               }
-              const piece = delta?.content ?? chunk.choices?.[0]?.message?.content ?? '';
+              const piece = delta?.content ?? choice?.message?.content ?? '';
               if (piece) {
                 fullText += piece;
                 logBuf.push(piece);
@@ -988,11 +1091,12 @@ export class DirectApiAgentRunner implements AgentRunner {
           throw new Error(streamApiError);
         }
 
-        if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+        if (inputTokens === 0) inputTokens = Math.ceil(totalPromptChars / 4);
         if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
 
         return {
-          text: fullText || '{}',
+          text: fullText,
+          finishReason,
           usage: {
             inputTokens,
             outputTokens,
@@ -1005,16 +1109,17 @@ export class DirectApiAgentRunner implements AgentRunner {
 
       const json = (await res.json()) as {
         error?: { message?: string };
-        choices?: { message?: { content?: string } }[];
+        choices?: { finish_reason?: string | null; message?: { content?: string } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
       if (json.error?.message) {
         throw new Error(`${vendor} API error: ${redactSecrets(json.error.message)}`);
       }
-      const inputTokens = json.usage?.prompt_tokens ?? Math.ceil((system.length + user.length) / 4);
+      const inputTokens = json.usage?.prompt_tokens ?? Math.ceil(totalPromptChars / 4);
       const outputTokens = json.usage?.completion_tokens ?? 0;
       return {
-        text: json.choices?.[0]?.message?.content ?? '{}',
+        text: json.choices?.[0]?.message?.content ?? '',
+        finishReason: json.choices?.[0]?.finish_reason ?? null,
         usage: {
           inputTokens,
           outputTokens,
@@ -1035,7 +1140,7 @@ export class DirectApiAgentRunner implements AgentRunner {
         max_tokens: maxTokens,
         stream: true,
         system,
-        messages: [{ role: 'user', content: user }],
+        messages: conversation,
       });
       let res = await fetchWithRetry(
         messagesUrl,
@@ -1074,6 +1179,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       const ct = (res.headers.get('content-type') ?? '').toLowerCase();
       if (ct.includes('text/event-stream')) {
         let fullText = '';
+        let finishReason: string | null = null;
         let inputTokens = 0;
         let outputTokens = 0;
         const logBuf = new LiveStreamLogBuffer(onLog);
@@ -1086,7 +1192,7 @@ export class DirectApiAgentRunner implements AgentRunner {
               const ev = JSON.parse(data) as {
                 type?: string;
                 message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-                delta?: { type?: string; text?: string; thinking?: string };
+                delta?: { type?: string; text?: string; thinking?: string; stop_reason?: string | null };
                 usage?: { output_tokens?: number };
               };
               if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) {
@@ -1099,8 +1205,13 @@ export class DirectApiAgentRunner implements AgentRunner {
                   fullText += ev.delta.text;
                   logBuf.push(ev.delta.text);
                 }
-              } else if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
-                outputTokens = ev.usage.output_tokens;
+              } else if (ev.type === 'message_delta') {
+                if (ev.delta?.stop_reason) {
+                  finishReason = ev.delta.stop_reason;
+                }
+                if (ev.usage?.output_tokens) {
+                  outputTokens = ev.usage.output_tokens;
+                }
               }
             } catch {
               // ignore malformed SSE chunk
@@ -1110,11 +1221,12 @@ export class DirectApiAgentRunner implements AgentRunner {
         );
         logBuf.flush(true);
 
-        if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+        if (inputTokens === 0) inputTokens = Math.ceil(totalPromptChars / 4);
         if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
 
         return {
-          text: fullText || '{}',
+          text: fullText,
+          finishReason,
           usage: {
             inputTokens,
             outputTokens,
@@ -1124,13 +1236,15 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
 
       const json = (await res.json()) as {
+        stop_reason?: string | null;
         content?: { type: string; text?: string }[];
         usage?: { input_tokens?: number; output_tokens?: number };
       };
       const inputTokens = json.usage?.input_tokens ?? 0;
       const outputTokens = json.usage?.output_tokens ?? 0;
       return {
-        text: json.content?.find((b) => b.type === 'text')?.text ?? '{}',
+        text: json.content?.find((b) => b.type === 'text')?.text ?? '',
+        finishReason: json.stop_reason ?? null,
         usage: {
           inputTokens,
           outputTokens,
@@ -1150,8 +1264,13 @@ export class DirectApiAgentRunner implements AgentRunner {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: { responseMimeType: 'application/json' },
+          contents: conversation.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+          ...(options?.jsonMode
+            ? { generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 16384 } }
+            : { generationConfig: { maxOutputTokens: 16384 } }),
         }),
       },
       { signal, onLog, streamMode: true, label: this.config.id }
@@ -1163,6 +1282,7 @@ export class DirectApiAgentRunner implements AgentRunner {
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     if (ct.includes('text/event-stream')) {
       let fullText = '';
+      let finishReason: string | null = null;
       let inputTokens = 0;
       let outputTokens = 0;
       const logBuf = new LiveStreamLogBuffer(onLog);
@@ -1173,11 +1293,17 @@ export class DirectApiAgentRunner implements AgentRunner {
           if (!data || data === '[DONE]') return;
           try {
             const chunk = JSON.parse(data) as {
-              candidates?: { content?: { parts?: { text?: string }[] } }[];
+              candidates?: {
+                finishReason?: string | null;
+                content?: { parts?: { text?: string }[] };
+              }[];
               usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
             };
-            const piece =
-              chunk.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+            const cand = chunk.candidates?.[0];
+            if (cand?.finishReason) {
+              finishReason = cand.finishReason;
+            }
+            const piece = cand?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
             if (piece) {
               fullText += piece;
               logBuf.push(piece);
@@ -1194,11 +1320,12 @@ export class DirectApiAgentRunner implements AgentRunner {
       );
       logBuf.flush(true);
 
-      if (inputTokens === 0) inputTokens = Math.ceil((system.length + user.length) / 4);
+      if (inputTokens === 0) inputTokens = Math.ceil(totalPromptChars / 4);
       if (outputTokens === 0) outputTokens = Math.ceil(fullText.length / 4);
 
       return {
-        text: fullText || '{}',
+        text: fullText,
+        finishReason,
         usage: {
           inputTokens,
           outputTokens,
@@ -1210,18 +1337,21 @@ export class DirectApiAgentRunner implements AgentRunner {
     const rawJson = await res.json();
     const items = Array.isArray(rawJson) ? rawJson : [rawJson];
     let fullText = '';
+    let finishReason: string | null = null;
     let inputTokens = 0;
     let outputTokens = 0;
     for (const item of items as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      candidates?: { finishReason?: string | null; content?: { parts?: { text?: string }[] } }[];
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     }[]) {
       fullText += item.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      finishReason = item.candidates?.[0]?.finishReason ?? finishReason;
       inputTokens = item.usageMetadata?.promptTokenCount ?? inputTokens;
       outputTokens = item.usageMetadata?.candidatesTokenCount ?? outputTokens;
     }
     return {
-      text: fullText || '{}',
+      text: fullText,
+      finishReason,
       usage: {
         inputTokens,
         outputTokens,
@@ -1231,14 +1361,118 @@ export class DirectApiAgentRunner implements AgentRunner {
   }
 }
 
+function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
+  if (!/<<<FILE:\s*[^\r\n>]+>>>/.test(text)) {
+    return null;
+  }
+  const summaryMatch = text.match(/^\s*SUMMARY:\s*(.+)$/m);
+  const rootCauseMatch = text.match(/^\s*ROOT_CAUSE:\s*(.+)$/m);
+  const files: { path: string; content: string }[] = [];
+  const blockRegex = /<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n([\s\S]*?)(?:<<<END_FILE>>>|$)/g;
+  let match: RegExpExecArray | null = blockRegex.exec(text);
+  while (match) {
+    const filePath = match[1]?.trim() ?? '';
+    let body = match[2] ?? '';
+    if (!filePath.toLowerCase().endsWith('.md')) {
+      const strippedFence = body.trim().match(/^```[\w-]*\r?\n([\s\S]*?)\r?\n```$/);
+      if (strippedFence?.[1] !== undefined) {
+        body = `${strippedFence[1]}\n`;
+      }
+    }
+    if (filePath && body.trim().length > 0) {
+      const existingIdx = files.findIndex((f) => f.path === filePath);
+      if (existingIdx >= 0) {
+        files[existingIdx] = { path: filePath, content: body };
+      } else {
+        files.push({ path: filePath, content: body });
+      }
+    }
+    match = blockRegex.exec(text);
+  }
+
+  const patches = parseSearchReplaceBlocks(text);
+  if (files.length === 0 && patches.length === 0) {
+    return null;
+  }
+  return {
+    summary: summaryMatch?.[1]?.trim() || `Generated ${files.length} file(s)`,
+    rootCause: rootCauseMatch?.[1]?.trim(),
+    files,
+    patches,
+  };
+}
+
+function salvageFilesFromTruncatedJson(text: string): StructuredFileResponse | null {
+  const start = text.indexOf('{');
+  if (start < 0 || !/"files"\s*:\s*\[/.test(text)) {
+    return null;
+  }
+  const slice = text.slice(start);
+  const files: { path: string; content: string }[] = [];
+  // Match complete JSON file objects {"path": "...", "content": "..."}
+  const completeRegex =
+    /"path"\s*:\s*"((?:[^"\\]|\\.)+)"\s*,\s*"content"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  let m: RegExpExecArray | null = completeRegex.exec(slice);
+  let lastEnd = 0;
+  while (m) {
+    try {
+      const p = JSON.parse(`"${m[1]}"`) as string;
+      const c = JSON.parse(`"${m[2]}"`) as string;
+      if (p && c) files.push({ path: p, content: c });
+      lastEnd = m.index + m[0].length;
+    } catch {
+      // skip malformed pair
+    }
+    m = completeRegex.exec(slice);
+  }
+
+  // Also salvage a trailing unterminated "path": "...", "content": "...<EOF>
+  const remainder = slice.slice(lastEnd);
+  const trailingMatch = remainder.match(
+    /"path"\s*:\s*"((?:[^"\\]|\\.)+)"\s*,\s*"content"\s*:\s*"([\s\S]+)$/
+  );
+  if (trailingMatch?.[1] && trailingMatch[2]) {
+    const rawTrailing = trailingMatch[2].replace(/\\$/, '');
+    try {
+      const p = JSON.parse(`"${trailingMatch[1]}"`) as string;
+      const c = JSON.parse(`"${rawTrailing}"`) as string;
+      if (p && c.trim().length >= 80 && !files.some((f) => f.path === p)) {
+        files.push({ path: p, content: `${c}\n` });
+      }
+    } catch {
+      // ignore if unrecoverable escape sequence
+    }
+  }
+
+  if (files.length === 0) return null;
+  const summaryMatch = slice.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  let summary = `Recovered ${files.length} file(s) from partial JSON stream`;
+  if (summaryMatch?.[1]) {
+    try {
+      summary = JSON.parse(`"${summaryMatch[1]}"`) as string;
+    } catch {
+      // keep default summary
+    }
+  }
+  return { summary, files, patches: [] };
+}
+
 export function parseStructuredJson(raw: string): StructuredFileResponse {
   const withoutThinking = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  // 1. Primary zero-escape fenced file protocol (<<<FILE: path>>> ... <<<END_FILE>>>)
+  const fenced = parseFencedFileBlocks(withoutThinking);
+  if (fenced) {
+    return fenced;
+  }
+
   const cleaned = withoutThinking
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/```\s*$/, '')
     .trim();
 
+  // 2. Standard JSON structured response ({ summary, files, patches })
   let parsed: Partial<StructuredFileResponse> & { files?: unknown };
   try {
     parsed = JSON.parse(cleaned) as Partial<StructuredFileResponse>;
@@ -1249,18 +1483,26 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
       try {
         parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<StructuredFileResponse>;
       } catch {
+        const salvaged = salvageFilesFromTruncatedJson(cleaned);
+        if (salvaged) return salvaged;
         const blockPatches = parseSearchReplaceBlocks(withoutThinking);
         if (blockPatches.length > 0) {
           return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
         }
-        throw new Error('LLM API returned non-JSON structured output');
+        throw new Error(
+          `模型输出未包含可解析的文件块或完整 JSON（可能是模型单次 max_tokens 截断，前 160 字：${cleaned.slice(0, 160)}）`
+        );
       }
     } else {
+      const salvaged = salvageFilesFromTruncatedJson(cleaned);
+      if (salvaged) return salvaged;
       const blockPatches = parseSearchReplaceBlocks(withoutThinking);
       if (blockPatches.length > 0) {
         return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches: blockPatches };
       }
-      throw new Error('LLM API returned non-JSON structured output');
+      throw new Error(
+        `模型输出未包含可解析的文件块或 JSON（前 160 字：${cleaned.slice(0, 160)}）`
+      );
     }
   }
 
