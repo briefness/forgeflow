@@ -32,6 +32,18 @@ const GATE_SEVERITY_RANK: Record<GateLayer, number> = {
 };
 
 /**
+ * Returns true when a repair either passed all active gates (`nextLayer === null`)
+ * or strictly advanced past the failing gate layer without regressing to an earlier layer.
+ */
+export function hasGateLayerProgressed(
+  previousLayer: GateLayer,
+  nextLayer: GateLayer | null
+): boolean {
+  if (nextLayer === null) return true;
+  return GATE_SEVERITY_RANK[nextLayer] > GATE_SEVERITY_RANK[previousLayer];
+}
+
+/**
  * Escalates repair strategy across attempts so the agent doesn't repeat the same blind spot
  * or stack messy band-aid patches on top of earlier failed patches.
  */
@@ -184,8 +196,11 @@ export class RepairLoopGuard {
     limits?: { maxFilesPerRepair?: number; maxLinesPerRepair?: number }
   ) {
     this.visitedStates.add(initialStateHash);
-    this.maxFilesPerRepair = limits?.maxFilesPerRepair ?? 6;
-    this.maxLinesPerRepair = limits?.maxLinesPerRepair ?? 250;
+    // Note: DirectApiAgentRunner applies full-file <<<FILE>>> replacements where unified git diff
+    // counts BOTH deleted (-) and added (+) lines (e.g. replacing a 150-line file with 320 lines = 470 diff lines).
+    // 8 files / 800 diff lines accommodates 1-2 full modular file replacements while still catching >900-line runaway rewrites.
+    this.maxFilesPerRepair = limits?.maxFilesPerRepair ?? 8;
+    this.maxLinesPerRepair = limits?.maxLinesPerRepair ?? 800;
   }
 
   recordInitialFailure(layer: GateLayer, rawError: string): string {

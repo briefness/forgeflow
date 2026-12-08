@@ -377,4 +377,198 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
       app.db.close();
     }
   });
+
+  it('defers shared acceptance tests across multi-slice S4, allows 463-line 1-file repairs, and resumes cleanly after GATE_LOOP_GUARD approval', async () => {
+    const root = makeTempDir('ff-multislice-loopguard-');
+    const db = new ForgeFlowDB(path.join(root, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    const coderCalls: string[] = [];
+
+    const multiSliceRunner: AgentRunner = {
+      info: {
+        id: 'sim-multislice-loop',
+        name: 'Multi-Slice & LoopGuard Resume Sim',
+        kind: 'builtin',
+        available: true,
+        description: 'Tests multi-slice S4 deferral, 463-line 1-file fix, and GATE_LOOP_GUARD checkpoint resume',
+        detail: 'test',
+      },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        if (ctx.stageId === 'S3_TASKS_TESTS') {
+          const res = await base.runTask(ctx);
+          const acFile = path.join(ctx.workspacePath, 'tests/acceptance.test.mjs');
+          const acOrig = fs.readFileSync(acFile, 'utf8');
+          fs.writeFileSync(
+            acFile,
+            `import { getMarketTick } from '../src/market-feed.mjs';\n${acOrig}\ntest('AC-4: TASK-02 market feed export works', () => { assert.equal(getMarketTick().symbol, 'BTCUSDT'); });\n`,
+            'utf8'
+          );
+          const tasks = [
+            {
+              id: 'TASK-01',
+              title: '基础行情核心模块',
+              scope: 'backend',
+              description: '实现基础存储与核心行情结构',
+              acceptanceCriteria: ['AC-1', 'AC-2'],
+              testFiles: ['tests/acceptance.test.mjs'],
+            },
+            {
+              id: 'TASK-02',
+              title: '实时盘口聚合输出',
+              scope: 'backend',
+              description: '导出 getMarketTick 供全量验收测试调用',
+              acceptanceCriteria: ['AC-3', 'AC-4'],
+              testFiles: ['tests/acceptance.test.mjs'],
+            },
+          ];
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, '.pipeline/03-tasks.json'),
+            `${JSON.stringify({ iterationNo: ctx.iterationNo, tasks }, null, 2)}\n`,
+            'utf8'
+          );
+          return res;
+        }
+
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+          coderCalls.push(ctx.slice?.id ?? 'UNKNOWN');
+          if (ctx.slice?.id === 'TASK-01') {
+            const res = await base.runTask(ctx);
+            const brokenLines = [
+              '/** Core market helpers for TASK-01. */',
+              ...Array.from({ length: 118 }, (_, i) => `export const coreMetric${i} = ${i};`),
+              'export const truncatedCall = (',
+            ];
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'src/market-core.mjs'),
+              `${brokenLines.join('\n')}\n`,
+              'utf8'
+            );
+            return { ...res, filesWritten: [...res.filesWritten, 'src/market-core.mjs'] };
+          }
+
+          const brokenFeedLines = [
+            '/** Real-time market feed module for TASK-02. */',
+            ...Array.from({ length: 448 }, (_, i) => `const feedSlot${i} = ${i};`),
+            'export function getMarketTick( {',
+          ];
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, 'src/market-feed.mjs'),
+            `${brokenFeedLines.join('\n')}\n`,
+            'utf8'
+          );
+          return {
+            summary: 'Drafted TASK-02 market-feed.mjs',
+            filesWritten: ['src/market-feed.mjs'],
+            rawOutput: '',
+          };
+        }
+
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer') {
+          if (ctx.slice?.id === 'TASK-01') {
+            // 120 deleted + 343 added = 463 diff lines in 1 file (must pass <= 800 limit cleanly!)
+            const fixedCoreLines = [
+              '/** Core market helpers for TASK-01 (healed full-file replacement). */',
+              ...Array.from({ length: 341 }, (_, i) => `export const healedCoreMetric${i} = ${i};`),
+              'export function readCoreStatus() { return "ready"; }',
+            ];
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'src/market-core.mjs'),
+              `${fixedCoreLines.join('\n')}\n`,
+              'utf8'
+            );
+            return {
+              summary: 'ROOT_CAUSE: Completed truncated src/market-core.mjs module cleanly',
+              rootCause: 'Completed truncated src/market-core.mjs module cleanly',
+              filesWritten: ['src/market-core.mjs'],
+              rawOutput: 'ROOT_CAUSE: Completed truncated src/market-core.mjs module cleanly',
+            };
+          }
+
+          if (ctx.repairContext?.gateLayer === 'L2_TEST') {
+            // Post-approval L2_TEST repair: patch domain.mjs AND rewrite 460 lines (~900 diff lines > 800 default, <= 2400 approved limit!)
+            const basePatch = await base.runTask(ctx);
+            const expandedFeedLines = [
+              '/** Real-time market feed module for TASK-02 (post-approval expanded v2). */',
+              ...Array.from({ length: 455 }, (_, i) => `const approvedFeedSlot${i} = ${i};`),
+              '/** Returns latest ticker snapshot for BTCUSDT. */',
+              'export function getMarketTick() {',
+              "  return { symbol: 'BTCUSDT', price: 96500 + approvedFeedSlot0 };",
+              '}',
+            ];
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'src/market-feed.mjs'),
+              `${expandedFeedLines.join('\n')}\n`,
+              'utf8'
+            );
+            return {
+              ...basePatch,
+              filesWritten: [...basePatch.filesWritten, 'src/market-feed.mjs'],
+            };
+          }
+
+          // TASK-02 L1_STATIC: 450 deleted + 440 added = 890 diff lines (> 800 default limit -> triggers GATE_LOOP_GUARD once,
+          // while advancing L1_STATIC -> L2_TEST so checkpoint is preserved!)
+          const fixedFeedLines = [
+            '/** Real-time market feed module for TASK-02 (complete verified implementation). */',
+            ...Array.from({ length: 435 }, (_, i) => `const verifiedFeedSlot${i} = ${i};`),
+            '/** Returns latest ticker snapshot for BTCUSDT. */',
+            'export function getMarketTick() {',
+            "  return { symbol: 'BTCUSDT', price: 96500 + verifiedFeedSlot0 };",
+            '}',
+          ];
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, 'src/market-feed.mjs'),
+            `${fixedFeedLines.join('\n')}\n`,
+            'utf8'
+          );
+          return {
+            summary: 'ROOT_CAUSE: Fixed syntax and exported getMarketTick in src/market-feed.mjs',
+            rootCause: 'Fixed syntax and exported getMarketTick in src/market-feed.mjs',
+            filesWritten: ['src/market-feed.mjs'],
+            rawOutput: 'ROOT_CAUSE: Fixed syntax and exported getMarketTick in src/market-feed.mjs',
+          };
+        }
+
+        return base.runTask(ctx);
+      },
+    };
+    runners.register(multiSliceRunner);
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(root, 'ws'));
+    const proj = orch.createProject({
+      name: '多切片行情官网验证',
+      requirement: '包含行情看板与记录管理的全栈虚拟币官网',
+      requestedProfileId: 'web-fullstack',
+      runnerId: 'sim-multislice-loop',
+      maxRepairAttempts: 3,
+      requireGate1: false,
+      requireGate2: false,
+    });
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    // 1. TASK-01 passed its 463-line 1-file repair without false stop_blast_radius and deferred acceptance-test to TASK-02;
+    //    TASK-02's 890-line repair paused at GATE_LOOP_GUARD while preserving forward progress!
+    const detailAtGate = orch.getRunDetail(run.id)!;
+    expect(detailAtGate.run.status).toBe('waiting_gate');
+    expect(coderCalls).toEqual(['TASK-01', 'TASK-02']);
+    const pendingGate = detailAtGate.gates.find(
+      (g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'pending'
+    );
+    expect(pendingGate).toBeDefined();
+    expect(pendingGate!.description).toContain('已保留该推进基线');
+
+    // 2. Approving GATE_LOOP_GUARD resumes from .pipeline/s4-progress.json WITHOUT re-running fullstack-coder!
+    orch.resolveGate(pendingGate!.id, 'approve');
+    await orch.waitForRunIdle(run.id);
+
+    const finalDetail = orch.getRunDetail(run.id)!;
+    expect(
+      finalDetail.gates.filter((g) => g.status === 'pending').map((g) => `${g.gateKey}: ${g.description}`).join(' | ')
+    ).toBe('');
+    expect(finalDetail.run.status).toBe('completed');
+    expect(coderCalls).toEqual(['TASK-01', 'TASK-02']);
+    db.close();
+  });
 });

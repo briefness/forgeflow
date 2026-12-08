@@ -39,6 +39,7 @@ import {
 } from './visual-qa.js';
 import {
   computeWorkspaceStateHash,
+  hasGateLayerProgressed,
   isLikelyTransientFlake,
   normalizeErrorFingerprint,
   RepairLoopGuard,
@@ -1328,6 +1329,9 @@ export class PipelineOrchestrator extends EventEmitter {
 
       const rewindStage: StageId =
         gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : gate.stageId;
+      if (rewindStage === 'S4_BUILD_HEAL') {
+        this.clearS4Progress(project.workspacePath);
+      }
       this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });
       this.db.updateProject(run.projectId, { status: 'queued' });
       this.emitStream('run_updated', run.projectId, run.id, {
@@ -2525,7 +2529,13 @@ export class PipelineOrchestrator extends EventEmitter {
       if (!stageDeploy.ok) throw new Error(`外部预发部署失败：${stageDeploy.detail}`);
 
       const maxS5Repairs = Math.min(2, Math.max(0, run.maxRepairAttempts));
-      const s5LoopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
+      const s5LoopGuardApproved = this.db
+        .listGates(run.id)
+        .some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
+      const s5LoopGuard = new RepairLoopGuard(
+        computeWorkspaceStateHash(project.workspacePath),
+        s5LoopGuardApproved ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 } : undefined
+      );
       const hasLockManifest = fs.existsSync(path.join(project.workspacePath, '.pipeline/test-lock.json'));
       const lockManifest = hasLockManifest ? this.loadTestLock(project.workspacePath) : null;
       const lockedTestFiles = lockManifest ? Object.keys(lockManifest.files) : [];
@@ -3051,6 +3061,59 @@ export class PipelineOrchestrator extends EventEmitter {
     return corrupted;
   }
 
+  private loadS4Progress(
+    workspacePath: string,
+    runId: string,
+    iterationNo: number
+  ): { runId: string; iterationNo: number; draftedSlices: string[]; verifiedSlices: string[] } {
+    const file = path.join(workspacePath, '.pipeline/s4-progress.json');
+    try {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+          runId?: string;
+          iterationNo?: number;
+          draftedSlices?: string[];
+          verifiedSlices?: string[];
+        };
+        if (parsed.runId === runId && parsed.iterationNo === iterationNo) {
+          return {
+            runId,
+            iterationNo,
+            draftedSlices: Array.isArray(parsed.draftedSlices) ? [...parsed.draftedSlices] : [],
+            verifiedSlices: Array.isArray(parsed.verifiedSlices) ? [...parsed.verifiedSlices] : [],
+          };
+        }
+      }
+    } catch {
+      // Ignore corrupt checkpoint and start clean
+    }
+    return { runId, iterationNo, draftedSlices: [], verifiedSlices: [] };
+  }
+
+  private saveS4Progress(
+    workspacePath: string,
+    progress: { runId: string; iterationNo: number; draftedSlices: string[]; verifiedSlices: string[] }
+  ): void {
+    try {
+      const file = path.join(workspacePath, '.pipeline/s4-progress.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(progress, null, 2)}\n`, 'utf8');
+    } catch {
+      // Non-fatal checkpoint persistence failure
+    }
+  }
+
+  private clearS4Progress(workspacePath: string): void {
+    try {
+      const file = path.join(workspacePath, '.pipeline/s4-progress.json');
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+      }
+    } catch {
+      // Non-fatal cleanup failure
+    }
+  }
+
   private async runBuildAndSelfHealStage(
     project: ProjectRecord,
     run: RunRecord,
@@ -3074,55 +3137,88 @@ export class PipelineOrchestrator extends EventEmitter {
     const lockManifest = this.loadTestLock(project.workspacePath);
     const lockedTestFiles = Object.keys(lockManifest.files);
     const allArtifacts: string[] = [];
+    const s4Progress = this.loadS4Progress(project.workspacePath, run.id, run.iterationNo);
+    const loopGuardApproved = this.db
+      .listGates(run.id)
+      .some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
+    const loopGuardLimits = loopGuardApproved
+      ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 }
+      : undefined;
 
-    for (const slice of tasks) {
+    for (let sliceIdx = 0; sliceIdx < tasks.length; sliceIdx += 1) {
+      const slice = tasks[sliceIdx]!;
       if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
 
-      const buildRes = await this.invokeRunner(project, run, {
-        role: 'fullstack-coder',
-        stageId: 'S4_BUILD_HEAL',
-        projectName: project.name,
-        slug: project.slug,
-        requirement: project.requirement,
-        profile,
-        workspacePath: project.workspacePath,
-        humanFeedback,
-        slice,
-        lockedTestFiles,
-        signal,
-      });
-      allArtifacts.push(...buildRes.filesWritten);
-
-      const postCoderLock = verifyTestLock(project.workspacePath, lockManifest);
-      if (!postCoderLock.valid) {
-        const tamperDiff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
-        await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
-        const msg = `检测到锁定测试文件被篡改（已自动从 Git 还原测试文件并熔断）：${postCoderLock.tamperedFiles.join(', ')}`;
-        this.recordAudit(run, 'test_lock_violation', 'S4_BUILD_HEAL', 'guardrail', msg, {
-          tamperedFiles: postCoderLock.tamperedFiles,
-          evidenceDiff: tamperDiff.slice(0, 1200),
-        });
-        this.pauseAtGate(
-          run,
-          'S4_BUILD_HEAL',
-          'GATE_CIRCUIT_BREAKER',
-          '安全熔断：锁定测试文件被篡改（已自动还原）',
-          msg
-        );
-        return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+      if (s4Progress.verifiedSlices.includes(slice.id)) {
+        continue;
       }
 
-      // Commit fullstack-coder's initial slice implementation BEFORE entering repair-engineer loop
-      // so repair blast-radius measures ONLY the repair delta (never fullstack-coder's greenfield code)
-      // and any repair rollback preserves fullstack-coder's implementation rather than reverting to S3 scaffold!
-      await this.flushRunLogWrites(run.id);
-      await commitAllAsync(
-        project.workspacePath,
-        `feat(s4): initial implementation for ${slice.id}`
-      );
-      this.invalidateWorkspaceView(project.workspacePath);
+      // Intermediate slices (0 .. N-2) enforce L1 security + destructive SQL + L1 static code quality + typecheck + migrate,
+      // while deferring whole-project acceptance-test & e2e-smoke until the final slice (N-1) when all slices are implemented.
+      const isIntermediateSlice = sliceIdx < tasks.length - 1;
+      const verificationOpts = { compileAndMigrateOnly: isIntermediateSlice };
 
-      const loopGuard = new RepairLoopGuard(computeWorkspaceStateHash(project.workspacePath));
+      if (!s4Progress.draftedSlices.includes(slice.id)) {
+        const buildRes = await this.invokeRunner(project, run, {
+          role: 'fullstack-coder',
+          stageId: 'S4_BUILD_HEAL',
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          humanFeedback,
+          slice,
+          lockedTestFiles,
+          signal,
+        });
+        allArtifacts.push(...buildRes.filesWritten);
+
+        const postCoderLock = verifyTestLock(project.workspacePath, lockManifest);
+        if (!postCoderLock.valid) {
+          const tamperDiff = redactSecrets(await getWorkingDiffAsync(project.workspacePath));
+          await restoreFilesFromHeadAsync(project.workspacePath, lockedTestFiles);
+          const msg = `检测到锁定测试文件被篡改（已自动从 Git 还原测试文件并熔断）：${postCoderLock.tamperedFiles.join(', ')}`;
+          this.recordAudit(run, 'test_lock_violation', 'S4_BUILD_HEAL', 'guardrail', msg, {
+            tamperedFiles: postCoderLock.tamperedFiles,
+            evidenceDiff: tamperDiff.slice(0, 1200),
+          });
+          this.pauseAtGate(
+            run,
+            'S4_BUILD_HEAL',
+            'GATE_CIRCUIT_BREAKER',
+            '安全熔断：锁定测试文件被篡改（已自动还原）',
+            msg
+          );
+          return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        // Commit fullstack-coder's initial slice implementation BEFORE entering repair-engineer loop
+        // so repair blast-radius measures ONLY the repair delta (never fullstack-coder's greenfield code)
+        // and any repair rollback preserves fullstack-coder's implementation rather than reverting to S3 scaffold!
+        await this.flushRunLogWrites(run.id);
+        await commitAllAsync(
+          project.workspacePath,
+          `feat(s4): initial implementation for ${slice.id}`
+        );
+        this.invalidateWorkspaceView(project.workspacePath);
+        s4Progress.draftedSlices.push(slice.id);
+        this.saveS4Progress(project.workspacePath, s4Progress);
+      } else {
+        this.recordAudit(
+          run,
+          'slice_draft_resumed',
+          'S4_BUILD_HEAL',
+          'orchestrator',
+          `断点续跑：切片 ${slice.id} 已具备初始实现基线，跳过重复生成并直接衔接门禁与自愈修复环${loopGuardApproved ? '（人工已授权放宽单轮修复半径至 16 文件 / 2400 行）' : ''}`,
+          { sliceId: slice.id, loopGuardApproved }
+        );
+      }
+
+      const loopGuard = new RepairLoopGuard(
+        computeWorkspaceStateHash(project.workspacePath),
+        loopGuardLimits
+      );
       let attempt = 0;
       let slicePassed = false;
       let currentFailure: {
@@ -3158,16 +3254,23 @@ export class PipelineOrchestrator extends EventEmitter {
           output: string;
           destructiveSqlFindings?: MigrationFinding[];
         } | null =
-          currentFailure ?? (await this.runVerificationGates(project, run, profile, signal));
+          currentFailure ??
+          (await this.runVerificationGates(project, run, profile, signal, verificationOpts));
         if (!gateFailure) {
           slicePassed = true;
+          if (!s4Progress.verifiedSlices.includes(slice.id)) {
+            s4Progress.verifiedSlices.push(slice.id);
+            this.saveS4Progress(project.workspacePath, s4Progress);
+          }
           this.recordAudit(
             run,
             'slice_verified',
             'S4_BUILD_HEAL',
             'verifier',
-            `切片 ${slice.id} 通过安全/迁移扫描、L1/L2/L3 门禁与测试锁校验`,
-            { sliceId: slice.id, repairRounds: attempt }
+            isIntermediateSlice
+              ? `切片 ${slice.id} (${sliceIdx + 1}/${tasks.length}) 通过 L1 安全/静态语法/质量门禁与数据库迁移校验（全量验收测试将在末位切片完成后统一执行）`
+              : `切片 ${slice.id} 通过安全/迁移扫描、L1/L2/L3 门禁与测试锁校验`,
+            { sliceId: slice.id, repairRounds: attempt, compileAndMigrateOnly: isIntermediateSlice }
           );
           break;
         }
@@ -3240,6 +3343,7 @@ export class PipelineOrchestrator extends EventEmitter {
           requirement: project.requirement,
           profile,
           workspacePath: project.workspacePath,
+          humanFeedback,
           slice,
           signal,
           repairContext: {
@@ -3267,7 +3371,7 @@ export class PipelineOrchestrator extends EventEmitter {
           output: string;
           destructiveSqlFindings?: MigrationFinding[];
         } | null = postLock.valid
-          ? await this.runVerificationGates(project, run, profile, signal)
+          ? await this.runVerificationGates(project, run, profile, signal, verificationOpts)
           : {
               layer: gateFailure.layer,
               output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}`,
@@ -3305,12 +3409,22 @@ export class PipelineOrchestrator extends EventEmitter {
         if (attemptRecord.passed) {
           slicePassed = true;
           currentFailure = null;
+          await this.flushRunLogWrites(run.id);
+          await commitAllAsync(
+            project.workspacePath,
+            `fix(s4): verified repair round ${attempt} for ${slice.id}`
+          );
+          this.invalidateWorkspaceView(project.workspacePath);
+          if (!s4Progress.verifiedSlices.includes(slice.id)) {
+            s4Progress.verifiedSlices.push(slice.id);
+            this.saveS4Progress(project.workspacePath, s4Progress);
+          }
           this.recordAudit(
             run,
             'repair_succeeded',
             'S4_BUILD_HEAL',
             'repair-engineer',
-            `第 ${attempt} 轮自动修复成功，安全/迁移扫描与 L1/L2/L3 回归全部通过`,
+            `第 ${attempt} 轮自动修复成功，安全/迁移扫描与门禁回归通过`,
             { repairId: attemptRecord.id, rootCause: attemptRecord.rootCause }
           );
           break;
@@ -3323,15 +3437,30 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_oscillation' ||
           evaluation.verdict === 'stop_blast_radius'
         ) {
+          let gateReason = evaluation.reason;
           if (evaluation.verdict === 'stop_blast_radius') {
-            await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+            const progressedCleanly =
+              postLock.valid &&
+              hasGateLayerProgressed(gateFailure.layer, recheck ? recheck.layer : null);
+            if (progressedCleanly) {
+              await this.flushRunLogWrites(run.id);
+              await commitAllAsync(
+                project.workspacePath,
+                `fix(s4): checkpoint large forward-progress repair round ${attempt} for ${slice.id}`
+              );
+              this.invalidateWorkspaceView(project.workspacePath);
+              gateReason = `${evaluation.reason.replace(/，已拦截回滚.*$/, '')}；但本次修复已消除 ${gateFailure.layer} 层报错且未破坏测试锁，已保留该推进基线——点击「放宽限制并继续本阶段自愈」即可直接衔接后续校验。`;
+            } else {
+              await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+              this.invalidateWorkspaceView(project.workspacePath);
+            }
           }
           this.recordAudit(
             run,
             'loop_guard_stopped',
             'S4_BUILD_HEAL',
             'anti-loop-guard',
-            `[防死循环熔断 · ${evaluation.verdict}] ${evaluation.reason}`,
+            `[防死循环熔断 · ${evaluation.verdict}] ${gateReason}`,
             { sliceId: slice.id, attemptNo: attempt, verdict: evaluation.verdict, errorFingerprint: evaluation.errorFingerprint }
           );
           this.pauseAtGate(
@@ -3339,9 +3468,9 @@ export class PipelineOrchestrator extends EventEmitter {
             'S4_BUILD_HEAL',
             'GATE_LOOP_GUARD',
             `防死循环引擎已提前熔断 (${evaluation.verdict})`,
-            evaluation.reason
+            gateReason
           );
-          return { summary: evaluation.reason, artifacts: allArtifacts, pausedForGate: true };
+          return { summary: gateReason, artifacts: allArtifacts, pausedForGate: true };
         }
 
         if (evaluation.verdict === 'revert_regression') {
@@ -3395,7 +3524,8 @@ export class PipelineOrchestrator extends EventEmitter {
     project: ProjectRecord,
     run: RunRecord,
     profile: StackProfile,
-    signal: AbortSignal
+    signal: AbortSignal,
+    options?: { compileAndMigrateOnly?: boolean }
   ): Promise<{
     layer: GateLayer;
     output: string;
@@ -3486,12 +3616,17 @@ export class PipelineOrchestrator extends EventEmitter {
       return { layer: 'L1_STATIC', output: summary };
     }
 
-    const checks: { layer: GateLayer; name: string; command: string | null }[] = [
-      { layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck },
-      { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate },
-      { layer: 'L2_TEST', name: 'acceptance-test', command: bf.commands.test },
-      { layer: 'L3_E2E', name: 'e2e-smoke', command: bf.commands.e2e },
-    ];
+    const checks: { layer: GateLayer; name: string; command: string | null }[] = options?.compileAndMigrateOnly
+      ? [
+          { layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck },
+          { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate },
+        ]
+      : [
+          { layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck },
+          { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate },
+          { layer: 'L2_TEST', name: 'acceptance-test', command: bf.commands.test },
+          { layer: 'L3_E2E', name: 'e2e-smoke', command: bf.commands.e2e },
+        ];
 
     for (const check of checks) {
       if (!check.command) continue;

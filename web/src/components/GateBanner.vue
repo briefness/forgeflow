@@ -817,7 +817,11 @@ function trigger(gateId: string, action: GateAction) {
         {{
           gate.gateKey === 'GATE_DESTRUCTIVE_SQL'
             ? '管理员授权放行此迁移'
-            : '通过并继续下一阶段'
+            : gate.gateKey === 'GATE_LOOP_GUARD'
+              ? '放宽限制并继续本阶段自愈'
+              : gate.gateKey === 'GATE_CIRCUIT_BREAKER' || gate.gateKey === 'GATE_BUDGET_EXCEEDED'
+                ? '授权继续本阶段自动修复'
+                : '通过并继续下一阶段'
         }}
       </button>
       <button
