@@ -650,7 +650,8 @@ server.listen(port, '127.0.0.1');
       });
 
       const combinedLog = streamedLogs.join('');
-      expect(combinedLog).toContain('模型正在进行任务分析与方案推理');
+      expect(combinedLog).toContain('💭 思考：Analyzing scope...');
+      expect(combinedLog).not.toContain('模型持续推理中');
       expect(combinedLog).toContain('Streamed PRD via live SSE chunks');
       expect(combinedLog).toContain('.pipeline/01-prd.md');
       // Raw file body must NEVER be dumped into operational execution logs

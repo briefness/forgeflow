@@ -180,8 +180,8 @@ function normalizeLogDisplayText(raw: string): string {
       const prefix = out.slice(0, firstMarkerIdx);
       const keptLines = prefix
         .split(/\r?\n/)
-        .filter((l) => /^\s*(?:\[|▶|💭|⏳|📋|🔍|📄|✎|✓|✕|\$)/.test(l));
-      out = `${keptLines.join('\n')}${keptLines.length ? '\n' : ''}💭 模型已完成方案推理分析\n${out.slice(firstMarkerIdx)}`;
+        .filter((l) => /^\s*(?:\[|▶|↳|💭|📋|🔍|📄|✎|✓|⚠|✕|\$)/.test(l));
+      out = `${keptLines.join('\n')}${keptLines.length ? '\n' : ''}💭 模型已完成方案推演\n${out.slice(firstMarkerIdx)}`;
     }
     out = out.replace(
       /<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>[ \t]*\r?\n([\s\S]*?)(?:<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>|(?=<<<\s*FILE\b)|$)/gi,
@@ -195,13 +195,26 @@ function normalizeLogDisplayText(raw: string): string {
     const filePaths = [...out.matchAll(/"path"\s*:\s*"([^"\r\n]+)"/g)].map((m) => m[1]);
     const kept = out
       .split(/\r?\n/)
-      .filter((l) => /^\s*(?:\[|▶|💭|⏳|📋|🔍|📄|✎|✓|✕|\$)/.test(l));
+      .filter((l) => /^\s*(?:\[|▶|↳|💭|📋|🔍|📄|✎|✓|⚠|✕|\$)/.test(l));
     const fileLines = filePaths.map(
       (fp) => `✓ 已生成文件：${fp}（源码请切至「产物与源码」查看）`
     );
     out = [...kept, ...fileLines].join('\n');
   }
-  return out;
+
+  // Strip repetitive legacy "⏳ 模型持续推理中（已耗时 Xs）..." / "⏳ 正在持续生成产物..." timer spam lines
+  const hasRealThoughts = /^\s*💭\s*思考：/m.test(out);
+  const cleanedLines = out.split(/\r?\n/).filter((line) => {
+    const trimmed = line.trim();
+    if (/^⏳\s*(?:模型持续推理中|正在持续生成产物)/.test(trimmed)) {
+      return false;
+    }
+    if (hasRealThoughts && trimmed === '💭 模型正在进行任务分析与方案推理...') {
+      return false;
+    }
+    return true;
+  });
+  return cleanedLines.join('\n');
 }
 
 interface MergedLogSection {
@@ -1028,6 +1041,65 @@ function verdictLabel(verdict: string): string {
   return map[verdict] ?? verdict;
 }
 
+const liveClockMs = ref(Date.now());
+let liveClockTimer: ReturnType<typeof setInterval> | undefined;
+
+function syncLiveClockTicker() {
+  const active =
+    runDetail.value?.run.status === 'running' || runDetail.value?.run.status === 'queued';
+  if (active && !liveClockTimer) {
+    liveClockMs.value = Date.now();
+    liveClockTimer = setInterval(() => {
+      liveClockMs.value = Date.now();
+    }, 1000);
+  } else if (!active && liveClockTimer) {
+    clearInterval(liveClockTimer);
+    liveClockTimer = undefined;
+  }
+}
+
+watch(
+  () => runDetail.value?.run.status,
+  () => syncLiveClockTicker(),
+  { immediate: true }
+);
+
+function formatSectionElapsed(iso: string | null | undefined): string {
+  if (!iso) return '1s';
+  const sec = Math.max(1, Math.floor((liveClockMs.value - new Date(iso).getTime()) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}m ${String(rem).padStart(2, '0')}s`;
+}
+
+function activeSectionStatusHint(sec: MergedLogSection): string {
+  const lines = sec.text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    const writeMatch = line.match(/^📄\s*正在(?:编写|生成)文件：(.+)$/);
+    if (writeMatch?.[1]) {
+      return `正在流式编写 ${writeMatch[1]}，生成完毕后将自动落盘校验...`;
+    }
+    const patchMatch = line.match(/^✎\s*正在生成增量补丁：(.+)$/);
+    if (patchMatch?.[1]) {
+      return `正在生成 ${patchMatch[1]} 的增量修复补丁...`;
+    }
+    if (line.startsWith('💭 思考：')) {
+      return '模型正在推演实现细节，即将输出目标代码文件...';
+    }
+    if (line.startsWith('$')) {
+      return '沙箱正在执行自动化命令校验...';
+    }
+  }
+  return sec.source.includes(':')
+    ? '已载入工作区源码与验收契约，正在推演方案...'
+    : '正在执行当前阶段任务...';
+}
+
 function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false });
@@ -1051,6 +1123,7 @@ function handleWindowOffline() {
 onMounted(() => {
   window.addEventListener('online', handleWindowOnline);
   window.addEventListener('offline', handleWindowOffline);
+  syncLiveClockTicker();
   void bootApp();
 });
 
@@ -1060,6 +1133,10 @@ onBeforeUnmount(() => {
   unsubscribeSse?.();
   clearTimeout(refreshTimer);
   clearTimeout(sidebarRefreshTimer);
+  if (liveClockTimer) {
+    clearInterval(liveClockTimer);
+    liveClockTimer = undefined;
+  }
 });
 </script>
 
@@ -2004,7 +2081,7 @@ onBeforeUnmount(() => {
                 暂无实时流输出。启动运行或触发下一轮迭代后，AI 思考/生成过程与沙箱命令输出将按阶段整洁展示在此处。
               </div>
               <section
-                v-for="sec in mergedLogSections"
+                v-for="(sec, sIdx) in mergedLogSections"
                 :key="sec.id"
                 class="rounded-xl bg-slate-900/80 ring-1 ring-slate-800 overflow-hidden"
               >
@@ -2022,9 +2099,22 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <pre
+                  v-if="sec.text"
                   class="p-3 m-0 leading-relaxed whitespace-pre-wrap break-words font-mono text-xs"
                   :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-slate-200'"
                 >{{ sec.text }}</pre>
+                <div
+                  v-if="sIdx === mergedLogSections.length - 1 && runDetail?.run.status === 'running'"
+                  class="px-3 py-2 bg-blue-950/45 border-t border-blue-500/20 flex items-center justify-between gap-3 text-[11px] text-blue-200"
+                >
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
+                    <span class="truncate">{{ activeSectionStatusHint(sec) }}</span>
+                  </div>
+                  <span class="tabular-nums text-blue-300 font-semibold shrink-0 select-none">
+                    已运行 {{ formatSectionElapsed(sec.timestamp) }}
+                  </span>
+                </div>
               </section>
             </div>
           </div>

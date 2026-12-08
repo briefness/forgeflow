@@ -235,41 +235,142 @@ function inferVendorLabel(provider: ApiRunnerConfig['provider'], baseUrl: string
   return 'OpenAI 兼容接口';
 }
 
+function cleanReasoningSentence(raw: string): string | null {
+  const clean = raw
+    .replace(/<\/?think>/gi, '')
+    .replace(/^[\s#*>-]+/, '')
+    .replace(/^\d+[.)、]\s*/, '')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length < 10) return null;
+  if (/^(?:```|<<<|<<<<<<<|=======|>>>>>>>|\{|\[|\}|\]|\/\/|\/\*)/.test(clean)) return null;
+  if (/^(?:import|export|const|let|var|function|return|CREATE\s+TABLE|INSERT\s+INTO|SELECT\s+)\b/i.test(clean)) {
+    return null;
+  }
+  if (/^<(?:seed:tool_call|tool_call|function|parameter|div|span|main|html|head|body|script|style)\b/i.test(clean)) {
+    return null;
+  }
+  return clean.length > 130 ? `${clean.slice(0, 128)}…` : clean;
+}
+
+function describeAgentTaskObjective(ctx: AgentTaskContext): string {
+  if (ctx.stageId === 'S1_PRD_STACK') {
+    return '拆解用户需求、补全交互体验闭环并制定技术栈选型 (.pipeline/01-prd.md)';
+  }
+  if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
+    return '构思定制视觉风格、生成 CSS 设计令牌与可交互 HTML 原型 (.pipeline/design-prototype.html)';
+  }
+  if (ctx.stageId === 'S2_ARCH_DB') {
+    return '设计模块化分层架构、缓存/幂等契约与索引数据库 DDL (.pipeline/02-spec.md)';
+  }
+  if (ctx.stageId === 'S3_TASKS_TESTS') {
+    return '拆解业务开发切片并编写防篡改锁定验收测试与端到端剧本';
+  }
+  if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+    if (ctx.slice) {
+      const acText = ctx.slice.acceptanceCriteria?.length
+        ? ` · 验收项 ${ctx.slice.acceptanceCriteria.join(', ')}`
+        : '';
+      return `实现开发切片 [${ctx.slice.id}: ${ctx.slice.title}]${acText}`;
+    }
+    return '实现模块化全栈业务代码、状态机与公共前端组件';
+  }
+  if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
+    return `执行第 ${ctx.repairContext.attemptNo} 轮自动根因自愈 [门禁 ${ctx.repairContext.gateLayer} · 指纹 ${ctx.repairContext.errorFingerprint}]`;
+  }
+  if (ctx.stageId === 'S5_STAGE_VERIFY') {
+    return '汇总质量评分、对抗审查与四维运行时验证报告 (.pipeline/04-verify.md)';
+  }
+  if (ctx.stageId === 'S6_DEPLOY_VERIFY') {
+    return '执行生产健康探针核验并生成正式发布报告 (.pipeline/05-production.md)';
+  }
+  return `执行 ${ctx.stageId} (${ctx.role})`;
+}
+
 class LiveStreamLogBuffer {
-  private readonly startMs = Date.now();
-  private lastHeartbeatMs = Date.now();
-  private reasoningStarted = false;
-  private reasoningChars = 0;
-  private contentChars = 0;
+  private lastThoughtEmitMs = 0;
+  private reasoningCarry = '';
+  private insideInlineThink = false;
   private scanWindow = '';
   private loggedSummary = false;
   private loggedRootCause = false;
+  private readonly emittedThoughts = new Set<string>();
+  private readonly mentionedThoughtFiles = new Set<string>();
   private readonly loggedFiles = new Set<string>();
 
   constructor(private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void) {}
 
-  pushReasoning(text: string): void {
-    if (!text || !this.onLog) return;
-    this.reasoningChars += text.length;
+  private tryEmitThoughtCandidate(rawSegment: string, force = false): void {
+    if (!this.onLog) return;
+    const cleaned = cleanReasoningSentence(rawSegment);
+    if (!cleaned || this.emittedThoughts.has(cleaned)) return;
+
     const now = Date.now();
-    if (!this.reasoningStarted) {
-      this.reasoningStarted = true;
-      this.lastHeartbeatMs = now;
-      this.onLog('💭 模型正在进行任务分析与方案推理...\n', 'stdout');
+    const fileMention = cleaned.match(/\b(?:src|public|tests|migrations|app|backend|\.pipeline)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+\b/)?.[0];
+    const isNewFileInsight = Boolean(fileMention && !this.mentionedThoughtFiles.has(fileMention));
+    const isFirstThought = this.emittedThoughts.size === 0;
+
+    if (!force && !isFirstThought && !isNewFileInsight && now - this.lastThoughtEmitMs < 3500) {
       return;
     }
-    if (now - this.lastHeartbeatMs >= 15_000) {
-      this.lastHeartbeatMs = now;
-      const sec = Math.round((now - this.startMs) / 1000);
-      this.onLog(`⏳ 模型持续推理中（已耗时 ${sec}s）...\n`, 'stdout');
+
+    this.emittedThoughts.add(cleaned);
+    if (fileMention) this.mentionedThoughtFiles.add(fileMention);
+    this.lastThoughtEmitMs = now;
+    this.onLog(`💭 思考：${redactSecrets(cleaned)}\n`, 'stdout');
+  }
+
+  pushReasoning(text: string): void {
+    if (!text || !this.onLog) return;
+    this.reasoningCarry += text;
+    const boundaryRe = /[\r\n]+|[。！？!?]+|\.\s+(?=[A-Z\u4e00-\u9fa5])/;
+    let match = boundaryRe.exec(this.reasoningCarry);
+    while (match && match.index !== undefined) {
+      const segment = this.reasoningCarry.slice(0, match.index);
+      this.reasoningCarry = this.reasoningCarry.slice(match.index + match[0].length);
+      this.tryEmitThoughtCandidate(segment);
+      match = boundaryRe.exec(this.reasoningCarry);
+    }
+    if (this.reasoningCarry.length > 260) {
+      this.tryEmitThoughtCandidate(this.reasoningCarry);
+      this.reasoningCarry = '';
     }
   }
 
   pushContent(text: string): void {
     if (!text || !this.onLog) return;
-    this.contentChars += text.length;
-    this.scanWindow = (this.scanWindow + text).slice(-1200);
-    const now = Date.now();
+
+    // Route inline <think>...</think> blocks from OpenAI-compatible reasoning models to pushReasoning
+    let remaining = text;
+    while (remaining.length > 0) {
+      if (this.insideInlineThink) {
+        const closeIdx = remaining.toLowerCase().indexOf('</think>');
+        if (closeIdx < 0) {
+          this.pushReasoning(remaining);
+          return;
+        }
+        this.pushReasoning(remaining.slice(0, closeIdx));
+        this.insideInlineThink = false;
+        remaining = remaining.slice(closeIdx + 8);
+      } else {
+        const openIdx = remaining.toLowerCase().indexOf('<think>');
+        if (openIdx < 0) break;
+        if (openIdx > 0) {
+          this.scanDeliverableStream(remaining.slice(0, openIdx));
+        }
+        this.insideInlineThink = true;
+        remaining = remaining.slice(openIdx + 7);
+      }
+    }
+    if (remaining.length > 0) {
+      this.scanDeliverableStream(remaining);
+    }
+  }
+
+  private scanDeliverableStream(text: string): void {
+    if (!text || !this.onLog) return;
+    this.scanWindow = (this.scanWindow + text).slice(-1400);
 
     if (!this.loggedSummary) {
       const sumMatch = this.scanWindow.match(/(?:^|\n)\s*SUMMARY:\s*([^\r\n]+)\r?\n/i);
@@ -277,7 +378,6 @@ class LiveStreamLogBuffer {
       const rawSum = sumMatch?.[1]?.trim() ?? jsonSumMatch?.[1]?.trim();
       if (rawSum) {
         this.loggedSummary = true;
-        this.lastHeartbeatMs = now;
         this.onLog(`📋 方案摘要：${redactSecrets(rawSum).slice(0, 220)}\n`, 'stdout');
       }
     }
@@ -286,7 +386,6 @@ class LiveStreamLogBuffer {
       const rcMatch = this.scanWindow.match(/(?:^|\n)\s*ROOT_CAUSE:\s*([^\r\n]+)\r?\n/i);
       if (rcMatch?.[1]?.trim()) {
         this.loggedRootCause = true;
-        this.lastHeartbeatMs = now;
         this.onLog(`🔍 根因诊断：${redactSecrets(rcMatch[1].trim()).slice(0, 220)}\n`, 'stdout');
       }
     }
@@ -296,8 +395,18 @@ class LiveStreamLogBuffer {
       const fp = (m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim();
       if (fp && !this.loggedFiles.has(fp)) {
         this.loggedFiles.add(fp);
-        this.lastHeartbeatMs = now;
-        this.onLog(`📄 正在生成文件：${fp}\n`, 'stdout');
+        this.onLog(`📄 正在编写文件：${fp}\n`, 'stdout');
+      }
+    }
+
+    const patchMatches = this.scanWindow.matchAll(
+      /(?:^|\r?\n)[ \t]*(?:FILE:\s*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?[ \t]*\r?\n<<<<<<< SEARCH/g
+    );
+    for (const m of patchMatches) {
+      const fp = (m[1] ?? '').trim();
+      if (fp && !this.loggedFiles.has(fp)) {
+        this.loggedFiles.add(fp);
+        this.onLog(`✎ 正在生成增量补丁：${fp}\n`, 'stdout');
       }
     }
 
@@ -306,15 +415,8 @@ class LiveStreamLogBuffer {
       const fp = (m[1] ?? '').trim();
       if (fp && !this.loggedFiles.has(fp)) {
         this.loggedFiles.add(fp);
-        this.lastHeartbeatMs = now;
-        this.onLog(`📄 正在生成文件：${fp}\n`, 'stdout');
+        this.onLog(`📄 正在编写文件：${fp}\n`, 'stdout');
       }
-    }
-
-    if (now - this.lastHeartbeatMs >= 15_000) {
-      this.lastHeartbeatMs = now;
-      const kb = (this.contentChars / 1024).toFixed(1);
-      this.onLog(`⏳ 正在持续生成产物（已接收 ${kb} KB）...\n`, 'stdout');
     }
   }
 
@@ -323,7 +425,10 @@ class LiveStreamLogBuffer {
   }
 
   flush(_ensureTrailingNewline = false): void {
-    // Operational events are emitted line-by-line upon milestone detection; raw file source code is never dumped to logs.
+    if (this.reasoningCarry.trim() && this.emittedThoughts.size === 0) {
+      this.tryEmitThoughtCandidate(this.reasoningCarry, true);
+    }
+    this.reasoningCarry = '';
   }
 }
 
@@ -628,11 +733,14 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
     const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
+    const isVolcengineEndpoint = eff.baseUrl.toLowerCase().includes('volces.com');
     const reasoningEffort: 'low' | 'medium' =
-      ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL' ? 'medium' : 'low';
+      !isVolcengineEndpoint && (ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL')
+        ? 'medium'
+        : 'low';
     const taskStartMs = Date.now();
     ctx.onLog?.(
-      `▶ 调用模型 ${eff.model}（${vendor}）执行 ${ctx.stageId} (${ctx.role} · 上下文 ${(userPrompt.length / 1024).toFixed(1)} KB)\n`,
+      `▶ 任务目标：${describeAgentTaskObjective(ctx)}\n  ↳ 模型引擎：${eff.model}（${vendor} · 已载入工作区源码与契约 ${(userPrompt.length / 1024).toFixed(1)} KB）\n`,
       'stdout'
     );
 
