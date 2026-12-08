@@ -239,14 +239,38 @@ class LiveStreamLogBuffer {
   private buf = '';
   private lastFlushMs = Date.now();
   private emittedAny = false;
+  private phase: 'idle' | 'reasoning' | 'content' = 'idle';
 
   constructor(private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void) {}
 
-  push(text: string): void {
+  pushReasoning(text: string): void {
     if (!text || !this.onLog) return;
+    if (this.phase === 'idle') {
+      this.phase = 'reasoning';
+      this.buf += '💭 [AI 思考过程]\n';
+    }
+    this.pushRaw(text);
+  }
+
+  pushContent(text: string): void {
+    if (!text || !this.onLog) return;
+    if (this.phase === 'reasoning') {
+      this.phase = 'content';
+      this.buf += '\n\n📝 [开始输出阶段产物]\n';
+    } else if (this.phase === 'idle') {
+      this.phase = 'content';
+    }
+    this.pushRaw(text);
+  }
+
+  push(text: string): void {
+    this.pushContent(text);
+  }
+
+  private pushRaw(text: string): void {
     this.buf += text;
     const now = Date.now();
-    if (this.buf.includes('\n') || this.buf.length >= 120 || now - this.lastFlushMs >= 120) {
+    if (this.buf.includes('\n') || this.buf.length >= 160 || now - this.lastFlushMs >= 160) {
       this.flush();
     }
   }
@@ -1069,12 +1093,12 @@ export class DirectApiAgentRunner implements AgentRunner {
               }
               const delta = choice?.delta;
               if (delta?.reasoning_content) {
-                logBuf.push(delta.reasoning_content);
+                logBuf.pushReasoning(delta.reasoning_content);
               }
               const piece = delta?.content ?? choice?.message?.content ?? '';
               if (piece) {
                 fullText += piece;
-                logBuf.push(piece);
+                logBuf.pushContent(piece);
               }
               if (chunk.usage) {
                 inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
@@ -1199,11 +1223,11 @@ export class DirectApiAgentRunner implements AgentRunner {
                 inputTokens = ev.message.usage.input_tokens;
               } else if (ev.type === 'content_block_delta') {
                 if (ev.delta?.thinking) {
-                  logBuf.push(ev.delta.thinking);
+                  logBuf.pushReasoning(ev.delta.thinking);
                 }
                 if (ev.delta?.text) {
                   fullText += ev.delta.text;
-                  logBuf.push(ev.delta.text);
+                  logBuf.pushContent(ev.delta.text);
                 }
               } else if (ev.type === 'message_delta') {
                 if (ev.delta?.stop_reason) {

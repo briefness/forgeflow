@@ -656,9 +656,26 @@ export class PipelineOrchestrator extends EventEmitter {
     if (entries.length === 0) {
       return `# ForgeFlow Run Log (${runId}) — 暂无原始终端日志输出\n`;
     }
+    const merged: LiveLogEntry[] = [];
+    for (const item of entries) {
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        prev.stageId === item.stageId &&
+        prev.source === item.source &&
+        prev.stream === item.stream
+      ) {
+        prev.text += item.text;
+      } else {
+        merged.push({ ...item });
+      }
+    }
     return (
-      entries
-        .map((e) => `[${e.timestamp}] [${e.stageId}] [${e.source}:${e.stream}] ${e.text.replace(/\r?\n$/, '')}`)
+      merged
+        .map(
+          (e) =>
+            `=== [${e.timestamp}] [${e.stageId}] [${e.source}:${e.stream}] ===\n${e.text.replace(/\r?\n$/, '')}\n`
+        )
         .join('\n') + '\n'
     );
   }
@@ -3664,9 +3681,20 @@ export class PipelineOrchestrator extends EventEmitter {
       timestamp: new Date().toISOString(),
     };
     const bucket = this.liveLogs.get(run.id) ?? [];
-    bucket.push(entry);
-    if (bucket.length > 400) {
-      bucket.splice(0, bucket.length - 400);
+    const prev = bucket[bucket.length - 1];
+    if (
+      prev &&
+      prev.stageId === stageId &&
+      prev.source === source &&
+      prev.stream === stream &&
+      prev.text.length + entry.text.length <= 16_000
+    ) {
+      prev.text += entry.text;
+    } else {
+      bucket.push({ ...entry });
+      if (bucket.length > 400) {
+        bucket.splice(0, bucket.length - 400);
+      }
     }
     this.liveLogs.set(run.id, bucket);
 

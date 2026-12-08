@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type {
   AuditEventRecord,
   CreateProjectInput,
@@ -46,6 +46,7 @@ const previewMarkdown = ref(true);
 const previewDesignProto = ref(true);
 
 const liveLogs = ref<LiveLogEntry[]>([]);
+const logContainerRef = ref<HTMLElement | null>(null);
 const settingsModalOpen = ref(false);
 const settingsSaving = ref(false);
 const runnerModalOpen = ref(false);
@@ -138,13 +139,82 @@ const currentRunningStageLabel = computed(() => {
   return stageMeta ? `S${stageMeta.order} · ${stageMeta.label}` : stageId;
 });
 
+const ROLE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  'product-analyst': 'AI 产品体验分析师',
+  'solution-architect': 'AI 解决方案架构师',
+  'creative-director': 'AI 创意视觉主创',
+  'qa-engineer': 'AI 测试与切片工程师',
+  'fullstack-coder': 'AI 全栈研发工程师',
+  'repair-engineer': 'AI 根因自愈工程师',
+  'code-reviewer': 'AI 对抗式代码审查员',
+  'release-engineer': 'AI 预发与发布工程师',
+};
+
+function formatLogSourceLabel(source: string): string {
+  const parts = source.split(':');
+  if (parts.length === 2 && parts[0] && parts[1]) {
+    const roleLabel = ROLE_DISPLAY_NAMES[parts[1]] ?? parts[1];
+    return `${roleLabel} (${parts[0]})`;
+  }
+  return `沙箱终端 · ${source}`;
+}
+
+function formatLogStageLabel(stageId: StageId): string {
+  const found = meta.value?.stages.find((s) => s.id === stageId);
+  return found ? `S${found.order} ${found.label}` : stageId;
+}
+
+function normalizeLogDisplayText(raw: string): string {
+  // Clean up historical JSON-escaped "\\n" / "\\\"" blocks from earlier JSON-wrapped runs so they render as readable multi-line text
+  if (raw.includes('"files"') && (raw.includes('\\n#') || raw.includes('\\n- ') || raw.includes('\\n\\n'))) {
+    return raw.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\t/g, '  ');
+  }
+  return raw;
+}
+
+interface MergedLogSection {
+  id: string;
+  stageId: StageId;
+  source: string;
+  stream: 'stdout' | 'stderr';
+  timestamp: string;
+  text: string;
+}
+
+const mergedLogSections = computed<MergedLogSection[]>(() => {
+  const sections: MergedLogSection[] = [];
+  for (const item of liveLogs.value) {
+    const prev = sections[sections.length - 1];
+    if (
+      prev &&
+      prev.stageId === item.stageId &&
+      prev.source === item.source &&
+      prev.stream === item.stream
+    ) {
+      prev.text += item.text;
+    } else {
+      sections.push({
+        id: item.id,
+        stageId: item.stageId,
+        source: item.source,
+        stream: item.stream,
+        timestamp: item.timestamp,
+        text: item.text,
+      });
+    }
+  }
+  return sections.map((sec) => ({
+    ...sec,
+    text: normalizeLogDisplayText(sec.text).trimEnd(),
+  }));
+});
+
 const latestLiveActivityLine = computed(() => {
   const activeId = runDetail.value?.run.id;
   if (!activeId) return '';
-  for (let i = liveLogs.value.length - 1; i >= 0; i -= 1) {
-    const entry = liveLogs.value[i];
-    if (!entry || entry.runId !== activeId) continue;
-    const lines = entry.text
+  const lastSec = mergedLogSections.value[mergedLogSections.value.length - 1];
+  if (lastSec) {
+    const lines = lastSec.text
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
@@ -239,9 +309,29 @@ async function bootApp() {
       if (event.type === 'log_chunk') {
         const entry = event.data.entry as LiveLogEntry | undefined;
         if (entry && entry.runId === activeRunId) {
-          liveLogs.value.push(entry);
-          if (liveLogs.value.length > 300) {
-            liveLogs.value.splice(0, liveLogs.value.length - 300);
+          const el = logContainerRef.value;
+          const wasNearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+          const last = liveLogs.value[liveLogs.value.length - 1];
+          if (
+            last &&
+            last.stageId === entry.stageId &&
+            last.source === entry.source &&
+            last.stream === entry.stream &&
+            last.text.length + entry.text.length <= 24_000
+          ) {
+            last.text += entry.text;
+          } else {
+            liveLogs.value.push({ ...entry });
+            if (liveLogs.value.length > 300) {
+              liveLogs.value.splice(0, liveLogs.value.length - 300);
+            }
+          }
+          if (wasNearBottom && activeTab.value === 'logs') {
+            void nextTick(() => {
+              if (logContainerRef.value) {
+                logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight;
+              }
+            });
           }
         }
         return;
@@ -1572,7 +1662,7 @@ onBeforeUnmount(() => {
             <button
               v-for="tab in [
                 { id: 'files', label: `产物与源码 (${runDetail?.workspaceFiles.length ?? 0})` },
-                { id: 'logs', label: `实时日志流 (${liveLogs.length})` },
+                { id: 'logs', label: `AI 与终端实时流 (${mergedLogSections.length})` },
                 { id: 'quality', label: `质量与四维验证${runDetail?.verificationReport ? ` (${runDetail.verificationReport.overallScore})` : runDetail?.qualityScorecard ? ` (${runDetail.qualityScorecard.overallScore})` : ''}` },
                 { id: 'ops', label: `线上运维与止损${openIncidentCount > 0 ? ` (${openIncidentCount})` : ''}` },
                 { id: 'repairs', label: `防死循环修复环 (${runDetail?.repairs.length ?? 0})` },
@@ -1825,13 +1915,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- Tab 1.5: Live Execution Terminal Logs -->
+          <!-- Tab 1.5: Live Execution & AI Token Stream -->
           <div v-else-if="activeTab === 'logs'" class="space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs text-[var(--text-muted)]">
-                实时流式接收 Runner 与沙箱命令输出，并永久落盘至 <code>.pipeline/logs/</code>（服务重启不丢失，密钥已脱敏）
+                此处实时展示 <strong>AI 模型思考/写代码流</strong> 与 <strong>沙箱命令终端输出</strong>（若需查看结构化阶段步骤日志，请点右侧「全程留痕回放」）
               </div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="h-8 px-3 rounded-lg text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-500/12 hover:bg-blue-500/20 transition"
+                  @click="activeTab = 'audit'"
+                >
+                  查看阶段步骤日志 →
+                </button>
                 <a
                   v-if="runDetail?.run.id"
                   :href="api.getLogsDownloadUrl(runDetail.run.id)"
@@ -1849,18 +1946,36 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
-            <div class="rounded-2xl bg-slate-950 text-slate-100 p-4 min-h-[320px] max-h-[520px] overflow-auto scroller font-mono text-xs space-y-1.5">
-              <div v-if="liveLogs.length === 0" class="text-slate-400">
-                暂无实时终端输出。启动运行或触发下一轮迭代后，命令与 AI Runner 日志将实时显示在此处。
+            <div
+              ref="logContainerRef"
+              class="rounded-2xl bg-slate-950 text-slate-100 p-4 min-h-[320px] max-h-[540px] overflow-auto scroller font-mono text-xs space-y-4"
+            >
+              <div v-if="mergedLogSections.length === 0" class="text-slate-400">
+                暂无实时流输出。启动运行或触发下一轮迭代后，AI 思考/生成过程与沙箱命令输出将按阶段整洁展示在此处。
               </div>
-              <div
-                v-for="entry in liveLogs"
-                :key="entry.id"
-                class="leading-relaxed whitespace-pre-wrap break-words"
-                :class="entry.stream === 'stderr' ? 'text-amber-300' : 'text-slate-200'"
+              <section
+                v-for="sec in mergedLogSections"
+                :key="sec.id"
+                class="rounded-xl bg-slate-900/80 ring-1 ring-slate-800 overflow-hidden"
               >
-                <span class="text-slate-500 select-none">[{{ formatTime(entry.timestamp) }} {{ entry.stageId }} · {{ entry.source }}] </span>{{ entry.text }}
-              </div>
+                <div class="px-3 py-1.5 bg-slate-900 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div class="flex items-center gap-2">
+                    <span class="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold">
+                      {{ formatLogStageLabel(sec.stageId) }}
+                    </span>
+                    <span class="text-slate-300 font-medium">
+                      {{ formatLogSourceLabel(sec.source) }}
+                    </span>
+                  </div>
+                  <span class="text-slate-500 tabular-nums select-none">
+                    {{ formatTime(sec.timestamp) }}
+                  </span>
+                </div>
+                <pre
+                  class="p-3 m-0 leading-relaxed whitespace-pre-wrap break-words font-mono text-xs"
+                  :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-slate-200'"
+                >{{ sec.text }}</pre>
+              </section>
             </div>
           </div>
 
