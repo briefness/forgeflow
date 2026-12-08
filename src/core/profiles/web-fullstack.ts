@@ -4,6 +4,7 @@ import {
   buildBoundedCacheModule,
   buildProjectAgentsCharter,
   buildRecursiveTypecheckScript,
+  buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
@@ -96,27 +97,61 @@ export const webFullstackProfile: StackProfile = {
         `services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
     environment:
       POSTGRES_DB: ${ctx.slug.replace(/-/g, '_')}
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: app_dev_password
+      POSTGRES_USER: \${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: \${POSTGRES_PASSWORD:-app_local_dev_only}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
+    networks:
+      - backend_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app"]
+      test: ["CMD-SHELL", "pg_isready -U $\${POSTGRES_USER:-app}"]
       interval: 5s
       timeout: 5s
       retries: 5
+  redis:
+    image: redis:7-alpine
+    profiles: ["middleware"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--requirepass", "\${REDIS_PASSWORD:-redis_local_dev_only}"]
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "\${REDIS_PASSWORD:-redis_local_dev_only}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
   app:
     build: .
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
     environment:
       PORT: 3000
-      DATABASE_URL: postgres://app:app_dev_password@db:5432/${ctx.slug.replace(/-/g, '_')}
+      DATABASE_URL: postgres://\${POSTGRES_USER:-app}:\${POSTGRES_PASSWORD:-app_local_dev_only}@db:5432/${ctx.slug.replace(/-/g, '_')}
+      REDIS_URL: redis://:\${REDIS_PASSWORD:-redis_local_dev_only}@redis:6379/0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    networks:
+      - backend_net
     depends_on:
       db:
         condition: service_healthy
+networks:
+  backend_net:
+    driver: bridge
 `
       )
     );
@@ -178,6 +213,9 @@ console.log('[migrate] Applied 001_init.sql to', dbPath);
     );
 
     written.push(writeFileEnsure(workspacePath, 'src/cache.mjs', buildBoundedCacheModule()));
+    written.push(
+      writeFileEnsure(workspacePath, 'src/resilience.mjs', buildResilienceAndObservabilityModule())
+    );
 
     written.push(
       writeFileEnsure(
@@ -327,10 +365,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBoundedCache } from './cache.mjs';
+import { createOutboxBus, runInTransaction } from './resilience.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ALLOWED_STATUSES = new Set(['active', 'in_progress', 'completed']);
 const dbCaches = new WeakMap();
+export const domainEvents = createOutboxBus();
 
 function getDbCache(db) {
   let cache = dbCaches.get(db);
@@ -376,31 +416,45 @@ export function createItem(db, title, payload = {}) {
   }
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
-  db.prepare(
-    'INSERT INTO items (id, title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(id, cleanTitle, 'active', JSON.stringify(payload), now, now);
-  db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
-    crypto.randomUUID(),
-    id,
-    'ITEM_CREATED',
-    now
-  );
+  runInTransaction(db, () => {
+    db.prepare(
+      'INSERT INTO items (id, title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(id, cleanTitle, 'active', JSON.stringify(payload), now, now);
+    db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
+      crypto.randomUUID(),
+      id,
+      'ITEM_CREATED',
+      now
+    );
+  });
   getDbCache(db).invalidateByPrefix('items:');
-  return { id, title: cleanTitle, status: 'active', payload, createdAt: now, updatedAt: now };
+  const created = { id, title: cleanTitle, status: 'active', payload, createdAt: now, updatedAt: now };
+  domainEvents.publish('item.created', created);
+  return created;
 }
 
 /**
- * Lists domain items ordered newest-first, backed by a bounded TTL read cache.
+ * Lists domain items ordered newest-first using keyset cursor pagination (O(log N) index seek, zero deep OFFSET scan)
+ * and bounded TTL read caching.
  */
-export function listItems(db) {
-  return getDbCache(db).getOrLoad('items:list', () =>
-    db
-      .prepare(
-        'SELECT id, title, status, payload_json, created_at, updated_at FROM items ORDER BY created_at DESC'
-      )
-      .all()
-      .map(hydrateItemRow)
-  );
+export function listItems(db, options = {}) {
+  const limit = Math.min(200, Math.max(1, Number(options.limit ?? 100)));
+  const cursor = typeof options.cursor === 'string' && options.cursor ? options.cursor : '';
+  const cacheKey = \`items:list:\${limit}:\${cursor}\`;
+  return getDbCache(db).getOrLoad(cacheKey, () => {
+    const rows = cursor
+      ? db
+          .prepare(
+            'SELECT id, title, status, payload_json, created_at, updated_at FROM items WHERE created_at < ? ORDER BY created_at DESC LIMIT ?'
+          )
+          .all(cursor, limit)
+      : db
+          .prepare(
+            'SELECT id, title, status, payload_json, created_at, updated_at FROM items ORDER BY created_at DESC LIMIT ?'
+          )
+          .all(limit);
+    return rows.map(hydrateItemRow);
+  });
 }
 
 /**
@@ -431,19 +485,23 @@ export function updateItemStatus(db, id, status) {
     throw new Error('NOT_FOUND: item does not exist');
   }
   const now = new Date().toISOString();
-  db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(
-    nextStatus,
-    now,
-    existing.id
-  );
-  db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
-    crypto.randomUUID(),
-    existing.id,
-    \`STATUS_\${nextStatus.toUpperCase()}\`,
-    now
-  );
+  runInTransaction(db, () => {
+    db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(
+      nextStatus,
+      now,
+      existing.id
+    );
+    db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
+      crypto.randomUUID(),
+      existing.id,
+      \`STATUS_\${nextStatus.toUpperCase()}\`,
+      now
+    );
+  });
   getDbCache(db).invalidateByPrefix('items:');
-  return { ...existing, status: nextStatus, updatedAt: now };
+  const updated = { ...existing, status: nextStatus, updatedAt: now };
+  domainEvents.publish('item.status_changed', updated);
+  return updated;
 }
 `
       )
@@ -599,12 +657,54 @@ li:hover {
     written.push(
       writeFileEnsure(
         workspacePath,
+        'public/api-client.js',
+        `/**
+ * Extensible Frontend HTTP Transport Adapter.
+ * Propagates X-Request-Id trace headers, attaches Idempotency-Key on state-mutating requests,
+ * and enforces AbortSignal.timeout bounds cleanly decoupled from UI components.
+ */
+
+function nextTraceId() {
+  return typeof crypto?.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : \`req-\${Date.now()}-\${Math.random().toString(36).slice(2, 10)}\`;
+}
+
+export async function requestApiJson(path, { method = 'GET', body, idempotencyKey, timeoutMs = 8000 } = {}) {
+  const headers = { 'x-request-id': nextTraceId() };
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+  }
+  if (method !== 'GET' && method !== 'HEAD') {
+    headers['idempotency-key'] = idempotencyKey || nextTraceId();
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || \`请求失败 (\${res.status})\`);
+  }
+  return data;
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
         'public/state.js',
         `/**
  * Frontend Finite State Machine & Async Data Store.
  * Models view phases explicitly (idle | loading | ready | empty | submitting | error)
- * with in-flight GET request deduplication and timeout protection.
+ * with in-flight GET request deduplication and extensible api-client transport.
  */
+import { requestApiJson } from './api-client.js';
 
 const VALID_PHASES = new Set(['idle', 'loading', 'ready', 'empty', 'submitting', 'error']);
 
@@ -637,9 +737,7 @@ export function createAppStore(initial = {}) {
 
     inflightItemsPromise = (async () => {
       try {
-        const res = await fetch('/api/items', { signal: AbortSignal.timeout(8000) });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '加载失败');
+        const data = await requestApiJson('/api/items');
         const items = Array.isArray(data.items) ? data.items : [];
         transition(items.length > 0 ? 'ready' : 'empty', { items, message: '' });
         return items;
@@ -659,14 +757,10 @@ export function createAppStore(initial = {}) {
     if (state.phase === 'submitting') return null;
     transition('submitting', { message: '' });
     try {
-      const res = await fetch('/api/items', {
+      const data = await requestApiJson('/api/items', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ title: rawTitle }),
-        signal: AbortSignal.timeout(8000),
+        body: { title: rawTitle },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '提交失败');
       await fetchItems({ force: true });
       return data.item;
     } catch (err) {
@@ -680,14 +774,10 @@ export function createAppStore(initial = {}) {
     if (state.phase === 'submitting') return null;
     transition('submitting', { message: '' });
     try {
-      const res = await fetch(\`/api/items/\${encodeURIComponent(itemId)}/status\`, {
+      const data = await requestApiJson(\`/api/items/\${encodeURIComponent(itemId)}/status\`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ status: 'completed' }),
-        signal: AbortSignal.timeout(8000),
+        body: { status: 'completed' },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '更新状态失败');
       transition('ready', { message: '状态已更新' });
       return data.item;
     } catch (err) {
@@ -888,7 +978,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openAppDb, createItem, listItems, getItem, updateItemStatus } from './domain.mjs';
+import { openAppDb, createItem, listItems, getItem, updateItemStatus, domainEvents } from './domain.mjs';
 import {
   SEC_HEADERS,
   createRateLimiter,
@@ -899,11 +989,13 @@ import {
   sendCacheableText,
   sendJson,
 } from './http-utils.mjs';
+import { createIdempotencyGuard, createObservabilityTracker } from './resilience.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
 const STATIC_ASSETS = Object.freeze({
+  '/api-client.js': { file: 'api-client.js', type: 'text/javascript; charset=utf-8' },
   '/state.js': { file: 'state.js', type: 'text/javascript; charset=utf-8' },
   '/components.js': { file: 'components.js', type: 'text/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
@@ -963,11 +1055,17 @@ export function createAppServer(dbPath) {
   const db = openAppDb(dbPath);
   const safeTitle = escapeHtml(${JSON.stringify(ctx.projectName)});
   const allowWriteRequest = createRateLimiter({ windowMs: 60_000, maxRequests: 400 });
+  const idempotency = createIdempotencyGuard();
+  const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
 
   const server = http.createServer((req, res) => {
+    const { isShuttingDown } = obs.beginRequest(req, res);
     req.on('error', (err) => {
       if (process.env.NODE_ENV === 'development') console.warn('[http]', err.message);
     });
+    if (isShuttingDown) {
+      return sendJson(res, 503, { error: 'Service is draining for graceful shutdown' });
+    }
     const rawUrl = req.url || '/';
     if (hasSuspiciousPath(rawUrl)) {
       return sendJson(res, 400, { error: 'Invalid request path' });
@@ -992,11 +1090,18 @@ export function createAppServer(dbPath) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: '${ctx.slug}' });
+      return sendJson(res, 200, {
+        ok: true,
+        service: '${ctx.slug}',
+        checks: { db: 'up', outboxDlq: domainEvents.stats().dlqCount },
+        metrics: obs.metrics(),
+      });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/items') {
-      return sendJson(res, 200, { items: listItems(db) });
+      const limit = url.searchParams.get('limit') ?? undefined;
+      const cursor = url.searchParams.get('cursor') ?? undefined;
+      return sendJson(res, 200, { items: listItems(db, { limit, cursor }) });
     }
 
     const itemGetMatch = url.pathname.match(/^\\/api\\/items\\/([^/]+)$/);
@@ -1026,10 +1131,17 @@ export function createAppServer(dbPath) {
       if (!allowWriteRequest(req.socket.remoteAddress)) {
         return sendJson(res, 429, { error: 'Too many write requests' });
       }
+      const idemKey = req.headers['idempotency-key'];
+      const replay = idempotency.getReplay(idemKey);
+      if (replay) {
+        return sendJson(res, replay.status, replay.body, { 'x-idempotent-replay': '1' });
+      }
       return readJsonBody(req, res, (parsed) => {
         try {
           const item = createItem(db, parsed.title, parsed.payload);
-          sendJson(res, 201, { item });
+          const body = { item };
+          idempotency.recordOutcome(idemKey, 201, body);
+          sendJson(res, 201, body);
         } catch (err) {
           const { status, message } = mapDomainErrorStatus(err);
           sendJson(res, status, { error: message });
@@ -1070,9 +1182,11 @@ export function createAppServer(dbPath) {
 
 if (import.meta.url === \`file://\${process.argv[1]}\`) {
   const port = Number(process.env.PORT || 3000);
-  const { server } = createAppServer();
+  const { server, db } = createAppServer();
+  const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
+  obs.registerGracefulShutdown(server, db);
   server.listen(port, '127.0.0.1', () => {
-    console.log(\`[${ctx.slug}] listening on http://127.0.0.1:\${port}\`);
+    obs.logStructured('info', 'HTTP server listening', { port });
   });
 }
 `

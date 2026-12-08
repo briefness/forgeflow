@@ -5,59 +5,64 @@ export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: Targ
   const layoutGuide =
     targetType === 'web'
       ? [
-          '- `src/domain.mjs` (or `src/domain/*.mjs`): Pure business entities, validation rules, state-transition invariants, and SQLite/SQL queries (zero HTTP `req`/`res` coupling).',
-          '- `src/cache.mjs`: Bounded TTL + LRU in-memory read cache with prefix-based write invalidation and HTTP `ETag` (`304 Not Modified`) helpers.',
-          '- `src/http-utils.mjs`: Security headers, sliding-window rate guard, bounded JSON body reader, static asset responder, and domain-error-to-HTTP mapper.',
-          '- `src/server.mjs`: Thin HTTP routing & composition root (`createAppServer`) delegating to domain modules and serving modular frontend assets.',
+          '- `src/domain.mjs` (or `src/domain/*.mjs`): Pure domain entities, optimal algorithms, validation rules, state-transition invariants, and atomic `runInTransaction` SQLite/SQL operations (zero HTTP `req`/`res` coupling).',
+          '- `src/cache.mjs`: Multi-tier L1/L2 Cache Port (`createBoundedCache`) with LRU bound, TTL jitter (anti-avalanche), Singleflight coalescing (anti-stampede), negative caching (anti-penetration), prefix invalidation, and pluggable Redis L2 adapter.',
+          '- `src/resilience.mjs`: Production reliability & observability primitives (`runInTransaction`, `createIdempotencyGuard`, `createCircuitBreaker`, `createOutboxBus` with retry + DLQ, `X-Request-Id` tracing, structured redacted logs, and `SIGTERM` graceful shutdown).',
+          '- `src/http-utils.mjs`: Security headers (CSP/nosniff/DENY), sliding-window rate limiter, bounded streaming JSON reader, `ETag` (`304`) responder, and error-to-HTTP mapper.',
+          '- `src/server.mjs`: Thin HTTP routing & composition root (`createAppServer`).',
+          '- `public/api-client.js`: Extensible frontend transport adapter (`X-Request-Id`, `Idempotency-Key` on mutations, timeout & transient retry).',
           '- `public/state.js`: Explicit Frontend Finite State Machine / Store (`idle | loading | ready | empty | submitting | error`) with in-flight request deduplication.',
-          '- `public/components.js`: Reusable, XSS-safe pure DOM UI component primitives (`createElement` / `textContent` / `replaceChildren` — NEVER `innerHTML`).',
-          '- `public/app.js` & `public/styles.css` & `public/index.html`: View controller, CSS token stylesheet, and semantic HTML shell.',
+          '- `public/components.js`, `public/app.js`, `public/styles.css`, `public/index.html`: Reusable XSS-safe DOM component primitives, view controller, design-token stylesheet, and semantic HTML shell.',
         ].join('\n')
       : targetType === 'mobile'
         ? [
-            '- `app/src/state.ts`: Explicit client state machine & async sync store (`idle | loading | ready | empty | submitting | offline_error`) with request deduplication and `AbortSignal.timeout`.',
-            '- `app/src/components/*.tsx`: Reusable accessible React Native UI components (`minHeight >= 44`, explicit `accessibilityRole` / `accessibilityLabel` / `testID`).',
-            '- `app/App.tsx`: Thin screen composition root wiring `state.ts` and reusable components inside `SafeAreaView`.',
-            '- `backend/src/cache.mjs`: Bounded TTL + LRU query cache with write-through prefix invalidation and `ETag` helpers.',
-            '- `backend/src/store.mjs`: Pure domain validation, persistence, and cache invalidation.',
-            '- `backend/src/api.mjs`: Thin REST transport layer (`createMobileApiServer`) with security headers and payload limits.',
+            '- `app/src/api-client.ts`: Extensible mobile HTTP adapter (`X-Request-Id`, `Idempotency-Key` for offline-retry safety, `AbortSignal.timeout`).',
+            '- `app/src/state.ts`: Explicit client finite state machine (`idle | loading | ready | empty | submitting | error`) with in-flight deduplication.',
+            '- `app/src/components/*.tsx` & `app/App.tsx`: Reusable accessible React Native UI components (`minHeight >= 44`, `testID`, ARIA roles) and thin screen root.',
+            '- `backend/src/cache.mjs` & `backend/src/resilience.mjs`: Bounded Singleflight/TTL-jitter cache, ACID transactions, idempotency guard, circuit breaker, outbox/DLQ, and `X-Request-Id` observability.',
+            '- `backend/src/store.mjs` & `backend/src/api.mjs`: Pure domain persistence and thin REST transport (`createMobileApiServer`).',
           ].join('\n')
         : [
-            '- `src/cache.mjs`: Bounded TTL + LRU query cache with deterministic write invalidation and HTTP `ETag` (`304 Not Modified`) support.',
-            '- `src/repository.mjs` (or `src/domain/*.mjs`): Pure domain entities, validation invariants, and parameterized persistence.',
-            '- `src/http-utils.mjs`: Security headers, rate limiting, bounded JSON parser, and structured error envelopes.',
-            '- `src/service.mjs`: Thin REST / OpenAPI routing layer (`createApiService`).',
+            '- `src/cache.mjs`: Bounded L1/L2 Cache Port (LRU + TTL jitter + Singleflight + negative cache + pluggable Redis adapter) and HTTP `ETag` (`304`) helpers.',
+            '- `src/resilience.mjs`: ACID `runInTransaction`, `Idempotency-Key` guard, Circuit Breaker + Timeout Bulkhead, Transactional Outbox + DLQ event bus, `X-Request-Id` structured logging, and `SIGTERM` graceful shutdown.',
+            '- `src/repository.mjs` (or `src/domain/*.mjs`): Pure domain logic, optimal data structures, and parameterized persistence.',
+            '- `src/service.mjs`: Thin REST / OpenAPI transport layer (`createApiService`).',
           ].join('\n');
 
-  return `# AGENTS.md — Engineering Architecture & Craft Charter (${ctx.projectName})
+  return `# AGENTS.md — Principal Engineering Architecture, Security & Performance Charter (${ctx.projectName})
 
-All AI agents and contributors working in this repository MUST uphold the following six production engineering standards so the codebase remains modular, performant, secure, and easy to iterate or refactor:
+All AI agents and contributors MUST uphold these eight production engineering standards to ensure optimal performance, defense-in-depth security, high concurrency, data consistency, fault tolerance, observability, and long-term extensibility:
 
-## 1. Modular Responsibility Split & Zero God Files (拒绝庞大单文件)
-- **Target module size**: Keep every file focused on a single responsibility (**<= 300 lines** target; **> 350 lines** triggers a quality warning; **> 550 lines** is a **hard quality-gate blocker**).
-- **Split proactively**: As features grow, extract new domain modules, route handlers, state slices, and UI components instead of appending everything to a single file.
+## 1. Modular Ports & Adapters Extensibility & Zero God Files (模块化可扩展架构与拒绝大单文件)
+- **File & function granularity**: Keep every file single-responsibility (**<= 300 lines** target; **> 350 lines** warning; **> 550 lines** hard blocker \`GOD_FILE_MONOLITH\`) and every function concise (**<= 60 lines** target; **> 110 lines** warning).
+- **Hexagonal Ports & Adapters**: Decouple pure domain business rules from infrastructure adapters (HTTP/UI, SQLite/PostgreSQL, L1 Memory/L2 Redis cache, in-process Outbox/external MQ) so storage, middleware, or UI components can be extended or swapped without rewriting core business logic.
 ${layoutGuide}
 
-## 2. Pure Domain Abstraction & Function Decomposition (业务逻辑与函数合理抽象)
-- Keep domain business rules, invariants, and state transitions pure and framework-agnostic so they can be unit-tested directly without booting HTTP or UI layers.
-- Keep individual functions concise (**<= 60 lines** target; **> 110 lines** triggers an oversized-function warning), single-purpose, and named after business intent.
+## 2. Optimal Algorithms, Complexity & Data Structures (最优算法与数据结构)
+- Choose optimal time/space complexity: use \`Map\` / \`Set\` for $O(1)$ lookups instead of $O(n^2)$ nested \`.find()\` / \`.includes()\` scans inside loops; use SQL composite indexes and **cursor/keyset pagination** instead of deep \`OFFSET\` full scans; stream large payloads rather than buffering unbounded arrays in memory; never execute N+1 SQL queries inside loops.
 
-## 3. Explicit State Machine & Shared Component Primitives (状态机与公共组件库)
-- Model UI and domain lifecycles as explicit finite state machines (\`idle -> loading -> ready | empty | error\`, \`submitting -> ready | error\`) rather than scattered boolean flags or ad-hoc globals.
-- Extract shared visual primitives (badges, cards, dialogs, empty states, feedback banners, form fields) into reusable component modules.
+## 3. Pragmatic Third-Party Library Governance (合理借力成熟三方库，兼顾安全与性能)
+- **Do not reinvent complex wheels**: For non-trivial capabilities (schema validation like \`zod\`/\`valibot\`, Redis/BullMQ/Kafka clients, virtualized tables, charting, cryptographic protocols), pragmatically adopt mature, actively maintained, tree-shakeable libraries when justified.
+- **Strict supply-chain & performance vetting**: Never add heavy/deprecated/vulnerable packages (e.g. \`moment\`, \`request\`, wildcard \`*\` versions) for 5-line stdlib tasks; pin semver versions cleanly and wrap third-party SDKs behind thin local adapter modules.
 
-## 4. Bounded Caching & Deterministic Invalidation (合理使用缓存与精准失效)
-- Use bounded TTL + max-entry LRU caches (\`createBoundedCache\`) for read-heavy queries — **never** use unbounded module-scope \`Map\`/\`Object\` caches that leak memory.
-- **Mandatory invalidation**: Every write/mutation (\`POST\` / \`PUT\` / \`PATCH\` / \`DELETE\`) MUST invalidate affected cache keys/prefixes immediately to prevent stale reads.
-- Serve static assets and cacheable GET payloads with \`ETag\` (\`304 Not Modified\`) and explicit \`Cache-Control\` headers; deduplicate concurrent client GET requests.
+## 4. Database, Redis & MQ Middleware Optimization (数据库、缓存与消息队列最优选型与治理)
+- **Database (PostgreSQL / SQLite WAL)**: Enable \`busy_timeout\` + \`WAL\`, index foreign keys and filter/sort columns, parameterize 100% of SQL (\`?\`), and wrap multi-table mutations in \`runInTransaction(db, ...)\`.
+- **Cache / Redis (\`CachePort\`)**: Prevent **Cache Stampede (防击穿)** via Singleflight promise coalescing (\`getOrLoadAsync\`), **Cache Avalanche (防雪崩)** via randomized TTL jitter, **Cache Penetration (防穿透)** via validation + short negative-cache TTLs, and **Stale Reads (防脏读)** via mandatory write-through \`invalidateByPrefix()\` on every mutation.
+- **MQ / Async Messaging (\`OutboxBus\`)**: Decouple slow side effects and bursty workloads via the **Transactional Outbox** pattern (persist event in the same DB transaction, dispatch asynchronously with consumer idempotency deduplication, exponential backoff retry, and **Dead-Letter Queue (DLQ)** isolation for poison messages).
 
-## 5. Judicious Modern Native Standards (合理使用现代原生技术，拒绝冗余依赖)
-- Prefer native Node 22 & modern Web Platform APIs first: \`node:sqlite\` (\`PRAGMA busy_timeout\` + \`WAL\` + SQL indexes on filter/sort keys), \`AbortSignal.timeout\`, \`crypto.randomUUID\`, \`structuredClone\`, \`Intl\`, semantic HTML5 (\`<main>\`, \`<dialog>\`, \`popover\`), and modern CSS (\`:root\` design tokens, \`clamp()\`, \`:focus-visible\`, \`tabular-nums\`, \`@media (prefers-reduced-motion: reduce)\`, GPU-only \`transform\`/\`opacity\`).
-- Never introduce heavy third-party packages for trivial helpers, and never ship unstable experimental APIs without graceful fallback.
+## 5. High Concurrency, Data Consistency & Fault Tolerance (高并发、强一致与高可用容错)
+- **Idempotency & Optimistic Concurrency**: Support \`Idempotency-Key\` headers on state-mutating \`POST\`/\`PATCH\` endpoints (\`createIdempotencyGuard\`) and optimistic version checks on concurrent updates to prevent duplicate orders/writes under retries.
+- **Circuit Breaker, Timeouts & Graceful Shutdown**: Wrap external HTTP/Redis/MQ calls in \`createCircuitBreaker\` + \`AbortSignal.timeout\`, degrade gracefully when non-critical cache/recommendations fail, and handle \`SIGTERM\`/\`SIGINT\` to drain in-flight requests and close DB/middleware connections cleanly.
 
-## 6. Intent-Driven Documentation & Security Hygiene (高价值注释与安全红线)
-- Add a concise module-header docblock explaining each file's responsibility boundary, plus JSDoc on exported contracts, state transitions, and non-obvious business invariants. Never leave \`// TODO\` placeholders or noisy line-by-line narration.
-- Parameterize 100% of SQL queries (\`?\`), construct DOM safely without \`innerHTML\`/\`v-html\`, enforce payload size & timeout bounds, and never hardcode secrets.
+## 6. Defense-in-Depth Security & Middleware Hardening (全链路与中间件安全)
+- Enforce CSP, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, sliding-window rate limiting, payload size caps, RBAC/ownership checks (anti-IDOR), and XSS-free DOM construction (never \`innerHTML\`/\`v-html\`).
+- **Middleware isolation**: Bind Postgres, Redis, and MQ brokers to internal Docker networks or \`127.0.0.1\` loopback only (NEVER expose \`0.0.0.0:5432/6379/5672/9092\`), enforce env-injected credentials/TLS, and run containers with \`no-new-privileges\` and memory limits.
+
+## 7. Full-Stack Observability (全链路可观测性)
+- Propagate \`X-Request-Id\` across frontend requests, backend logs, and async outbox events; emit structured JSON logs with automatic secret/PII redaction; expose non-sensitive DB/cache/circuit readiness metrics on \`GET /api/health\`.
+
+## 8. Explicit Frontend FSM, Shared Components & Intent JSDoc (前端状态机、公共组件与高价值注释)
+- Drive UI lifecycles (\`idle | loading | ready | empty | submitting | error\`) through a dedicated FSM store, build views from reusable accessible components, and document module boundaries & exported contracts with concise JSDoc (zero \`// TODO\` placeholders).
 `;
 }
 
@@ -102,62 +107,95 @@ console.log(\`[typecheck] Verified \${targets.length} module(s) cleanly\`);
 
 export function buildBoundedCacheModule(): string {
   return `/**
- * Bounded TTL + LRU in-memory cache and HTTP ETag negotiation helpers.
- * Prevents unbounded memory growth while accelerating read-heavy endpoints,
- * paired with prefix-based write invalidation so mutations never leave stale reads.
+ * Multi-Tier L1/L2 Cache Port & HTTP ETag Negotiation Module.
+ * Built-in protections against production cache failure modes:
+ *  - Bounded LRU eviction (prevents OOM memory leaks)
+ *  - Randomized TTL jitter (prevents Cache Avalanche / 缓存雪崩)
+ *  - Singleflight in-flight promise coalescing (prevents Cache Stampede / 缓存击穿)
+ *  - Short-TTL negative caching for null/missing lookups (prevents Cache Penetration / 缓存穿透)
+ *  - Prefix-based write-through invalidation + optional L2 Redis adapter hook (extensible CachePort)
  */
 import crypto from 'node:crypto';
 
+const NEGATIVE_SENTINEL = Symbol('CACHE_NEGATIVE_NULL');
+
+function computeJitteredTtl(baseTtlMs, jitterRatio) {
+  if (jitterRatio === 0) return Math.max(50, baseTtlMs);
+  const spread = (Math.random() * 2 - 1) * jitterRatio;
+  return Math.max(50, Math.round(baseTtlMs * (1 + spread)));
+}
+
 /**
- * Creates a size-bounded, TTL-expiring LRU cache instance.
- * @param {{ maxEntries?: number, defaultTtlMs?: number }} [options]
+ * Creates a size-bounded, TTL-jittered LRU cache with Singleflight and optional L2 Redis adapter.
  */
 export function createBoundedCache(options = {}) {
   const maxEntries = Math.max(8, Number(options.maxEntries ?? 256));
   const defaultTtlMs = Math.max(100, Number(options.defaultTtlMs ?? 15_000));
-  /** @type {Map<string, { value: unknown, expiresAt: number }>} */
+  const negativeTtlMs = Math.max(50, Number(options.negativeTtlMs ?? 1500));
+  const jitterRatio = Math.min(0.3, Math.max(0, Number(options.jitterRatio ?? 0.1)));
+  const l2 = options.l2Adapter ?? null;
   const store = new Map();
+  const inflight = new Map();
   let hits = 0;
   let misses = 0;
+  let coalesced = 0;
 
   function get(key) {
     const entry = store.get(key);
-    if (!entry) {
+    if (!entry || Date.now() > entry.expiresAt) {
+      if (entry) store.delete(key);
       misses += 1;
       return undefined;
     }
-    if (Date.now() > entry.expiresAt) {
-      store.delete(key);
-      misses += 1;
-      return undefined;
-    }
-    // Refresh recency order for LRU eviction
     store.delete(key);
     store.set(key, entry);
     hits += 1;
-    return structuredClone(entry.value);
+    return entry.value === NEGATIVE_SENTINEL ? null : structuredClone(entry.value);
   }
 
   function set(key, value, ttlMs = defaultTtlMs) {
-    if (store.has(key)) {
-      store.delete(key);
-    } else if (store.size >= maxEntries) {
+    if (store.has(key)) store.delete(key);
+    else if (store.size >= maxEntries) {
       const oldestKey = store.keys().next().value;
       if (oldestKey !== undefined) store.delete(oldestKey);
     }
+    const isNullish = value === null;
+    const effectiveTtl = computeJitteredTtl(isNullish ? Math.min(ttlMs, negativeTtlMs) : ttlMs, jitterRatio);
     store.set(key, {
-      value: structuredClone(value),
-      expiresAt: Date.now() + Math.max(50, ttlMs),
+      value: isNullish ? NEGATIVE_SENTINEL : structuredClone(value),
+      expiresAt: Date.now() + effectiveTtl,
     });
     return value;
   }
 
   function getOrLoad(key, loader, ttlMs = defaultTtlMs) {
     const cached = get(key);
+    return cached !== undefined ? cached : set(key, loader(), ttlMs);
+  }
+
+  async function getOrLoadAsync(key, asyncLoader, ttlMs = defaultTtlMs) {
+    const cached = get(key);
     if (cached !== undefined) return cached;
-    const fresh = loader();
-    set(key, fresh, ttlMs);
-    return fresh;
+    if (inflight.has(key)) {
+      coalesced += 1;
+      return inflight.get(key);
+    }
+    const flight = (async () => {
+      try {
+        if (l2) {
+          const remote = await l2.get(key);
+          if (remote !== undefined) return set(key, remote, ttlMs);
+        }
+        const fresh = await asyncLoader();
+        set(key, fresh, ttlMs);
+        if (l2 && fresh !== undefined) await l2.set(key, fresh, ttlMs);
+        return fresh;
+      } finally {
+        inflight.delete(key);
+      }
+    })();
+    inflight.set(key, flight);
+    return flight;
   }
 
   function invalidateByPrefix(prefix) {
@@ -168,18 +206,26 @@ export function createBoundedCache(options = {}) {
         removed += 1;
       }
     }
+    if (l2?.delByPrefix) {
+      void l2.delByPrefix(prefix).catch((err) => {
+        if (process.env.NODE_ENV === 'development') console.warn('[cache:l2]', err);
+      });
+    }
     return removed;
   }
 
-  function clear() {
-    store.clear();
-  }
-
-  function stats() {
-    return { size: store.size, maxEntries, hits, misses };
-  }
-
-  return { get, set, getOrLoad, invalidateByPrefix, clear, stats };
+  return {
+    get,
+    set,
+    getOrLoad,
+    getOrLoadAsync,
+    invalidateByPrefix,
+    clear: () => {
+      store.clear();
+      inflight.clear();
+    },
+    stats: () => ({ size: store.size, maxEntries, hits, misses, coalesced }),
+  };
 }
 
 /**
@@ -203,6 +249,309 @@ export function isFreshEtag(req, etag) {
     .split(',')
     .map((part) => part.trim())
     .includes(etag);
+}
+`;
+}
+
+export function buildResilienceAndObservabilityModule(): string {
+  return `/**
+ * Production Backend Resilience, Consistency, Async Messaging & Observability Primitives:
+ *  - runInTransaction(): Atomic SQLite ACID transaction boundary (BEGIN IMMEDIATE / COMMIT / ROLLBACK)
+ *  - createIdempotencyGuard(): Bounded Idempotency-Key deduplication for safe mutation retries
+ *  - createCircuitBreaker(): Half-open/open/closed fault-tolerance guard with timeout bulkhead
+ *  - createOutboxBus(): Extensible Event Bus / MQ Port with exponential-backoff retry & Dead-Letter Queue (DLQ)
+ *  - createObservabilityTracker(): X-Request-Id correlation, secret-redacted structured JSON logs, metrics & SIGTERM drain
+ */
+import crypto from 'node:crypto';
+
+const SENSITIVE_KEY_RE = /(?:password|secret|token|api[_-]?key|authorization|cookie)/i;
+
+/**
+ * Executes a synchronous callback atomically inside a SQLite IMMEDIATE transaction,
+ * supporting nested savepoints cleanly so multi-table writes + outbox inserts never partially commit.
+ * @template T
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {() => T} work
+ * @returns {T}
+ */
+export function runInTransaction(db, work) {
+  db.exec('SAVEPOINT ff_tx_sp');
+  try {
+    const result = work();
+    db.exec('RELEASE SAVEPOINT ff_tx_sp');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK TO SAVEPOINT ff_tx_sp');
+      db.exec('RELEASE SAVEPOINT ff_tx_sp');
+    } catch (rbErr) {
+      if (process.env.NODE_ENV === 'development') console.warn('[tx:rollback]', rbErr);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Bounded Idempotency-Key store preventing duplicate side effects when clients retry POST/PATCH mutations.
+ */
+export function createIdempotencyGuard({ maxEntries = 512, ttlMs = 10 * 60_000 } = {}) {
+  /** @type {Map<string, { status: number, body: unknown, expiresAt: number }>} */
+  const records = new Map();
+
+  function getReplay(rawKey) {
+    const key = typeof rawKey === 'string' ? rawKey.trim().slice(0, 128) : '';
+    if (!key) return null;
+    const entry = records.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      records.delete(key);
+      return null;
+    }
+    return { status: entry.status, body: structuredClone(entry.body) };
+  }
+
+  function recordOutcome(rawKey, status, body) {
+    const key = typeof rawKey === 'string' ? rawKey.trim().slice(0, 128) : '';
+    if (!key) return;
+    if (records.size >= maxEntries && !records.has(key)) {
+      const oldest = records.keys().next().value;
+      if (oldest !== undefined) records.delete(oldest);
+    }
+    records.set(key, {
+      status,
+      body: structuredClone(body),
+      expiresAt: Date.now() + ttlMs,
+    });
+  }
+
+  return { getReplay, recordOutcome };
+}
+
+/**
+ * Circuit Breaker + Timeout Bulkhead protecting external HTTP, Redis, or MQ calls from cascading stalls.
+ */
+export function createCircuitBreaker({
+  name = 'downstream',
+  failureThreshold = 5,
+  resetTimeoutMs = 15_000,
+  timeoutMs = 4_000,
+} = {}) {
+  let state = 'CLOSED';
+  let failures = 0;
+  let nextAttemptAt = 0;
+
+  async function execute(operation, fallback) {
+    const now = Date.now();
+    if (state === 'OPEN') {
+      if (now < nextAttemptAt) {
+        if (fallback) return fallback(new Error(\`CIRCUIT_OPEN:\${name}\`));
+        throw new Error(\`SERVICE_UNAVAILABLE: circuit \${name} is OPEN\`);
+      }
+      state = 'HALF_OPEN';
+    }
+
+    try {
+      const result = await Promise.race([
+        operation(),
+        new Promise((_, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(\`DOWNSTREAM_TIMEOUT:\${name} exceeded \${timeoutMs}ms\`)),
+            timeoutMs
+          );
+          timer.unref?.();
+        }),
+      ]);
+      failures = 0;
+      state = 'CLOSED';
+      return result;
+    } catch (err) {
+      failures += 1;
+      if (failures >= failureThreshold || state === 'HALF_OPEN') {
+        state = 'OPEN';
+        nextAttemptAt = Date.now() + resetTimeoutMs;
+      }
+      if (fallback) return fallback(err);
+      throw err;
+    }
+  }
+
+  return {
+    execute,
+    getState: () => ({ name, state, failures }),
+  };
+}
+
+/**
+ * Extensible Async Event Bus / MQ Port with consumer idempotency deduplication,
+ * exponential-backoff retry, and Dead-Letter Queue (DLQ) poison-message isolation.
+ * Pluggable with external brokers (BullMQ / Redis Streams / RabbitMQ / Kafka) via brokerAdapter.
+ */
+export function createOutboxBus({ maxRetries = 2, baseDelayMs = 40, brokerAdapter = null } = {}) {
+  /** @type {Map<string, Set<(event: { id: string, topic: string, payload: unknown }) => Promise<void> | void>>} */
+  const handlers = new Map();
+  const processedEventIds = new Set();
+  const deadLetterQueue = [];
+
+  function subscribe(topic, handler) {
+    const set = handlers.get(topic) ?? new Set();
+    set.add(handler);
+    handlers.set(topic, set);
+    return () => set.delete(handler);
+  }
+
+  async function dispatchLocal(event) {
+    if (processedEventIds.has(event.id)) return;
+    if (processedEventIds.size > 2048) processedEventIds.clear();
+    processedEventIds.add(event.id);
+
+    const subscribers = [...(handlers.get(event.topic) ?? [])];
+    for (const handler of subscribers) {
+      let attempt = 0;
+      while (attempt <= maxRetries) {
+        try {
+          await handler(event);
+          break;
+        } catch (err) {
+          attempt += 1;
+          if (attempt > maxRetries) {
+            if (deadLetterQueue.length >= 128) deadLetterQueue.shift();
+            deadLetterQueue.push({
+              event,
+              failedAt: new Date().toISOString(),
+              error: err instanceof Error ? err.message : String(err),
+            });
+            break;
+          }
+          await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** (attempt - 1)));
+        }
+      }
+    }
+  }
+
+  function publish(topic, payload, eventId = crypto.randomUUID()) {
+    const event = { id: eventId, topic, payload: structuredClone(payload) };
+    if (brokerAdapter?.publish) {
+      void brokerAdapter.publish(event).catch((err) => {
+        if (deadLetterQueue.length >= 128) deadLetterQueue.shift();
+        deadLetterQueue.push({
+          event,
+          failedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    } else {
+      queueMicrotask(() => {
+        void dispatchLocal(event);
+      });
+    }
+    return event.id;
+  }
+
+  return {
+    subscribe,
+    publish,
+    dispatchLocal,
+    stats: () => ({ dlqCount: deadLetterQueue.length, topics: [...handlers.keys()] }),
+    getDeadLetters: () => structuredClone(deadLetterQueue),
+  };
+}
+
+function redactMeta(meta) {
+  if (!meta || typeof meta !== 'object') return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(meta)) {
+    clean[k] = SENSITIVE_KEY_RE.test(k) ? '[REDACTED]' : v;
+  }
+  return clean;
+}
+
+/**
+ * Tracks X-Request-Id correlation, structured JSON logs, latency/error counters, and SIGTERM graceful drain.
+ */
+export function createObservabilityTracker({ serviceName = 'app-service' } = {}) {
+  let totalRequests = 0;
+  let errorResponses = 0;
+  let activeRequests = 0;
+  let shuttingDown = false;
+
+  function beginRequest(req, res) {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' && /^[A-Za-z0-9._-]{4,64}$/.test(incomingId)
+        ? incomingId
+        : crypto.randomUUID();
+    res.setHeader('x-request-id', requestId);
+
+    totalRequests += 1;
+    activeRequests += 1;
+    const startNs = process.hrtime.bigint();
+    let settled = false;
+
+    const finalize = () => {
+      if (settled) return;
+      settled = true;
+      activeRequests = Math.max(0, activeRequests - 1);
+      if (res.statusCode >= 500) {
+        errorResponses += 1;
+        const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            service: serviceName,
+            requestId,
+            method: req.method,
+            path: req.url,
+            status: res.statusCode,
+            durationMs: Number(durationMs.toFixed(2)),
+          })
+        );
+      }
+    };
+
+    res.once('finish', finalize);
+    res.once('close', finalize);
+    return { requestId, isShuttingDown: shuttingDown };
+  }
+
+  function logStructured(level, msg, meta = {}) {
+    const payload = {
+      ts: new Date().toISOString(),
+      level,
+      service: serviceName,
+      msg,
+      ...redactMeta(meta),
+    };
+    if (level === 'error') console.error(JSON.stringify(payload));
+    else console.log(JSON.stringify(payload));
+  }
+
+  function registerGracefulShutdown(server, db, timeoutMs = 8_000) {
+    const shutdown = (signal) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logStructured('info', 'Graceful shutdown initiated', { signal, activeRequests });
+      const forceTimer = setTimeout(() => process.exit(0), timeoutMs);
+      forceTimer.unref?.();
+      server.close(() => {
+        try {
+          db?.close?.();
+        } catch (closeErr) {
+          logStructured('warn', 'DB close warning during shutdown', {
+            error: closeErr instanceof Error ? closeErr.message : String(closeErr),
+          });
+        }
+        process.exit(0);
+      });
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
+  }
+
+  function metrics() {
+    return { totalRequests, errorResponses, activeRequests, shuttingDown };
+  }
+
+  return { beginRequest, logStructured, registerGracefulShutdown, metrics };
 }
 `;
 }

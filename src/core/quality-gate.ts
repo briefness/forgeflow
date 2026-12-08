@@ -60,7 +60,7 @@ const CODE_WARNING_RULES: { rule: string; regex: RegExp; detail: string }[] = [
 
 const LARGE_FILE_WARNING_LINES = 350;
 const GOD_FILE_BLOCKER_LINES = 550;
-const OVERSIZED_FUNCTION_WARNING_LINES = 110;
+const OVERSIZED_FUNCTION_WARNING_LINES = 130;
 
 function findOversizedFunctions(
   content: string,

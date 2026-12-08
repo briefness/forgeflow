@@ -164,9 +164,104 @@ export function runDeterministicAdversarialAudit(
           detail: '在循环中重复执行 db.prepare(...) 会显著放大延迟，建议循环外预编译 Statement + 事务批处理，或改用单条 JOIN / WHERE IN 查询。',
         });
       }
+
+      // 8. Algorithmic O(N^2) nested linear array lookup (.find / .findIndex inside .map / .filter / .forEach)
+      if (
+        (changedSet === null || changedSet.has(rel)) &&
+        /\.(?:map|filter|forEach)\s*\(\s*(?:async\s*)?(?:[A-Za-z0-9_$]+|\([^()]*\))\s*=>\s*\{?[^}]{0,220}\b[A-Za-z0-9_$]+\.(?:find|findIndex)\s*\(/s.test(
+          content
+        )
+      ) {
+        findings.push({
+          severity: 'medium',
+          category: 'logic',
+          file: rel,
+          title: '检测到疑似 O(N²) 嵌套数组线性扫描 (.map/.filter 内嵌 .find)',
+          detail: '数据量增长时易引发 CPU 尖峰与事件循环阻塞，建议预先构建 Map / Set 索引以实现 O(1) 复杂度查找。',
+        });
+      }
+
+      // 9. Multiple sequential SQL mutations without an explicit ACID transaction wrapper
+      if (changedSet === null || changedSet.has(rel)) {
+        const writeMatches = content.match(
+          /\bdb\.prepare\s*\(\s*['"`]\s*(?:INSERT|UPDATE|DELETE)\b/gi
+        );
+        const hasTxBoundary =
+          /\b(?:runInTransaction|SAVEPOINT|BEGIN\s+(?:IMMEDIATE|TRANSACTION)|\.transaction\s*\()/i.test(
+            content
+          );
+        if ((writeMatches?.length ?? 0) >= 2 && !hasTxBoundary) {
+          findings.push({
+            severity: 'medium',
+            category: 'idempotency',
+            file: rel,
+            title: '多表/多步写操作缺少显式 ACID 事务包裹',
+            detail: '同一模块存在多条 INSERT/UPDATE/DELETE 语句但未使用 runInTransaction / BEGIN 事务，中途失败可能导致数据与缓存不一致。',
+          });
+        }
+      }
     }
   };
   walk(workspacePath);
+
+  // 10. Middleware public network exposure check on docker-compose.yml (DB / Redis / MQ ports)
+  for (const composeRel of ['docker-compose.yml', 'docker-compose.yaml']) {
+    const composeAbs = path.join(workspacePath, composeRel);
+    if (!fs.existsSync(composeAbs)) continue;
+    if (changedSet !== null && !changedSet.has(composeRel)) continue;
+    const composeText = fs.readFileSync(composeAbs, 'utf8');
+    if (
+      /['"]?(?:0\.0\.0\.0:)?(?:5432|3306|6379|5672|9092|27017):(?:5432|3306|6379|5672|9092|27017)['"]?/.test(
+        composeText
+      ) &&
+      !/127\.0\.0\.1:(?:5432|3306|6379|5672|9092|27017):/.test(composeText)
+    ) {
+      findings.push({
+        severity: 'high',
+        category: 'security',
+        file: composeRel,
+        title: '数据库/Redis/MQ 中间件端口直接暴露于宿主机全网卡 (0.0.0.0)',
+        detail: '存储与消息中间件严禁裸露在公网接口，请仅接入内部 bridge 网络或显式绑定 127.0.0.1:PORT:PORT。',
+      });
+    }
+  }
+
+  // 11. Third-party dependency supply-chain, bloat & wildcard pin governance on package.json
+  const pkgAbs = path.join(workspacePath, 'package.json');
+  if (fs.existsSync(pkgAbs) && (changedSet === null || changedSet.has('package.json'))) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      const deprecatedHeavy = ['moment', 'request', 'request-promise', 'node-uuid'];
+      const hitDeprecated = deprecatedHeavy.filter((d) => Object.hasOwn(allDeps, d));
+      if (hitDeprecated.length > 0) {
+        findings.push({
+          severity: 'medium',
+          category: 'security',
+          file: 'package.json',
+          title: `检测到已弃用或高体积历史第三方依赖 (${hitDeprecated.join(', ')})`,
+          detail: '请替换为现代轻量安全替代方案或原生标准库（例如使用 Intl/date-fns 替代 moment，原生 fetch 替代 request，crypto.randomUUID 替代 node-uuid）。',
+        });
+      }
+      const wildcardDeps = Object.entries(allDeps)
+        .filter(([, ver]) => ver.trim() === '*' || ver.trim() === 'latest')
+        .map(([name]) => name);
+      if (wildcardDeps.length > 0) {
+        findings.push({
+          severity: 'high',
+          category: 'security',
+          file: 'package.json',
+          title: `第三方依赖使用了不安全的通配符版本 (${wildcardDeps.join(', ')})`,
+          detail: '禁止使用 * 或 latest 浮动版本以防供应链投毒与破坏性升级，请锁定明确的 SemVer 版本范围。',
+        });
+      }
+    } catch {
+      // ignore malformed package.json here (caught by build/typecheck gates)
+    }
+  }
 
   return findings;
 }
@@ -183,14 +278,16 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const diff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 14_000);
 
   return [
-    'You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',
-    'You did NOT write this code. Audit the implementation across six production engineering dimensions:',
-    '1. Security: SQL/command injection, DOM XSS (innerHTML/v-html), IDOR, SSRF, missing payload/timeout bounds.',
-    '2. Modular Responsibility Split: flag monolithic God files (>550 lines critical/high) or mixing HTTP transport, SQL persistence, and inline UI templates in one file.',
-    '3. Domain & Function Abstraction: pure business invariants separated from I/O, concise single-purpose functions, clear contract JSDoc comments.',
-    '4. State Machine & Reusable Components: explicit UI/domain state transitions (idle/loading/ready/empty/submitting/error) and shared XSS-safe UI primitives rather than scattered ad-hoc globals.',
-    '5. Caching Discipline: bounded TTL/LRU read caches + HTTP ETag/Cache-Control, with MANDATORY write-through cache invalidation on mutations (flag stale-read or unbounded-memory bugs!).',
-    '6. Performance & Modern Native Tech: flag N+1 SQL queries in loops, missing SQL indexes on filter/sort columns, or unnecessary legacy boilerplate where native Web/Node APIs apply.',
+    'You are an independent, adversarial Senior Principal Architecture, Distributed Systems, Security & Performance Code Reviewer.',
+    'You did NOT write this code. Audit the implementation across eight production engineering dimensions:',
+    '1. Security & Middleware Hardening: SQL/command injection, DOM XSS (innerHTML/v-html), IDOR, SSRF, rate-limiting, payload bounds, and internal-only network isolation/auth for DB/Redis/MQ.',
+    '2. Optimal Algorithms & Complexity: flag O(N^2) nested linear lookups (use Map/Set O(1)), N+1 SQL in loops, deep OFFSET pagination (prefer cursor/keyset), and unbounded memory buffering.',
+    '3. Pragmatic Third-Party Dependencies: verify mature vetted libraries are used cleanly via adapter interfaces where appropriate, while flagging deprecated, bloated, vulnerable, or wildcard-pinned packages.',
+    '4. Modular Ports & Adapters Extensibility: flag monolithic God files (>550 lines critical/high) or tight coupling that prevents swapping DB/Redis/MQ/UI implementations cleanly.',
+    '5. Data Consistency & Idempotency: verify multi-step DB writes use ACID transactions (runInTransaction), mutations honor Idempotency-Key / optimistic concurrency, and DB + Cache/MQ updates avoid dual-write anomalies (Transactional Outbox / write-through invalidation).',
+    '6. Caching Discipline (DB + Redis/Memory): verify bounded LRU + randomized TTL jitter (anti-avalanche) + Singleflight coalescing (anti-stampede) + negative caching (anti-penetration) + mandatory write invalidation.',
+    '7. High Availability, Fault Tolerance & MQ Reliability: verify circuit breakers, timeouts, consumer idempotency, retry backoff + Dead-Letter Queue (DLQ), and SIGTERM graceful shutdown.',
+    '8. Full-Stack Observability & Frontend FSM: verify X-Request-Id tracing, secret-redacted structured logs, deep /api/health checks, explicit UI state machines, and reusable accessible components.',
     'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.',
     'Mark approved=false ONLY if there is at least one concrete critical issue.',
     `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`,

@@ -4,6 +4,7 @@ import {
   buildBoundedCacheModule,
   buildProjectAgentsCharter,
   buildRecursiveTypecheckScript,
+  buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
@@ -440,6 +441,9 @@ console.log('[mobile-migrate] Applied 001_init.sql');
     );
 
     written.push(writeFileEnsure(workspacePath, 'backend/src/cache.mjs', buildBoundedCacheModule()));
+    written.push(
+      writeFileEnsure(workspacePath, 'backend/src/resilience.mjs', buildResilienceAndObservabilityModule())
+    );
 
     written.push(
       writeFileEnsure(

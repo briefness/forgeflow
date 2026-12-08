@@ -4,6 +4,7 @@ import {
   buildBoundedCacheModule,
   buildProjectAgentsCharter,
   buildRecursiveTypecheckScript,
+  buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
@@ -143,6 +144,9 @@ console.log('[api-service] Applied 001_init.sql');
     );
 
     written.push(writeFileEnsure(workspacePath, 'src/cache.mjs', buildBoundedCacheModule()));
+    written.push(
+      writeFileEnsure(workspacePath, 'src/resilience.mjs', buildResilienceAndObservabilityModule())
+    );
 
     written.push(
       writeFileEnsure(
@@ -234,6 +238,7 @@ export function listJobs(db) {
 import http from 'node:http';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 import { openServiceDb, createJob, listJobs } from './repository.mjs';
+import { createIdempotencyGuard, createObservabilityTracker } from './resilience.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SEC_HEADERS = Object.freeze({
@@ -253,7 +258,10 @@ function sendJson(res, status, data, extraHeaders = {}) {
 
 export function createApiService(dbPath) {
   const db = openServiceDb(dbPath);
+  const idempotency = createIdempotencyGuard();
+  const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
   const server = http.createServer((req, res) => {
+    obs.beginRequest(req, res);
     req.on('error', (err) => {
       if (process.env.NODE_ENV === 'development') console.warn('[api]', err.message);
     });
@@ -267,7 +275,13 @@ export function createApiService(dbPath) {
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, profile: 'api-service', service: '${ctx.slug}' });
+      return sendJson(res, 200, {
+        ok: true,
+        profile: 'api-service',
+        service: '${ctx.slug}',
+        checks: { db: 'up' },
+        metrics: obs.metrics(),
+      });
     }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
       const bodyStr = JSON.stringify({ jobs: listJobs(db) });
@@ -287,6 +301,11 @@ export function createApiService(dbPath) {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/jobs') {
+      const idemKey = req.headers['idempotency-key'];
+      const replay = idempotency.getReplay(idemKey);
+      if (replay) {
+        return sendJson(res, replay.status, replay.body, { 'x-idempotent-replay': '1' });
+      }
       const chunks = [];
       let total = 0;
       let aborted = false;
@@ -307,7 +326,9 @@ export function createApiService(dbPath) {
         try {
           const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           const job = createJob(db, parsed.name, parsed.payload);
-          sendJson(res, 201, { job });
+          const body = { job };
+          idempotency.recordOutcome(idemKey, 201, body);
+          sendJson(res, 201, body);
         } catch (err) {
           sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' });
         }

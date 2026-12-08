@@ -1288,4 +1288,130 @@ server.listen(port, '127.0.0.1');
     });
     expect(evalModularSplit.verdict).toBe('continue');
   });
+
+  it('verifies Singleflight anti-stampede cache, ACID transactions, Idempotency-Key replay, circuit breaker, outbox DLQ, X-Request-Id observability, and middleware/dependency audits', async () => {
+    const haWs = makeTempDir('ff-ha-arch-');
+    getProfileById('web-fullstack')!.scaffold(haWs, {
+      projectName: '高并发撮合网关',
+      slug: 'ha-gateway',
+      requirement: '高并发、强一致、高可用网关服务',
+    });
+
+    // 1. Execute generated Singleflight cache, resilience, outbox DLQ & live HTTP Idempotency-Key + X-Request-Id in native Node ESM
+    const haVerifyScript = `
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createBoundedCache } from '../src/cache.mjs';
+import { createCircuitBreaker, createOutboxBus } from '../src/resilience.mjs';
+import { createAppServer } from '../src/server.mjs';
+
+// Singleflight: 25 concurrent cache misses execute underlying DB/Redis loader only ONCE
+let dbLoadCount = 0;
+const sfCache = createBoundedCache({ maxEntries: 64, defaultTtlMs: 5000 });
+const concurrentResults = await Promise.all(
+  Array.from({ length: 25 }, () =>
+    sfCache.getOrLoadAsync('ticker:BTCUSDT', async () => {
+      dbLoadCount += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { symbol: 'BTCUSDT', price: '98500.00' };
+    })
+  )
+);
+assert.equal(dbLoadCount, 1);
+assert.equal(sfCache.stats().coalesced, 24);
+assert.equal(concurrentResults.length, 25);
+
+// Negative caching prevents Cache Penetration on missing keys
+let missingQueries = 0;
+const n1 = await sfCache.getOrLoadAsync('user:ghost', async () => { missingQueries += 1; return null; });
+const n2 = await sfCache.getOrLoadAsync('user:ghost', async () => { missingQueries += 1; return null; });
+assert.equal(n1, null);
+assert.equal(n2, null);
+assert.equal(missingQueries, 1);
+
+// Circuit Breaker trips OPEN after threshold and executes graceful fallback
+const breaker = createCircuitBreaker({ name: 'redis-l2', failureThreshold: 2, resetTimeoutMs: 5000, timeoutMs: 200 });
+await breaker.execute(async () => { throw new Error('ECONNREFUSED'); }, () => 'degraded-ok');
+const fallbackVal = await breaker.execute(async () => { throw new Error('ECONNREFUSED'); }, () => 'degraded-ok');
+assert.equal(fallbackVal, 'degraded-ok');
+assert.equal(breaker.getState().state, 'OPEN');
+
+// Outbox Bus retries and isolates poison messages into Dead-Letter Queue (DLQ)
+const bus = createOutboxBus({ maxRetries: 1, baseDelayMs: 5 });
+bus.subscribe('order.settled', async () => { throw new Error('MQ_DOWNSTREAM_REJECTED'); });
+await bus.dispatchLocal({ id: 'evt-1', topic: 'order.settled', payload: { orderId: 'o1' } });
+assert.equal(bus.getDeadLetters().length, 1);
+
+// Live HTTP server verifies X-Request-Id propagation, Idempotency-Key deduplication & cursor pagination
+const { server, db } = createAppServer(path.resolve(process.cwd(), 'data/test-ha.sqlite'));
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const base = \`http://127.0.0.1:\${port}\`;
+try {
+  const p1 = await fetch(\`\${base}/api/items\`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-request-id': 'trace-abc-123',
+      'idempotency-key': 'idem-order-001',
+    },
+    body: JSON.stringify({ title: 'Idempotent Spot Order' }),
+  });
+  assert.equal(p1.status, 201);
+  assert.equal(p1.headers.get('x-request-id'), 'trace-abc-123');
+  const b1 = await p1.json();
+
+  const p2 = await fetch(\`\${base}/api/items\`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'idempotency-key': 'idem-order-001',
+    },
+    body: JSON.stringify({ title: 'Idempotent Spot Order' }),
+  });
+  assert.equal(p2.status, 201);
+  assert.equal(p2.headers.get('x-idempotent-replay'), '1');
+  const b2 = await p2.json();
+  assert.equal(b2.item.id, b1.item.id);
+
+  const list = await fetch(\`\${base}/api/items?limit=10\`).then((r) => r.json());
+  assert.equal(list.items.length, 1);
+} finally {
+  server.close();
+  db.close();
+}
+`;
+    fs.writeFileSync(path.join(haWs, 'tests/verify-ha.mjs'), haVerifyScript, 'utf8');
+    execFileSync(process.execPath, ['tests/verify-ha.mjs'], { cwd: haWs, stdio: 'pipe' });
+
+    // 3. Adversarial auditor catches O(N^2) nested .find, non-transactional multi-writes, 0.0.0.0 middleware ports & bad dependencies
+    fs.writeFileSync(
+      path.join(haWs, 'src/anti-patterns.mjs'),
+      [
+        'export function slowJoin(orders, users, db) {',
+        '  db.prepare("INSERT INTO items (id, title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").run("1","a","active","{}","t","t");',
+        '  db.prepare("UPDATE items SET status = ? WHERE id = ?").run("completed", "1");',
+        '  return orders.map((o) => users.find((u) => u.id === o.userId));',
+        '}',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(haWs, 'docker-compose.yml'),
+      'services:\n  redis:\n    image: redis:7\n    ports:\n      - "6379:6379"\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(haWs, 'package.json'),
+      JSON.stringify({ name: 'bad-deps', type: 'module', dependencies: { moment: '*', request: 'latest' } }),
+      'utf8'
+    );
+
+    const findings = runDeterministicAdversarialAudit(haWs);
+    expect(findings.some((f) => f.title.includes('O(N²)'))).toBe(true);
+    expect(findings.some((f) => f.title.includes('ACID 事务'))).toBe(true);
+    expect(findings.some((f) => f.file === 'docker-compose.yml' && f.title.includes('0.0.0.0'))).toBe(true);
+    expect(findings.some((f) => f.file === 'package.json' && f.title.includes('moment'))).toBe(true);
+    expect(findings.some((f) => f.file === 'package.json' && f.title.includes('通配符版本'))).toBe(true);
+  });
 });
