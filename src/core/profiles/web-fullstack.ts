@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildBoundedCacheModule,
+  buildProjectAgentsCharter,
+  buildRecursiveTypecheckScript,
+} from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -13,14 +18,15 @@ export const webFullstackProfile: StackProfile = {
   id: 'web-fullstack',
   name: 'Web 全栈 + 数据库',
   targetType: 'web',
-  tagline: '前后端一体化 Web 应用，内置数据库迁移、REST API、Playwright E2E 与 Docker 发布契约',
-  stack: ['TypeScript', 'Node.js API', 'Vue 3 + Tailwind CSS', 'PostgreSQL / SQLite'],
-  database: 'PostgreSQL 16 (生产) / SQLite (本地沙箱)',
+  tagline: '模块化分层 Web 全栈应用，内置有界缓存+ETag、前端有限状态机、无 XSS 组件原语、数据库索引迁移与 Playwright E2E',
+  stack: ['TypeScript / ESM', 'Node.js HTTP + Bounded Cache', 'Modular Frontend FSM + Components', 'PostgreSQL / SQLite'],
+  database: 'PostgreSQL 16 (生产) / SQLite WAL (本地沙箱)',
   e2eTool: 'Playwright (无头浏览器 + 控制台/5xx 断言 + 截图)',
   deployTarget: 'Docker Compose / Cloud Container',
   matchKeywords: [
     '网站',
     'web',
+    '官网',
     '后台',
     '管理',
     'saas',
@@ -36,7 +42,7 @@ export const webFullstackProfile: StackProfile = {
   commands: {
     init: 'node -e "console.log(\'init-ready\')"',
     migrate: 'node scripts/migrate.mjs',
-    typecheck: 'node --check src/server.mjs && node --check src/domain.mjs',
+    typecheck: 'node scripts/typecheck.mjs',
     test: 'node --test tests/acceptance.test.mjs',
     e2e: 'node tests/e2e-smoke.mjs',
     build: 'node scripts/build.mjs',
@@ -45,6 +51,10 @@ export const webFullstackProfile: StackProfile = {
   },
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
     const written: string[] = [];
+
+    written.push(
+      writeFileEnsure(workspacePath, 'AGENTS.md', buildProjectAgentsCharter(ctx, 'web'))
+    );
 
     written.push(
       writeFileEnsure(
@@ -68,6 +78,14 @@ export const webFullstackProfile: StackProfile = {
           null,
           2
         ) + '\n'
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/typecheck.mjs',
+        buildRecursiveTypecheckScript(['src', 'public', 'scripts', 'tests'])
       )
     );
 
@@ -107,7 +125,7 @@ export const webFullstackProfile: StackProfile = {
       writeFileEnsure(
         workspacePath,
         'migrations/001_init.sql',
-        `-- Initial database schema generated for ${ctx.projectName}
+        `-- Initial indexed database schema generated for ${ctx.projectName}
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -117,12 +135,18 @@ CREATE TABLE IF NOT EXISTS items (
   updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_items_status_created
+  ON items (status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
   id TEXT PRIMARY KEY,
   item_id TEXT,
   action TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_item_created
+  ON audit_logs (item_id, created_at DESC);
 `
       )
     );
@@ -131,19 +155,159 @@ CREATE TABLE IF NOT EXISTS audit_logs (
       writeFileEnsure(
         workspacePath,
         'scripts/migrate.mjs',
-        `import { DatabaseSync } from 'node:sqlite';
+        `/**
+ * Idempotent database migration runner (enables SQLite busy_timeout + WAL concurrency).
+ */
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const dbPath = path.resolve(process.cwd(), 'data/app.sqlite');
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dbPath = path.resolve(ROOT_DIR, 'data/app.sqlite');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA journal_mode = WAL;');
-const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8');
 db.exec(sql);
 db.close();
 console.log('[migrate] Applied 001_init.sql to', dbPath);
+`
+      )
+    );
+
+    written.push(writeFileEnsure(workspacePath, 'src/cache.mjs', buildBoundedCacheModule()));
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'src/http-utils.mjs',
+        `/**
+ * HTTP transport utilities: defense-in-depth security headers, sliding-window rate guard,
+ * bounded streaming JSON body reader, ETag/304 conditional asset responder, and error mapper.
+ */
+import { computeWeakEtag, isFreshEtag } from './cache.mjs';
+
+export const MAX_BODY_BYTES = 256 * 1024;
+
+export const SEC_HEADERS = Object.freeze({
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'content-security-policy':
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'",
+});
+
+export function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function hasSuspiciousPath(rawUrl) {
+  return (
+    rawUrl.includes('\\0') ||
+    /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) ||
+    rawUrl.startsWith('/.env')
+  );
+}
+
+export function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    ...SEC_HEADERS,
+    'cache-control': 'no-store',
+    'content-type': 'application/json; charset=utf-8',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(data));
+}
+
+/**
+ * Serves cacheable text/static payloads with weak ETag negotiation (304 Not Modified).
+ */
+export function sendCacheableText(
+  req,
+  res,
+  contentType,
+  body,
+  cacheControl = 'public, max-age=0, must-revalidate'
+) {
+  const etag = computeWeakEtag(body);
+  if (isFreshEtag(req, etag)) {
+    res.writeHead(304, { ...SEC_HEADERS, etag, 'cache-control': cacheControl });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    ...SEC_HEADERS,
+    etag,
+    'cache-control': cacheControl,
+    'content-type': contentType,
+  });
+  res.end(body);
+}
+
+/**
+ * Reads and parses a bounded JSON request body, aborting early with 413 on oversized payloads.
+ */
+export function readJsonBody(req, res, onParsed) {
+  const chunks = [];
+  let total = 0;
+  let aborted = false;
+
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      aborted = true;
+      sendJson(res, 413, { error: 'Payload too large' });
+      req.destroy();
+      return;
+    }
+    chunks.push(buf);
+  });
+
+  req.on('end', () => {
+    if (aborted || res.writableEnded) return;
+    try {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const parsed = JSON.parse(raw || '{}');
+      onParsed(parsed);
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : 'Malformed JSON body' });
+    }
+  });
+}
+
+export function mapDomainErrorStatus(err) {
+  const message = err instanceof Error ? err.message : 'Bad request';
+  const status = message.startsWith('NOT_FOUND') ? 404 : 400;
+  return { status, message };
+}
+
+/**
+ * Lightweight bounded sliding-window rate guard per client IP.
+ */
+export function createRateLimiter({ windowMs = 60_000, maxRequests = 400 } = {}) {
+  const buckets = new Map();
+  return function allowRequest(clientKey) {
+    const now = Date.now();
+    const key = clientKey || '127.0.0.1';
+    const entry = buckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      if (buckets.size > 1024) buckets.clear();
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= maxRequests;
+  };
+}
 `
       )
     );
@@ -152,21 +316,59 @@ console.log('[migrate] Applied 001_init.sql to', dbPath);
       writeFileEnsure(
         workspacePath,
         'src/domain.mjs',
-        `import { DatabaseSync } from 'node:sqlite';
+        `/**
+ * Pure Domain & Persistence Layer.
+ * Encapsulates entity invariants, explicit status state-machine rules, parameterized SQLite access,
+ * and db-scoped bounded read caching with deterministic write-through invalidation.
+ */
+import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createBoundedCache } from './cache.mjs';
 
-export function openAppDb(dbPath = path.resolve(process.cwd(), 'data/app.sqlite')) {
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ALLOWED_STATUSES = new Set(['active', 'in_progress', 'completed']);
+const dbCaches = new WeakMap();
+
+function getDbCache(db) {
+  let cache = dbCaches.get(db);
+  if (!cache) {
+    cache = createBoundedCache({ maxEntries: 256, defaultTtlMs: 10_000 });
+    dbCaches.set(db, cache);
+  }
+  return cache;
+}
+
+function hydrateItemRow(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    payload: JSON.parse(row.payload_json || '{}'),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * Opens an isolated SQLite database connection with WAL concurrency and applies baseline DDL.
+ */
+export function openAppDb(dbPath = path.resolve(ROOT_DIR, 'data/app.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000;');
-db.exec('PRAGMA journal_mode = WAL;');
-  const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+  db.exec('PRAGMA journal_mode = WAL;');
+  const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8');
   db.exec(sql);
   return db;
 }
 
+/**
+ * Validates and persists a new domain item along with its immutable audit trail entry,
+ * invalidating cached item collections immediately.
+ */
 export function createItem(db, title, payload = {}) {
   const cleanTitle = String(title ?? '').trim();
   if (!cleanTitle) {
@@ -183,40 +385,42 @@ export function createItem(db, title, payload = {}) {
     'ITEM_CREATED',
     now
   );
+  getDbCache(db).invalidateByPrefix('items:');
   return { id, title: cleanTitle, status: 'active', payload, createdAt: now, updatedAt: now };
 }
 
+/**
+ * Lists domain items ordered newest-first, backed by a bounded TTL read cache.
+ */
 export function listItems(db) {
-  return db
-    .prepare('SELECT id, title, status, payload_json, created_at, updated_at FROM items ORDER BY created_at DESC')
-    .all()
-    .map((row) => ({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      payload: JSON.parse(row.payload_json || '{}'),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+  return getDbCache(db).getOrLoad('items:list', () =>
+    db
+      .prepare(
+        'SELECT id, title, status, payload_json, created_at, updated_at FROM items ORDER BY created_at DESC'
+      )
+      .all()
+      .map(hydrateItemRow)
+  );
 }
 
+/**
+ * Retrieves a single domain item by ID with per-entity read caching.
+ */
 export function getItem(db, id) {
-  const row = db
-    .prepare('SELECT id, title, status, payload_json, created_at, updated_at FROM items WHERE id = ?')
-    .get(String(id ?? ''));
-  if (!row) return null;
-  return {
-    id: row.id,
-    title: row.title,
-    status: row.status,
-    payload: JSON.parse(row.payload_json || '{}'),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+  const cleanId = String(id ?? '');
+  return getDbCache(db).getOrLoad(\`items:byId:\${cleanId}\`, () => {
+    const row = db
+      .prepare(
+        'SELECT id, title, status, payload_json, created_at, updated_at FROM items WHERE id = ?'
+      )
+      .get(cleanId);
+    return row ? hydrateItemRow(row) : null;
+  });
 }
 
-const ALLOWED_STATUSES = new Set(['active', 'in_progress', 'completed']);
-
+/**
+ * Transitions an item's lifecycle status within ALLOWED_STATUSES and invalidates stale caches.
+ */
 export function updateItemStatus(db, id, status) {
   const nextStatus = String(status ?? '').trim();
   if (!ALLOWED_STATUSES.has(nextStatus)) {
@@ -227,13 +431,18 @@ export function updateItemStatus(db, id, status) {
     throw new Error('NOT_FOUND: item does not exist');
   }
   const now = new Date().toISOString();
-  db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, existing.id);
+  db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(
+    nextStatus,
+    now,
+    existing.id
+  );
   db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(
     crypto.randomUUID(),
     existing.id,
     \`STATUS_\${nextStatus.toUpperCase()}\`,
     now
   );
+  getDbCache(db).invalidateByPrefix('items:');
   return { ...existing, status: nextStatus, updatedAt: now };
 }
 `
@@ -243,21 +452,465 @@ export function updateItemStatus(db, id, status) {
     written.push(
       writeFileEnsure(
         workspacePath,
+        'public/styles.css',
+        `/* Modular Layout & Component Stylesheet (consumes --ff-* CSS custom properties) */
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  font-family: var(--ff-font-body);
+  background: var(--ff-color-bg);
+  color: var(--ff-color-text);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+main {
+  max-width: 760px;
+  margin: 28px auto;
+  padding: 22px;
+  background: var(--ff-color-surface);
+  border: 1px solid var(--ff-color-border);
+  border-radius: var(--ff-radius);
+  box-shadow: var(--ff-shadow);
+}
+h1 {
+  font-family: var(--ff-font-heading);
+  letter-spacing: -0.02em;
+  margin: 0 0 14px;
+  font-size: clamp(1.25rem, 2vw, 1.5rem);
+}
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+  margin: 14px 0 18px;
+}
+label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ff-color-text-muted);
+  display: block;
+  width: 100%;
+}
+input {
+  flex: 1;
+  min-width: 200px;
+  padding: 9px 12px;
+  border: 1px solid var(--ff-color-border);
+  border-radius: var(--ff-radius-inner);
+  background: var(--ff-color-bg);
+  color: var(--ff-color-text);
+  font-size: 14px;
+}
+button {
+  padding: 9px 16px;
+  border: 1px solid var(--ff-color-primary);
+  border-radius: var(--ff-radius-inner);
+  background: var(--ff-color-primary);
+  color: var(--ff-color-on-primary);
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+  transition:
+    transform var(--ff-duration-fast) var(--ff-ease),
+    opacity var(--ff-duration-fast) var(--ff-ease);
+}
+button:active {
+  transform: scale(var(--ff-press-scale));
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+input:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--ff-color-primary);
+  outline-offset: 2px;
+}
+ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border: 1px solid var(--ff-color-border);
+  border-radius: var(--ff-radius-inner);
+  background: var(--ff-color-bg);
+  transition: border-color var(--ff-duration-fast) var(--ff-ease);
+}
+li:hover {
+  border-color: var(--ff-color-primary);
+}
+.item-link,
+#back-link {
+  color: var(--ff-color-text);
+  font-weight: 600;
+  text-decoration: none;
+}
+.item-link:hover,
+#back-link:hover {
+  color: var(--ff-color-primary);
+  text-decoration: underline;
+}
+.item-status,
+#detail-status {
+  font-size: 12px;
+  color: var(--ff-color-accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#net-status,
+#detail-feedback {
+  font-size: 13px;
+  color: var(--ff-color-accent);
+  min-height: 18px;
+  margin-bottom: 6px;
+}
+.empty-hint {
+  padding: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ff-color-text-muted);
+  border: 1px dashed var(--ff-color-border);
+  border-radius: var(--ff-radius-inner);
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'public/state.js',
+        `/**
+ * Frontend Finite State Machine & Async Data Store.
+ * Models view phases explicitly (idle | loading | ready | empty | submitting | error)
+ * with in-flight GET request deduplication and timeout protection.
+ */
+
+const VALID_PHASES = new Set(['idle', 'loading', 'ready', 'empty', 'submitting', 'error']);
+
+export function createAppStore(initial = {}) {
+  let state = {
+    phase: 'idle',
+    items: [],
+    message: '',
+    ...initial,
+  };
+  const listeners = new Set();
+  let inflightItemsPromise = null;
+
+  function notify() {
+    const snapshot = structuredClone(state);
+    for (const fn of listeners) fn(snapshot);
+  }
+
+  function transition(nextPhase, patch = {}) {
+    if (!VALID_PHASES.has(nextPhase)) {
+      throw new Error(\`Invalid UI state transition: \${nextPhase}\`);
+    }
+    state = { ...state, ...patch, phase: nextPhase };
+    notify();
+  }
+
+  async function fetchItems({ force = false } = {}) {
+    if (inflightItemsPromise && !force) return inflightItemsPromise;
+    transition('loading', { message: '' });
+
+    inflightItemsPromise = (async () => {
+      try {
+        const res = await fetch('/api/items', { signal: AbortSignal.timeout(8000) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '加载失败');
+        const items = Array.isArray(data.items) ? data.items : [];
+        transition(items.length > 0 ? 'ready' : 'empty', { items, message: '' });
+        return items;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '网络异常';
+        transition('error', { message: msg });
+        throw err;
+      } finally {
+        inflightItemsPromise = null;
+      }
+    })();
+
+    return inflightItemsPromise;
+  }
+
+  async function createNewItem(rawTitle) {
+    if (state.phase === 'submitting') return null;
+    transition('submitting', { message: '' });
+    try {
+      const res = await fetch('/api/items', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: rawTitle }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '提交失败');
+      await fetchItems({ force: true });
+      return data.item;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '网络异常';
+      transition('error', { message: msg });
+      return null;
+    }
+  }
+
+  async function markItemCompleted(itemId) {
+    if (state.phase === 'submitting') return null;
+    transition('submitting', { message: '' });
+    try {
+      const res = await fetch(\`/api/items/\${encodeURIComponent(itemId)}/status\`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'completed' }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '更新状态失败');
+      transition('ready', { message: '状态已更新' });
+      return data.item;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '网络异常';
+      transition('error', { message: msg });
+      return null;
+    }
+  }
+
+  function subscribe(listener) {
+    listeners.add(listener);
+    listener(structuredClone(state));
+    return () => listeners.delete(listener);
+  }
+
+  return {
+    subscribe,
+    transition,
+    fetchItems,
+    createNewItem,
+    markItemCompleted,
+    getState: () => structuredClone(state),
+  };
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'public/components.js',
+        `/**
+ * Reusable Pure DOM Component Primitives.
+ * Uses document.createElement + textContent + replaceChildren exclusively to guarantee zero DOM XSS.
+ */
+
+export function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null) continue;
+    if (k === 'className') node.className = String(v);
+    else if (k === 'textContent') node.textContent = String(v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const child of children) {
+    if (child) node.append(child);
+  }
+  return node;
+}
+
+export function createStatusBadge(statusText) {
+  return el('span', {
+    className: 'item-status',
+    textContent: \` [\${statusText}]\`,
+  });
+}
+
+export function createItemRow(item) {
+  const link = el('a', {
+    className: 'item-link',
+    href: \`/items/\${encodeURIComponent(item.id)}\`,
+    textContent: item.title,
+  });
+  return el('li', {}, [link, createStatusBadge(item.status)]);
+}
+
+export function createEmptyStateNode(text = '暂无记录，可在上方输入标题创建第一条记录') {
+  return el('li', { className: 'empty-hint', textContent: text });
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'public/app.js',
+        `/**
+ * Client Application Controller.
+ * Connects the finite state machine (state.js) to pure DOM components (components.js)
+ * for both the collection view (/) and detail view (/items/:id).
+ */
+import { createAppStore } from './state.js';
+import { createEmptyStateNode, createItemRow } from './components.js';
+
+const store = createAppStore();
+
+function mountCollectionView() {
+  const form = document.getElementById('item-form');
+  const input = document.getElementById('item-title');
+  const btn = document.getElementById('submit-btn');
+  const statusEl = document.getElementById('net-status');
+  const listEl = document.getElementById('item-list');
+  if (!form || !input || !btn || !statusEl || !listEl) return;
+
+  store.subscribe((snap) => {
+    btn.disabled = snap.phase === 'submitting';
+    if (snap.message) {
+      statusEl.textContent = snap.message;
+    } else if (snap.phase === 'ready' || snap.phase === 'empty') {
+      statusEl.textContent = '';
+    }
+    if (snap.phase === 'ready') {
+      listEl.replaceChildren(...snap.items.map(createItemRow));
+    } else if (snap.phase === 'empty') {
+      listEl.replaceChildren(createEmptyStateNode());
+    }
+  });
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const created = await store.createNewItem(input.value);
+    if (created) {
+      input.value = '';
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    store.transition('error', { message: '网络连接已断开' });
+  });
+  window.addEventListener('online', () => {
+    store.fetchItems({ force: true }).catch(() => {});
+  });
+
+  store.fetchItems().catch(() => {});
+}
+
+function mountDetailView() {
+  const btn = document.getElementById('btn-complete');
+  const statusEl = document.getElementById('detail-status');
+  const feedbackEl = document.getElementById('detail-feedback');
+  if (!btn || !statusEl || !feedbackEl) return;
+
+  store.subscribe((snap) => {
+    btn.disabled = snap.phase === 'submitting';
+    if (snap.message) {
+      feedbackEl.textContent = snap.message;
+    }
+  });
+
+  btn.addEventListener('click', async () => {
+    const itemId = btn.dataset.itemId;
+    if (!itemId) return;
+    const updated = await store.markItemCompleted(itemId);
+    if (updated) {
+      statusEl.textContent = updated.status;
+    }
+  });
+}
+
+mountCollectionView();
+mountDetailView();
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'public/index.html',
+        `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{APP_TITLE}}</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main>
+    <h1>{{APP_TITLE}}</h1>
+    <div id="net-status" role="status" aria-live="polite"></div>
+    <form id="item-form" action="/api/items" method="POST">
+      <label for="item-title">标题</label>
+      <input id="item-title" name="title" type="text" required maxlength="120" placeholder="输入记录标题" />
+      <button id="submit-btn" type="submit">创建记录</button>
+    </form>
+    <ul id="item-list"></ul>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
         'src/server.mjs',
-        `import fs from 'node:fs';
+        `/**
+ * HTTP Routing & Application Composition Root.
+ * Keeps transport routing thin by delegating business invariants/caching to domain.mjs,
+ * HTTP security & ETag helpers to http-utils.mjs, and UI state/rendering to public/*.
+ */
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { openAppDb, createItem, listItems, getItem, updateItemStatus } from './domain.mjs';
+import {
+  SEC_HEADERS,
+  createRateLimiter,
+  escapeHtml,
+  hasSuspiciousPath,
+  mapDomainErrorStatus,
+  readJsonBody,
+  sendCacheableText,
+  sendJson,
+} from './http-utils.mjs';
 
-const MAX_BODY_BYTES = 256 * 1024;
-const SEC_HEADERS = {
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'strict-origin-when-cross-origin',
-};
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
-function loadDesignStyles() {
-  const tokenPath = path.resolve(process.cwd(), '.pipeline/design-tokens.css');
+const STATIC_ASSETS = Object.freeze({
+  '/state.js': { file: 'state.js', type: 'text/javascript; charset=utf-8' },
+  '/components.js': { file: 'components.js', type: 'text/javascript; charset=utf-8' },
+  '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+});
+
+function loadMergedStylesheet() {
+  const tokenPath = path.resolve(ROOT_DIR, '.pipeline/design-tokens.css');
   const tokensCss = fs.existsSync(tokenPath)
     ? fs.readFileSync(tokenPath, 'utf8')
     : \`:root {
@@ -279,49 +932,44 @@ function loadDesignStyles() {
   --ff-ease: cubic-bezier(0.2, 0, 0, 1);
   --ff-press-scale: 0.97;
 }\`;
-  return \`\${tokensCss}
-*{box-sizing:border-box}
-body{margin:0;font-family:var(--ff-font-body);background:var(--ff-color-bg);color:var(--ff-color-text);line-height:1.55;-webkit-font-smoothing:antialiased}
-main{max-width:760px;margin:28px auto;padding:22px;background:var(--ff-color-surface);border:1px solid var(--ff-color-border);border-radius:var(--ff-radius);box-shadow:var(--ff-shadow)}
-h1{font-family:var(--ff-font-heading);letter-spacing:-0.02em;margin:0 0 14px;font-size:22px}
-form{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:14px 0 18px}
-label{font-size:12px;font-weight:600;color:var(--ff-color-text-muted);display:block;width:100%}
-input{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);color:var(--ff-color-text);font-size:14px}
-button{padding:9px 16px;border:1px solid var(--ff-color-primary);border-radius:var(--ff-radius-inner);background:var(--ff-color-primary);color:var(--ff-color-on-primary);font-weight:600;font-size:14px;cursor:pointer;transition:transform var(--ff-duration-fast) var(--ff-ease),opacity var(--ff-duration-fast) var(--ff-ease)}
-button:active{transform:scale(var(--ff-press-scale))}
-input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--ff-color-primary);outline-offset:2px}
-ul{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}
-li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);transition:border-color var(--ff-duration-fast) var(--ff-ease)}
-li:hover{border-color:var(--ff-color-primary)}
-.item-link,#back-link{color:var(--ff-color-text);font-weight:600;text-decoration:none}
-.item-link:hover,#back-link:hover{color:var(--ff-color-primary);text-decoration:underline}
-.item-status,#detail-status{font-size:12px;color:var(--ff-color-accent);font-weight:600;font-variant-numeric:tabular-nums}
-#net-status,#detail-feedback{font-size:13px;color:var(--ff-color-accent);min-height:18px;margin-bottom:6px}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:0.01ms !important}}\`;
+  const baseCssPath = path.join(PUBLIC_DIR, 'styles.css');
+  const baseCss = fs.existsSync(baseCssPath) ? fs.readFileSync(baseCssPath, 'utf8') : '';
+  return \`\${tokensCss}\\n\${baseCss}\`;
 }
 
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function sendJson(res, status, data) {
-  res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(data));
+function renderDetailHtml(safeTitle, item) {
+  return \`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>\${escapeHtml(item.title)} - \${safeTitle}</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main>
+    <a id="back-link" href="/">返回列表</a>
+    <h1 id="detail-title">\${escapeHtml(item.title)}</h1>
+    <p>状态：<span id="detail-status">\${escapeHtml(item.status)}</span></p>
+    <div id="detail-feedback" role="status" aria-live="polite"></div>
+    <button id="btn-complete" type="button" data-item-id="\${escapeHtml(item.id)}">标记完成</button>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>\`;
 }
 
 export function createAppServer(dbPath) {
   const db = openAppDb(dbPath);
   const safeTitle = escapeHtml(${JSON.stringify(ctx.projectName)});
+  const allowWriteRequest = createRateLimiter({ windowMs: 60_000, maxRequests: 400 });
 
   const server = http.createServer((req, res) => {
-    req.on('error', () => {});
+    req.on('error', (err) => {
+      if (process.env.NODE_ENV === 'development') console.warn('[http]', err.message);
+    });
     const rawUrl = req.url || '/';
-    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    if (hasSuspiciousPath(rawUrl)) {
       return sendJson(res, 400, { error: 'Invalid request path' });
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
@@ -332,158 +980,67 @@ export function createAppServer(dbPath) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/styles.css') {
+      return sendCacheableText(req, res, 'text/css; charset=utf-8', loadMergedStylesheet());
+    }
+
+    if (req.method === 'GET' && Object.hasOwn(STATIC_ASSETS, url.pathname)) {
+      const asset = STATIC_ASSETS[url.pathname];
+      const absAsset = path.join(PUBLIC_DIR, asset.file);
+      if (!fs.existsSync(absAsset)) return sendJson(res, 404, { error: 'Asset not found' });
+      return sendCacheableText(req, res, asset.type, fs.readFileSync(absAsset, 'utf8'));
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return sendJson(res, 200, { ok: true, service: '${ctx.slug}' });
     }
+
     if (req.method === 'GET' && url.pathname === '/api/items') {
       return sendJson(res, 200, { items: listItems(db) });
     }
+
     const itemGetMatch = url.pathname.match(/^\\/api\\/items\\/([^/]+)$/);
     if (req.method === 'GET' && itemGetMatch) {
       const found = getItem(db, decodeURIComponent(itemGetMatch[1]));
       if (!found) return sendJson(res, 404, { error: 'Item not found' });
       return sendJson(res, 200, { item: found });
     }
+
     const itemStatusMatch = url.pathname.match(/^\\/api\\/items\\/([^/]+)\\/status$/);
     if (req.method === 'PATCH' && itemStatusMatch) {
-      const chunks = [];
-      let total = 0;
-      let aborted = false;
-      req.on('data', (chunk) => {
-        if (aborted) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buf.length;
-        if (total > MAX_BODY_BYTES) {
-          aborted = true;
-          sendJson(res, 413, { error: 'Payload too large' });
-          req.destroy();
-          return;
-        }
-        chunks.push(buf);
-      });
-      req.on('end', () => {
-        if (aborted || res.writableEnded) return;
+      if (!allowWriteRequest(req.socket.remoteAddress)) {
+        return sendJson(res, 429, { error: 'Too many write requests' });
+      }
+      return readJsonBody(req, res, (parsed) => {
         try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           const updated = updateItemStatus(db, decodeURIComponent(itemStatusMatch[1]), parsed.status);
           sendJson(res, 200, { item: updated });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Bad request';
-          sendJson(res, msg.startsWith('NOT_FOUND') ? 404 : 400, { error: msg });
+          const { status, message } = mapDomainErrorStatus(err);
+          sendJson(res, status, { error: message });
         }
       });
-      return;
     }
+
     if (req.method === 'POST' && url.pathname === '/api/items') {
-      const chunks = [];
-      let total = 0;
-      let aborted = false;
-      req.on('data', (chunk) => {
-        if (aborted) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buf.length;
-        if (total > MAX_BODY_BYTES) {
-          aborted = true;
-          sendJson(res, 413, { error: 'Payload too large' });
-          req.destroy();
-          return;
-        }
-        chunks.push(buf);
-      });
-      req.on('end', () => {
-        if (aborted || res.writableEnded) return;
+      if (!allowWriteRequest(req.socket.remoteAddress)) {
+        return sendJson(res, 429, { error: 'Too many write requests' });
+      }
+      return readJsonBody(req, res, (parsed) => {
         try {
-          const raw = Buffer.concat(chunks).toString('utf8');
-          const parsed = JSON.parse(raw || '{}');
           const item = createItem(db, parsed.title, parsed.payload);
           sendJson(res, 201, { item });
         } catch (err) {
-          sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' });
+          const { status, message } = mapDomainErrorStatus(err);
+          sendJson(res, status, { error: message });
         }
       });
-      return;
     }
 
     if (req.method === 'GET' && url.pathname === '/') {
-      const css = loadDesignStyles();
-      res.writeHead(200, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
-      res.end(\`<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>\${safeTitle}</title>
-  <style>\${css}</style>
-</head>
-<body>
-  <main>
-    <h1>\${safeTitle}</h1>
-    <div id="net-status" role="status" aria-live="polite"></div>
-    <form id="item-form" action="/api/items" method="POST">
-      <label for="item-title">标题</label>
-      <input id="item-title" name="title" type="text" required maxlength="120" placeholder="输入记录标题" />
-      <button id="submit-btn" type="submit">创建记录</button>
-    </form>
-    <ul id="item-list"></ul>
-  </main>
-  <script type="module">
-    const form = document.getElementById('item-form');
-    const input = document.getElementById('item-title');
-    const btn = document.getElementById('submit-btn');
-    const statusEl = document.getElementById('net-status');
-    const listEl = document.getElementById('item-list');
-
-    let loadSeq = 0;
-    async function loadItems() {
-      const seq = ++loadSeq;
-      const res = await fetch('/api/items', { signal: AbortSignal.timeout(8000) });
-      const data = await res.json();
-      if (seq !== loadSeq) return;
-      const nodes = (data.items || []).map((it) => {
-        const li = document.createElement('li');
-        const link = document.createElement('a');
-        link.className = 'item-link';
-        link.href = '/items/' + encodeURIComponent(it.id);
-        link.textContent = it.title;
-        const badge = document.createElement('span');
-        badge.className = 'item-status';
-        badge.textContent = ' [' + it.status + ']';
-        li.append(link, badge);
-        return li;
-      });
-      listEl.replaceChildren(...nodes);
-    }
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (btn.disabled) return;
-      btn.disabled = true;
-      statusEl.textContent = '';
-      try {
-        const res = await fetch('/api/items', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ title: input.value }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '提交失败');
-        input.value = '';
-        await loadItems();
-      } catch (err) {
-        statusEl.textContent = err instanceof Error ? err.message : '网络异常';
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    window.addEventListener('offline', () => { statusEl.textContent = '网络连接已断开'; });
-    window.addEventListener('online', () => { statusEl.textContent = ''; loadItems(); });
-    loadItems().catch(() => {});
-  </script>
-</body>
-</html>\`);
-      return;
+      const tpl = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+      const html = tpl.replaceAll('{{APP_TITLE}}', safeTitle);
+      return sendCacheableText(req, res, 'text/html; charset=utf-8', html, 'no-cache');
     }
 
     const detailPageMatch = url.pathname.match(/^\\/items\\/([^/]+)$/);
@@ -491,59 +1048,23 @@ export function createAppServer(dbPath) {
       const found = getItem(db, decodeURIComponent(detailPageMatch[1]));
       if (!found) {
         res.writeHead(404, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
-        res.end('<!doctype html><html lang="zh-CN"><body><main><h1>记录不存在</h1><a id="back-link" href="/">返回列表</a></main></body></html>');
+        res.end(
+          '<!doctype html><html lang="zh-CN"><body><main><h1>记录不存在</h1><a id="back-link" href="/">返回列表</a></main></body></html>'
+        );
         return;
       }
-      const css = loadDesignStyles();
-      res.writeHead(200, { ...SEC_HEADERS, 'content-type': 'text/html; charset=utf-8' });
-      res.end(\`<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>\${escapeHtml(found.title)} - \${safeTitle}</title>
-  <style>\${css}</style>
-</head>
-<body>
-  <main>
-    <a id="back-link" href="/">返回列表</a>
-    <h1 id="detail-title">\${escapeHtml(found.title)}</h1>
-    <p>状态：<span id="detail-status">\${escapeHtml(found.status)}</span></p>
-    <div id="detail-feedback" role="status" aria-live="polite"></div>
-    <button id="btn-complete" type="button" data-item-id="\${escapeHtml(found.id)}">标记完成</button>
-  </main>
-  <script type="module">
-    const btn = document.getElementById('btn-complete');
-    const statusEl = document.getElementById('detail-status');
-    const feedbackEl = document.getElementById('detail-feedback');
-    btn.addEventListener('click', async () => {
-      if (btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const res = await fetch('/api/items/' + encodeURIComponent(btn.dataset.itemId) + '/status', {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ status: 'completed' }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '更新状态失败');
-        statusEl.textContent = data.item.status;
-        feedbackEl.textContent = '状态已更新';
-      } catch (err) {
-        feedbackEl.textContent = err instanceof Error ? err.message : '网络异常';
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  </script>
-</body>
-</html>\`);
-      return;
+      return sendCacheableText(
+        req,
+        res,
+        'text/html; charset=utf-8',
+        renderDetailHtml(safeTitle, found),
+        'no-cache'
+      );
     }
 
     sendJson(res, 404, { error: 'Not found' });
   });
+
   return { server, db };
 }
 
@@ -673,6 +1194,14 @@ try {
   const health = await fetch(\`\${base}/api/health\`).then((r) => r.json());
   assert.equal(health.ok, true);
 
+  // Verify static asset ETag + 304 conditional cache negotiation
+  const cssRes = await fetch(\`\${base}/styles.css\`);
+  assert.equal(cssRes.status, 200);
+  const etag = cssRes.headers.get('etag');
+  assert.ok(etag);
+  const cachedRes = await fetch(\`\${base}/styles.css\`, { headers: { 'if-none-match': etag } });
+  assert.equal(cachedRes.status, 304);
+
   const createRes = await fetch(\`\${base}/api/items\`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -683,7 +1212,7 @@ try {
   const list = await fetch(\`\${base}/api/items\`).then((r) => r.json());
   assert.equal(list.items.length, 1);
   assert.equal(list.items[0].title, 'Smoke Item');
-  console.log('[e2e-smoke] PASSED health + create + list flow');
+  console.log('[e2e-smoke] PASSED health + ETag 304 cache + create + list flow');
 } finally {
   server.close();
   db.close();
@@ -700,7 +1229,10 @@ try {
 import path from 'node:path';
 const out = path.resolve(process.cwd(), 'dist');
 fs.mkdirSync(out, { recursive: true });
-fs.writeFileSync(path.join(out, 'build-manifest.json'), JSON.stringify({ builtAt: new Date().toISOString(), profile: 'web-fullstack' }, null, 2));
+fs.writeFileSync(
+  path.join(out, 'build-manifest.json'),
+  JSON.stringify({ builtAt: new Date().toISOString(), profile: 'web-fullstack' }, null, 2)
+);
 console.log('[build] Generated dist/build-manifest.json');
 `
       )
@@ -714,7 +1246,14 @@ console.log('[build] Generated dist/build-manifest.json');
 import path from 'node:path';
 const out = path.resolve(process.cwd(), '.pipeline/staging-release.json');
 fs.mkdirSync(path.dirname(out), { recursive: true });
-fs.writeFileSync(out, JSON.stringify({ environment: 'staging', deployedAt: new Date().toISOString(), url: 'http://127.0.0.1:3000', status: 'live' }, null, 2));
+fs.writeFileSync(
+  out,
+  JSON.stringify(
+    { environment: 'staging', deployedAt: new Date().toISOString(), url: 'http://127.0.0.1:3000', status: 'live' },
+    null,
+    2
+  )
+);
 console.log('[deploy-stage] Staged release artifact written');
 `
       )

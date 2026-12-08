@@ -212,12 +212,19 @@ export class RepairLoopGuard {
     rootCause: string;
     gitDiff: string;
     postStateHash: string;
+    allowModularRefactorSplit?: boolean;
   }): { verdict: LoopGuardVerdict; reason: string; errorFingerprint: string } {
     const cleanDiff = params.gitDiff.trim();
 
-    // 0. Blast-radius runaway check (even if tests pass or fail, reject runaway destructive rewrites!)
+    // 0. Blast-radius runaway check (widens quota ONLY when splitting a GOD_FILE_MONOLITH into focused modules!)
+    const effectiveMaxFiles = params.allowModularRefactorSplit
+      ? Math.max(this.maxFilesPerRepair, 12)
+      : this.maxFilesPerRepair;
+    const effectiveMaxLines = params.allowModularRefactorSplit
+      ? Math.max(this.maxLinesPerRepair, 1600)
+      : this.maxLinesPerRepair;
     const blast = measureDiffBlastRadius(cleanDiff);
-    if (blast.filesChanged > this.maxFilesPerRepair || blast.linesChanged > this.maxLinesPerRepair) {
+    if (blast.filesChanged > effectiveMaxFiles || blast.linesChanged > effectiveMaxLines) {
       const fp = params.nextLayer
         ? normalizeErrorFingerprint(params.nextLayer, params.nextError ?? '')
         : 'BLAST_RADIUS';
@@ -232,7 +239,7 @@ export class RepairLoopGuard {
       );
       return {
         verdict: 'stop_blast_radius',
-        reason: `单次修复改动爆炸半径超标（修改 ${blast.filesChanged} 个文件 / ${blast.linesChanged} 行，上限 ${this.maxFilesPerRepair} 文件 / ${this.maxLinesPerRepair} 行），已拦截回滚防止补丁膨胀破坏架构。`,
+        reason: `单次修复改动爆炸半径超标（修改 ${blast.filesChanged} 个文件 / ${blast.linesChanged} 行，上限 ${effectiveMaxFiles} 文件 / ${effectiveMaxLines} 行），已拦截回滚防止补丁膨胀破坏架构。`,
         errorFingerprint: fp,
       };
     }

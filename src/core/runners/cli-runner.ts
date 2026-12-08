@@ -445,11 +445,15 @@ export function buildStagePrompt(
       ? ' Note: The user explicitly requested a lightweight visual/UI showcase ("纯页面/看样式效果") — keep backend endpoints and SQLite DDL ultra-minimal (1–2 simple tables max) instead of over-engineering complex backend matching engines!'
       : '';
     lines.push(
-      `\nWrite .pipeline/02-spec.md (keep it crisp and focused at 80–160 lines max: architecture overview, concise API contracts supporting 01-prd.md, non-goal boundaries, and measurable acceptance criteria AC-1..AC-8) and .pipeline/schema.sql (clean, concise DDL).${showcaseHint}${designHint}`
+      `\nWrite .pipeline/02-spec.md (keep it crisp and focused at 100–180 lines max) and .pipeline/schema.sql (clean DDL WITH explicit CREATE INDEX IF NOT EXISTS on filter/sort/foreign-key columns).${showcaseHint}${designHint}`,
+      'Architecture & Evolvability Requirements in .pipeline/02-spec.md:',
+      '1. Modular File & Domain Decomposition (NO God Files): Define clear file boundaries separating pure domain logic/invariants, bounded caching, thin HTTP routes, frontend finite state machine/store, and reusable UI component primitives (target <= 300 lines/file; >550 lines is hard-blocked).',
+      '2. Explicit State Machine & Caching Plan: Document the domain & UI state machine transitions (idle/loading/ready/empty/submitting/error), which read queries/static assets use bounded TTL/LRU + HTTP ETag (304) caching, and the exact write-invalidation triggers.',
+      '3. Modern Native Tech & Clean Contracts: Prefer native Node 22 & modern Web Platform standards (`node:sqlite` WAL + indexes, `AbortSignal.timeout`, semantic `<dialog>`/`popover`, CSS tokens, `clamp()`, `Intl`) with zero unnecessary third-party bloat, alongside measurable acceptance criteria AC-1..AC-8.'
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(
-      '\nThe workspace already has the base profile scaffold. Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items, and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios verifying real user experience (usable first screen, core flow + reload persistence, and human-friendly invalid-input rejection).'
+      '\nThe workspace already has the modular profile scaffold (including AGENTS.md, bounded cache, HTTP utilities, domain module, and modular frontend state/components). Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }`), create executable tests/acceptance.test.mjs covering all AC items (testing domain business invariants, state transitions, validation edge cases, and cache-consistent persistence cleanly), and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios verifying real user experience.'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     const designSpec = loadDesignSpec(ctx.workspacePath);
@@ -467,7 +471,14 @@ export function buildStagePrompt(
         ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
     }
     lines.push(
-      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md and .pipeline/02-spec.md while keeping profile scripts and locked acceptance tests passing. User-Experience Polish Rule: deliver complete 4-state UX (ready/empty/loading/error), inline human-readable validation & double-submit protection, and first-second usability (do NOT add unrequested login walls; ensure empty state has clear guidance or sample quick-fill without breaking locked test assertions). Do NOT modify locked acceptance test files.${designRule}`
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts and locked acceptance tests passing. Do NOT modify locked acceptance test files.${designRule}`,
+      '\nProduction Software Engineering Standards (MANDATORY for maintainable, refactor-friendly delivery):',
+      '1. Modular File Split & Zero God Files: NEVER stuff backend routes, business logic, CSS, and frontend JS into one giant file! Keep files <= 300 lines (files > 550 lines are HARD-BLOCKED by quality gate `GOD_FILE_MONOLITH`). Split backend into domain/cache/http-utils/server modules and frontend into separate `public/styles.css`, `public/state.js`, `public/components.js`, `public/app.js`, and `public/index.html` (or `app/src/state.ts` + `app/src/components/*`).',
+      '2. Pure Business Abstraction & Concise Functions: Keep domain invariants and state-transition rules pure and decoupled from HTTP `req`/`res` or DOM nodes; decompose logic into focused single-purpose functions (<= 60 lines).',
+      '3. Explicit Finite State Machine & Shared Components: Manage UI & async lifecycles (`idle | loading | ready | empty | submitting | error`) through a dedicated state store/FSM with in-flight request deduplication, and build views from reusable XSS-safe component primitives (`createElement` / `textContent` / `replaceChildren` — NEVER `innerHTML`).',
+      '4. Sensible Caching + Write Invalidation: Reuse `createBoundedCache` (`cache.mjs`) + HTTP `ETag` (`304 Not Modified`) / `Cache-Control` for read-heavy queries and static assets, and ALWAYS invalidate affected cache prefixes on every write/mutation so stale reads never occur.',
+      '5. Judicious Modern Native Tech & Performance: Use native Node 22 & modern Web Platform APIs (`node:sqlite` WAL + indexed queries, `AbortSignal.timeout`, `<dialog>`, `Intl`, `clamp()`, `:focus-visible`), avoid N+1 SQL queries inside loops, and debounce search/filter inputs.',
+      '6. High-Value Intent Comments: Include concise module-header docblocks and JSDoc on exported contracts and non-obvious invariants (no noisy line-by-line narration, zero `// TODO` placeholders).'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
     lines.push(
@@ -476,7 +487,7 @@ export function buildStagePrompt(
       `LOCKED TEST FILES (DO NOT EDIT): ${ctx.repairContext.lockedTestFiles.join(', ')}`,
       `Error output:\n${ctx.repairContext.errorOutput}`,
       ctx.repairContext.previousAttemptsDigest ? `\n${ctx.repairContext.previousAttemptsDigest}` : '',
-      '\nDiagnose root cause, keep blast radius minimal, fix source code cleanly (no TODO/placeholders, no empty catch, no band-aid hacks), and start your final summary with "ROOT_CAUSE: <one line>".'
+      '\nDiagnose root cause, keep blast radius minimal (unless splitting a `GOD_FILE_MONOLITH` into clean focused modules), preserve modular architecture/cache invalidation/JSDoc contracts in AGENTS.md, fix source code cleanly (no TODO/placeholders, no empty catch, no band-aid hacks), and start your final summary with "ROOT_CAUSE: <one line>".'
     );
   } else if (ctx.role === 'code-reviewer') {
     return buildAdversarialReviewPrompt(ctx.workspacePath);

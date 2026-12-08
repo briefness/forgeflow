@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildCodeReviewReport } from '../src/core/code-reviewer.js';
+import { RepairLoopGuard } from '../src/core/anti-loop.js';
+import { buildCodeReviewReport, runDeterministicAdversarialAudit } from '../src/core/code-reviewer.js';
+import { evaluateWorkspaceQuality } from '../src/core/quality-gate.js';
 import { executeDeployAdapter } from '../src/core/deploy-adapter.js';
 import {
   createIsolatedWorktree,
@@ -1184,5 +1186,106 @@ server.listen(port, '127.0.0.1');
       selfHealServer.close();
       await app.gracefulShutdown('test-done');
     }
+  });
+
+  it('enforces modular file split, bounded caching + ETag, client FSM, function abstraction, intent JSDoc, and blocks >550-line God files', async () => {
+    const modWs = makeTempDir('ff-modular-arch-');
+    const webProfile = getProfileById('web-fullstack')!;
+    const filesWritten = webProfile.scaffold(modWs, {
+      projectName: '模块化金融看板',
+      slug: 'modular-fin-board',
+      requirement: '构建一个结构清晰、带缓存与状态机的金融数据看板',
+    });
+
+    // 1. Scaffold provides clean multi-file modular decomposition + AGENTS.md + recursive typecheck
+    expect(filesWritten).toEqual(
+      expect.arrayContaining([
+        'AGENTS.md',
+        'scripts/typecheck.mjs',
+        'src/cache.mjs',
+        'src/http-utils.mjs',
+        'src/domain.mjs',
+        'src/server.mjs',
+        'public/styles.css',
+        'public/state.js',
+        'public/components.js',
+        'public/app.js',
+        'public/index.html',
+      ])
+    );
+
+    // Recursive typecheck passes across all modules in src/, public/, scripts/, tests/
+    execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: modWs, stdio: 'pipe' });
+    // E2E smoke verifies live HTTP ETag 304 conditional cache + write-through invalidation
+    execFileSync(process.execPath, ['tests/e2e-smoke.mjs'], { cwd: modWs, stdio: 'pipe' });
+
+    const cleanScore = evaluateWorkspaceQuality(modWs, 'web');
+    expect(cleanScore.passed).toBe(true);
+    expect(cleanScore.blockers).toHaveLength(0);
+    expect(cleanScore.codeQualityScore).toBe(100);
+
+    // 2. Injecting a >550-line uncommented God file with an oversized function, unbounded cache, and N+1 SQL is caught
+    const godLines = [
+      'const queryCache = new Map();',
+      'export function monolithicHandler(db, ids) {',
+      '  queryCache.set("last", ids);',
+      '  for (const id of ids) {',
+      '    db.prepare("SELECT * FROM items WHERE id = ?").get(id);',
+      '  }',
+      ...Array.from({ length: 560 }, (_, idx) => `  const step_${idx} = ${idx};`),
+      '  return step_0;',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(modWs, 'src/god-monolith.mjs'), `${godLines}\n`, 'utf8');
+
+    const godScore = evaluateWorkspaceQuality(modWs, 'web');
+    expect(godScore.passed).toBe(false);
+    expect(godScore.blockers.some((b) => b.rule === 'GOD_FILE_MONOLITH' && b.file === 'src/god-monolith.mjs')).toBe(
+      true
+    );
+    expect(godScore.warnings.some((w) => w.rule === 'OVERSIZED_FUNCTION' && w.file === 'src/god-monolith.mjs')).toBe(
+      true
+    );
+    expect(
+      godScore.warnings.some((w) => w.rule === 'MISSING_INTENT_COMMENTS' && w.file === 'src/god-monolith.mjs')
+    ).toBe(true);
+
+    const advFindings = runDeterministicAdversarialAudit(modWs);
+    expect(advFindings.some((f) => f.file === 'src/god-monolith.mjs' && f.title.includes('内存缓存'))).toBe(true);
+    expect(advFindings.some((f) => f.file === 'src/god-monolith.mjs' && f.title.includes('N+1'))).toBe(true);
+
+    // 3. RepairLoopGuard permits large multi-file diffs ONLY when splitting a GOD_FILE_MONOLITH
+    const guard = new RepairLoopGuard('init-hash');
+    guard.recordInitialFailure('L1_STATIC', '[GOD_FILE_MONOLITH] src/god-monolith.mjs');
+    const splitDiff = [
+      'diff --git a/src/god-monolith.mjs b/src/god-monolith.mjs',
+      ...Array.from({ length: 500 }, (_, i) => `-const old_${i} = ${i};`),
+      'diff --git a/src/feature-a.mjs b/src/feature-a.mjs',
+      ...Array.from({ length: 240 }, (_, i) => `+export const a_${i} = ${i};`),
+      'diff --git a/src/feature-b.mjs b/src/feature-b.mjs',
+      ...Array.from({ length: 240 }, (_, i) => `+export const b_${i} = ${i};`),
+    ].join('\n');
+    const evalNormal = guard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L1_STATIC',
+      nextLayer: null,
+      nextError: null,
+      rootCause: 'Unrelated giant rewrite',
+      gitDiff: splitDiff,
+      postStateHash: 'split-hash-1',
+    });
+    expect(evalNormal.verdict).toBe('stop_blast_radius');
+
+    const evalModularSplit = guard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L1_STATIC',
+      nextLayer: null,
+      nextError: null,
+      rootCause: 'Split God file into feature-a and feature-b modules',
+      gitDiff: splitDiff,
+      postStateHash: 'split-hash-2',
+      allowModularRefactorSplit: true,
+    });
+    expect(evalModularSplit.verdict).toBe('continue');
   });
 });

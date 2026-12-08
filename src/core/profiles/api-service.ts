@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildBoundedCacheModule,
+  buildProjectAgentsCharter,
+  buildRecursiveTypecheckScript,
+} from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -13,9 +18,9 @@ export const apiServiceProfile: StackProfile = {
   id: 'api-service',
   name: '独立后端微服务 + 数据库',
   targetType: 'api',
-  tagline: '面向高可靠后端服务、OpenAPI 接口平台、Webhook/定时任务与数据库迁移的纯服务 Profile',
-  stack: ['TypeScript / Node.js', 'REST / OpenAPI 3.1', 'PostgreSQL / SQLite', 'Docker'],
-  database: 'PostgreSQL 16 (生产) / SQLite (沙箱测试)',
+  tagline: '模块化分层后端服务，内置有界缓存+写穿失效、OpenAPI 接口契约、数据库索引迁移与端到端探针',
+  stack: ['TypeScript / Node.js ESM', 'REST / OpenAPI 3.1 + Bounded Cache', 'PostgreSQL / SQLite WAL', 'Docker'],
+  database: 'PostgreSQL 16 (生产) / SQLite WAL (沙箱测试)',
   e2eTool: 'OpenAPI 契约断言 + HTTP 端到端集成探针',
   deployTarget: 'Docker Container / Fly.io / Cloud Run',
   matchKeywords: [
@@ -35,7 +40,7 @@ export const apiServiceProfile: StackProfile = {
   commands: {
     init: 'node -e "console.log(\'api-service-init-ready\')"',
     migrate: 'node scripts/migrate.mjs',
-    typecheck: 'node --check src/service.mjs && node --check src/repository.mjs',
+    typecheck: 'node scripts/typecheck.mjs',
     test: 'node --test tests/acceptance.test.mjs',
     e2e: 'node tests/contract-e2e.mjs',
     build: 'node scripts/build.mjs',
@@ -44,6 +49,10 @@ export const apiServiceProfile: StackProfile = {
   },
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
     const written: string[] = [];
+
+    written.push(
+      writeFileEnsure(workspacePath, 'AGENTS.md', buildProjectAgentsCharter(ctx, 'api'))
+    );
 
     written.push(
       writeFileEnsure(
@@ -73,6 +82,14 @@ export const apiServiceProfile: StackProfile = {
     written.push(
       writeFileEnsure(
         workspacePath,
+        'scripts/typecheck.mjs',
+        buildRecursiveTypecheckScript(['src', 'scripts', 'tests'])
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
         '.env.example',
         `PORT=4100
 DATABASE_URL=postgres://app:change_me@localhost:5432/${ctx.slug.replace(/-/g, '_')}
@@ -92,6 +109,9 @@ API_AUTH_TOKEN=change_me_in_env_local
   payload_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created
+  ON jobs (status, created_at DESC);
 `
       )
     );
@@ -100,16 +120,21 @@ API_AUTH_TOKEN=change_me_in_env_local
       writeFileEnsure(
         workspacePath,
         'scripts/migrate.mjs',
-        `import { DatabaseSync } from 'node:sqlite';
+        `/**
+ * Idempotent database migration runner for api-service.
+ */
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const dbPath = path.resolve(process.cwd(), 'data/service.sqlite');
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dbPath = path.resolve(ROOT_DIR, 'data/service.sqlite');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA journal_mode = WAL;');
-const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8');
 db.exec(sql);
 db.close();
 console.log('[api-service] Applied 001_init.sql');
@@ -117,25 +142,48 @@ console.log('[api-service] Applied 001_init.sql');
       )
     );
 
+    written.push(writeFileEnsure(workspacePath, 'src/cache.mjs', buildBoundedCacheModule()));
+
     written.push(
       writeFileEnsure(
         workspacePath,
         'src/repository.mjs',
-        `import { DatabaseSync } from 'node:sqlite';
+        `/**
+ * Pure Domain Repository & Persistence Layer for api-service.
+ * Pairs parameterized SQLite queries with db-scoped bounded TTL caching and write invalidation.
+ */
+import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createBoundedCache } from './cache.mjs';
 
-export function openServiceDb(dbPath = path.resolve(process.cwd(), 'data/service.sqlite')) {
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dbCaches = new WeakMap();
+
+function getDbCache(db) {
+  let cache = dbCaches.get(db);
+  if (!cache) {
+    cache = createBoundedCache({ maxEntries: 256, defaultTtlMs: 10_000 });
+    dbCaches.set(db, cache);
+  }
+  return cache;
+}
+
+export function openServiceDb(dbPath = path.resolve(ROOT_DIR, 'data/service.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000;');
-db.exec('PRAGMA journal_mode = WAL;');
-  const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+  db.exec('PRAGMA journal_mode = WAL;');
+  const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8');
   db.exec(sql);
   return db;
 }
 
+/**
+ * Validates and creates a queued job record, immediately invalidating cached job lists.
+ */
 export function createJob(db, name, payload = {}) {
   const cleanName = String(name ?? '').trim();
   if (!cleanName) {
@@ -150,20 +198,26 @@ export function createJob(db, name, payload = {}) {
     JSON.stringify(payload),
     createdAt
   );
+  getDbCache(db).invalidateByPrefix('jobs:');
   return { id, name: cleanName, status: 'queued', payload, createdAt };
 }
 
+/**
+ * Returns jobs ordered newest-first using bounded read caching.
+ */
 export function listJobs(db) {
-  return db
-    .prepare('SELECT id, name, status, payload_json, created_at FROM jobs ORDER BY created_at DESC')
-    .all()
-    .map((r) => ({
-      id: r.id,
-      name: r.name,
-      status: r.status,
-      payload: JSON.parse(r.payload_json || '{}'),
-      createdAt: r.created_at,
-    }));
+  return getDbCache(db).getOrLoad('jobs:list', () =>
+    db
+      .prepare('SELECT id, name, status, payload_json, created_at FROM jobs ORDER BY created_at DESC')
+      .all()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        status: r.status,
+        payload: JSON.parse(r.payload_json || '{}'),
+        createdAt: r.created_at,
+      }))
+  );
 }
 `
       )
@@ -173,26 +227,42 @@ export function listJobs(db) {
       writeFileEnsure(
         workspacePath,
         'src/service.mjs',
-        `import http from 'node:http';
+        `/**
+ * HTTP Transport & Routing Layer for api-service.
+ * Enforces security headers, payload size bounds, ETag negotiation, and clean repository delegation.
+ */
+import http from 'node:http';
+import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 import { openServiceDb, createJob, listJobs } from './repository.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
-const SEC_HEADERS = {
+const SEC_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
-};
+  'referrer-policy': 'strict-origin-when-cross-origin',
+});
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    ...SEC_HEADERS,
+    'content-type': 'application/json; charset=utf-8',
+    ...extraHeaders,
+  });
   res.end(JSON.stringify(data));
 }
 
 export function createApiService(dbPath) {
   const db = openServiceDb(dbPath);
   const server = http.createServer((req, res) => {
-    req.on('error', () => {});
+    req.on('error', (err) => {
+      if (process.env.NODE_ENV === 'development') console.warn('[api]', err.message);
+    });
     const rawUrl = req.url || '/';
-    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    if (
+      rawUrl.includes('\\0') ||
+      /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) ||
+      rawUrl.startsWith('/.env')
+    ) {
       return sendJson(res, 400, { error: 'Invalid request path' });
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
@@ -200,7 +270,21 @@ export function createApiService(dbPath) {
       return sendJson(res, 200, { ok: true, profile: 'api-service', service: '${ctx.slug}' });
     }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
-      return sendJson(res, 200, { jobs: listJobs(db) });
+      const bodyStr = JSON.stringify({ jobs: listJobs(db) });
+      const etag = computeWeakEtag(bodyStr);
+      if (isFreshEtag(req, etag)) {
+        res.writeHead(304, { ...SEC_HEADERS, etag, 'cache-control': 'private, no-cache' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...SEC_HEADERS,
+        etag,
+        'cache-control': 'private, no-cache',
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(bodyStr);
+      return;
     }
     if (req.method === 'POST' && url.pathname === '/api/jobs') {
       const chunks = [];
@@ -310,9 +394,12 @@ try {
     body: JSON.stringify({ name: 'sync-billing', payload: { retry: 2 } }),
   });
   assert.equal(res.status, 201);
-  const list = await fetch(\`\${base}/api/jobs\`).then((r) => r.json());
+  const listRes = await fetch(\`\${base}/api/jobs\`);
+  const etag = listRes.headers.get('etag');
+  assert.ok(etag);
+  const list = await listRes.json();
   assert.equal(list.jobs.length, 1);
-  console.log('[contract-e2e] PASSED api-service OpenAPI health & jobs persistence');
+  console.log('[contract-e2e] PASSED api-service OpenAPI health, ETag cache & jobs persistence');
 } finally {
   server.close();
   db.close();
@@ -329,7 +416,10 @@ try {
 import path from 'node:path';
 const out = path.resolve(process.cwd(), 'dist');
 fs.mkdirSync(out, { recursive: true });
-fs.writeFileSync(path.join(out, 'service-manifest.json'), JSON.stringify({ builtAt: new Date().toISOString(), profile: 'api-service' }, null, 2));
+fs.writeFileSync(
+  path.join(out, 'service-manifest.json'),
+  JSON.stringify({ builtAt: new Date().toISOString(), profile: 'api-service' }, null, 2)
+);
 console.log('[api-build] Generated dist/service-manifest.json');
 `
       )
@@ -343,7 +433,10 @@ console.log('[api-build] Generated dist/service-manifest.json');
 import path from 'node:path';
 const out = path.resolve(process.cwd(), '.pipeline/staging-release.json');
 fs.mkdirSync(path.dirname(out), { recursive: true });
-fs.writeFileSync(out, JSON.stringify({ environment: 'staging-api', deployedAt: new Date().toISOString(), status: 'live' }, null, 2));
+fs.writeFileSync(
+  out,
+  JSON.stringify({ environment: 'staging-api', deployedAt: new Date().toISOString(), status: 'live' }, null, 2)
+);
 console.log('[api-deploy-stage] Staged release artifact written');
 `
       )

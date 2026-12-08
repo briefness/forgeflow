@@ -58,6 +58,59 @@ const CODE_WARNING_RULES: { rule: string; regex: RegExp; detail: string }[] = [
   },
 ];
 
+const LARGE_FILE_WARNING_LINES = 350;
+const GOD_FILE_BLOCKER_LINES = 550;
+const OVERSIZED_FUNCTION_WARNING_LINES = 110;
+
+function findOversizedFunctions(
+  content: string,
+  maxLines = OVERSIZED_FUNCTION_WARNING_LINES
+): { name: string; lines: number }[] {
+  const lines = content.split('\n');
+  const results: { name: string; lines: number }[] = [];
+  const fnHeaderRe =
+    /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i]?.match(fnHeaderRe);
+    if (!match?.[1]) continue;
+    const fnName = match[1];
+    let depth = 0;
+    let opened = false;
+    let endLine = i;
+    for (let j = i; j < lines.length; j += 1) {
+      const cleanLine = (lines[j] ?? '')
+        .replace(/\/\/.*$/, '')
+        .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+      for (const ch of cleanLine) {
+        if (ch === '{') {
+          depth += 1;
+          opened = true;
+        } else if (ch === '}') {
+          depth -= 1;
+        }
+      }
+      if (opened && depth <= 0) {
+        endLine = j;
+        break;
+      }
+    }
+    const span = endLine - i + 1;
+    if (opened && span > maxLines) {
+      results.push({ name: fnName, lines: span });
+    }
+  }
+  return results;
+}
+
+function hasAdequateIntentComments(content: string): boolean {
+  if (/\/\*\*[\s\S]*?\*\//.test(content)) return true;
+  const commentLines = content
+    .split('\n')
+    .filter((l) => /^\s*\/\/\s*\S+/.test(l)).length;
+  return commentLines >= 2;
+}
+
 function collectSourceFiles(workspacePath: string): string[] {
   if (!fs.existsSync(workspacePath)) return [];
   const files: string[] = [];
@@ -158,10 +211,21 @@ function checkProductReadiness(
   }
 
   if (targetType === 'web') {
-    const serverFile = path.join(workspacePath, 'src/server.mjs');
-    if (fs.existsSync(serverFile)) {
-      const content = fs.readFileSync(serverFile, 'utf8');
-      if (!content.includes('/api/health')) {
+    const backendFiles = allFiles.filter((f) => {
+      const rel = path.relative(workspacePath, f).replace(/\\/g, '/');
+      return rel.startsWith('src/') && /\.(?:mjs|js|cjs|ts|tsx)$/.test(rel);
+    });
+    const uiCandidateFiles = allFiles.filter((f) => {
+      const rel = path.relative(workspacePath, f).replace(/\\/g, '/');
+      return (
+        (rel.startsWith('public/') || rel.startsWith('src/') || rel.startsWith('web/')) &&
+        /\.(?:html|vue|tsx|jsx|mjs|js|ts)$/.test(rel)
+      );
+    });
+
+    if (backendFiles.length > 0) {
+      const combinedBackend = backendFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+      if (!combinedBackend.includes('/api/health')) {
         issues.push({
           severity: 'blocker',
           category: 'product_readiness',
@@ -170,13 +234,41 @@ function checkProductReadiness(
           detail: 'Web 服务缺少 /api/health 健康探针接口',
         });
       }
-      if (!content.includes('<main>') || !content.includes('<h1>')) {
+    }
+
+    if (uiCandidateFiles.length > 0) {
+      const combinedUi = uiCandidateFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+      if (!/<main[\s>]/i.test(combinedUi) || !/<h1[\s>]/i.test(combinedUi)) {
         issues.push({
           severity: 'warning',
           category: 'product_readiness',
-          file: 'src/server.mjs',
+          file: 'public/index.html',
           rule: 'SEMANTIC_HTML_CHECK',
           detail: '页面 HTML 建议包含语义化 <main> 与 <h1> 结构以保障基础无障碍体验',
+        });
+      }
+    }
+
+    const serverFile = path.join(workspacePath, 'src/server.mjs');
+    if (fs.existsSync(serverFile)) {
+      const serverContent = fs.readFileSync(serverFile, 'utf8');
+      const serverLines = serverContent.split('\n').length;
+      const hasModularPublicAssets = [...relSet].some((r) => {
+        const posix = r.replace(/\\/g, '/');
+        return posix.startsWith('public/') && /\.(?:js|mjs|css)$/.test(posix);
+      });
+      if (
+        serverLines > 260 &&
+        !hasModularPublicAssets &&
+        serverContent.includes('<style>') &&
+        serverContent.includes('<script')
+      ) {
+        issues.push({
+          severity: 'warning',
+          category: 'code_quality',
+          file: 'src/server.mjs',
+          rule: 'INLINE_MONOLITH_UI',
+          detail: '服务端路由文件内联了大量 HTML/CSS/JS，建议将样式、前端状态机与公共组件拆分至 public/ 独立模块',
         });
       }
     }
@@ -232,19 +324,55 @@ export function evaluateWorkspaceQuality(
     const ext = path.extname(abs).toLowerCase();
     if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
 
-    const rel = path.relative(workspacePath, abs);
+    const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
     const isUntouchedLegacy = changedSet !== null && !changedSet.has(rel);
+    const isTestOrScript =
+      rel.startsWith('tests/') ||
+      rel.startsWith('test/') ||
+      rel.startsWith('scripts/') ||
+      rel.includes('.test.') ||
+      rel.includes('.spec.');
     const content = fs.readFileSync(abs, 'utf8');
     const lineCount = content.split('\n').length;
 
-    if (lineCount > 450 && !isUntouchedLegacy) {
-      warnings.push({
-        severity: 'warning',
-        category: 'code_quality',
-        file: rel,
-        rule: 'LARGE_MODULE',
-        detail: `单文件共 ${lineCount} 行（>450 行），建议拆分为职责更单一的模块`,
-      });
+    if (!isTestOrScript && !isUntouchedLegacy) {
+      if (lineCount > GOD_FILE_BLOCKER_LINES) {
+        blockers.push({
+          severity: 'blocker',
+          category: 'code_quality',
+          file: rel,
+          rule: 'GOD_FILE_MONOLITH',
+          detail: `严禁交付超过 ${GOD_FILE_BLOCKER_LINES} 行的庞大单文件（当前 ${lineCount} 行），必须按职责拆分为独立模块（领域逻辑 / 路由 / 缓存 / 状态机 / 公共组件）`,
+        });
+      } else if (lineCount > LARGE_FILE_WARNING_LINES) {
+        warnings.push({
+          severity: 'warning',
+          category: 'code_quality',
+          file: rel,
+          rule: 'LARGE_MODULE',
+          detail: `单文件共 ${lineCount} 行（>${LARGE_FILE_WARNING_LINES} 行），建议拆分为职责更单一的子模块`,
+        });
+      }
+
+      for (const fn of findOversizedFunctions(content)) {
+        warnings.push({
+          severity: 'warning',
+          category: 'code_quality',
+          file: rel,
+          rule: 'OVERSIZED_FUNCTION',
+          detail: `函数 ${fn.name}() 长达 ${fn.lines} 行（>${OVERSIZED_FUNCTION_WARNING_LINES} 行），建议提炼高内聚的纯业务子函数`,
+        });
+      }
+
+      if (lineCount > 140 && !hasAdequateIntentComments(content)) {
+        warnings.push({
+          severity: 'warning',
+          category: 'code_quality',
+          file: rel,
+          rule: 'MISSING_INTENT_COMMENTS',
+          detail: `核心模块（${lineCount} 行）缺少模块职责头或 JSDoc 契约注释，建议补充高价值意图说明以利后续重构迭代`,
+        });
+      }
     }
 
     for (const rule of CODE_BLOCKER_RULES) {

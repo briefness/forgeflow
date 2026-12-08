@@ -2763,6 +2763,7 @@ export class PipelineOrchestrator extends EventEmitter {
           rootCause: repairRes.rootCause ?? repairRes.summary,
           gitDiff: diff,
           postStateHash,
+          allowModularRefactorSplit: combinedError.includes('GOD_FILE_MONOLITH'),
         });
 
         const attemptRecord: RepairAttemptRecord = {
@@ -3280,6 +3281,7 @@ export class PipelineOrchestrator extends EventEmitter {
           rootCause: repairRes.rootCause ?? repairRes.summary,
           gitDiff: diff,
           postStateHash,
+          allowModularRefactorSplit: gateFailure.output.includes('GOD_FILE_MONOLITH'),
         });
 
         const attemptRecord: RepairAttemptRecord = {

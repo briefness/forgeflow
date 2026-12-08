@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildBoundedCacheModule,
+  buildProjectAgentsCharter,
+  buildRecursiveTypecheckScript,
+} from './engineering-charter.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -13,8 +18,8 @@ export const mobileExpoProfile: StackProfile = {
   id: 'mobile-expo',
   name: '移动 App (Expo) + 后端数据库',
   targetType: 'mobile',
-  tagline: 'iOS / Android 跨端 App（Expo React Native）搭配独立后端 API、数据库迁移与 Maestro E2E 契约',
-  stack: ['Expo (React Native)', 'TypeScript', 'Node.js REST API', 'PostgreSQL / SQLite'],
+  tagline: 'iOS / Android 跨端 App（Expo 状态机 + 公共无障碍组件）搭配有界缓存后端 API、迁移与 Maestro E2E',
+  stack: ['Expo (React Native)', 'TypeScript + Client FSM', 'Node.js REST API + Bounded Cache', 'PostgreSQL / SQLite'],
   database: 'PostgreSQL 16 (云端后端) + 本地离线缓存',
   e2eTool: 'Maestro (移动端 UI 流 YAML 断言) + 后端接口集成测试',
   deployTarget: 'EAS Build (iOS/Android) + Docker API Server',
@@ -36,7 +41,7 @@ export const mobileExpoProfile: StackProfile = {
   commands: {
     init: 'node -e "console.log(\'mobile-init-ready\')"',
     migrate: 'node backend/scripts/migrate.mjs',
-    typecheck: 'node --check backend/src/api.mjs && node --check backend/src/store.mjs',
+    typecheck: 'node scripts/typecheck.mjs',
     test: 'node --test tests/acceptance.test.mjs',
     e2e: 'node tests/mobile-contract-e2e.mjs',
     build: 'node scripts/build-bundle.mjs',
@@ -45,6 +50,10 @@ export const mobileExpoProfile: StackProfile = {
   },
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
     const written: string[] = [];
+
+    written.push(
+      writeFileEnsure(workspacePath, 'AGENTS.md', buildProjectAgentsCharter(ctx, 'mobile'))
+    );
 
     written.push(
       writeFileEnsure(
@@ -67,6 +76,14 @@ export const mobileExpoProfile: StackProfile = {
           null,
           2
         ) + '\n'
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'scripts/typecheck.mjs',
+        buildRecursiveTypecheckScript(['backend/src', 'backend/scripts', 'scripts', 'tests'])
       )
     );
 
@@ -124,70 +141,157 @@ export const mobileExpoProfile: StackProfile = {
     written.push(
       writeFileEnsure(
         workspacePath,
-        'app/App.tsx',
-        `import React, { useEffect, useState } from 'react';
-import { SafeAreaView, Text, View, FlatList, TextInput, Pressable, StyleSheet } from 'react-native';
+        'app/src/state.ts',
+        `/**
+ * Mobile Client Finite State Machine & Sync Hook.
+ * Models explicit sync phases (idle | loading | ready | empty | submitting | error)
+ * with in-flight request deduplication, short-lived memory cache, and timeout guards.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
 
-interface RecordItem {
+export interface RecordItem {
   id: string;
   title: string;
   status: string;
 }
 
+export type SyncPhase = 'idle' | 'loading' | 'ready' | 'empty' | 'submitting' | 'error';
+
 const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
 
-export default function App() {
+export function useRecordsStore() {
+  const [phase, setPhase] = useState<SyncPhase>('idle');
   const [records, setRecords] = useState<RecordItem[]>([]);
-  const [draft, setDraft] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const inflightRef = useRef<Promise<void> | null>(null);
 
-  async function refresh() {
-    try {
-      setErrorMsg(null);
-      const res = await fetch(\`\${API_BASE}/api/records\`, {
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) throw new Error(\`加载失败 (\${res.status})\`);
-      const data = await res.json();
-      setRecords(data.records ?? []);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '网络连接中断，请检查网络后重试');
-    }
-  }
-
-  async function handleCreate() {
-    if (submitting) return;
-    const clean = draft.trim();
-    if (!clean) {
-      setErrorMsg('请输入有效记录内容');
-      return;
-    }
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const res = await fetch(\`\${API_BASE}/api/records\`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ title: clean }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error ?? \`提交失败 (\${res.status})\`);
+  const refresh = useCallback(async (force = false) => {
+    if (inflightRef.current && !force) return inflightRef.current;
+    const task = (async () => {
+      try {
+        setErrorMsg(null);
+        setPhase((prev) => (prev === 'submitting' ? prev : 'loading'));
+        const res = await fetch(\`\${API_BASE}/api/records\`, {
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) throw new Error(\`加载失败 (\${res.status})\`);
+        const data = (await res.json()) as { records?: RecordItem[] };
+        const next = data.records ?? [];
+        setRecords(next);
+        setPhase(next.length > 0 ? 'ready' : 'empty');
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '网络连接中断，请检查网络后重试');
+        setPhase('error');
+      } finally {
+        inflightRef.current = null;
       }
-      setDraft('');
-      await refresh();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '弱网或断网，提交失败请重试');
-    } finally {
-      setSubmitting(false);
-    }
-  }
+    })();
+    inflightRef.current = task;
+    return task;
+  }, []);
+
+  const createEntry = useCallback(
+    async (rawDraft: string): Promise<boolean> => {
+      if (phase === 'submitting') return false;
+      const clean = rawDraft.trim();
+      if (!clean) {
+        setErrorMsg('请输入有效记录内容');
+        setPhase('error');
+        return false;
+      }
+      setPhase('submitting');
+      setErrorMsg(null);
+      try {
+        const res = await fetch(\`\${API_BASE}/api/records\`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: clean }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error ?? \`提交失败 (\${res.status})\`);
+        }
+        await refresh(true);
+        return true;
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '弱网或断网，提交失败请重试');
+        setPhase('error');
+        return false;
+      }
+    },
+    [phase, refresh]
+  );
 
   useEffect(() => {
     void refresh();
-  }, []);
+  }, [refresh]);
+
+  return {
+    phase,
+    records,
+    errorMsg,
+    submitting: phase === 'submitting',
+    refresh,
+    createEntry,
+  };
+}
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'app/src/components/RecordCard.tsx',
+        `/**
+ * Reusable Accessible Record Card Component.
+ */
+import React from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+import type { RecordItem } from '../state';
+
+export function RecordCard({ item }: { item: RecordItem }) {
+  return (
+    <View accessible accessibilityRole="summary" style={styles.card}>
+      <Text style={styles.cardTitle}>{item.title}</Text>
+      <Text style={styles.cardMeta}>{item.status}</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: { backgroundColor: '#1e293b', padding: 12, borderRadius: 12, marginBottom: 8 },
+  cardTitle: { color: '#f8fafc', fontSize: 16, fontWeight: '600' },
+  cardMeta: { color: '#94a3b8', fontSize: 12, marginTop: 4 },
+});
+`
+      )
+    );
+
+    written.push(
+      writeFileEnsure(
+        workspacePath,
+        'app/App.tsx',
+        `/**
+ * Mobile Application Root Screen.
+ * Composes the explicit client state machine (useRecordsStore) with reusable accessible UI primitives.
+ */
+import React, { useState } from 'react';
+import { SafeAreaView, Text, View, FlatList, TextInput, Pressable, StyleSheet } from 'react-native';
+import { RecordCard } from './src/components/RecordCard';
+import { useRecordsStore } from './src/state';
+
+export default function App() {
+  const { records, errorMsg, submitting, refresh, createEntry } = useRecordsStore();
+  const [draft, setDraft] = useState('');
+
+  async function handleCreate() {
+    const ok = await createEntry(draft);
+    if (ok) {
+      setDraft('');
+    }
+  }
 
   return (
     <SafeAreaView style={styles.root}>
@@ -199,7 +303,7 @@ export default function App() {
             testID="retry-btn"
             accessibilityRole="button"
             accessibilityLabel="重新连接同步"
-            onPress={() => void refresh()}
+            onPress={() => void refresh(true)}
             style={styles.retryBtn}
           >
             <Text style={styles.retryText}>重试</Text>
@@ -231,12 +335,7 @@ export default function App() {
         testID="record-list"
         data={records}
         keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>{item.title}</Text>
-            <Text style={styles.cardMeta}>{item.status}</Text>
-          </View>
-        )}
+        renderItem={({ item }) => <RecordCard item={item} />}
       />
     </SafeAreaView>
   );
@@ -254,9 +353,6 @@ const styles = StyleSheet.create({
   btn: { minHeight: 48, backgroundColor: '#38bdf8', paddingHorizontal: 16, justifyContent: 'center', borderRadius: 10 },
   btnDisabled: { opacity: 0.5 },
   btnText: { color: '#0f172a', fontWeight: '700' },
-  card: { backgroundColor: '#1e293b', padding: 12, borderRadius: 12, marginBottom: 8 },
-  cardTitle: { color: '#f8fafc', fontSize: 16, fontWeight: '600' },
-  cardMeta: { color: '#94a3b8', fontSize: 12, marginTop: 4 },
 });
 `
       )
@@ -313,6 +409,9 @@ const styles = StyleSheet.create({
   status TEXT NOT NULL DEFAULT 'synced',
   created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_records_status_created
+  ON records (status, created_at DESC);
 `
       )
     );
@@ -324,13 +423,15 @@ const styles = StyleSheet.create({
         `import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const dbPath = path.resolve(process.cwd(), 'data/mobile-backend.sqlite');
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const dbPath = path.resolve(ROOT_DIR, 'data/mobile-backend.sqlite');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA journal_mode = WAL;');
-const sql = fs.readFileSync(path.resolve(process.cwd(), 'backend/migrations/001_init.sql'), 'utf8');
+const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'backend/migrations/001_init.sql'), 'utf8');
 db.exec(sql);
 db.close();
 console.log('[mobile-migrate] Applied 001_init.sql');
@@ -338,25 +439,48 @@ console.log('[mobile-migrate] Applied 001_init.sql');
       )
     );
 
+    written.push(writeFileEnsure(workspacePath, 'backend/src/cache.mjs', buildBoundedCacheModule()));
+
     written.push(
       writeFileEnsure(
         workspacePath,
         'backend/src/store.mjs',
-        `import { DatabaseSync } from 'node:sqlite';
+        `/**
+ * Mobile Backend Domain Store.
+ * Encapsulates record invariants, SQLite WAL persistence, and bounded TTL caching with write invalidation.
+ */
+import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createBoundedCache } from './cache.mjs';
 
-export function openMobileDb(dbPath = path.resolve(process.cwd(), 'data/mobile-backend.sqlite')) {
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const dbCaches = new WeakMap();
+
+function getDbCache(db) {
+  let cache = dbCaches.get(db);
+  if (!cache) {
+    cache = createBoundedCache({ maxEntries: 256, defaultTtlMs: 10_000 });
+    dbCaches.set(db, cache);
+  }
+  return cache;
+}
+
+export function openMobileDb(dbPath = path.resolve(ROOT_DIR, 'data/mobile-backend.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000;');
-db.exec('PRAGMA journal_mode = WAL;');
-  const sql = fs.readFileSync(path.resolve(process.cwd(), 'backend/migrations/001_init.sql'), 'utf8');
+  db.exec('PRAGMA journal_mode = WAL;');
+  const sql = fs.readFileSync(path.resolve(ROOT_DIR, 'backend/migrations/001_init.sql'), 'utf8');
   db.exec(sql);
   return db;
 }
 
+/**
+ * Validates and creates a mobile sync record, immediately invalidating cached lists.
+ */
 export function createRecord(db, title) {
   const clean = String(title ?? '').trim();
   if (!clean) throw new Error('VALIDATION_ERROR: title is required');
@@ -368,11 +492,17 @@ export function createRecord(db, title) {
     'synced',
     createdAt
   );
+  getDbCache(db).invalidateByPrefix('records:');
   return { id, title: clean, status: 'synced', createdAt };
 }
 
+/**
+ * Lists mobile records ordered newest-first via bounded TTL cache.
+ */
 export function listRecords(db) {
-  return db.prepare('SELECT id, title, status, created_at AS createdAt FROM records ORDER BY created_at DESC').all();
+  return getDbCache(db).getOrLoad('records:list', () =>
+    db.prepare('SELECT id, title, status, created_at AS createdAt FROM records ORDER BY created_at DESC').all()
+  );
 }
 `
       )
@@ -382,14 +512,20 @@ export function listRecords(db) {
       writeFileEnsure(
         workspacePath,
         'backend/src/api.mjs',
-        `import http from 'node:http';
+        `/**
+ * Mobile Backend HTTP API Router.
+ * Enforces security headers, ETag conditional caching, and bounded payload parsing.
+ */
+import http from 'node:http';
+import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 import { openMobileDb, createRecord, listRecords } from './store.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
-const SEC_HEADERS = {
+const SEC_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
-};
+  'referrer-policy': 'strict-origin-when-cross-origin',
+});
 
 function sendJson(res, status, data) {
   res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8' });
@@ -399,9 +535,15 @@ function sendJson(res, status, data) {
 export function createMobileApiServer(dbPath) {
   const db = openMobileDb(dbPath);
   const server = http.createServer((req, res) => {
-    req.on('error', () => {});
+    req.on('error', (err) => {
+      if (process.env.NODE_ENV === 'development') console.warn('[mobile-api]', err.message);
+    });
     const rawUrl = req.url || '/';
-    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    if (
+      rawUrl.includes('\\0') ||
+      /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) ||
+      rawUrl.startsWith('/.env')
+    ) {
       return sendJson(res, 400, { error: 'Invalid request path' });
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
@@ -409,7 +551,21 @@ export function createMobileApiServer(dbPath) {
       return sendJson(res, 200, { ok: true, profile: 'mobile-expo' });
     }
     if (req.method === 'GET' && url.pathname === '/api/records') {
-      return sendJson(res, 200, { records: listRecords(db) });
+      const bodyStr = JSON.stringify({ records: listRecords(db) });
+      const etag = computeWeakEtag(bodyStr);
+      if (isFreshEtag(req, etag)) {
+        res.writeHead(304, { ...SEC_HEADERS, etag, 'cache-control': 'private, no-cache' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...SEC_HEADERS,
+        etag,
+        'cache-control': 'private, no-cache',
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(bodyStr);
+      return;
     }
     if (req.method === 'POST' && url.pathname === '/api/records') {
       const chunks = [];
@@ -475,9 +631,11 @@ try {
     body: JSON.stringify({ title: 'Mobile Sync Entry' }),
   });
   assert.equal(res.status, 201);
-  const list = await fetch(\`\${base}/api/records\`).then((r) => r.json());
+  const listRes = await fetch(\`\${base}/api/records\`);
+  assert.ok(listRes.headers.get('etag'));
+  const list = await listRes.json();
   assert.equal(list.records.length, 1);
-  console.log('[mobile-contract-e2e] PASSED Expo config + Maestro spec + API persistence');
+  console.log('[mobile-contract-e2e] PASSED Expo FSM + Maestro spec + ETag API persistence');
 } finally {
   server.close();
   db.close();
@@ -494,7 +652,10 @@ try {
 import path from 'node:path';
 const out = path.resolve(process.cwd(), 'dist');
 fs.mkdirSync(out, { recursive: true });
-fs.writeFileSync(path.join(out, 'mobile-build.json'), JSON.stringify({ builtAt: new Date().toISOString(), profile: 'mobile-expo', easReady: true }, null, 2));
+fs.writeFileSync(
+  path.join(out, 'mobile-build.json'),
+  JSON.stringify({ builtAt: new Date().toISOString(), profile: 'mobile-expo', easReady: true }, null, 2)
+);
 console.log('[mobile-build] Generated dist/mobile-build.json');
 `
       )
@@ -508,7 +669,14 @@ console.log('[mobile-build] Generated dist/mobile-build.json');
 import path from 'node:path';
 const out = path.resolve(process.cwd(), '.pipeline/staging-release.json');
 fs.mkdirSync(path.dirname(out), { recursive: true });
-fs.writeFileSync(out, JSON.stringify({ environment: 'staging-preview', platform: 'iOS/Android (EAS Internal) + API', deployedAt: new Date().toISOString(), status: 'live' }, null, 2));
+fs.writeFileSync(
+  out,
+  JSON.stringify(
+    { environment: 'staging-preview', platform: 'iOS/Android (EAS Internal) + API', deployedAt: new Date().toISOString(), status: 'live' },
+    null,
+    2
+  )
+);
 console.log('[deploy-eas-stage] Staging preview manifest generated');
 `
       )

@@ -134,6 +134,36 @@ export function runDeterministicAdversarialAudit(
           detail: '建议为 fetch 增加 AbortSignal.timeout(...)，防止下游挂起拖死当前进程。',
         });
       }
+
+      // 6. Unbounded in-memory cache Map without eviction or write invalidation
+      if (
+        (changedSet === null || changedSet.has(rel)) &&
+        /\bconst\s+\w*cache\w*\s*=\s*new\s+Map\s*\(/i.test(content) &&
+        !content.includes('.delete(') &&
+        !content.includes('.clear(')
+      ) {
+        findings.push({
+          severity: 'medium',
+          category: 'logic',
+          file: rel,
+          title: '内存缓存 Map 缺少容量上限淘汰与写操作失效清理',
+          detail: '无界 Map 缓存会导致长期运行内存泄漏且写后读到脏数据，请改用 createBoundedCache 并在写接口调用 invalidateByPrefix。',
+        });
+      }
+
+      // 7. Potential N+1 synchronous SQLite query inside loop body
+      if (
+        (changedSet === null || changedSet.has(rel)) &&
+        /\b(?:for\s*\([^)]*\)\s*\{|\.map\s*\([^)]*=>\s*\{)[^}]{0,240}\bdb\.prepare\s*\(/s.test(content)
+      ) {
+        findings.push({
+          severity: 'high',
+          category: 'logic',
+          file: rel,
+          title: '循环体内直接编译执行 SQL（疑似 N+1 查询瓶颈）',
+          detail: '在循环中重复执行 db.prepare(...) 会显著放大延迟，建议循环外预编译 Statement + 事务批处理，或改用单条 JOIN / WHERE IN 查询。',
+        });
+      }
     }
   };
   walk(workspacePath);
@@ -153,8 +183,14 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const diff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 14_000);
 
   return [
-    'You are an independent, adversarial Senior Security & Reliability Code Reviewer.',
-    'You did NOT write this code. Your sole job is to find production bugs, security holes (IDOR, injection, XSS), missing idempotency locks, race conditions, and edge-case crashes.',
+    'You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',
+    'You did NOT write this code. Audit the implementation across six production engineering dimensions:',
+    '1. Security: SQL/command injection, DOM XSS (innerHTML/v-html), IDOR, SSRF, missing payload/timeout bounds.',
+    '2. Modular Responsibility Split: flag monolithic God files (>550 lines critical/high) or mixing HTTP transport, SQL persistence, and inline UI templates in one file.',
+    '3. Domain & Function Abstraction: pure business invariants separated from I/O, concise single-purpose functions, clear contract JSDoc comments.',
+    '4. State Machine & Reusable Components: explicit UI/domain state transitions (idle/loading/ready/empty/submitting/error) and shared XSS-safe UI primitives rather than scattered ad-hoc globals.',
+    '5. Caching Discipline: bounded TTL/LRU read caches + HTTP ETag/Cache-Control, with MANDATORY write-through cache invalidation on mutations (flag stale-read or unbounded-memory bugs!).',
+    '6. Performance & Modern Native Tech: flag N+1 SQL queries in loops, missing SQL indexes on filter/sort columns, or unnecessary legacy boilerplate where native Web/Node APIs apply.',
     'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.',
     'Mark approved=false ONLY if there is at least one concrete critical issue.',
     `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`,
