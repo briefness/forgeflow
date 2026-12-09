@@ -770,10 +770,24 @@ function trigger(gateId: string, action: GateAction) {
         <div v-if="gate.gateKey === 'GATE_1_SPEC'" class="flex flex-wrap items-center gap-1">
           <button
             type="button"
-            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-slate-500/15"
-            @click="prefillFeedbackPrefix('[仅重塑 UI 视觉与交互原型]')"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-teal-500/15 hover:text-teal-800 dark:hover:text-teal-200 transition"
+            @click="prefillFeedbackPrefix('[仅重塑 UI 视觉与交互原型] 请将均等卡片升级为非对称 Bento 矩阵（内嵌 SVG 面积走势图/深度条/架构微图），彻底消除空洞纯文字大框；')"
           >
-            + 仅调整 UI 视觉/动效
+            + 升级 Bento 图表密度（消空洞）
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-teal-500/15 hover:text-teal-800 dark:hover:text-teal-200 transition"
+            @click="prefillFeedbackPrefix('[仅重塑 UI 视觉与交互原型] 首屏请挂载显式 3D 飞线地球仪/WebGL 晶体舞台 + 1.5px 激光流光细边框主卡 + 顶部无缝实时跑马灯；')"
+          >
+            + 增强首屏 3D 舞台与流光动效
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-teal-500/15 hover:text-teal-800 dark:hover:text-teal-200 transition"
+            @click="prefillFeedbackPrefix('[仅重塑 UI 视觉与交互原型] 请参考对标网站 https://linear.app 的配色层次、同心圆角与精致呼吸留白；')"
+          >
+            + 贴对标网址提审美
           </button>
           <button
             type="button"

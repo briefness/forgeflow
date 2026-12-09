@@ -14,6 +14,7 @@ import {
   attachAccessibleFormValidation,
   attachDialogLightDismissFallback,
 } from '../lib/form-a11y.js';
+import AestheticCoachBar from './AestheticCoachBar.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -66,6 +67,9 @@ const QUICK_STARTERS: readonly {
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const formRef = ref<HTMLFormElement | null>(null);
+const designDetailsOpen = ref(false);
+const designFileInputRef = ref<HTMLInputElement | null>(null);
+const designNotesInputRef = ref<HTMLTextAreaElement | null>(null);
 
 const name = ref('');
 const requirement = ref('');
@@ -242,6 +246,23 @@ function removeDesignImage(idx: number) {
   designImages.value.splice(idx, 1);
 }
 
+function handleAppendDesignNote(snippet: string, focusNotes = false) {
+  designDetailsOpen.value = true;
+  const cur = designNotes.value.trim();
+  if (!cur.includes(snippet)) {
+    designNotes.value = cur ? `${cur}\n${snippet}` : snippet;
+  }
+  if (focusNotes) {
+    requestAnimationFrame(() => designNotesInputRef.value?.focus());
+  }
+}
+
+function handleOpenMoodboardPicker() {
+  designDetailsOpen.value = true;
+  referenceKind.value = 'style-moodboard';
+  requestAnimationFrame(() => designFileInputRef.value?.click());
+}
+
 function handleSubmit() {
   const form = formRef.value;
   if (!form || !form.reportValidity()) return;
@@ -294,6 +315,7 @@ function handleSubmit() {
   name.value = '';
   requirement.value = '';
   designMode.value = 'auto';
+  designDetailsOpen.value = false;
   designNotes.value = '';
   designTokensJson.value = '';
   designImages.value = [];
@@ -397,6 +419,15 @@ function handleSubmit() {
           <span role="img" aria-label="错误">✕</span> 请提供至少 8 个字符的需求说明。
         </div>
       </div>
+
+      <AestheticCoachBar
+        v-if="requestedProfileId !== 'api-service'"
+        :requirement="requirement"
+        :design-notes="designNotes"
+        :image-count="designImages.length"
+        @append-design-note="handleAppendDesignNote"
+        @open-image-picker="handleOpenMoodboardPicker"
+      />
 
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
@@ -553,11 +584,11 @@ function handleSubmit() {
 
       <!-- Folded Progressive Disclosure 1: UI Reference / Figma Tokens Import -->
       <details
-        :open="designMode === 'imported' || designImages.length > 0"
+        :open="designDetailsOpen || designMode === 'imported' || designImages.length > 0 || designNotes.trim().length > 0"
         class="rounded-2xl p-4 surface-subtle text-xs"
       >
         <summary class="cursor-pointer font-semibold select-none">
-          导入已有设计稿参考图 / 情绪板 / Figma Variables（可选 · 默认由 AI 自动原创设计）
+          导入已有设计稿参考图 / 情绪板 / 对标网址风格说明 / Figma Variables（可选 · 默认由 AI 自动原创设计）
         </summary>
         <div class="pt-3 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -577,6 +608,7 @@ function handleSubmit() {
               </label>
               <input
                 id="design-files-input"
+                ref="designFileInputRef"
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
                 multiple
@@ -616,12 +648,13 @@ function handleSubmit() {
 
             <div class="space-y-2">
               <div>
-                <label for="design-notes-input" class="block font-medium mb-1">风格补充说明（可选）</label>
+                <label for="design-notes-input" class="block font-medium mb-1">风格与对标网址补充说明（可选 · 支持贴 https:// 参考站自动提取配色 DNA）</label>
                 <textarea
                   id="design-notes-input"
+                  ref="designNotesInputRef"
                   v-model="designNotes"
                   rows="2"
-                  placeholder="例如：温暖纸质感极简风，主色 #5C3A21..."
+                  placeholder="例如：参考 https://linear.app 的暗色玻璃层次，首屏加 3D 飞线地球仪与面积走势图..."
                   class="ff-input text-xs resize-y"
                 ></textarea>
               </div>
