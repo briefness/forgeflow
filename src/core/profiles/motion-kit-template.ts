@@ -2,46 +2,42 @@
  * Built-in Zero-Dependency 120fps Compositor-Only Motion, WebGL 3D & Interactive UI Kit Templates
  * (`public/motion-kit.css`, `public/motion-kit.js`, `public/globe-3d.js`, `public/webgl-stage.js`).
  *
- * Extreme Performance Architecture:
- * - Zero Layout Thrashing: Bounding boxes are cached on pointerenter / ResizeObserver (ZERO getBoundingClientRect
- *   or clientWidth/clientHeight reads inside pointermove or requestAnimationFrame loops).
- * - Zero Main-Thread Paint: Cursor spotlight & conic border beam animate ONLY `transform: translate3d / rotate`
- *   and `opacity` on pre-rasterized GPU layers (never repaints radial-gradient/conic-gradient backgrounds per frame).
- * - Zero Idle GPU VRAM Waste: `will-change: transform` activates strictly on `:hover` / `:focus-visible`, and
- *   3D canvases pause to 0.0% CPU/GPU via IntersectionObserver + visibilitychange when off-screen or backgrounded.
- * - Core Web Vitals First (LCP / INP / CLS): 3D stages boot lazily after first paint via requestIdleCallback,
- *   FLIP list transitions cap at 48 items to guarantee INP < 16ms, and low-end / Save-Data devices auto-scale DPR & geometry.
+ * Extreme Performance & Visual Polish Architecture:
+ * - Zero Layout Thrashing: Bounding boxes cached on pointerenter / ResizeObserver (ZERO getBoundingClientRect in pointermove/RAF).
+ * - Zero Main-Thread Paint: Cursor spotlight & razor-sharp 1.5px perimeter border beam animate ONLY GPU `transform` & `opacity`.
+ * - Smart Ticker Parsing: `[data-ff-ticker]` supports explicit numeric attributes AND auto-extracts formatted compact text
+ *   (e.g. `<strong data-ff-ticker>$28.4B</strong>` or `86ms`) without ever wiping empty attributes to `0`.
+ * - Flagship 3D Centerpieces: Interactive 3D globe with pulsing cross-continental flight arcs + dual-ring WebGL 3D crystal stage.
  */
 
 export function buildMotionKitCss(): string {
   return `/**
  * ForgeFlow 120fps GPU-Composited Motion & Interactive Primitives Stylesheet.
- * Strictly animates ` + 'transform' + ` and ` + 'opacity' + ` only — ZERO layout reflow, ZERO per-frame gradient repaint.
+ * Strictly animates transform and opacity only — ZERO layout reflow, ZERO per-frame gradient repaint.
  */
 :root {
-  --ff-spot-color: rgba(94, 234, 212, 0.14);
-  --ff-spot-border: rgba(94, 234, 212, 0.38);
-  --ff-beam-color: var(--ff-color-primary, #0d9488);
+  --ff-spot-color: rgba(94, 234, 212, 0.16);
+  --ff-spot-border: rgba(94, 234, 212, 0.44);
+  --ff-beam-color: var(--ff-color-primary, #2dd4bf);
 }
 
 /* 1. Progressive-Enhancement Staggered Reveal (CLS = 0, fail-safe visible if JS not mounted) */
 html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   opacity: 0;
-  transform: translate3d(0, 14px, 0);
+  transform: translate3d(0, 16px, 0);
 }
 [data-ff-reveal] {
   transition:
-    opacity var(--ff-duration-slow, 300ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    transform var(--ff-duration-slow, 300ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
-  transition-delay: calc(var(--ff-stagger-idx, 0) * 40ms);
+    opacity var(--ff-duration-slow, 340ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--ff-duration-slow, 340ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  transition-delay: calc(var(--ff-stagger-idx, 0) * 45ms);
 }
 [data-ff-reveal].is-revealed {
   opacity: 1;
   transform: translate3d(0, 0, 0);
 }
 
-/* 2. Zero-Paint Compositor Spotlight & Optional 3D Micro-Tilt Card
-   Pre-rasterizes a fixed 360x360 radial gradient ONCE and translates it via GPU translate3d() */
+/* 2. Zero-Paint Compositor Spotlight & Optional 3D Micro-Tilt Card */
 [data-ff-spotlight] {
   position: relative;
   overflow: hidden;
@@ -60,14 +56,14 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   position: absolute;
   top: 0;
   left: 0;
-  width: 360px;
-  height: 360px;
+  width: 380px;
+  height: 380px;
   pointer-events: none;
   opacity: var(--ff-spot-opacity, 0);
-  background: radial-gradient(circle, var(--ff-spot-color) 0%, transparent 70%);
+  background: radial-gradient(circle, var(--ff-spot-color) 0%, transparent 68%);
   transform: translate3d(
-    calc(var(--ff-spot-x, -999px) - 180px),
-    calc(var(--ff-spot-y, -999px) - 180px),
+    calc(var(--ff-spot-x, -999px) - 190px),
+    calc(var(--ff-spot-y, -999px) - 190px),
     0
   );
   transition: opacity var(--ff-duration-base, 180ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
@@ -76,7 +72,7 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   will-change: transform, opacity;
 }
 
-/* 3. Zero-Paint GPU-Rotated Conic Border Beam (compositor rotate() only, zero @property background repaint) */
+/* 3. Razor-Sharp 1.5px Perimeter Laser Border Beam (100% GPU rotate(), interior cleanly masked out) */
 @keyframes ff-beam-rotate {
   from {
     transform: translate3d(-50%, -50%, 0) rotate(0deg);
@@ -88,29 +84,34 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
 [data-ff-beam] {
   position: relative;
   overflow: hidden;
-  contain: paint;
+  isolation: isolate;
 }
-[data-ff-beam]::after {
+[data-ff-beam]::before {
   content: "";
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 180%;
-  height: 180%;
+  width: 220%;
+  aspect-ratio: 1 / 1;
   pointer-events: none;
-  z-index: 0;
-  opacity: 0.22;
+  z-index: -2;
   background: conic-gradient(
     from 0deg,
-    transparent 0deg 300deg,
-    var(--ff-beam-color) 345deg,
+    transparent 0deg 255deg,
+    var(--ff-beam-color) 342deg,
+    rgba(255, 255, 255, 0.92) 357deg,
     transparent 360deg
   );
-  animation: ff-beam-rotate 10s linear infinite;
+  animation: ff-beam-rotate 7s linear infinite;
 }
-[data-ff-beam] > * {
-  position: relative;
-  z-index: 1;
+[data-ff-beam]::after {
+  content: "";
+  position: absolute;
+  inset: 1.5px;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  background: var(--ff-beam-fill, var(--ff-color-surface, #101823));
 }
 
 /* 4. Magnetic Control (lazy hover-only layer promotion) & Tabular Number Ticker */
@@ -125,7 +126,7 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   font-variant-numeric: tabular-nums;
 }
 
-/* 5. GPU Seamless Pause-on-Hover Marquee Strip + Offscreen Content-Visibility Optimization */
+/* 5. GPU Seamless Pause-on-Hover Marquee Strip */
 @keyframes ff-marquee-scroll {
   from {
     transform: translate3d(0, 0, 0);
@@ -158,7 +159,7 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   }
   [data-ff-spotlight],
   [data-ff-spotlight]::before,
-  [data-ff-beam]::after,
+  [data-ff-beam]::before,
   [data-ff-magnetic],
   [data-ff-marquee-track] {
     transform: none !important;
@@ -173,7 +174,7 @@ export function buildMotionKitJs(): string {
   return `/**
  * ForgeFlow 120fps Motion & Interactive Primitives Runtime (public/motion-kit.js).
  * Engineered for Core Web Vitals (FCP/LCP/INP < 16ms/CLS = 0): zero layout thrashing in pointermove/RAF,
- * capped FLIP batch size, low-end device adaptive budgets, and automatic off-screen GPU sleep.
+ * capped FLIP batch size, smart compact number ticker parsing, and automatic off-screen GPU sleep.
  */
 
 export function prefersReducedMotion() {
@@ -184,9 +185,6 @@ export function prefersReducedMotion() {
   );
 }
 
-/**
- * Detects low-core, low-RAM, or Save-Data devices so 3D stages & particles scale down automatically.
- */
 export function isLowPowerDevice() {
   const nav = typeof navigator !== 'undefined' ? navigator : null;
   if (!nav) return false;
@@ -196,9 +194,6 @@ export function isLowPowerDevice() {
   return cores <= 2 || mem <= 2;
 }
 
-/**
- * Schedules non-critical visual enhancement work after First/Largest Contentful Paint.
- */
 export function schedulePostPaint(taskFn) {
   if (typeof window.requestIdleCallback === 'function') {
     const id = window.requestIdleCallback(() => taskFn(), { timeout: 180 });
@@ -215,9 +210,6 @@ export function withViewTransition(mutateFn) {
   return mutateFn();
 }
 
-/**
- * Damped Hooke's-law spring solver with dt clamping and fast rest-convergence cutoff.
- */
 export function animateSpring(from, to, onUpdate, config = {}) {
   if (prefersReducedMotion() || from === to) {
     onUpdate(to);
@@ -249,9 +241,6 @@ export function animateSpring(from, to, onUpdate, config = {}) {
   return () => cancelAnimationFrame(rafId);
 }
 
-/**
- * AutoAnimate-inspired FLIP layout transition capped at 48 items so large lists never exceed 16ms INP budget.
- */
 export function animateFlipLayout(container, mutateDomFn, options = {}) {
   const maxItems = Number(options.maxItems ?? 48);
   if (
@@ -274,7 +263,7 @@ export function animateFlipLayout(container, mutateDomFn, options = {}) {
   mutateDomFn();
   if (container.children.length > maxItems) return;
 
-  const duration = Number(options.duration ?? 220);
+  const duration = Number(options.duration ?? 230);
   const easing = options.easing || 'cubic-bezier(0.22, 1, 0.36, 1)';
   for (const el of Array.from(container.children)) {
     const last = el.getBoundingClientRect();
@@ -283,7 +272,7 @@ export function animateFlipLayout(container, mutateDomFn, options = {}) {
     if (!prev) {
       el.animate(
         [
-          { opacity: 0, transform: 'translate3d(0, 8px, 0) scale(0.985)' },
+          { opacity: 0, transform: 'translate3d(0, 10px, 0) scale(0.98)' },
           { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
         ],
         { duration, easing }
@@ -301,24 +290,16 @@ export function animateFlipLayout(container, mutateDomFn, options = {}) {
   }
 }
 
-/**
- * Zero-Reflow cursor spotlight & 3D micro-tilt: caches active card rect on transition/scroll
- * instead of calling getBoundingClientRect() on every pointermove frame.
- */
 export function mountSpotlightCards(root = document) {
   let pendingEvt = null;
   let activeCard = null;
   let cachedRect = null;
-
-  const invalidateRect = () => {
-    cachedRect = null;
-  };
+  const invalidateRect = () => { cachedRect = null; };
   window.addEventListener('scroll', invalidateRect, { passive: true });
   window.addEventListener('resize', invalidateRect, { passive: true });
 
   const canSafelyTilt = (card) => {
-    if (!card.hasAttribute('data-ff-tilt') || isLowPowerDevice()) return false;
-    if (card.matches('form, table, label')) return false;
+    if (!card.hasAttribute('data-ff-tilt') || isLowPowerDevice() || card.matches('form, table, label')) return false;
     const focused = document.activeElement;
     return !(focused && card.contains(focused) && focused.matches('input, textarea, select'));
   };
@@ -344,28 +325,17 @@ export function mountSpotlightCards(root = document) {
     card.style.setProperty('--ff-spot-x', \`\${x.toFixed(1)}px\`);
     card.style.setProperty('--ff-spot-y', \`\${y.toFixed(1)}px\`);
     card.style.setProperty('--ff-spot-opacity', '1');
-    if (canSafelyTilt(card) && r.width > 0 && r.height > 0) {
-      card.style.setProperty('--ff-tilt-x', \`\${(((r.height / 2 - y) / r.height) * 4.5).toFixed(2)}deg\`);
-      card.style.setProperty('--ff-tilt-y', \`\${(((x - r.width / 2) / r.width) * 4.5).toFixed(2)}deg\`);
-    } else {
-      card.style.setProperty('--ff-tilt-x', '0deg');
-      card.style.setProperty('--ff-tilt-y', '0deg');
-    }
+    const tilt = canSafelyTilt(card) && r.width > 0 && r.height > 0;
+    card.style.setProperty('--ff-tilt-x', tilt ? \`\${(((r.height / 2 - y) / r.height) * 4.5).toFixed(2)}deg\` : '0deg');
+    card.style.setProperty('--ff-tilt-y', tilt ? \`\${(((x - r.width / 2) / r.width) * 4.5).toFixed(2)}deg\` : '0deg');
   };
 
-  root.addEventListener(
-    'pointermove',
-    (e) => {
-      if (!pendingEvt) requestAnimationFrame(flush);
-      pendingEvt = e;
-    },
-    { passive: true }
-  );
+  root.addEventListener('pointermove', (e) => {
+    if (!pendingEvt) requestAnimationFrame(flush);
+    pendingEvt = e;
+  }, { passive: true });
 }
 
-/**
- * Zero-Reflow magnetic CTA attraction: measures rect once on pointerenter, RAF-batches pointermove.
- */
 export function mountMagneticControls(root = document) {
   for (const btn of root.querySelectorAll('[data-ff-magnetic]')) {
     if (btn.dataset.ffMagBound === '1' || btn.matches('input, textarea, select')) continue;
@@ -376,13 +346,9 @@ export function mountMagneticControls(root = document) {
     let curX = 0;
     let curY = 0;
 
-    btn.addEventListener('pointerenter', () => {
-      rect = btn.getBoundingClientRect();
-    }, { passive: true });
+    btn.addEventListener('pointerenter', () => { rect = btn.getBoundingClientRect(); }, { passive: true });
     btn.addEventListener('pointermove', (e) => {
-      if (prefersReducedMotion() || isLowPowerDevice() || btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
-        return;
-      }
+      if (prefersReducedMotion() || isLowPowerDevice() || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
       cancelX();
       cancelY();
       const r = rect || (rect = btn.getBoundingClientRect());
@@ -393,46 +359,76 @@ export function mountMagneticControls(root = document) {
     }, { passive: true });
     btn.addEventListener('pointerleave', () => {
       rect = null;
-      cancelX = animateSpring(curX, 0, (v) => {
-        curX = v;
-        btn.style.setProperty('--ff-mag-x', \`\${v.toFixed(2)}px\`);
-      });
-      cancelY = animateSpring(curY, 0, (v) => {
-        curY = v;
-        btn.style.setProperty('--ff-mag-y', \`\${v.toFixed(2)}px\`);
-      });
+      cancelX = animateSpring(curX, 0, (v) => { curX = v; btn.style.setProperty('--ff-mag-x', \`\${v.toFixed(2)}px\`); });
+      cancelY = animateSpring(curY, 0, (v) => { curY = v; btn.style.setProperty('--ff-mag-y', \`\${v.toFixed(2)}px\`); });
     });
   }
 }
 
+/**
+ * Resolves ticker target/prefix/suffix/decimals from either explicit data-ff-ticker="67240.5"
+ * OR formatted textContent like "<strong data-ff-ticker>$28.4B</strong>" (never wipes empty "" to 0!).
+ */
+function parseTickerSpec(el) {
+  const rawAttr = String(el.dataset.ffTicker ?? '').trim();
+  const explicitPrefix = el.dataset.ffPrefix || '';
+  const explicitSuffix = el.dataset.ffSuffix || '';
+  if (rawAttr !== '') {
+    const cleaned = rawAttr.replace(/,/g, '');
+    const num = Number(cleaned);
+    if (Number.isFinite(num)) {
+      const dotIdx = cleaned.indexOf('.');
+      const autoDec = dotIdx >= 0 ? cleaned.length - dotIdx - 1 : 0;
+      return {
+        target: num,
+        decimals: el.dataset.ffDecimals !== undefined ? Number(el.dataset.ffDecimals) : autoDec,
+        prefix: explicitPrefix,
+        suffix: explicitSuffix,
+      };
+    }
+  }
+  const source = rawAttr !== '' ? rawAttr : String(el.textContent ?? '').trim();
+  const m = source.match(/^([^\\d+-]*)([+-]?\\d[\\d,]*(?:\\.\\d+)?)(.*)$/);
+  if (!m) return null;
+  const numClean = m[2].replace(/,/g, '');
+  const target = Number(numClean);
+  if (!Number.isFinite(target)) return null;
+  const dotIdx = numClean.indexOf('.');
+  const inferredDec = dotIdx >= 0 ? numClean.length - dotIdx - 1 : 0;
+  const decimals = Math.max(Number(el.dataset.ffDecimals ?? 0), inferredDec);
+  const prefix = explicitPrefix || m[1] || '';
+  let suffix = m[3] || '';
+  if (explicitSuffix && !suffix.endsWith(explicitSuffix)) suffix = \`\${suffix}\${explicitSuffix}\`;
+  return { target, decimals, prefix, suffix };
+}
+
 export function mountNumberTickers(root = document) {
   const fmtCache = new Map();
-  const formatVal = (val, el) => {
-    const decimals = Number(el.dataset.ffDecimals ?? 0);
-    let nf = fmtCache.get(decimals);
+  const formatVal = (val, spec) => {
+    let nf = fmtCache.get(spec.decimals);
     if (!nf) {
       if (fmtCache.size >= 16) fmtCache.clear();
       nf = new Intl.NumberFormat(undefined, {
-        minimumFractionDigits: decimals,
-        maximumFractionDigits: decimals,
+        minimumFractionDigits: spec.decimals,
+        maximumFractionDigits: spec.decimals,
       });
-      fmtCache.set(decimals, nf);
+      fmtCache.set(spec.decimals, nf);
     }
-    return \`\${el.dataset.ffPrefix || ''}\${nf.format(val)}\${el.dataset.ffSuffix || ''}\`;
+    return \`\${spec.prefix}\${nf.format(val)}\${spec.suffix}\`;
   };
 
   const runTicker = (el) => {
-    const target = Number(el.dataset.ffTicker);
-    if (!Number.isFinite(target)) return;
-    if (prefersReducedMotion()) {
-      el.textContent = formatVal(target, el);
+    const spec = parseTickerSpec(el);
+    if (!spec) return;
+    if (prefersReducedMotion() || spec.target === 0) {
+      el.textContent = formatVal(spec.target, spec);
       return;
     }
     const startMs = performance.now();
-    const duration = Number(el.dataset.ffDuration ?? 700);
+    const duration = Number(el.dataset.ffDuration ?? 720);
     const tick = (now) => {
       const t = Math.min(1, (now - startMs) / duration);
-      el.textContent = formatVal(target * (1 - (1 - t) ** 4), el);
+      el.textContent = formatVal(spec.target * (1 - (1 - t) ** 4), spec);
       if (t < 1) requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
@@ -447,7 +443,7 @@ export function mountNumberTickers(root = document) {
         }
       }
     },
-    { threshold: 0.2 }
+    { threshold: 0.15 }
   );
   for (const el of root.querySelectorAll('[data-ff-ticker]')) io.observe(el);
 }
@@ -507,22 +503,43 @@ export function initMotionKit(root = document) {
 
 export function buildGlobe3dJs(): string {
   return `/**
- * Cobe-inspired Zero-Reflow 3D orthographic lattice globe (public/globe-3d.js).
- * Performance architecture: ResizeObserver caches dimensions outside RAF, low-power devices scale DPR & dotCount,
- * post-paint idle boot protects LCP, and IntersectionObserver + visibilitychange guarantee 0% off-screen CPU/GPU.
+ * Flagship Cobe/Stripe-inspired 3D Orthographic Lattice Globe with Atmospheric Rim & Live Flight Arcs (public/globe-3d.js).
+ * ResizeObserver caches dimensions outside RAF, low-power devices scale DPR & dotCount, and off-screen sleep = 0% CPU/GPU.
  */
 import { isLowPowerDevice, prefersReducedMotion, schedulePostPaint } from './motion-kit.js';
 
-export function mountInteractiveGlobe(canvas, options = {}) {
-  if (!canvas || typeof canvas.getContext !== 'function') return () => {};
-  const ctx = canvas.getContext('2d', { alpha: true });
-  if (!ctx) return () => {};
-  const lowPower = isLowPowerDevice();
-  const maxDpr = lowPower ? 1 : 2;
-  const dotColor = options.dotColor || 'rgba(157, 179, 172, 0.42)';
-  const accentColor = options.accentColor || '#5eead4';
-  const baseCount = Math.min(340, Math.max(80, Number(options.dotCount ?? 200)));
-  const count = lowPower ? Math.max(72, Math.round(baseCount * 0.55)) : baseCount;
+function projectSpherePoint(p, cosY, sinY, cx, cy, r) {
+  const rx = p.x * cosY - p.z * sinY;
+  const rz = p.x * sinY + p.z * cosY;
+  return { sx: cx + rx * r, sy: cy + p.y * r, rz };
+}
+
+function drawGlobeFlightArcs(ctx, arcs, cosY, sinY, cx, cy, r, tick, accentColor) {
+  for (const arc of arcs) {
+    const pa = projectSpherePoint(arc.a, cosY, sinY, cx, cy, r);
+    const pb = projectSpherePoint(arc.b, cosY, sinY, cx, cy, r);
+    if (pa.rz < -0.05 || pb.rz < -0.05) continue;
+    const mx = (pa.sx + pb.sx) * 0.5 + ((pa.sx + pb.sx) * 0.5 - cx) * 0.28;
+    const my = (pa.sy + pb.sy) * 0.5 + ((pa.sy + pb.sy) * 0.5 - cy) * 0.28 - 14;
+    ctx.beginPath();
+    ctx.moveTo(pa.sx, pa.sy);
+    ctx.quadraticCurveTo(mx, my, pb.sx, pb.sy);
+    ctx.strokeStyle = accentColor;
+    ctx.globalAlpha = 0.36;
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    const t = (tick + arc.phase) % 1;
+    const px = (1 - t) ** 2 * pa.sx + 2 * (1 - t) * t * mx + t ** 2 * pb.sx;
+    const py = (1 - t) ** 2 * pa.sy + 2 * (1 - t) * t * my + t ** 2 * pb.sy;
+    ctx.beginPath();
+    ctx.arc(px, py, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.globalAlpha = 0.92;
+    ctx.fill();
+  }
+}
+
+function buildGlobePoints(count) {
   const points = Array.from({ length: count }, (_, i) => {
     const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
     const theta = Math.PI * (1 + Math.sqrt(5)) * i;
@@ -530,22 +547,40 @@ export function mountInteractiveGlobe(canvas, options = {}) {
       x: Math.cos(theta) * Math.sin(phi),
       y: Math.cos(phi),
       z: Math.sin(theta) * Math.sin(phi),
-      beacon: i % 29 === 0,
+      beacon: i % 24 === 0,
     };
   });
+  const beacons = points.filter((p) => p.beacon);
+  const arcs = beacons.slice(0, 5).map((a, idx) => ({
+    a,
+    b: beacons[(idx * 2 + 3) % Math.max(1, beacons.length)] || a,
+    phase: idx * 0.22,
+  }));
+  return { points, arcs };
+}
 
-  let cssW = 320;
-  let cssH = 320;
-  let dpr = 1;
+export function mountInteractiveGlobe(canvas, options = {}) {
+  if (!canvas || typeof canvas.getContext !== 'function') return () => {};
+  const ctx = canvas.getContext('2d', { alpha: true });
+  if (!ctx) return () => {};
+  const lowPower = isLowPowerDevice();
+  const maxDpr = lowPower ? 1 : 2;
+  const dotColor = options.dotColor || 'rgba(148, 197, 214, 0.52)';
+  const accentColor = options.accentColor || '#2dd4bf';
+  const baseCount = Math.min(360, Math.max(100, Number(options.dotCount ?? 240)));
+  const count = lowPower ? Math.max(84, Math.round(baseCount * 0.55)) : baseCount;
+  const { points, arcs } = buildGlobePoints(count);
+
+  let cssW = 340;
+  let cssH = 340;
   const syncSize = (w, h) => {
-    dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
-    cssW = Math.max(120, Math.round(w || canvas.clientWidth || 320));
-    cssH = Math.max(120, Math.round(h || canvas.clientHeight || 320));
+    const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
+    cssW = Math.max(140, Math.round(w || canvas.clientWidth || 340));
+    cssH = Math.max(140, Math.round(h || canvas.clientHeight || 340));
     canvas.width = Math.min(2048, Math.round(cssW * dpr));
     canvas.height = Math.min(2048, Math.round(cssH * dpr));
   };
   syncSize(canvas.clientWidth, canvas.clientHeight);
-
   const ro =
     typeof ResizeObserver === 'function'
       ? new ResizeObserver((entries) => {
@@ -555,8 +590,9 @@ export function mountInteractiveGlobe(canvas, options = {}) {
       : null;
   ro?.observe(canvas);
 
-  let yaw = 0.4;
-  let vel = 0.0035;
+  let yaw = 0.45;
+  let vel = 0.0042;
+  let tick = 0;
   let dragging = false;
   let lastX = 0;
   let inView = true;
@@ -566,36 +602,47 @@ export function mountInteractiveGlobe(canvas, options = {}) {
   const drawFrame = () => {
     rafId = 0;
     if (disposed) return;
+    tick += 0.014;
     ctx.setTransform(canvas.width / cssW, 0, 0, canvas.height / cssH, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
-    const r = Math.min(cssW, cssH) * 0.41;
+    const r = Math.min(cssW, cssH) * 0.42;
     const cx = cssW / 2;
     const cy = cssH / 2;
     const cosY = Math.cos(yaw);
     const sinY = Math.sin(yaw);
 
+    const halo = ctx.createRadialGradient(cx, cy, r * 0.55, cx, cy, r * 1.16);
+    halo.addColorStop(0, 'rgba(45, 212, 191, 0.09)');
+    halo.addColorStop(0.75, 'rgba(56, 189, 248, 0.06)');
+    halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 1.16, 0, Math.PI * 2);
+    ctx.fill();
+
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(94, 234, 212, 0.18)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(94, 234, 212, 0.28)';
+    ctx.lineWidth = 1.2;
     ctx.stroke();
 
     for (const p of points) {
-      const rx = p.x * cosY - p.z * sinY;
-      const rz = p.x * sinY + p.z * cosY;
-      if (rz < -0.15) continue;
-      const alpha = Math.max(0.12, (rz + 0.25) / 1.25);
+      const pr = projectSpherePoint(p, cosY, sinY, cx, cy, r);
+      if (pr.rz < -0.18) continue;
+      const alpha = Math.max(0.14, (pr.rz + 0.25) / 1.25);
       ctx.beginPath();
-      ctx.arc(cx + rx * r, cy + p.y * r, p.beacon ? 2.8 : 1.35, 0, Math.PI * 2);
+      ctx.arc(pr.sx, pr.sy, p.beacon ? 3.2 : 1.5, 0, Math.PI * 2);
       ctx.fillStyle = p.beacon ? accentColor : dotColor;
-      ctx.globalAlpha = p.beacon ? Math.min(1, alpha + 0.25) : alpha;
+      ctx.globalAlpha = p.beacon ? Math.min(1, alpha + 0.32) : alpha;
       ctx.fill();
     }
+
+    drawGlobeFlightArcs(ctx, arcs, cosY, sinY, cx, cy, r, tick, accentColor);
     ctx.globalAlpha = 1;
 
     if (!prefersReducedMotion() && inView && !document.hidden) {
       if (!dragging) yaw += vel;
-      vel += (0.0035 - vel) * 0.05;
+      vel += (0.0042 - vel) * 0.05;
       rafId = requestAnimationFrame(drawFrame);
     }
   };
@@ -618,7 +665,6 @@ export function mountInteractiveGlobe(canvas, options = {}) {
     yaw += vel;
   }, { passive: true });
   document.addEventListener('visibilitychange', scheduleIfActive);
-
   const io = new IntersectionObserver((entries) => {
     inView = Boolean(entries[0]?.isIntersecting);
     if (inView) scheduleIfActive();
@@ -642,13 +688,8 @@ export function mountInteractiveGlobe(canvas, options = {}) {
 export function buildWebglStageJs(): string {
   return `/**
  * Three.js / OGL / Stripe-Gradient inspired Zero-Dependency WebGL GPU 3D & Shader Stage (public/webgl-stage.js).
- *
- * Extreme Performance Guarantees:
- * 1. Zero-Reflow RAF & Pointer Tracking: ResizeObserver caches viewport size & bounding rect outside RAF/pointermove.
- * 2. Post-Paint Idle Boot & Adaptive GPU Budget: Boots via requestIdleCallback so LCP never waits on shader compilation;
- *    caps pixel buffer to <= 2048px (DPR <= 2, or DPR = 1 & 30fps throttle on low-power/Save-Data devices).
- * 3. Zero Off-Screen GPU Drain: IntersectionObserver + visibilitychange pause rendering to 0.0% GPU when hidden.
- * 4. Graceful Fallback & Clean Disposal: Falls back to Canvas 2D if WebGL is unavailable and frees GL memory on destroy.
+ * Renders luminous dual-crystal polyhedra + gyroscopic orbital rings ("prism"), GPU fluid shader ("aurora"),
+ * or 3D perspective starfield ("cosmos") with ResizeObserver caching, DPR<=2 cap, and 0% off-screen GPU sleep.
  */
 import { isLowPowerDevice, prefersReducedMotion, schedulePostPaint } from './motion-kit.js';
 
@@ -664,12 +705,12 @@ function parseHexRgb(hex, fallback) {
 
 function buildPrismGeometry(preset, lowPower) {
   if (preset === 'cosmos') {
-    const count = lowPower ? 84 : 150;
+    const count = lowPower ? 90 : 170;
     const verts = [];
     for (let i = 0; i < count; i++) {
       const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
       const theta = Math.PI * (1 + Math.sqrt(5)) * i;
-      const rad = 0.35 + ((i * 37) % 100) / 115;
+      const rad = 0.32 + ((i * 37) % 100) / 108;
       verts.push(
         Math.cos(theta) * Math.sin(phi) * rad,
         Math.cos(phi) * rad,
@@ -679,7 +720,7 @@ function buildPrismGeometry(preset, lowPower) {
     return { positions: new Float32Array(verts), drawPoints: true };
   }
   const t = (1 + Math.sqrt(5)) / 2;
-  const raw = [
+  const outer = [
     [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
     [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
     [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
@@ -688,18 +729,28 @@ function buildPrismGeometry(preset, lowPower) {
     return [x / len, y / len, z / len];
   });
   const lines = [];
-  for (let i = 0; i < raw.length; i++) {
-    for (let j = i + 1; j < raw.length; j++) {
-      const d = Math.hypot(raw[i][0] - raw[j][0], raw[i][1] - raw[j][1], raw[i][2] - raw[j][2]);
-      if (d < 1.15) lines.push(...raw[i], ...raw[j]);
+  for (let i = 0; i < outer.length; i++) {
+    for (let j = i + 1; j < outer.length; j++) {
+      const d = Math.hypot(outer[i][0] - outer[j][0], outer[i][1] - outer[j][1], outer[i][2] - outer[j][2]);
+      if (d < 1.15) lines.push(...outer[i], ...outer[j]);
     }
   }
-  const segs = lowPower ? 28 : 48;
+  const core = [[0.52, 0, 0], [-0.52, 0, 0], [0, 0.62, 0], [0, -0.62, 0], [0, 0, 0.52], [0, 0, -0.52]];
+  for (let i = 0; i < core.length; i++) {
+    for (let j = i + 1; j < core.length; j++) {
+      if (Math.hypot(core[i][0] - core[j][0], core[i][1] - core[j][1], core[i][2] - core[j][2]) < 0.95) {
+        lines.push(...core[i], ...core[j]);
+      }
+    }
+  }
+  const segs = lowPower ? 32 : 56;
   for (let s = 0; s < segs; s++) {
     const a0 = (s / segs) * Math.PI * 2;
     const a1 = ((s + 1) / segs) * Math.PI * 2;
-    lines.push(Math.cos(a0) * 1.28, Math.sin(a0) * 0.22, Math.sin(a0) * 1.28);
-    lines.push(Math.cos(a1) * 1.28, Math.sin(a1) * 0.22, Math.sin(a1) * 1.28);
+    lines.push(Math.cos(a0) * 1.32, Math.sin(a0) * 0.24, Math.sin(a0) * 1.32);
+    lines.push(Math.cos(a1) * 1.32, Math.sin(a1) * 0.24, Math.sin(a1) * 1.32);
+    lines.push(Math.cos(a0) * 1.14, Math.cos(a0) * 0.36, Math.sin(a0) * 1.14);
+    lines.push(Math.cos(a1) * 1.14, Math.cos(a1) * 0.36, Math.sin(a1) * 1.14);
   }
   return { positions: new Float32Array(lines), drawPoints: false };
 }
@@ -740,12 +791,12 @@ function createStageProgram(gl, isAurora) {
       'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }',
       \`precision mediump float; varying vec2 vUv; uniform float uTime; uniform vec2 uPtr; uniform vec3 uC1; uniform vec3 uC2;
        void main(){
-         vec2 p = vUv - 0.5 + uPtr * 0.12;
-         float w1 = sin(p.x * 4.5 + uTime * 0.7) * cos(p.y * 3.8 - uTime * 0.5);
-         float w2 = cos((p.x + p.y) * 5.2 - uTime * 0.6);
-         float m = smoothstep(-0.8, 0.9, w1 * 0.6 + w2 * 0.4);
-         float vig = smoothstep(0.78, 0.12, length(p));
-         gl_FragColor = vec4(mix(uC1, uC2, m) * vig, vig * 0.78);
+         vec2 p = vUv - 0.5 + uPtr * 0.14;
+         float w1 = sin(p.x * 4.5 + uTime * 0.75) * cos(p.y * 3.8 - uTime * 0.55);
+         float w2 = cos((p.x + p.y) * 5.2 - uTime * 0.65);
+         float m = smoothstep(-0.75, 0.85, w1 * 0.6 + w2 * 0.4);
+         float vig = smoothstep(0.82, 0.1, length(p));
+         gl_FragColor = vec4(mix(uC1, uC2, m) * (vig * 1.12), vig * 0.86);
        }\`
     );
   }
@@ -756,13 +807,13 @@ function createStageProgram(gl, isAurora) {
        float cy = cos(uYaw), sy = sin(uYaw), cp = cos(uPitch), sp = sin(uPitch);
        vec3 r1 = vec3(aPos.x * cy - aPos.z * sy, aPos.y, aPos.x * sy + aPos.z * cy);
        vec3 r2 = vec3(r1.x, r1.y * cp - r1.z * sp, r1.y * sp + r1.z * cp);
-       float z = r2.z + 2.55;
-       vDepth = clamp((1.3 - r2.z) * 0.55, 0.2, 1.0);
-       gl_Position = vec4((r2.x / z) * (1.75 / max(uAspect, 0.6)), (r2.y / z) * 1.75, 0.0, 1.0);
-       gl_PointSize = 3.2 * vDepth + 1.2;
+       float z = r2.z + 2.5;
+       vDepth = clamp((1.4 - r2.z) * 0.62, 0.34, 1.0);
+       gl_Position = vec4((r2.x / z) * (1.78 / max(uAspect, 0.6)), (r2.y / z) * 1.78, 0.0, 1.0);
+       gl_PointSize = 3.8 * vDepth + 1.4;
      }\`,
     \`precision mediump float; varying float vDepth; uniform vec3 uC1; uniform vec3 uC2;
-     void main(){ gl_FragColor = vec4(mix(uC1, uC2, vDepth), vDepth * 0.88); }\`
+     void main(){ gl_FragColor = vec4(mix(uC1, uC2, vDepth), vDepth * 0.94); }\`
   );
 }
 
@@ -787,8 +838,8 @@ export function mountWebglStage(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') return () => {};
   const lowPower = isLowPowerDevice();
   const preset = options.preset || 'prism';
-  const primaryHex = options.primaryColor || '#0d9488';
-  const accentHex = options.accentColor || '#5eead4';
+  const primaryHex = options.primaryColor || '#0ea5e9';
+  const accentHex = options.accentColor || '#2dd4bf';
   const gl =
     canvas.getContext('webgl', { alpha: true, antialias: !lowPower, powerPreference: 'low-power' }) ||
     canvas.getContext('experimental-webgl');
@@ -798,8 +849,8 @@ export function mountWebglStage(canvas, options = {}) {
   const prog = createStageProgram(gl, isAurora);
   if (!prog) return mountCanvas2dFallback(canvas, primaryHex, accentHex);
 
-  const c1 = parseHexRgb(primaryHex, [0.05, 0.58, 0.53]);
-  const c2 = parseHexRgb(accentHex, [0.37, 0.92, 0.83]);
+  const c1 = parseHexRgb(primaryHex, [0.06, 0.65, 0.91]);
+  const c2 = parseHexRgb(accentHex, [0.18, 0.83, 0.75]);
   const geom = isAurora
     ? { positions: new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), drawPoints: false }
     : buildPrismGeometry(preset, lowPower);
@@ -865,7 +916,7 @@ export function mountWebglStage(canvas, options = {}) {
       gl.uniform2f(gl.getUniformLocation(prog, 'uPtr'), ptrX, ptrY);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else {
-      gl.uniform1f(gl.getUniformLocation(prog, 'uYaw'), sec * 0.42 + ptrX * 0.65);
+      gl.uniform1f(gl.getUniformLocation(prog, 'uYaw'), sec * 0.45 + ptrX * 0.65);
       gl.uniform1f(gl.getUniformLocation(prog, 'uPitch'), 0.28 + ptrY * 0.45);
       gl.uniform1f(gl.getUniformLocation(prog, 'uAspect'), cssW / cssH);
       gl.drawArrays(geom.drawPoints ? gl.POINTS : gl.LINES, 0, geom.positions.length / 3);

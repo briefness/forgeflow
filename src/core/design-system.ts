@@ -396,15 +396,15 @@ export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide 
     };
   }
   if (
-    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|3d|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|landing|hero|showcase|portfolio|studio/.test(
+    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|3d|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|炫酷|惊艳|动效|动画效果|landing|hero|showcase|portfolio|studio/.test(
       lower
     )
   ) {
     return {
       tier: 'showcase-3d',
-      label: 'Tier A · 品牌首屏 3D 舞台档 (Showcase 3D)',
+      label: 'Tier A · 品牌首屏 3D 旗舰舞台档 (Showcase 3D)',
       directive:
-        'Motion Restraint Budget [showcase-3d]: Brand/Hero showcase — allow AT MOST ONE (<= 1) 3D/WebGL centerpiece above the fold (choose ONE of mountWebglStage({ preset: "prism" | "aurora" | "cosmos" }), mountInteractiveGlobe, or a same-origin local Three.js scene — NEVER stack multiple 3D canvases on one page!), <= 2 [data-ff-beam] focal panels, [data-ff-spotlight] on Bento cards, [data-ff-magnetic] ONLY on the single primary Hero CTA, and NEVER put [data-ff-tilt]/[data-ff-magnetic] on <form>, <input>, <table>, or secondary/destructive buttons.',
+        'Motion & Visual Richness Directive [showcase-3d — FLAGSHIP SHOWCASE]: The user expects a visually breathtaking flagship brand/product showcase (Linear/Stripe/OKX/Raycast caliber — NEVER deliver sparse empty boxes or faint 0.03-opacity background dust!): (1) Mount ONE bold, clearly visible Hero 3D centerpiece (`mountInteractiveGlobe(canvas)` with live flight arcs OR `mountWebglStage(canvas, { preset: "prism" | "aurora" | "cosmos" })` inside a dedicated >=300px Hero visual stage — DO NOT hide it behind `z-index:-1; opacity:0.03`!); (2) Include a live seamless `[data-ff-marquee]` ticker strip, `<= 2` razor-sharp `[data-ff-beam]` 1.5px laser-border hero/console panels, `[data-ff-spotlight]` + `[data-ff-tilt]` on Bento/market cards, `[data-ff-magnetic]` on the single primary Hero CTA, `animateFlipLayout` on every filter/sort grid update, and `[data-ff-ticker="NUMERIC_VALUE"]` (always pass explicit numeric target!) on KPI counters; (3) High Visual & Content Density: build an Asymmetric Bento Grid (`grid-column: span 2` flagship card + `span 1` cards) where EVERY feature card embeds a bespoke inline SVG mini-chart/diagram/depth-meter (NEVER empty tall cards with just 1 sentence!), pair the Hero card with a gradient-filled `<svg>` area chart + live bid/ask depth bars + 3-4 inline Hero KPIs, seed 6-8 rich items, and place disclaimers ONLY once in the footer (NEVER put [data-ff-tilt]/[data-ff-magnetic] on `<form>`, `<input>`, `<table>`, or destructive buttons).',
     };
   }
   return {
@@ -3530,7 +3530,8 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
   },
   {
     rule: 'SLOP_OVERSIZED_BILLBOARD_FONT',
-    regex: /font-size\s*:[^;}\n]*(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)/i,
+    regex:
+      /font-size\s*:[^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)/i,
     detail: '检测到失控巨型字号（>=5rem / >=70px / >=7vw），会撑爆首屏视口并造成中文单字孤行；H1 请控制在 clamp(2rem, 3.6vw, 3.25rem) 以内',
   },
   {
@@ -3542,7 +3543,7 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
   {
     rule: 'PERF_NON_COMPOSITED_ANIMATION',
     regex:
-      /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{[\s\S]{0,420}?(?:^|[{;\s])(?:width|height|top|left|right|bottom|margin|padding)\s*:/im,
+      /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{(?:\s*(?:from|to|\d+%)\s*\{[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:|[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:)/im,
     detail: '检测到 CSS 动画/过渡直接驱动非 GPU 合成属性（width/height/top/left/margin/padding/filter），会引发主线程高频重排重绘掉帧；请一律改用 transform (translate3d/scale) 与 opacity',
   },
   {
@@ -3603,14 +3604,17 @@ export function runAntiSlopAudit(
         findings.push({ file: rel, rule: rule.rule, detail: rule.detail });
       }
     }
-    const beamCount = countRegexMatches(content, /\bdata-ff-beam\b/g);
-    const marqueeCount = countRegexMatches(content, /\bdata-ff-marquee\b/g);
-    if (beamCount > 3 || marqueeCount > 2) {
-      findings.push({
-        file: rel,
-        rule: 'SLOP_EXCESSIVE_MOTION_OVERLOAD',
-        detail: `检测到“圣诞树式”动效堆砌（data-ff-beam=${beamCount} 处 / data-ff-marquee=${marqueeCount} 处）；单页流光边框请控制在 <= 2 处、跑马灯 <= 1 处，保持视觉焦点克制`,
-      });
+    const ext = path.extname(abs).toLowerCase();
+    if (ext !== '.css' && ext !== '.scss') {
+      const beamCount = countRegexMatches(content, /\bdata-ff-beam\b/g);
+      const marqueeCount = countRegexMatches(content, /\bdata-ff-marquee\b/g);
+      if (beamCount > 3 || marqueeCount > 2) {
+        findings.push({
+          file: rel,
+          rule: 'SLOP_EXCESSIVE_MOTION_OVERLOAD',
+          detail: `检测到“圣诞树式”动效堆砌（data-ff-beam=${beamCount} 处 / data-ff-marquee=${marqueeCount} 处）；单页流光边框请控制在 <= 2 处、跑马灯 <= 1 处，保持视觉焦点克制`,
+        });
+      }
     }
     const staticWillChangeCount = countRegexMatches(content, /\bwill-change\s*:\s*(?!auto\b)/gi);
     if (staticWillChangeCount > 6) {

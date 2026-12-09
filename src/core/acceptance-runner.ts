@@ -35,11 +35,20 @@ export type AcceptanceStep =
     }
   | { action: 'screenshot'; name: string; note?: string };
 
+export interface ScenarioViewport {
+  width?: number;
+  height?: number;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
+  mobile?: boolean;
+}
+
 export interface AcceptanceScenario {
   id: string;
   title: string;
   kind: 'browser' | 'api';
   allowHttpError?: boolean;
+  viewport?: ScenarioViewport;
   steps: AcceptanceStep[];
 }
 
@@ -563,11 +572,15 @@ async function runBrowserScenario(
   };
 
   try {
+    const vpWidth = Math.min(2560, Math.max(280, Number(scenario.viewport?.width ?? 1280)));
+    const vpHeight = Math.min(2000, Math.max(400, Number(scenario.viewport?.height ?? 800)));
+    const vpDpr = Math.min(3, Math.max(1, Number(scenario.viewport?.deviceScaleFactor ?? 1)));
+    const vpMobile = Boolean(scenario.viewport?.isMobile ?? scenario.viewport?.mobile ?? vpWidth <= 640);
     await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 1,
-      mobile: false,
+      width: vpWidth,
+      height: vpHeight,
+      deviceScaleFactor: vpDpr,
+      mobile: vpMobile,
     });
 
     for (let i = 0; i < scenario.steps.length; i += 1) {

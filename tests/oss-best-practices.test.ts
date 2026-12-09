@@ -1847,7 +1847,7 @@ try {
   <main data-ff-spotlight data-ff-beam>
     <section>
       <h1>{{APP_TITLE}}</h1>
-      <p>实时链上观测指标：<strong id="price-ticker" data-ff-ticker="67240.5" data-ff-decimals="2" data-ff-prefix="$" data-ff-duration="120">$67,240.50</strong></p>
+      <p>实时链上观测指标：<strong id="price-ticker" data-ff-ticker="67240.5" data-ff-decimals="2" data-ff-prefix="$" data-ff-duration="120">$67,240.50</strong> · 成交量 <strong id="compact-ticker" data-ff-ticker="" data-ff-decimals="0" data-ff-duration="120">$28.4B</strong> · 延迟 <strong id="latency-ticker" data-ff-ticker="" data-ff-suffix="ms" data-ff-duration="120">86ms</strong></p>
       <canvas id="globe-canvas" width="260" height="260" style="width:260px;height:260px;display:block;"></canvas>
       <div id="net-status" role="status" aria-live="polite"></div>
       <form id="item-form" action="/api/items" method="POST">
@@ -1928,6 +1928,8 @@ try {
             rendererMode: string;
             springVal: number;
             tickerText: string;
+            compactTickerText: string;
+            latencyTickerText: string;
           }>(`({
             motionReady: document.documentElement.classList.contains('ff-motion-ready'),
             revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
@@ -1935,6 +1937,8 @@ try {
             rendererMode: document.getElementById('globe-canvas')?.dataset?.ffRenderer ?? '',
             springVal: Number(window.__springSettled ?? 0),
             tickerText: document.getElementById('price-ticker')?.textContent ?? '',
+            compactTickerText: document.getElementById('compact-ticker')?.textContent ?? '',
+            latencyTickerText: document.getElementById('latency-ticker')?.textContent ?? '',
           })`);
 
           expect(runtimeMotionState.globeRendered).toBe(true);
@@ -1942,6 +1946,8 @@ try {
           expect(runtimeMotionState.revealed).toBe(true);
           expect(runtimeMotionState.springVal).toBeGreaterThanOrEqual(80);
           expect(runtimeMotionState.tickerText).toContain('$67,240.50');
+          expect(runtimeMotionState.compactTickerText).toBe('$28.4B');
+          expect(runtimeMotionState.latencyTickerText).toBe('86ms');
         } finally {
           cdp?.close();
           await chrome.close();

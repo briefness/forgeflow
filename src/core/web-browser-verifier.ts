@@ -690,6 +690,15 @@ export async function runRealWebBrowserChecks(
           violations.push(\`页面存在 \${stuckHidden.length} 个核心区块/卡片滚动后仍处于 opacity:0 透明空白状态（禁止无降级的静态隐藏样式）\`);
         }
 
+        // Detect wiped-out all-zero [data-ff-ticker] metrics (e.g. empty data-ff-ticker="" wiping compact numbers to 0)
+        const tickerEls = Array.from(document.querySelectorAll('[data-ff-ticker]')).filter(isVisibleFlowEl);
+        if (tickerEls.length >= 3) {
+          const allZero = tickerEls.every((el) => /^[^0-9]*0(?:\\.0+)?[^0-9]*$/.test((el.textContent || '').trim()));
+          if (allZero) {
+            violations.push(\`页面数据指标区 (\${tickerEls.length} 项 [data-ff-ticker]) 全部渲染为 0，疑似空属性值覆盖了真实指标数据\`);
+          }
+        }
+
         // Sibling interactive button/input bounding-box collision check
         const controls = Array.from(
           document.querySelectorAll('button, input, select, textarea, a[class*="btn"]')
@@ -770,8 +779,12 @@ export async function runRealWebBrowserChecks(
           typeof document.getAnimations === 'function'
             ? document.getAnimations().filter((a) => a.playState === 'running')
             : [];
-        if (runningAnims.length > 18) {
-          violations.push(\`同屏并发持续运行动画过多 (\${runningAnims.length} > 18)，造成持续主线程/GPU 电量损耗\`);
+        const infiniteAnims = runningAnims.filter((a) => {
+          const iters = a.effect?.getComputedTiming?.()?.iterations ?? a.effect?.getTiming?.()?.iterations;
+          return iters === Infinity;
+        });
+        if (infiniteAnims.length > 16) {
+          violations.push(\`同屏并发无限循环动画过多 (\${infiniteAnims.length} > 16)，造成持续主线程/GPU 电量损耗\`);
         }
         const layoutProps = ['width', 'height', 'top', 'left', 'right', 'bottom', 'margin', 'padding'];
         for (const anim of runningAnims.slice(0, 24)) {
@@ -785,7 +798,7 @@ export async function runRealWebBrowserChecks(
 
         return {
           violations,
-          summary: \`FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 活跃动画=\${runningAnims.length}, Canvas=\${canvases.length}\`,
+          summary: \`FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 循环动画=\${infiniteAnims.length}, 过渡动画=\${runningAnims.length - infiniteAnims.length}, Canvas=\${canvases.length}\`,
         };
       })()`);
 
