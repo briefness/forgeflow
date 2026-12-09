@@ -9,7 +9,9 @@ export type LoopGuardVerdict =
   | 'stop_duplicate_error'
   | 'stop_oscillation'
   | 'stop_blast_radius'
-  | 'revert_regression';
+  | 'stop_stagnation'
+  | 'revert_regression'
+  | 'revert_band_aid';
 
 export type RepairStrategy = 'targeted_patch' | 'clean_slate_rethink' | 'architectural_escalation';
 
@@ -21,6 +23,15 @@ export interface RepairHistoryEntry {
   rootCause: string;
   stateHash: string;
   verdict: LoopGuardVerdict;
+}
+
+export interface PersistedRepairAttemptSeed {
+  attemptNo: number;
+  gateLayer: GateLayer;
+  errorFingerprint: string;
+  errorSummary: string;
+  rootCause: string;
+  loopVerdict: LoopGuardVerdict;
 }
 
 const GATE_SEVERITY_RANK: Record<GateLayer, number> = {
@@ -55,21 +66,230 @@ export function selectRepairStrategy(attemptNo: number): {
     return {
       strategy: 'targeted_patch',
       instruction:
-        'Strategy [1/3 TARGETED_PATCH]: Locate the exact root cause and apply the smallest clean fix without band-aid workarounds.',
+        'Strategy [1/3 CAUSAL_ROOT_CAUSE_FIX]: Trace the exact fault origin from the Causal Fault Localization block below (upstream schema/domain/export contract, NOT downstream call-site symptom). Fix the root cause cleanly — NEVER use empty catch {}, @ts-ignore, setTimeout sleeps, or hardcoded test values.',
     };
   }
   if (attemptNo === 2) {
     return {
       strategy: 'clean_slate_rethink',
       instruction:
-        'Strategy [2/3 CLEAN_SLATE_RETHINK]: Previous targeted patch did not solve the issue. Re-read .pipeline/02-spec.md and rethink your hypothesis from first principles instead of layering more if/else patches.',
+        'Strategy [2/3 FIRST_PRINCIPLES_CONTRACT_ALIGNMENT]: Attempt #1 did not resolve the underlying defect. Stop patching around the previous edit — re-verify SQL DDL <-> Repository <-> Domain Service <-> HTTP Route <-> Frontend API contracts in .pipeline/02-spec.md and align the mismatched data/state contract at its single source of truth.',
     };
   }
   return {
     strategy: 'architectural_escalation',
     instruction:
-      'Strategy [3/3 ARCHITECTURAL_ESCALATION]: Final automated attempt. Inspect data flow, schema contracts, and module boundaries holistically; keep blast radius strictly minimal.',
+      'Strategy [3/3 HOLISTIC_INVARIANT_REPAIR]: Final automated attempt before human escalation. Audit the full module dependency chain, transaction boundaries, and state invariants holistically; remove any accumulated band-aid branches and restore a clean, minimal, invariant-preserving implementation.',
   };
+}
+
+/**
+ * Extracts normalized workspace-relative file paths touched in a unified git diff.
+ */
+export function extractTouchedFilesFromDiff(gitDiff: string): string[] {
+  const touched: string[] = [];
+  for (const line of gitDiff.split('\n')) {
+    const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    const rel = m?.[2]?.trim();
+    if (rel && !touched.includes(rel)) {
+      touched.push(rel);
+    }
+  }
+  return touched;
+}
+
+/**
+ * Inspects newly added (+) lines in a repair git diff for classic band-aid / error-hiding anti-patterns
+ * (inspired by SWE-bench / OpenHands anti-reward-hacking & root-cause quality guards):
+ *  - Compiler/linter suppression (@ts-ignore, @ts-nocheck, eslint-disable) added to hide errors
+ *  - Silent exception swallowing (empty catch {} or .catch(() => {}))
+ *  - Unresolved merge/diff conflict markers leaked into code
+ *  - Blind race-condition sleep timers (setTimeout(..., 100..1500)) added inside backend domain/server code
+ */
+export function detectBandAidPatchSmells(gitDiff: string): string[] {
+  const smells: string[] = [];
+  const pushUnique = (msg: string) => {
+    if (!smells.includes(msg)) smells.push(msg);
+  };
+
+  let currentFile = '';
+  for (const line of gitDiff.split('\n')) {
+    const header = line.match(/^diff --git a\/.+? b\/(.+)$/);
+    if (header?.[1]) {
+      currentFile = header[1].trim();
+      continue;
+    }
+    if (!line.startsWith('+') || line.startsWith('+++')) continue;
+    if (currentFile.endsWith('.md') || currentFile.startsWith('.pipeline/')) continue;
+
+    const added = line.slice(1);
+    if (/@ts-ignore\b|@ts-nocheck\b|eslint-disable(?:-next-line|-line)?\b/.test(added)) {
+      pushUnique(
+        `${currentFile || 'patch'}: 新增静态检查屏蔽注释 (@ts-ignore / eslint-disable) 掩盖错误而非修复类型/契约`
+      );
+    }
+    if (
+      /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(added) ||
+      /\.catch\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)/.test(added)
+    ) {
+      pushUnique(`${currentFile || 'patch'}: 新增空 catch 吞掉异常以掩盖故障症状`);
+    }
+    if (/^[ \t]*(?:<<<<<<<|=======|>>>>>>>)(?:[ \t]+(?:SEARCH|REPLACE|HEAD))?[ \t]*$/.test(added)) {
+      pushUnique(`${currentFile || 'patch'}: 写入了未解决的冲突标记 (<<<<<<< / ======= / >>>>>>>)`);
+    }
+    if (
+      /^(?:src|backend|server)\//.test(currentFile) &&
+      /\bnew\s+Promise\s*\(\s*\(?r(?:esolve)?\)?\s*=>\s*setTimeout\(/.test(added)
+    ) {
+      pushUnique(`${currentFile}: 在后端逻辑中引入盲目 setTimeout 延迟补丁掩盖时序/事务根因`);
+    }
+  }
+
+  return smells;
+}
+
+function collectExportedSymbols(fileContent: string): string[] {
+  const exports: string[] = [];
+  const add = (sym: string) => {
+    if (sym && !exports.includes(sym)) exports.push(sym);
+  };
+  for (const line of fileContent.split(/\r?\n/)) {
+    const direct = line.match(
+      /^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)/
+    );
+    if (direct?.[1]) add(direct[1]);
+    if (/^\s*export\s+default\b/.test(line)) add('default');
+    const namedList = line.match(/^\s*export\s*\{([^}]+)\}/);
+    if (namedList?.[1]) {
+      for (const part of namedList[1].split(',')) {
+        const alias = part.trim().split(/\s+as\s+/i);
+        const exportedName = (alias[1] ?? alias[0] ?? '').trim();
+        if (exportedName) add(exportedName);
+      }
+    }
+  }
+  return exports;
+}
+
+/**
+ * AutoCodeRover / Agentless-inspired deterministic Causal Fault Localization:
+ * Parses stack-trace `file:line` sites from gate failure output, extracts exact +/-12 line code windows,
+ * verifies cross-module local `import` <-> `export` symbol contracts, and links failing `AC-*` specs
+ * so `repair-engineer` fixes the true upstream root cause instead of guessing blind band-aids.
+ */
+export function diagnoseCausalFaultContext(
+  workspacePath: string,
+  gateLayer: GateLayer,
+  errorOutput: string
+): string {
+  if (!fs.existsSync(workspacePath) || !errorOutput.trim()) return '';
+
+  const sections: string[] = [
+    `[CAUSAL FAULT LOCALIZATION & CONTRACT TRACE — Gate ${gateLayer}]`,
+  ];
+
+  // 1. Extract workspace file:line locations from Node/TS/TAP/ESM stack traces
+  const normalizedWs = workspacePath.replace(/\\/g, '/').replace(/\/$/, '');
+  const hits: { relPath: string; lineNo: number }[] = [];
+  const addHit = (candidateRel: string, lineNo: number) => {
+    const cleanRel = candidateRel
+      .replace(/^file:\/\//, '')
+      .replace(/\\/g, '/')
+      .replace(new RegExp(`^${normalizedWs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '')
+      .replace(/^\.\//, '')
+      .trim();
+    if (!cleanRel || cleanRel.startsWith('node:') || cleanRel.includes('node_modules/')) return;
+    const abs = path.resolve(workspacePath, cleanRel);
+    if (!abs.startsWith(path.resolve(workspacePath) + path.sep) || !fs.existsSync(abs)) return;
+    if (!fs.statSync(abs).isFile()) return;
+    if (!hits.some((h) => h.relPath === cleanRel && Math.abs(h.lineNo - lineNo) <= 6)) {
+      hits.push({ relPath: cleanRel, lineNo: Math.max(1, lineNo) });
+    }
+  };
+
+  const locRegex = /((?:file:\/\/)?[^\s()'":]+?\.[a-zA-Z0-9]+):(\d+)(?::\d+)?/g;
+  let m: RegExpExecArray | null = locRegex.exec(errorOutput);
+  while (m && hits.length < 3) {
+    addHit(m[1]!, Number(m[2]!));
+    m = locRegex.exec(errorOutput);
+  }
+
+  // 2. For each pinpointed fault file, extract exact numbered window + cross-module import/export contract verification
+  for (const hit of hits) {
+    try {
+      const abs = path.join(workspacePath, hit.relPath);
+      const raw = fs.readFileSync(abs, 'utf8');
+      const allLines = raw.split(/\r?\n/);
+      const start = Math.max(1, hit.lineNo - 10);
+      const end = Math.min(allLines.length, hit.lineNo + 10);
+      const snippet: string[] = [`Fault Site: ${hit.relPath}:${hit.lineNo}`];
+      for (let ln = start; ln <= end; ln += 1) {
+        const marker = ln === hit.lineNo ? '>>' : '  ';
+        snippet.push(`${marker} ${String(ln).padStart(4, ' ')} | ${allLines[ln - 1] ?? ''}`);
+      }
+
+      // Inspect local relative imports in this fault file against actual exported symbols of target modules
+      const contractMismatches: string[] = [];
+      const importRe = /import\s*\{([^}]+)\}\s*from\s*['"](\.[^'"]+)['"]/g;
+      let im: RegExpExecArray | null = importRe.exec(raw);
+      while (im) {
+        const importedSymbols = im[1]!
+          .split(',')
+          .map((s) => s.trim().split(/\s+as\s+/i)[0]?.trim() ?? '')
+          .filter(Boolean);
+        const relTarget = im[2]!;
+        const targetAbs = path.resolve(path.dirname(abs), relTarget);
+        if (targetAbs.startsWith(path.resolve(workspacePath) + path.sep)) {
+          if (!fs.existsSync(targetAbs)) {
+            contractMismatches.push(
+              `  ! BROKEN_IMPORT_PATH: ${hit.relPath} imports "${relTarget}", which does NOT exist on disk`
+            );
+          } else {
+            const targetRel = path.relative(workspacePath, targetAbs).replace(/\\/g, '/');
+            const actualExports = collectExportedSymbols(fs.readFileSync(targetAbs, 'utf8'));
+            const missing = importedSymbols.filter((sym) => !actualExports.includes(sym));
+            if (missing.length > 0) {
+              contractMismatches.push(
+                `  ! CONTRACT_MISMATCH: ${hit.relPath} imports { ${missing.join(', ')} } from ${targetRel}, but ${targetRel} exports: [ ${actualExports.join(', ') || 'NONE'} ]`
+              );
+            }
+          }
+        }
+        im = importRe.exec(raw);
+      }
+
+      if (contractMismatches.length > 0) {
+        snippet.push('Cross-Module Contract Diagnosis:', ...contractMismatches);
+      }
+      sections.push(snippet.join('\n'));
+    } catch {
+      // Ignore unreadable file during diagnostic extraction
+    }
+  }
+
+  // 3. Link failing AC-N requirement contracts from .pipeline/02-spec.md if referenced in failure output
+  const acIds = [...new Set(errorOutput.match(/\bAC-\d+\b/gi)?.map((x) => x.toUpperCase()) ?? [])];
+  const specPath = path.join(workspacePath, '.pipeline/02-spec.md');
+  if (acIds.length > 0 && fs.existsSync(specPath)) {
+    try {
+      const specLines = fs.readFileSync(specPath, 'utf8').split(/\r?\n/);
+      const matchedSpecs = specLines.filter((line) =>
+        acIds.some((id) => line.toUpperCase().includes(id))
+      );
+      if (matchedSpecs.length > 0) {
+        sections.push(
+          `Violated Specification Contracts (.pipeline/02-spec.md):\n${matchedSpecs
+            .slice(0, 6)
+            .map((l) => `  ${l.trim()}`)
+            .join('\n')}`
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return sections.length > 1 ? sections.join('\n\n') : '';
 }
 
 /**
@@ -188,6 +408,8 @@ export class RepairLoopGuard {
   private readonly errorCounts = new Map<string, number>();
   private readonly history: RepairHistoryEntry[] = [];
   private lastErrorFingerprint: string | null = null;
+  private sameLayerStreak = 0;
+  private readonly sameLayerFileTouchCounts = new Map<string, number>();
   private readonly maxFilesPerRepair: number;
   private readonly maxLinesPerRepair: number;
 
@@ -203,10 +425,46 @@ export class RepairLoopGuard {
     this.maxLinesPerRepair = limits?.maxLinesPerRepair ?? 800;
   }
 
+  /**
+   * Re-hydrates episodic memory and fingerprint counters from SQLite `repair_attempts`
+   * so resuming an interrupted or human-reviewed run NEVER suffers amnesia or resets its trajectory history.
+   */
+  hydrateFromPersistedAttempts(
+    persisted: PersistedRepairAttemptSeed[],
+    options?: { clearTerminalBlockForHumanOverride?: boolean }
+  ): void {
+    for (const item of persisted) {
+      const excerptPrefix =
+        item.loopVerdict === 'revert_band_aid'
+          ? 'BAND_AID_REJECTED (previous superficial band-aid was auto-reverted — fix true root cause): '
+          : '';
+      this.history.push({
+        attemptNo: item.attemptNo,
+        gateLayer: item.gateLayer,
+        errorFingerprint: item.errorFingerprint,
+        errorExcerpt: `${excerptPrefix}${item.errorSummary}`.slice(0, 300),
+        rootCause: item.rootCause,
+        stateHash: `persisted-${item.attemptNo}`,
+        verdict: item.loopVerdict,
+      });
+      if (
+        !options?.clearTerminalBlockForHumanOverride &&
+        item.loopVerdict !== 'revert_band_aid' &&
+        item.loopVerdict !== 'revert_regression'
+      ) {
+        this.errorCounts.set(
+          item.errorFingerprint,
+          (this.errorCounts.get(item.errorFingerprint) ?? 0) + 1
+        );
+        this.lastErrorFingerprint = item.errorFingerprint;
+      }
+    }
+  }
+
   recordInitialFailure(layer: GateLayer, rawError: string): string {
     const fp = normalizeErrorFingerprint(layer, rawError);
     this.lastErrorFingerprint = fp;
-    this.errorCounts.set(fp, (this.errorCounts.get(fp) ?? 0) + 1);
+    this.errorCounts.set(fp, Math.max(1, this.errorCounts.get(fp) ?? 0));
     return fp;
   }
 
@@ -214,10 +472,12 @@ export class RepairLoopGuard {
    * Evaluates a repair attempt BEFORE moving to the next round.
    * Structurally prevents:
    *  1) Runaway patch bloat (blast-radius explosion)
-   *  2) No-op patches (empty diff)
-   *  3) A -> B -> A state oscillation (revisiting an earlier failed workspace hash)
-   *  4) Identical error fingerprint repeating with zero progress
-   *  5) Gate layer regression (e.g. L2 test bug degraded into L1 syntax/security breakage)
+   *  2) Band-aid / error-suppression hacks (@ts-ignore, empty catch {}, conflict markers, backend sleep timers)
+   *  3) No-op patches (empty diff)
+   *  4) A -> B -> A state oscillation (revisiting an earlier failed workspace hash)
+   *  5) Identical error fingerprint repeating with zero progress
+   *  6) Gate layer regression (e.g. L2 test bug degraded into L1 syntax/security breakage)
+   *  7) Lateral whack-a-mole stagnation (3+ patches thrashing the same file inside the same gate layer)
    */
   evaluateAttempt(params: {
     attemptNo: number;
@@ -259,9 +519,34 @@ export class RepairLoopGuard {
       };
     }
 
-    // Passed all gates cleanly within safe blast radius!
+    // 0b. Anti-Band-Aid Guard: reject superficial suppression / empty-catch / sleep hacks even if they silenced the gate!
+    const bandAidSmells = detectBandAidPatchSmells(cleanDiff);
+    if (bandAidSmells.length > 0) {
+      const fp = params.nextLayer
+        ? normalizeErrorFingerprint(params.nextLayer, params.nextError ?? '')
+        : 'BAND_AID_REJECTED';
+      const detail = bandAidSmells.join('；');
+      this.pushHistory(
+        params.attemptNo,
+        params.nextLayer ?? params.previousLayer,
+        fp,
+        `BAND_AID_REJECTED: ${detail}`,
+        params.rootCause,
+        params.postStateHash,
+        'revert_band_aid'
+      );
+      return {
+        verdict: 'revert_band_aid',
+        reason: `拦截治标不治本的创可贴式补丁（${detail}），已自动回滚并强制下一轮从根因契约修复。`,
+        errorFingerprint: fp,
+      };
+    }
+
+    // Passed all gates cleanly within safe blast radius and zero band-aid smells!
     if (params.nextLayer === null) {
       this.visitedStates.add(params.postStateHash);
+      this.sameLayerStreak = 0;
+      this.sameLayerFileTouchCounts.clear();
       this.history.push({
         attemptNo: params.attemptNo,
         gateLayer: params.previousLayer,
@@ -318,6 +603,40 @@ export class RepairLoopGuard {
         reason: `修复引发门禁倒退（从 ${params.previousLayer} 恶化为 ${params.nextLayer}），已自动回滚本次错误补丁并注入教训后再试。`,
         errorFingerprint: nextFp,
       };
+    }
+
+    // 5. Lateral whack-a-mole stagnation detection (repeatedly patching the same file inside the same gate layer without advancing)
+    if (params.nextLayer === params.previousLayer) {
+      this.sameLayerStreak += 1;
+      const touched = extractTouchedFilesFromDiff(cleanDiff);
+      let thrashedFile: string | null = null;
+      for (const f of touched) {
+        const count = (this.sameLayerFileTouchCounts.get(f) ?? 0) + 1;
+        this.sameLayerFileTouchCounts.set(f, count);
+        if (count >= 3 && !thrashedFile) {
+          thrashedFile = f;
+        }
+      }
+      if (this.sameLayerStreak >= 3 && thrashedFile) {
+        this.pushHistory(
+          params.attemptNo,
+          params.nextLayer,
+          nextFp,
+          params.nextError ?? '',
+          params.rootCause,
+          params.postStateHash,
+          'stop_stagnation'
+        );
+        return {
+          verdict: 'stop_stagnation',
+          reason: `检测到打地鼠式横向修补停滞（连续 ${this.sameLayerStreak} 轮停留在 ${params.nextLayer} 层反复修改 ${thrashedFile}，按下葫芦浮起瓢），已提前熔断防止无效叠加补丁。`,
+          errorFingerprint: nextFp,
+        };
+      }
+    } else {
+      // Strictly advanced to a higher gate layer (e.g. L1_STATIC -> L2_TEST -> L3_E2E): reset lateral streak!
+      this.sameLayerStreak = 0;
+      this.sameLayerFileTouchCounts.clear();
     }
 
     this.pushHistory(params.attemptNo, params.nextLayer, nextFp, params.nextError ?? '', params.rootCause, params.postStateHash, 'continue');

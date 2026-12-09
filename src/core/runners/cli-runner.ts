@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { StageId, TargetType } from '../types.js';
 import type { AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
+import { diagnoseCausalFaultContext } from '../anti-loop.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { loadDesignSpec } from '../design-system.js';
 import { buildRepoMap } from '../repo-map.js';
@@ -526,13 +527,23 @@ export function buildStagePrompt(
       '5. Frontend FSM, Reusable Components & Intent JSDoc: Drive UI lifecycles (`idle | loading | ready | empty | submitting | error`) via a dedicated FSM store + decoupled `api-client`, build XSS-safe reusable components (never `innerHTML`), and write concise module-header & JSDoc contract comments (zero `// TODO`).'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
+    const causalTrace = diagnoseCausalFaultContext(
+      ctx.workspacePath,
+      ctx.repairContext.gateLayer,
+      ctx.repairContext.errorOutput
+    );
     lines.push(
       `\nRepair Attempt #${ctx.repairContext.attemptNo} for gate ${ctx.repairContext.gateLayer} (fingerprint=${ctx.repairContext.errorFingerprint}).`,
       ctx.repairContext.strategyInstruction ?? '',
       `LOCKED TEST FILES (DO NOT EDIT): ${ctx.repairContext.lockedTestFiles.join(', ')}`,
-      `Error output:\n${ctx.repairContext.errorOutput}`,
+      causalTrace ? `\n${causalTrace}\n` : '',
+      `Raw Gate Error Output:\n${ctx.repairContext.errorOutput}`,
       ctx.repairContext.previousAttemptsDigest ? `\n${ctx.repairContext.previousAttemptsDigest}` : '',
-      '\nDiagnose root cause, keep blast radius minimal (unless splitting a `GOD_FILE_MONOLITH` into clean focused modules), preserve modular architecture/cache invalidation/JSDoc contracts in AGENTS.md, fix source code cleanly (no TODO/placeholders, no empty catch, no band-aid hacks), and start your final summary with "ROOT_CAUSE: <one line>".'
+      '\nMANDATORY 4-Step Root-Cause Engineering Protocol (NO Band-Aid Patching):',
+      '1. Separate Upstream Origin from Downstream Symptom: Trace where the bad state, missing export, schema mismatch, or invariant violation ORIGINATES. Never slap `|| {}`, optional-chaining masks, or hardcoded test strings onto a downstream consumer when an upstream repository/domain/route contract is wrong.',
+      '2. Align Cross-Module Contracts at the Source: Verify SQL DDL (`migrations/`) <-> Repository/Domain (`src/`) <-> HTTP Routes (`src/server.*`) <-> Frontend API Client (`public/`). Fix export names, parameter shapes, and transaction/cache invalidation invariants consistently across module boundaries.',
+      '3. Strictly Forbidden Band-Aids (Auto-Reverted by Anti-Loop Guard!): NEVER add `@ts-ignore` / `@ts-nocheck` / `eslint-disable`, NEVER add empty `catch {}` / `.catch(() => {})` that swallow errors, NEVER add backend `setTimeout` sleep hacks to mask race conditions, and NEVER leave `// TODO` or merge markers (`<<<<<<<` / `=======` / `>>>>>>>`).',
+      '4. Minimal Blast Radius & Traceable Summary: Modify only the modules required to cure the root cause cleanly (unless splitting a `GOD_FILE_MONOLITH` >550 lines into focused modules), and include `ROOT_CAUSE: <exact upstream cause & contract fix in one line>`.'
     );
   } else if (ctx.role === 'code-reviewer') {
     return buildAdversarialReviewPrompt(ctx.workspacePath);

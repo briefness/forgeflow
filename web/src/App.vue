@@ -1036,7 +1036,9 @@ function verdictLabel(verdict: string): string {
     stop_duplicate_error: '同错重复熔断',
     stop_oscillation: '状态振荡熔断',
     stop_blast_radius: '爆炸半径熔断',
+    stop_stagnation: '横向打地鼠停滞熔断',
     revert_regression: '回归倒退已回滚',
+    revert_band_aid: '治标补丁已拦截回滚',
   };
   return map[verdict] ?? verdict;
 }

@@ -2802,7 +2802,8 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_no_op' ||
           evaluation.verdict === 'stop_duplicate_error' ||
           evaluation.verdict === 'stop_oscillation' ||
-          evaluation.verdict === 'stop_blast_radius'
+          evaluation.verdict === 'stop_blast_radius' ||
+          evaluation.verdict === 'stop_stagnation'
         ) {
           if (evaluation.verdict === 'stop_blast_radius') {
             await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
@@ -2818,17 +2819,20 @@ export class PipelineOrchestrator extends EventEmitter {
           throw new Error(`S5 回流自愈触发防死循环熔断 (${evaluation.verdict})：${evaluation.reason}`);
         }
 
-        if (evaluation.verdict === 'revert_regression') {
+        if (
+          evaluation.verdict === 'revert_regression' ||
+          evaluation.verdict === 'revert_band_aid'
+        ) {
           await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           this.recordAudit(
             run,
-            'regression_reverted',
+            evaluation.verdict === 'revert_band_aid' ? 'band_aid_reverted' : 'regression_reverted',
             stageId,
             'anti-loop-guard',
-            `S5 回流修复引入更底层回归已自动回滚：${evaluation.reason}`,
-            { attemptNo: repairRound }
+            `S5 回流修复被质量守卫回滚：${evaluation.reason}`,
+            { attemptNo: repairRound, verdict: evaluation.verdict }
           );
-          throw new Error(`S5 回流自愈引入底层回归并已自动回滚：${evaluation.reason}`);
+          throw new Error(`S5 回流自愈被防退化/防创可贴守卫拦截并回滚：${evaluation.reason}`);
         }
 
         await this.flushRunLogWrites(run.id);
@@ -3114,6 +3118,34 @@ export class PipelineOrchestrator extends EventEmitter {
     }
   }
 
+  private coalesceExcessTaskSlices(tasks: TaskSlice[], maxSlices = 3): TaskSlice[] {
+    if (tasks.length <= maxSlices) return tasks;
+    const coalesced: TaskSlice[] = [];
+    let cursor = 0;
+    for (let groupIdx = 0; groupIdx < maxSlices && cursor < tasks.length; groupIdx += 1) {
+      const remainingItems = tasks.length - cursor;
+      const remainingGroups = maxSlices - groupIdx;
+      const takeCount = Math.ceil(remainingItems / remainingGroups);
+      const chunk = tasks.slice(cursor, cursor + takeCount);
+      cursor += takeCount;
+      if (chunk.length === 1) {
+        coalesced.push(chunk[0]!);
+      } else {
+        const first = chunk[0]!;
+        const last = chunk[chunk.length - 1]!;
+        coalesced.push({
+          id: `${first.id}_${last.id}`,
+          title: chunk.map((t) => t.title).join(' + ').slice(0, 140),
+          scope: first.scope,
+          description: chunk.map((t) => `[${t.id}] ${t.title}: ${t.description}`).join('\n'),
+          acceptanceCriteria: [...new Set(chunk.flatMap((t) => t.acceptanceCriteria ?? []))],
+          testFiles: [...new Set(chunk.flatMap((t) => t.testFiles ?? []))],
+        });
+      }
+    }
+    return coalesced;
+  }
+
   private async runBuildAndSelfHealStage(
     project: ProjectRecord,
     run: RunRecord,
@@ -3133,14 +3165,57 @@ export class PipelineOrchestrator extends EventEmitter {
       );
     }
 
-    const tasks = this.loadTaskSlices(project.workspacePath);
+    const rawTasks = this.loadTaskSlices(project.workspacePath);
     const lockManifest = this.loadTestLock(project.workspacePath);
     const lockedTestFiles = Object.keys(lockManifest.files);
     const allArtifacts: string[] = [];
     const s4Progress = this.loadS4Progress(project.workspacePath, run.id, run.iterationNo);
-    const loopGuardApproved = this.db
-      .listGates(run.id)
-      .some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
+
+    // Prevent 6~10 micro-slice fragmentation on fresh S4 runs (which forces repeated re-edits of server/app entrypoints
+    // and multiplies potential repair loops by slice count); preserve existing IDs if a run is already mid-stream.
+    let tasks = rawTasks;
+    if (
+      rawTasks.length > 3 &&
+      s4Progress.draftedSlices.length === 0 &&
+      s4Progress.verifiedSlices.length === 0
+    ) {
+      tasks = this.coalesceExcessTaskSlices(rawTasks, 3);
+      try {
+        const tasksFile = path.join(project.workspacePath, '.pipeline/03-tasks.json');
+        fs.writeFileSync(
+          tasksFile,
+          `${JSON.stringify({ iterationNo: run.iterationNo, tasks }, null, 2)}\n`,
+          'utf8'
+        );
+      } catch {
+        // Non-fatal
+      }
+      this.recordAudit(
+        run,
+        'slices_coalesced',
+        'S4_BUILD_HEAL',
+        'orchestrator',
+        `检测到任务切片过碎（${rawTasks.length} 个微切片），已自动收敛合并为 ${tasks.length} 个高内聚垂直里程碑，防止跨切片反复覆盖路由与状态引发冗余修复循环`,
+        { originalCount: rawTasks.length, coalescedCount: tasks.length }
+      );
+    }
+
+    const allGates = this.db.listGates(run.id);
+    const loopGuardApproved = allGates.some(
+      (g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved'
+    );
+    const humanRepairOverrides = allGates.filter(
+      (g) =>
+        (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') &&
+        g.status === 'approved'
+    ).length;
+    const effectiveSliceMaxAttempts = run.maxRepairAttempts * (1 + humanRepairOverrides);
+    const baseRunMaxRepairs = Math.min(
+      8,
+      Math.max(run.maxRepairAttempts + 2, run.maxRepairAttempts * 2)
+    );
+    const effectiveRunMaxRepairs =
+      baseRunMaxRepairs + humanRepairOverrides * run.maxRepairAttempts;
     const loopGuardLimits = loopGuardApproved
       ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 }
       : undefined;
@@ -3219,7 +3294,14 @@ export class PipelineOrchestrator extends EventEmitter {
         computeWorkspaceStateHash(project.workspacePath),
         loopGuardLimits
       );
-      let attempt = 0;
+      const persistedSliceRepairs = this.db
+        .listRepairAttempts(run.id)
+        .filter((r) => r.sliceId === slice.id);
+      loopGuard.hydrateFromPersistedAttempts(persistedSliceRepairs, {
+        clearTerminalBlockForHumanOverride: humanRepairOverrides > 0,
+      });
+      let attempt = persistedSliceRepairs.length;
+      let seededCurrentLoopFailure = false;
       let slicePassed = false;
       let currentFailure: {
         layer: GateLayer;
@@ -3290,24 +3372,38 @@ export class PipelineOrchestrator extends EventEmitter {
           return { summary: desc, artifacts: allArtifacts, pausedForGate: true };
         }
 
-        const failureFp =
-          attempt === 0
-            ? loopGuard.recordInitialFailure(gateFailure.layer, gateFailure.output)
-            : normalizeErrorFingerprint(gateFailure.layer, gateFailure.output);
+        const failureFp = !seededCurrentLoopFailure
+          ? loopGuard.recordInitialFailure(gateFailure.layer, gateFailure.output)
+          : normalizeErrorFingerprint(gateFailure.layer, gateFailure.output);
+        seededCurrentLoopFailure = true;
 
         attempt += 1;
-        if (attempt > run.maxRepairAttempts) {
-          const msg = `切片 ${slice.id} 达到最大自动修复上限 (${run.maxRepairAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${failureFp}：${gateFailure.output.slice(0, 260)}`;
+        const totalS4RepairsSoFar = this.db
+          .listRepairAttempts(run.id)
+          .filter((r) => r.sliceId !== 'S5_VERIFY').length;
+        if (
+          attempt > effectiveSliceMaxAttempts ||
+          totalS4RepairsSoFar + 1 > effectiveRunMaxRepairs
+        ) {
+          const hitGlobalCap =
+            attempt <= effectiveSliceMaxAttempts &&
+            totalS4RepairsSoFar + 1 > effectiveRunMaxRepairs;
+          const msg = hitGlobalCap
+            ? `本轮流水线累计自动修复已达全局防无限循环上限 (${effectiveRunMaxRepairs} 轮)，已自动熔断转人工介入（当前切片 ${slice.id}，最近报错指纹 ${failureFp}）：${gateFailure.output.slice(0, 260)}`
+            : `切片 ${slice.id} 达到最大自动修复上限 (${effectiveSliceMaxAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${failureFp}：${gateFailure.output.slice(0, 260)}`;
           this.recordAudit(run, 'circuit_breaker_triggered', 'S4_BUILD_HEAL', 'orchestrator', msg, {
             sliceId: slice.id,
             gateLayer: gateFailure.layer,
             errorFingerprint: failureFp,
+            hitGlobalCap,
           });
           this.pauseAtGate(
             run,
             'S4_BUILD_HEAL',
             'GATE_CIRCUIT_BREAKER',
-            `自动修复熔断：切片 ${slice.id} 达到最大轮次上限`,
+            hitGlobalCap
+              ? `全局修复上限熔断：累计自动修复已达 ${effectiveRunMaxRepairs} 轮`
+              : `自动修复熔断：切片 ${slice.id} 达到最大轮次上限`,
             msg
           );
           return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
@@ -3325,13 +3421,14 @@ export class PipelineOrchestrator extends EventEmitter {
           return { summary: '超出预算已熔断', artifacts: allArtifacts, pausedForGate: true };
         }
 
-        const strategy = selectRepairStrategy(attempt);
+        const strategyStep = ((attempt - 1) % Math.max(1, run.maxRepairAttempts)) + 1;
+        const strategy = selectRepairStrategy(strategyStep);
         this.recordAudit(
           run,
           'repair_started',
           'S4_BUILD_HEAL',
           'repair-engineer',
-          `[${gateFailure.layer} · fp=${failureFp} · ${strategy.strategy}] 启动第 ${attempt}/${run.maxRepairAttempts} 轮自动修复`,
+          `[${gateFailure.layer} · fp=${failureFp} · ${strategy.strategy}] 启动第 ${attempt}/${effectiveSliceMaxAttempts} 轮根因自愈（全局累计 ${totalS4RepairsSoFar + 1}/${effectiveRunMaxRepairs}）`,
           { sliceId: slice.id, errorFingerprint: failureFp, strategy: strategy.strategy, error: gateFailure.output.slice(0, 600) }
         );
 
@@ -3435,7 +3532,8 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_no_op' ||
           evaluation.verdict === 'stop_duplicate_error' ||
           evaluation.verdict === 'stop_oscillation' ||
-          evaluation.verdict === 'stop_blast_radius'
+          evaluation.verdict === 'stop_blast_radius' ||
+          evaluation.verdict === 'stop_stagnation'
         ) {
           let gateReason = evaluation.reason;
           if (evaluation.verdict === 'stop_blast_radius') {
@@ -3473,17 +3571,20 @@ export class PipelineOrchestrator extends EventEmitter {
           return { summary: gateReason, artifacts: allArtifacts, pausedForGate: true };
         }
 
-        if (evaluation.verdict === 'revert_regression') {
-          // Revert bad patch back to HEAD so the next attempt doesn't compound syntax/security breakage
+        if (
+          evaluation.verdict === 'revert_regression' ||
+          evaluation.verdict === 'revert_band_aid'
+        ) {
+          // Revert bad or band-aid patch back to HEAD so the next attempt fixes the real root cause cleanly
           await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
           this.invalidateWorkspaceView(project.workspacePath);
           this.recordAudit(
             run,
-            'regression_reverted',
+            evaluation.verdict === 'revert_band_aid' ? 'band_aid_reverted' : 'regression_reverted',
             'S4_BUILD_HEAL',
             'anti-loop-guard',
             evaluation.reason,
-            { sliceId: slice.id, attemptNo: attempt }
+            { sliceId: slice.id, attemptNo: attempt, verdict: evaluation.verdict }
           );
           currentFailure = gateFailure;
         } else {

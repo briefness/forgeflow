@@ -1801,6 +1801,12 @@ function extractSearchReplaceHunksFromBody(rawBody: string): { search: string; r
   return edits;
 }
 
+function hasOrphanedConflictMarkers(filePath: string, rawBody: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.md' || ext === '.txt' || ext === '.rst') return false;
+  return /^[ \t]*(?:<<<<<<<[ \t]*\S*|=======|>>>>>>>[ \t]*\S*)[ \t]*$/m.test(rawBody);
+}
+
 function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
   if (!/<<<\s*FILE\b[:\s]*[^\r\n>]+>>>/i.test(text)) {
     return null;
@@ -1830,6 +1836,12 @@ function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
           prev.push(...embeddedEdits);
           patchMap.set(filePath, prev);
         }
+      } else if (hasOrphanedConflictMarkers(filePath, body)) {
+        // Reject partial/corrupted merge markers (e.g. `=======` / `>>>>>>> REPLACE` without `<<<<<<< SEARCH`)
+        // so DirectApiAgentRunner triggers in-flight auto-correction instead of corrupting disk files!
+        throw new Error(
+          `CORRUPTED_CONFLICT_MARKERS: File block for ${filePath} contains unresolved merge/diff markers (======= / >>>>>>>)`
+        );
       } else {
         const existingIdx = files.findIndex((f) => f.path === filePath);
         if (existingIdx >= 0) {

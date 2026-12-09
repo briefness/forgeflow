@@ -571,4 +571,208 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     expect(coderCalls).toEqual(['TASK-01', 'TASK-02']);
     db.close();
   });
+
+  it('enforces causal fault localization, reverts band-aid patches, stops whack-a-mole file thrashing, coalesces 8 micro-slices to 3, and preserves attempt counts across resume', async () => {
+    const {
+      RepairLoopGuard,
+      diagnoseCausalFaultContext,
+    } = await import('../src/core/anti-loop.js');
+    const { parseStructuredJson } = await import('../src/core/runners/api-runner.js');
+
+    // 1. Causal Fault Localization pinpoints exact file:line, import/export contract mismatches & AC specs
+    const diagWs = makeTempDir('ff-causal-diag-');
+    fs.mkdirSync(path.join(diagWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(diagWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(diagWs, 'src/market.mjs'),
+      'export function seedMarket() {}\nexport const queryTickers = () => [];\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(diagWs, 'src/server.mjs'),
+      "import http from 'node:http';\nimport { seedMarket, getOrderBook } from './market.mjs';\nexport function boot() { return getOrderBook(); }\n",
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(diagWs, '.pipeline/02-spec.md'),
+      '- **AC-4**: Order book depth endpoint must return top 20 bids and asks.\n',
+      'utf8'
+    );
+
+    const causal = diagnoseCausalFaultContext(
+      diagWs,
+      'L2_TEST',
+      `SyntaxError: The requested module './market.mjs' does not provide an export named 'getOrderBook'\n  at file://${diagWs}/src/server.mjs:2:22\n  Failed requirement AC-4`
+    );
+    expect(causal).toContain('Fault Site: src/server.mjs:2');
+    expect(causal).toContain('>>    2 | import { seedMarket, getOrderBook }');
+    expect(causal).toContain('CONTRACT_MISMATCH: src/server.mjs imports { getOrderBook } from src/market.mjs');
+    expect(causal).toContain('exports: [ seedMarket, queryTickers ]');
+    expect(causal).toContain('**AC-4**: Order book depth endpoint');
+
+    // 2. Orphaned merge conflict markers inside <<<FILE>>> blocks are rejected before touching disk
+    expect(() =>
+      parseStructuredJson(
+        [
+          'SUMMARY: Bad merge block',
+          '<<<FILE: src/server.mjs>>>',
+          'const a = 1;',
+          '=======',
+          'const a = 2;',
+          '>>>>>>> REPLACE',
+          '<<<END_FILE>>>',
+        ].join('\n')
+      )
+    ).toThrow(/CORRUPTED_CONFLICT_MARKERS/);
+
+    // 3. Anti-Band-Aid guard rejects @ts-ignore / empty catch {} / backend setTimeout sleep hacks even when nextLayer === null!
+    const bandAidGuard = new RepairLoopGuard('state-0');
+    bandAidGuard.recordInitialFailure('L2_TEST', 'Error: order validation failed');
+    const bandAidEval = bandAidGuard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L2_TEST',
+      nextLayer: null,
+      nextError: null,
+      rootCause: 'Swallowed exception to make test green',
+      gitDiff: [
+        'diff --git a/src/orders.mjs b/src/orders.mjs',
+        '+  try { validateOrder(o); } catch (e) {}',
+      ].join('\n'),
+      postStateHash: 'state-bandaid',
+    });
+    expect(bandAidEval.verdict).toBe('revert_band_aid');
+    expect(bandAidGuard.formatEpisodicMemory()).toContain('BAND_AID_REJECTED');
+
+    // 4. Lateral whack-a-mole stagnation guard stops 3 consecutive same-layer symptom shifts on the same file
+    const thrashGuard = new RepairLoopGuard('thrash-0');
+    thrashGuard.recordInitialFailure('L2_TEST', 'AC-1 failed: expected 200 got 500');
+    const t1 = thrashGuard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: 'AC-2 failed: balance mismatch',
+      rootCause: 'tweaked orders 1',
+      gitDiff: 'diff --git a/src/orders.mjs b/src/orders.mjs\n+const x = 1;',
+      postStateHash: 'thrash-1',
+    });
+    expect(t1.verdict).toBe('continue');
+    const t2 = thrashGuard.evaluateAttempt({
+      attemptNo: 2,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: 'AC-3 failed: status mismatch',
+      rootCause: 'tweaked orders 2',
+      gitDiff: 'diff --git a/src/orders.mjs b/src/orders.mjs\n+const x = 2;',
+      postStateHash: 'thrash-2',
+    });
+    expect(t2.verdict).toBe('continue');
+    const t3 = thrashGuard.evaluateAttempt({
+      attemptNo: 3,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: 'AC-4 failed: fee mismatch',
+      rootCause: 'tweaked orders 3',
+      gitDiff: 'diff --git a/src/orders.mjs b/src/orders.mjs\n+const x = 3;',
+      postStateHash: 'thrash-3',
+    });
+    expect(t3.verdict).toBe('stop_stagnation');
+
+    // 5. End-to-end Orchestrator: coalesces 8 micro-slices -> 3 milestones & preserves attempt counter across network-crash resume
+    const root = makeTempDir('ff-coalesce-resume-');
+    const db = new ForgeFlowDB(path.join(root, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    const seenCoderSlices: string[] = [];
+    let simulatedTransientDrop = false;
+
+    runners.register({
+      info: {
+        id: 'sim-8slice-bounded',
+        name: '8-Slice Coalesce & Bounded Resume Sim',
+        kind: 'builtin',
+        available: true,
+        description: 'Verifies micro-slice coalescing, band-aid auto-revert, and persistent attempt counter across resume',
+        detail: 'test',
+      },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        if (ctx.stageId === 'S3_TASKS_TESTS') {
+          const res = await base.runTask(ctx);
+          const eightMicroSlices = Array.from({ length: 8 }, (_, idx) => ({
+            id: `TASK-0${idx + 1}`,
+            title: `微切片模块 #${idx + 1}`,
+            scope: 'backend',
+            description: `子功能 ${idx + 1}`,
+            acceptanceCriteria: ['AC-1', 'AC-2', 'AC-3'],
+            testFiles: ['tests/acceptance.test.mjs'],
+          }));
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, '.pipeline/03-tasks.json'),
+            `${JSON.stringify({ iterationNo: ctx.iterationNo, tasks: eightMicroSlices }, null, 2)}\n`,
+            'utf8'
+          );
+          return res;
+        }
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+          seenCoderSlices.push(ctx.slice?.id ?? 'UNKNOWN');
+          return base.runTask(ctx);
+        }
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer') {
+          if (ctx.repairContext?.attemptNo === 1) {
+            // Attempt 1 tries a forbidden empty-catch band-aid -> orchestrator must auto-revert it!
+            const domPath = path.join(ctx.workspacePath, 'src/domain.mjs');
+            fs.appendFileSync(domPath, '\ntry { JSON.parse("{}"); } catch (e) {}\n', 'utf8');
+            return {
+              summary: 'Added empty catch band-aid',
+              rootCause: 'Tried swallowing error',
+              filesWritten: ['src/domain.mjs'],
+              rawOutput: '',
+            };
+          }
+          if (ctx.repairContext?.attemptNo === 2 && !simulatedTransientDrop) {
+            // Simulate a network interruption mid-run before attempt 2 completes
+            simulatedTransientDrop = true;
+            throw new Error('fetch failed');
+          }
+          // On resume, attemptNo MUST continue at 2 (NOT reset to 1!) and episodic memory must contain BAND_AID_REJECTED!
+          expect(ctx.repairContext?.attemptNo).toBe(2);
+          expect(ctx.repairContext?.previousAttemptsDigest ?? '').toContain('BAND_AID_REJECTED');
+          return base.runTask(ctx);
+        }
+        return base.runTask(ctx);
+      },
+    });
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(root, 'ws'));
+    const proj = orch.createProject({
+      name: '八切片收敛与防无限修复验证',
+      requirement: '包含行情与交易闭环的模块化网站',
+      requestedProfileId: 'web-fullstack',
+      runnerId: 'sim-8slice-bounded',
+      maxRepairAttempts: 3,
+      requireGate1: false,
+      requireGate2: false,
+    });
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    // Failed once on simulated transient 'fetch failed' after coalescing 8 slices -> 3 milestones and reverting Attempt #1's band-aid
+    const interruptedDetail = orch.getRunDetail(run.id)!;
+    expect(interruptedDetail.run.status).toBe('failed');
+    expect(seenCoderSlices).toHaveLength(3);
+    expect(interruptedDetail.repairs).toHaveLength(1);
+    expect(interruptedDetail.repairs[0]!.loopVerdict).toBe('revert_band_aid');
+
+    // Resume continues directly at Attempt #2 with full episodic memory and finishes cleanly!
+    orch.resumeRun(run.id);
+    await orch.waitForRunIdle(run.id);
+
+    const doneDetail = orch.getRunDetail(run.id)!;
+    expect(doneDetail.run.errorMessage).toBeNull();
+    expect(doneDetail.run.status).toBe('completed');
+    expect(seenCoderSlices).toHaveLength(3);
+    expect(doneDetail.repairs).toHaveLength(2);
+    expect(doneDetail.repairs[1]!.attemptNo).toBe(2);
+    expect(doneDetail.repairs[1]!.passed).toBe(true);
+    db.close();
+  });
 });
