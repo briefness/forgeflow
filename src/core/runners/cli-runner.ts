@@ -5,6 +5,7 @@ import type { StageId, TargetType } from '../types.js';
 import type { AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
 import { diagnoseCausalFaultContext } from '../anti-loop.js';
+import { resolveDynamicAestheticBlueprint, type ExtractedUrlStyleDna } from '../aesthetic-intelligence.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
 import { buildRepoMap } from '../repo-map.js';
@@ -452,11 +453,24 @@ export function buildStagePrompt(
       '\nKeep `.pipeline/01-prd.md` crisp, high-signal, and concise (80–150 lines max; focus on user experience, core modules, UX completions, and non-goals — leave detailed SQL DDL and low-level API schemas to S2!). Write `.pipeline/01-prd.md` and `.pipeline/stack.json`.'
     );
   } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
+    const existingDesign = loadDesignSpec(ctx.workspacePath);
     const motionBudget = deriveMotionBudgetGuide(ctx.requirement);
+    const aestheticBp = resolveDynamicAestheticBlueprint(ctx.requirement, existingDesign?.designNotes);
+    const refUrlDnaPath = path.join(ctx.workspacePath, '.pipeline/reference-url-dna.json');
+    let liveUrlDnaLine = '';
+    if (fs.existsSync(refUrlDnaPath)) {
+      try {
+        const dna = JSON.parse(fs.readFileSync(refUrlDnaPath, 'utf8')) as ExtractedUrlStyleDna;
+        liveUrlDnaLine = `\n   - Live Benchmark Website Style DNA Extracted from ${dna.url}: Polarity=${dna.polarity}, Bg=${dna.backgroundColor}, Surface=${dna.surfaceColor}, Text=${dna.textColor}, Accent=${dna.accentColor}, HeadingFont=${dna.headingFont}, Radius=${dna.borderRadius}, Shadow=${dna.boxShadow}. Absorb this visual craft while tailoring content to the user's product!`;
+      } catch {
+        // ignore malformed cache
+      }
+    }
     lines.push(
       '\nYou are the Lead Creative Art Director & Motion Choreographer (inspired by Apple Design, Linear, Pentagram, Anthropic frontend-design & Impeccable).',
       'Your SOLE focus in this pass is creating an unforgettable, bespoke, non-generic visual identity and interactive prototype for this specific product.',
       'First-Second Usability Rule: Read `.pipeline/01-prd.md` first — let the user immediately interact with the core product flow and realistic domain items on first paint (NEVER block the prototype behind an unrequested login wall!).',
+      `\n0. ${aestheticBp.promptBlock}${liveUrlDnaLine}`,
       '\n1. Design Thinking Blueprint (commit BEFORE coding):',
       '   - Sensory/Physical Metaphor: Anchor the design in a vivid real-world material or spatial world tailored to this product (e.g., machined aluminum & acoustic silence, tactile analog instrument, warm archival monograph, architectural blueprint, botanical apothecary). NEVER settle for a safe middle-ground SaaS look.',
       '   - Modular Aesthetic Composition: You do NOT need one uniform look across every section — combine complementary aesthetic primitives per zone (e.g., restrained typographic hierarchy for headers + crisp 1px tabular hairline grid for data/metrics + asymmetric Bento focus for highlights).',
@@ -526,8 +540,12 @@ export function buildStagePrompt(
         ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
     }
     const motionBudget = deriveMotionBudgetGuide(ctx.requirement);
+    const aestheticBp =
+      ctx.profile.targetType === 'web' && designSpec?.mode !== 'preserve-existing'
+        ? `\n${resolveDynamicAestheticBlueprint(ctx.requirement, designSpec?.designNotes).promptBlock}`
+        : '';
     lines.push(
-      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts and locked acceptance tests passing. Do NOT modify locked acceptance test files.${designRule}`,
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts and locked acceptance tests passing. Do NOT modify locked acceptance test files.${designRule}${aestheticBp}`,
       '\nPrincipal Software Engineering, Security, Performance & Extensibility Standards (MANDATORY):',
       '1. Modular Ports & Adapters & Zero God Files: Keep files <= 300 lines (>550 lines is HARD-BLOCKED by `GOD_FILE_MONOLITH`) and functions <= 60 lines. Decouple pure domain logic from HTTP/UI, DB, Redis/CachePort, and Outbox/MQ adapters so both frontend and backend scale and refactor cleanly.',
       '2. Optimal Algorithms & Pragmatic Vetted Libraries: Use O(1) `Map`/`Set` lookups (never O(N^2) `.find()` inside `.map()`/`.filter()`), indexed SQL + cursor pagination (avoid deep OFFSET and N+1 SQL in loops). Leverage mature, secure, tree-shakeable third-party libraries via clean adapter wrappers when appropriate instead of reinventing complex wheels, while banning deprecated/bloated/wildcard-pinned packages.',

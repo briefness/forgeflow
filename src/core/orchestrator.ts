@@ -6,6 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ACCEPTANCE_SCENARIOS_FILE } from './acceptance-runner.js';
 import {
+  extractLiveWebsiteStyleDna,
+  findFirstPublicHttpsReferenceUrl,
+} from './aesthetic-intelligence.js';
+import {
   captureBrownfieldBaseline,
   getChangedFilesSinceBase,
   hasExistingCodebase,
@@ -2342,6 +2346,31 @@ export class PipelineOrchestrator extends EventEmitter {
       // Pass 2: Dedicated Creative Art Director + Closed-Loop Headless Render & VLM Critique Polish
       const creativeFiles: string[] = [];
       if (wantsCreativeDirectorPass) {
+        const refDnaRel = '.pipeline/reference-url-dna.json';
+        const refDnaAbs = path.join(project.workspacePath, refDnaRel);
+        if (!fs.existsSync(refDnaAbs)) {
+          const existingDs = loadDesignSpec(project.workspacePath);
+          const refUrl = findFirstPublicHttpsReferenceUrl(
+            `${project.requirement}\n${existingDs?.designNotes ?? ''}`
+          );
+          if (refUrl) {
+            const urlDna = await extractLiveWebsiteStyleDna(refUrl);
+            if (urlDna) {
+              fs.mkdirSync(path.dirname(refDnaAbs), { recursive: true });
+              fs.writeFileSync(refDnaAbs, `${JSON.stringify(urlDna, null, 2)}\n`, 'utf8');
+              creativeFiles.push(refDnaRel);
+              this.recordAudit(
+                run,
+                'reference_url_style_extracted',
+                stageId,
+                'aesthetic-intelligence',
+                `已从参考网站提取实时视觉 DNA（${urlDna.url} · ${urlDna.polarity} · 主强调色 ${urlDna.accentColor}）`,
+                { url: urlDna.url, polarity: urlDna.polarity }
+              );
+            }
+          }
+        }
+
         const cdRes = await this.invokeRunner(project, run, {
           role: 'creative-director',
           stageId,

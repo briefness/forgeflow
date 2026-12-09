@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,7 +13,7 @@ import {
 } from './design-system.js';
 import { fetchWithRetry } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
-import { buildSafeSubprocessEnv, redactSecrets } from './security.js';
+import { buildSafeSubprocessEnv, decryptSecretValue, redactSecrets } from './security.js';
 import { detectBrowserToolchain, withBrowserSlot } from './web-browser-verifier.js';
 
 export type VisualQaSeverity = 'critical' | 'warning';
@@ -85,50 +86,89 @@ interface VlmProviderTarget {
   baseUrl?: string;
 }
 
-function resolveVlmProvider(): VlmProviderTarget | null {
-  if (process.env.FORGEFLOW_VISUAL_QA === 'false') return null;
+function resolveVlmCandidates(workspacePath?: string): VlmProviderTarget[] {
+  if (process.env.FORGEFLOW_VISUAL_QA === 'false') return [];
 
   const customBase = process.env.FORGEFLOW_VISUAL_QA_BASE_URL?.trim();
   const customKey = process.env.FORGEFLOW_VISUAL_QA_API_KEY?.trim();
   if (customBase && customKey) {
-    return {
-      provider: 'openai',
-      apiKey: customKey,
-      model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gpt-4o-mini',
-      baseUrl: customBase,
-    };
+    return [
+      {
+        provider: 'openai',
+        apiKey: customKey,
+        model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gpt-4o-mini',
+        baseUrl: customBase,
+      },
+    ];
+  }
+
+  const candidates: VlmProviderTarget[] = [];
+  // Prefer Web-UI configured multimodal runners in adjacent data/forgeflow.sqlite when running inside a real ForgeFlow data/workspaces/<slug> directory
+  if (workspacePath) {
+    const dbCandidate = path.resolve(workspacePath, '../../forgeflow.sqlite');
+    if (fs.existsSync(dbCandidate)) {
+      let db: DatabaseSync | null = null;
+      try {
+        db = new DatabaseSync(dbCandidate, { readOnly: true });
+        const rows = db
+          .prepare('SELECT runner_id, api_key_enc, base_url, model, enabled FROM runner_configs WHERE enabled = 1')
+          .all() as Record<string, unknown>[];
+        for (const r of rows) {
+          const rid = String(r.runner_id ?? '');
+          const enc = r.api_key_enc ? String(r.api_key_enc) : '';
+          if (!enc) continue;
+          const apiKey = decryptSecretValue(enc).trim();
+          if (!apiKey) continue;
+          const model = String(r.model ?? '').trim();
+          const baseUrl = r.base_url ? String(r.base_url).trim() : undefined;
+          if (rid === 'api-openai') {
+            candidates.push({ provider: 'openai', apiKey, model: model || 'gpt-4o-mini', baseUrl });
+          } else if (rid === 'api-anthropic') {
+            candidates.push({ provider: 'anthropic', apiKey, model: model || 'claude-sonnet-4-20250514', baseUrl });
+          } else if (rid === 'api-gemini') {
+            candidates.push({ provider: 'gemini', apiKey, model: model || 'gemini-2.5-flash' });
+          } else if (
+            (rid === 'api-cn' || rid === 'api-custom') &&
+            /(?:vl|vision|gpt-4o|claude|gemini|omni|kimi-latest|glm-4v)/i.test(model)
+          ) {
+            candidates.push({ provider: 'openai', apiKey, model, baseUrl });
+          }
+        }
+      } catch {
+        // ignore read-only SQLite probe failure
+      } finally {
+        db?.close();
+      }
+    }
   }
 
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
   if (openaiKey) {
-    return {
+    candidates.push({
       provider: 'openai',
       apiKey: openaiKey,
       model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gpt-4o-mini',
       baseUrl: process.env.OPENAI_BASE_URL?.trim(),
-    };
+    });
   }
-
   const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim();
   if (anthropicKey) {
-    return {
+    candidates.push({
       provider: 'anthropic',
       apiKey: anthropicKey,
       model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'claude-sonnet-4-20250514',
       baseUrl: process.env.ANTHROPIC_BASE_URL?.trim(),
-    };
+    });
   }
-
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
-    return {
+    candidates.push({
       provider: 'gemini',
       apiKey: geminiKey,
       model: process.env.FORGEFLOW_VISUAL_QA_MODEL?.trim() || 'gemini-2.5-flash',
-    };
+    });
   }
-
-  return null;
+  return candidates;
 }
 
 function parseVlmJson(raw: string): {
@@ -420,7 +460,8 @@ export async function runVisualQa(
   }
   const designRefNames = designRefAssets.map((r) => r.filename);
 
-  const provider = resolveVlmProvider();
+  const candidates = resolveVlmCandidates(workspacePath);
+  const provider = candidates[0] ?? null;
   if (!provider) {
     const dims = validImages.map((i) => `${i.name}(${i.width}×${i.height})`).join(', ');
     const refNote =
@@ -493,12 +534,25 @@ export async function runVisualQa(
     `\nRequirement summary:\n${prdSnippet}`,
   ].join('\n');
 
+  let activeProvider = provider;
   try {
     const vlmImages = [
       ...designRefImages,
       ...validImages.map((i) => ({ name: i.name, base64: i.base64, mimeType: 'image/png' })),
     ];
-    const raw = await callVlmVisionApi(provider, prompt, vlmImages);
+    let raw = '';
+    let lastErr: unknown = null;
+    for (const cand of candidates) {
+      try {
+        raw = await callVlmVisionApi(cand, prompt, vlmImages);
+        activeProvider = cand;
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (lastErr) throw lastErr;
     const parsed = parseVlmJson(raw);
     if (!parsed) {
       throw new Error('VLM 返回了无法解析的非 JSON 响应');
@@ -507,7 +561,7 @@ export async function runVisualQa(
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(),
       mode: 'vlm',
-      provider: `${provider.provider}:${provider.model}`,
+      provider: `${activeProvider.provider}:${activeProvider.model}`,
       passed: parsed.passed,
       score: parsed.score,
       summary:
@@ -530,7 +584,7 @@ export async function runVisualQa(
       check: {
         dimension: 'ui_contract',
         id: 'VISUAL_QA_INSPECTION',
-        title: `多模态 AI 视觉 QA (${provider.provider}:${provider.model})`,
+        title: `多模态 AI 视觉 QA (${activeProvider.provider}:${activeProvider.model})`,
         passed: report.passed,
         durationMs: Number((performance.now() - t0).toFixed(2)),
         detail: report.passed ? report.summary : `${report.summary}${critDetail ? ` — ${critDetail}` : ''}`,
@@ -577,8 +631,8 @@ export async function runVisualQa(
  * Gracefully returns null when no VLM key is configured.
  */
 export async function extractDesignVisualDnaWithVlm(workspacePath: string): Promise<string | null> {
-  const provider = resolveVlmProvider();
-  if (!provider) return null;
+  const candidates = resolveVlmCandidates(workspacePath);
+  if (candidates.length === 0) return null;
 
   const refs = listDesignReferences(workspacePath).slice(0, 2);
   if (refs.length === 0) return null;
@@ -611,26 +665,29 @@ export async function extractDesignVisualDnaWithVlm(workspacePath: string): Prom
     'Respond ONLY with JSON: { "palette": "string", "typography": "string", "layout": "string", "craftDetails": "string", "motionCues": "string" }.',
   ].join('\n');
 
-  try {
-    const raw = await callVlmVisionApi(provider, prompt, images);
-    const cleaned = raw
-      .trim()
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/```\s*$/, '')
-      .trim();
-    const parsed = JSON.parse(cleaned) as Record<string, string>;
-    const lines = [
-      parsed.palette ? `- **提取色板**: ${parsed.palette}` : null,
-      parsed.typography ? `- **字体与层级**: ${parsed.typography}` : null,
-      parsed.layout ? `- **栅格与布局结构**: ${parsed.layout}` : null,
-      parsed.craftDetails ? `- **边框 / 阴影 / 留白工艺**: ${parsed.craftDetails}` : null,
-      parsed.motionCues ? `- **建议微动效气质**: ${parsed.motionCues}` : null,
-    ].filter(Boolean);
-    return lines.length > 0 ? lines.join('\n') : null;
-  } catch {
-    return null;
+  for (const cand of candidates) {
+    try {
+      const raw = await callVlmVisionApi(cand, prompt, images);
+      const cleaned = raw
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/, '')
+        .trim();
+      const parsed = JSON.parse(cleaned) as Record<string, string>;
+      const lines = [
+        parsed.palette ? `- **提取色板**: ${parsed.palette}` : null,
+        parsed.typography ? `- **字体与层级**: ${parsed.typography}` : null,
+        parsed.layout ? `- **栅格与布局结构**: ${parsed.layout}` : null,
+        parsed.craftDetails ? `- **边框 / 阴影 / 留白工艺**: ${parsed.craftDetails}` : null,
+        parsed.motionCues ? `- **建议微动效气质**: ${parsed.motionCues}` : null,
+      ].filter(Boolean);
+      if (lines.length > 0) return lines.join('\n');
+    } catch {
+      // try next vision provider candidate
+    }
   }
+  return null;
 }
 
 export interface PrototypeVisualCritiqueResult {
@@ -654,8 +711,8 @@ export async function captureAndCritiqueDesignPrototype(
   workspacePath: string,
   requirement: string
 ): Promise<PrototypeVisualCritiqueResult | null> {
-  const provider = resolveVlmProvider();
-  if (!provider) return null;
+  const candidates = resolveVlmCandidates(workspacePath);
+  if (candidates.length === 0) return null;
 
   const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
   if (!fs.existsSync(protoAbs)) return null;
@@ -736,34 +793,37 @@ export async function captureAndCritiqueDesignPrototype(
     'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
   ].join('\n');
 
-  try {
-    const raw = await callVlmVisionApi(provider, prompt, [
-      { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
-    ]);
-    const cleaned = raw
-      .trim()
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/```\s*$/, '')
-      .trim();
-    const parsed = JSON.parse(cleaned) as {
-      aestheticScore?: number;
-      needsPolish?: boolean;
-      critiqueSummary?: string;
-      actionableFeedback?: string;
-    };
-    const score = Number.isFinite(Number(parsed.aestheticScore))
-      ? Math.max(0, Math.min(100, Math.round(Number(parsed.aestheticScore))))
-      : 85;
-    const needsPolish = Boolean(parsed.needsPolish ?? score < 82);
-    return {
-      screenshotCaptured: true,
-      aestheticScore: score,
-      needsPolish,
-      critiqueSummary: String(parsed.critiqueSummary ?? '').slice(0, 400),
-      actionableFeedback: String(parsed.actionableFeedback ?? '').slice(0, 1200),
-    };
-  } catch {
-    return null;
+  for (const cand of candidates) {
+    try {
+      const raw = await callVlmVisionApi(cand, prompt, [
+        { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
+      ]);
+      const cleaned = raw
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/, '')
+        .trim();
+      const parsed = JSON.parse(cleaned) as {
+        aestheticScore?: number;
+        needsPolish?: boolean;
+        critiqueSummary?: string;
+        actionableFeedback?: string;
+      };
+      const score = Number.isFinite(Number(parsed.aestheticScore))
+        ? Math.max(0, Math.min(100, Math.round(Number(parsed.aestheticScore))))
+        : 85;
+      const needsPolish = Boolean(parsed.needsPolish ?? score < 82);
+      return {
+        screenshotCaptured: true,
+        aestheticScore: score,
+        needsPolish,
+        critiqueSummary: String(parsed.critiqueSummary ?? '').slice(0, 400),
+        actionableFeedback: String(parsed.actionableFeedback ?? '').slice(0, 1200),
+      };
+    } catch {
+      // try next vision candidate
+    }
   }
+  return null;
 }

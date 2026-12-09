@@ -9,6 +9,8 @@ export type EffectiveDesignMode = 'generate' | 'preserve-existing' | 'imported' 
 export type DesignReferenceKind = 'exact-mockup' | 'style-moodboard';
 
 export type DesignArchetypeId =
+  | 'obsidian-spatial'
+  | 'atmospheric-fintech'
   | 'swiss-precision'
   | 'editorial-paper'
   | 'technical-noir'
@@ -426,7 +428,12 @@ export function selectMotionProfile(
   if (archetypeId === 'editorial-paper' || /阅读|文档|博客|知识库|wiki|docs/.test(lower)) {
     return MOTION_PRESETS['editorial-calm'];
   }
-  if (archetypeId === 'organic-craft' || archetypeId === 'neo-brutalist-studio') {
+  if (
+    archetypeId === 'organic-craft' ||
+    archetypeId === 'neo-brutalist-studio' ||
+    archetypeId === 'obsidian-spatial' ||
+    archetypeId === 'atmospheric-fintech'
+  ) {
     return MOTION_PRESETS['fluid-spring'];
   }
   return MOTION_PRESETS['crisp-snappy'];
@@ -436,11 +443,55 @@ const ARCHETYPE_LIBRARY: Record<
   DesignArchetypeId,
   Omit<DesignDirectionCandidate, 'rationale'> & { keywords: RegExp }
 > = {
+  'obsidian-spatial': {
+    id: 'obsidian-spatial',
+    name: '黑曜石流体空间风 (Obsidian Spatial Flagship)',
+    tagline: '深曜石玻璃层 · 1px 顶部高光棱线 · 电光青翡翠 · 3D 交互舞台与 Bento 矩阵',
+    keywords: /虚拟币|加密|行情|链上|钱包|代币|web3|crypto|defi|nft|swap|dex|3d|炫酷|惊艳|动画效果|动效|元宇宙|空间|数字藏品|ai\s*官网|智能体官网/,
+    tokens: {
+      primaryColor: '#2dd4bf',
+      accentColor: '#38bdf8',
+      surfaceColor: '#101824',
+      backgroundColor: '#070b10',
+      borderColor: '#1e2c3d',
+      textColor: '#f1f5f9',
+      mutedTextColor: '#94a3b8',
+      borderRadius: '16px',
+      shadowStyle: 'inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 18px 38px -12px rgba(0, 0, 0, 0.58)',
+      fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif',
+      headingFontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+      layoutGrammar: '顶部实时跑马灯 + 左右非对称首屏（文案与信任指标 | 3D 交互舞台与面积图仪表卡）+ 非对称 Bento 特性矩阵（内嵌 SVG 架构/深度图）+ 双仓交互控制台',
+      styleTone: 'OKX / Linear / Raycast 级黑曜石空间流体美学（深色分层玻璃、1px 镜面高光顶边、电光青与天蓝克制点缀、高密度可视化卡片）',
+    },
+    antiPatterns: ['禁止廉价蓝紫粉 AI 渐变', '禁止空洞无图表的纯文字大黑框', '禁止遮挡文字的刺眼大光斑'],
+  },
+  'atmospheric-fintech': {
+    id: 'atmospheric-fintech',
+    name: '光谱现代商业品牌风 (Atmospheric Brand · Fintech)',
+    tagline: '明净云白与深海岩灰对比岛 · 流体极光着色器 · 多层光学投影 · 高信誉商业叙事',
+    keywords: /品牌官网|企业官网|商业官网|支付官网|跨境|金融科技|云服务官网|产品发布|fintech|payment|enterprise\s*landing|saas\s*landing|showcase/,
+    tokens: {
+      primaryColor: '#0284c7',
+      accentColor: '#0d9488',
+      surfaceColor: '#ffffff',
+      backgroundColor: '#f8fafc',
+      borderColor: '#e2e8f0',
+      textColor: '#0f172a',
+      mutedTextColor: '#475569',
+      borderRadius: '16px',
+      shadowStyle: '0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 28px -8px rgba(15, 23, 42, 0.08)',
+      fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif',
+      headingFontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+      layoutGrammar: '高信誉非对称双栏首屏（核心价值与 ROI 指标 + 悬浮多层结算/预览卡）+ 合作伙伴背书带 + 非对称 Bento 解决方案网格 + 交互测算器',
+      styleTone: 'Stripe / Mercury 级高信誉商业品牌美学（明净日光画布搭配深岩灰对比舞台、多层自然光学阴影、精准数据可视化）',
+    },
+    antiPatterns: ['禁止灰蒙蒙单层死板边框', '禁止三等分空洞口号卡片', '禁止低对比度按钮文字'],
+  },
   'swiss-precision': {
     id: 'swiss-precision',
     name: '瑞士精密网格 (Swiss Precision)',
     tagline: '冷白画布 · 1px 硬边线 · 墨绿克制强调 · 零浮夸阴影',
-    keywords: /金融|财务|支付|结算|交易|账单|供应链|erp|库存|统计|报表|finance|billing|crypto|trading|analytics/,
+    keywords: /财务|报销|对账|结算|账单|供应链|erp|库存|统计|报表|台账|accounting|billing|ledger|inventory|analytics/,
     tokens: {
       primaryColor: '#0f766e',
       accentColor: '#b45309',
@@ -925,23 +976,34 @@ export function selectDesignCandidates(
   requirement: string,
   projectName = ''
 ): DesignDirectionCandidate[] {
-  const lower = requirement.toLowerCase();
+  const lower = `${projectName} ${requirement}`.toLowerCase();
+  const isShowcase = /官网|落地页|发布页|品牌|展示|炫酷|惊艳|动画|动效|3d|landing|showcase|hero/.test(lower);
   const all = Object.values(ARCHETYPE_LIBRARY);
   const scored = all.map((arch) => {
-    const matched = arch.keywords.test(lower);
-    return { arch, score: matched ? 10 : 0 };
+    const globalRe = new RegExp(arch.keywords.source, 'gi');
+    const hits = lower.match(globalRe)?.length ?? 0;
+    let score = hits * 12;
+    if (isShowcase && (arch.id === 'obsidian-spatial' || arch.id === 'atmospheric-fintech')) {
+      score += 8;
+    }
+    if (isShowcase && arch.id === 'swiss-precision') {
+      score -= 6;
+    }
+    return { arch, score };
   });
 
   scored.sort((a, b) => b.score - a.score);
   const primary = scored[0]!.score > 0 ? scored[0]!.arch : ARCHETYPE_LIBRARY['calm-utility'];
 
   const contrastMap: Record<DesignArchetypeId, [DesignArchetypeId, DesignArchetypeId]> = {
+    'obsidian-spatial': ['atmospheric-fintech', 'technical-noir'],
+    'atmospheric-fintech': ['obsidian-spatial', 'swiss-precision'],
     'swiss-precision': ['technical-noir', 'calm-utility'],
     'editorial-paper': ['organic-craft', 'swiss-precision'],
-    'technical-noir': ['swiss-precision', 'calm-utility'],
+    'technical-noir': ['obsidian-spatial', 'swiss-precision'],
     'organic-craft': ['editorial-paper', 'neo-brutalist-studio'],
-    'calm-utility': ['swiss-precision', 'editorial-paper'],
-    'neo-brutalist-studio': ['editorial-paper', 'technical-noir'],
+    'calm-utility': ['atmospheric-fintech', 'swiss-precision'],
+    'neo-brutalist-studio': ['obsidian-spatial', 'editorial-paper'],
   };
 
   const [alt1Id, alt2Id] = contrastMap[primary.id];
@@ -952,7 +1014,7 @@ export function selectDesignCandidates(
       arch.tokens,
       `${projectName}:${requirement}:${arch.id}`,
       requirement,
-      arch.id === 'technical-noir'
+      arch.id === 'technical-noir' || arch.id === 'obsidian-spatial'
     );
     return {
       id: arch.id,

@@ -1957,4 +1957,42 @@ try {
       await booted.close();
     }
   });
+
+  it('routes diverse domain requirements dynamically across curated style families, 3 quantitative design dials, and SSRF-safe reference URL extraction', async () => {
+    const { selectDesignCandidates } = await import('../src/core/design-system.js');
+    const {
+      findFirstPublicHttpsReferenceUrl,
+      resolveDynamicAestheticBlueprint,
+    } = await import('../src/core/aesthetic-intelligence.js');
+
+    const cryptoCands = selectDesignCandidates('纯web页面虚拟币官网，主要是官网风格、炫酷和动画效果', '虚拟币官网');
+    expect(cryptoCands[0]!.id).toBe('obsidian-spatial');
+
+    const erpCands = selectDesignCandidates('企业财务报销与账单对账统计报表台账系统', '财务对账后台');
+    expect(erpCands[0]!.id).toBe('swiss-precision');
+
+    const web3Bp = resolveDynamicAestheticBlueprint('虚拟币 Web3 品牌官网，炫酷 3D 动效');
+    expect(web3Bp.family.id).toBe('obsidian-web3-liquidity');
+    expect(web3Bp.dials.variance).toBeGreaterThanOrEqual(8);
+    expect(web3Bp.dials.motion).toBeGreaterThanOrEqual(9);
+    expect(web3Bp.promptBlock).toContain('Concentric Border Radius');
+
+    const luxuryBp = resolveDynamicAestheticBlueprint('高奢香氛与建筑空间画册官网，极简留白');
+    expect(luxuryBp.family.id).toBe('luxury-editorial-atelier');
+    expect(luxuryBp.dials.density).toBeLessThanOrEqual(4);
+    expect(luxuryBp.dials.motion).toBeLessThanOrEqual(6);
+
+    const adminBp = resolveDynamicAestheticBlueprint('企业财务报销对账管理后台');
+    expect(adminBp.family.id).toBe('swiss-precision-terminal');
+    expect(adminBp.dials.variance).toBeLessThanOrEqual(3);
+    expect(adminBp.dials.motion).toBeLessThanOrEqual(3);
+    expect(adminBp.dials.density).toBeGreaterThanOrEqual(8);
+
+    expect(findFirstPublicHttpsReferenceUrl('参考 https://linear.app/features 的视觉气质')).toBe(
+      'https://linear.app/features'
+    );
+    expect(findFirstPublicHttpsReferenceUrl('内网地址 https://127.0.0.1:8443/admin')).toBeNull();
+    expect(findFirstPublicHttpsReferenceUrl('局域网 https://192.168.1.10/ui')).toBeNull();
+    expect(findFirstPublicHttpsReferenceUrl('本地 https://localhost:3000/')).toBeNull();
+  });
 });
