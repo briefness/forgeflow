@@ -12,6 +12,7 @@ export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: Targ
           '- `src/server.mjs`: Thin HTTP routing & composition root (`createAppServer`).',
           '- `public/api-client.js`: Extensible frontend transport adapter (`X-Request-Id`, `Idempotency-Key` on mutations, timeout & transient retry).',
           '- `public/state.js`: Explicit Frontend Finite State Machine / Store (`idle | loading | ready | empty | submitting | error`) with in-flight request deduplication.',
+          '- `public/motion-kit.js` & `public/motion-kit.css`: Built-in zero-dependency GPU Motion & Interactive UI Engine (`initMotionKit`, `animateSpring` Hooke spring physics, `animateFlipLayout` AutoAnimate-style FLIP list morphing, `withViewTransition`, `mountInteractiveGlobe` 3D canvas globe/network, plus declarative `[data-ff-spotlight]`, `[data-ff-tilt]`, `[data-ff-beam]`, `[data-ff-magnetic]`, `[data-ff-ticker]`, `[data-ff-reveal]`, `[data-ff-marquee]`). Import and compose these primitives directly instead of hand-rolling fragile `opacity: 0` hacks.',
           '- `public/components.js`, `public/app.js`, `public/styles.css`, `public/index.html`: Reusable XSS-safe DOM component primitives, view controller, design-token stylesheet, and semantic HTML shell.',
         ].join('\n')
       : targetType === 'mobile'

@@ -6,6 +6,7 @@ import {
   buildRecursiveTypecheckScript,
   buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
+import { buildGlobe3dJs, buildMotionKitCss, buildMotionKitJs } from './motion-kit-template.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -842,7 +843,7 @@ export function createItemRow(item) {
     href: \`/items/\${encodeURIComponent(item.id)}\`,
     textContent: item.title,
   });
-  return el('li', {}, [link, createStatusBadge(item.status)]);
+  return el('li', { 'data-flip-key': item.id }, [link, createStatusBadge(item.status)]);
 }
 
 export function createEmptyStateNode(text = '暂无记录，可在上方输入标题创建第一条记录') {
@@ -852,6 +853,10 @@ export function createEmptyStateNode(text = '暂无记录，可在上方输入�
       )
     );
 
+    written.push(writeFileEnsure(workspacePath, 'public/motion-kit.css', buildMotionKitCss()));
+    written.push(writeFileEnsure(workspacePath, 'public/motion-kit.js', buildMotionKitJs()));
+    written.push(writeFileEnsure(workspacePath, 'public/globe-3d.js', buildGlobe3dJs()));
+
     written.push(
       writeFileEnsure(
         workspacePath,
@@ -859,10 +864,11 @@ export function createEmptyStateNode(text = '暂无记录，可在上方输入�
         `/**
  * Client Application Controller.
  * Connects the finite state machine (state.js) to pure DOM components (components.js)
- * for both the collection view (/) and detail view (/items/:id).
+ * and GPU-accelerated FLIP/spotlight/magnetic motion primitives (motion-kit.js).
  */
 import { createAppStore } from './state.js';
 import { createEmptyStateNode, createItemRow } from './components.js';
+import { animateFlipLayout, initMotionKit } from './motion-kit.js';
 
 const store = createAppStore();
 
@@ -882,7 +888,9 @@ function mountCollectionView() {
       statusEl.textContent = '';
     }
     if (snap.phase === 'ready') {
-      listEl.replaceChildren(...snap.items.map(createItemRow));
+      animateFlipLayout(listEl, () => {
+        listEl.replaceChildren(...snap.items.map(createItemRow));
+      });
     } else if (snap.phase === 'empty') {
       listEl.replaceChildren(createEmptyStateNode());
     }
@@ -929,6 +937,7 @@ function mountDetailView() {
   });
 }
 
+initMotionKit();
 mountCollectionView();
 mountDetailView();
 `
@@ -946,15 +955,16 @@ mountDetailView();
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{APP_TITLE}}</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/motion-kit.css">
 </head>
 <body>
-  <main>
+  <main data-ff-spotlight>
     <h1>{{APP_TITLE}}</h1>
     <div id="net-status" role="status" aria-live="polite"></div>
     <form id="item-form" action="/api/items" method="POST">
       <label for="item-title">标题</label>
       <input id="item-title" name="title" type="text" required maxlength="120" placeholder="输入记录标题" />
-      <button id="submit-btn" type="submit">创建记录</button>
+      <button id="submit-btn" type="submit" data-ff-magnetic>创建记录</button>
     </form>
     <ul id="item-list"></ul>
   </main>
@@ -998,8 +1008,30 @@ const STATIC_ASSETS = Object.freeze({
   '/api-client.js': { file: 'api-client.js', type: 'text/javascript; charset=utf-8' },
   '/state.js': { file: 'state.js', type: 'text/javascript; charset=utf-8' },
   '/components.js': { file: 'components.js', type: 'text/javascript; charset=utf-8' },
+  '/motion-kit.js': { file: 'motion-kit.js', type: 'text/javascript; charset=utf-8' },
+  '/globe-3d.js': { file: 'globe-3d.js', type: 'text/javascript; charset=utf-8' },
+  '/motion-kit.css': { file: 'motion-kit.css', type: 'text/css; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
 });
+
+const PUBLIC_MIME_MAP = Object.freeze({
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+});
+
+function resolveSafePublicTextAsset(pathname) {
+  if (!pathname || pathname === '/' || pathname.endsWith('.html')) return null;
+  const ext = path.extname(pathname).toLowerCase();
+  const mime = Object.hasOwn(PUBLIC_MIME_MAP, ext) ? PUBLIC_MIME_MAP[ext] : null;
+  if (!mime) return null;
+  const candidate = path.resolve(PUBLIC_DIR, \`.\${pathname}\`);
+  if (!candidate.startsWith(\`\${PUBLIC_DIR}\${path.sep}\`)) return null;
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return null;
+  return { absPath: candidate, type: mime };
+}
 
 function loadMergedStylesheet() {
   const tokenPath = path.resolve(ROOT_DIR, '.pipeline/design-tokens.css');
@@ -1051,6 +1083,37 @@ function renderDetailHtml(safeTitle, item) {
 </html>\`;
 }
 
+function tryServePublicAsset(req, res, pathname) {
+  if (req.method !== 'GET') return false;
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204, SEC_HEADERS);
+    res.end();
+    return true;
+  }
+  if (pathname === '/styles.css') {
+    sendCacheableText(req, res, 'text/css; charset=utf-8', loadMergedStylesheet());
+    return true;
+  }
+  if (Object.hasOwn(STATIC_ASSETS, pathname)) {
+    const asset = STATIC_ASSETS[pathname];
+    const absAsset = path.join(PUBLIC_DIR, asset.file);
+    if (!fs.existsSync(absAsset)) {
+      sendJson(res, 404, { error: 'Asset not found' });
+      return true;
+    }
+    sendCacheableText(req, res, asset.type, fs.readFileSync(absAsset, 'utf8'));
+    return true;
+  }
+  if (!pathname.startsWith('/api/')) {
+    const subAsset = resolveSafePublicTextAsset(pathname);
+    if (subAsset) {
+      sendCacheableText(req, res, subAsset.type, fs.readFileSync(subAsset.absPath, 'utf8'));
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createAppServer(dbPath) {
   const db = openAppDb(dbPath);
   const safeTitle = escapeHtml(${JSON.stringify(ctx.projectName)});
@@ -1072,22 +1135,7 @@ export function createAppServer(dbPath) {
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
 
-    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
-      res.writeHead(204, SEC_HEADERS);
-      res.end();
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/styles.css') {
-      return sendCacheableText(req, res, 'text/css; charset=utf-8', loadMergedStylesheet());
-    }
-
-    if (req.method === 'GET' && Object.hasOwn(STATIC_ASSETS, url.pathname)) {
-      const asset = STATIC_ASSETS[url.pathname];
-      const absAsset = path.join(PUBLIC_DIR, asset.file);
-      if (!fs.existsSync(absAsset)) return sendJson(res, 404, { error: 'Asset not found' });
-      return sendCacheableText(req, res, asset.type, fs.readFileSync(absAsset, 'utf8'));
-    }
+    if (tryServePublicAsset(req, res, url.pathname)) return;
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return sendJson(res, 200, {

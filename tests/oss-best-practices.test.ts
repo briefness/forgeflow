@@ -1742,4 +1742,141 @@ try {
       uiServer.close();
     }
   });
+
+  it('scaffolds and executes built-in Motion & Interactive UI Kit (spring physics, FLIP, spotlight, magnetic, number ticker, and 3D globe) in real Chrome', async () => {
+    const {
+      runRealWebBrowserChecks,
+      launchIsolatedHeadlessChrome,
+      waitForDebuggablePageTarget,
+      MinimalCdpClient,
+    } = await import('../src/core/web-browser-verifier.js');
+
+    const motionWs = makeTempDir('ff-motion-kit-');
+    const written = getProfileById('web-fullstack')!.scaffold(motionWs, {
+      projectName: '量子星链官网',
+      slug: 'quantum-chain',
+      requirement: '带 3D 星球、聚光灯卡片、数字跳动与弹簧物理交互的 Web3 官网',
+    });
+
+    expect(written).toEqual(expect.arrayContaining(['public/motion-kit.css', 'public/motion-kit.js']));
+    expect(fs.readFileSync(path.join(motionWs, 'AGENTS.md'), 'utf8')).toContain('public/motion-kit.js');
+
+    // Verify typecheck + quality gate + adversarial audit all pass with 0 blockers/warnings
+    execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: motionWs, stdio: 'pipe' });
+    execFileSync(process.execPath, ['scripts/migrate.mjs'], { cwd: motionWs, stdio: 'pipe' });
+    const score = evaluateWorkspaceQuality(motionWs, 'web');
+    expect(score.passed).toBe(true);
+    expect(score.blockers).toHaveLength(0);
+    expect(runDeterministicAdversarialAudit(motionWs)).toHaveLength(0);
+
+    // Extra nested public/js/*.js module served safely via resolveSafePublicTextAsset
+    fs.mkdirSync(path.join(motionWs, 'public/js'), { recursive: true });
+    fs.writeFileSync(
+      path.join(motionWs, 'public/js/hero-globe.js'),
+      [
+        "import { initMotionKit, mountInteractiveGlobe, animateSpring } from '/motion-kit.js';",
+        'initMotionKit();',
+        "const canvas = document.getElementById('globe-canvas');",
+        'if (canvas) mountInteractiveGlobe(canvas, { dotCount: 160 });',
+        'animateSpring(0, 100, (v) => { window.__springSettled = Math.round(v); });',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const richHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{APP_TITLE}}</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/motion-kit.css">
+</head>
+<body>
+  <main data-ff-spotlight data-ff-beam>
+    <section>
+      <h1>{{APP_TITLE}}</h1>
+      <p>实时链上观测指标：<strong id="price-ticker" data-ff-ticker="67240.5" data-ff-decimals="2" data-ff-prefix="$" data-ff-duration="120">$67,240.50</strong></p>
+      <canvas id="globe-canvas" width="260" height="260" style="width:260px;height:260px;display:block;"></canvas>
+      <div id="net-status" role="status" aria-live="polite"></div>
+      <form id="item-form" action="/api/items" method="POST">
+        <label for="item-title">标题</label>
+        <input id="item-title" name="title" type="text" required maxlength="120" placeholder="输入提案或节点名称" />
+        <button id="submit-btn" type="submit" data-ff-magnetic>创建记录</button>
+      </form>
+    </section>
+    <section data-ff-reveal data-ff-spotlight data-ff-tilt>
+      <h2>链上提案列表</h2>
+      <ul id="item-list"></ul>
+    </section>
+  </main>
+  <script type="module" src="/app.js"></script>
+  <script type="module" src="/js/hero-globe.js"></script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(motionWs, 'public/index.html'), richHtml, 'utf8');
+
+    const { bootWorkspaceServer } = await import('../src/core/runtime-verifier.js');
+    const booted = (await bootWorkspaceServer(motionWs, 'web'))!;
+    expect(booted).toBeDefined();
+    const baseUrl = booted.baseUrl;
+
+    try {
+      const cssRes = await fetch(`${baseUrl}/motion-kit.css`);
+      expect(cssRes.status).toBe(200);
+      const jsRes = await fetch(`${baseUrl}/motion-kit.js`);
+      expect(jsRes.status).toBe(200);
+      const subJsRes = await fetch(`${baseUrl}/js/hero-globe.js`);
+      expect(subJsRes.status).toBe(200);
+      const traversalRes = await fetch(`${baseUrl}/%2e%2e/package.json`);
+      expect([400, 404]).toContain(traversalRes.status);
+
+      const browser = detectBrowserToolchain(true);
+      if (browser.available && browser.executablePath) {
+        const checks = await runRealWebBrowserChecks(motionWs, baseUrl);
+        expect(checks.every((c) => c.passed)).toBe(true);
+
+        const chrome = await launchIsolatedHeadlessChrome(browser.executablePath);
+        let cdp: Awaited<ReturnType<typeof MinimalCdpClient.connect>> | null = null;
+        try {
+          const wsUrl = await waitForDebuggablePageTarget(chrome.port);
+          cdp = await MinimalCdpClient.connect(wsUrl);
+          await cdp.send('Page.enable');
+          await cdp.send('Runtime.enable');
+          await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 1,
+            mobile: false,
+          });
+          await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+          await new Promise((r) => setTimeout(r, 450));
+
+          const runtimeMotionState = await cdp.evaluate<{
+            motionReady: boolean;
+            revealed: boolean;
+            globeRendered: boolean;
+            springVal: number;
+            tickerText: string;
+          }>(`({
+            motionReady: document.documentElement.classList.contains('ff-motion-ready'),
+            revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
+            globeRendered: (document.getElementById('globe-canvas')?.width ?? 0) >= 260,
+            springVal: Number(window.__springSettled ?? 0),
+            tickerText: document.getElementById('price-ticker')?.textContent ?? '',
+          })`);
+
+          expect(runtimeMotionState.globeRendered).toBe(true);
+          expect(runtimeMotionState.revealed).toBe(true);
+          expect(runtimeMotionState.springVal).toBeGreaterThanOrEqual(80);
+          expect(runtimeMotionState.tickerText).toContain('$67,240.50');
+        } finally {
+          cdp?.close();
+          await chrome.close();
+        }
+      }
+    } finally {
+      await booted.close();
+    }
+  });
 });
