@@ -3539,6 +3539,17 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
       /<(?:form|table|thead|tbody|tr|input|textarea|select)\b[^>]*\bdata-ff-(?:tilt|magnetic)\b|<button\b[^>]*\bdata-ff-magnetic\b[^>]*>[^<]*(?:删除|移除|清空|注销|取消|delete|remove|destroy|cancel)/i,
     detail: '检测到在表单/表格/输入框或危险删除/取消按钮上滥用 3D 倾斜（data-ff-tilt）或磁吸（data-ff-magnetic），严重干扰输入与点击精度',
   },
+  {
+    rule: 'PERF_NON_COMPOSITED_ANIMATION',
+    regex:
+      /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{[\s\S]{0,420}?(?:^|[{;\s])(?:width|height|top|left|right|bottom|margin|padding)\s*:/im,
+    detail: '检测到 CSS 动画/过渡直接驱动非 GPU 合成属性（width/height/top/left/margin/padding/filter），会引发主线程高频重排重绘掉帧；请一律改用 transform (translate3d/scale) 与 opacity',
+  },
+  {
+    rule: 'PERF_WILL_CHANGE_ABUSE',
+    regex: /\bwill-change\s*:\s*all\b|\*\s*\{[^}]*\bwill-change\s*:/i,
+    detail: '检测到滥用 will-change: all 或全局通配符 will-change，会导致浏览器合成层显存暴涨卡顿；请仅在 :hover/:focus-visible 按需激活 transform/opacity',
+  },
 ];
 
 function countRegexMatches(source: string, pattern: RegExp): number {
@@ -3599,6 +3610,14 @@ export function runAntiSlopAudit(
         file: rel,
         rule: 'SLOP_EXCESSIVE_MOTION_OVERLOAD',
         detail: `检测到“圣诞树式”动效堆砌（data-ff-beam=${beamCount} 处 / data-ff-marquee=${marqueeCount} 处）；单页流光边框请控制在 <= 2 处、跑马灯 <= 1 处，保持视觉焦点克制`,
+      });
+    }
+    const staticWillChangeCount = countRegexMatches(content, /\bwill-change\s*:\s*(?!auto\b)/gi);
+    if (staticWillChangeCount > 6) {
+      findings.push({
+        file: rel,
+        rule: 'PERF_WILL_CHANGE_OVERALLOCATION',
+        detail: `单文件存在 ${staticWillChangeCount} 处 will-change 图层提升声明（>6 处），易耗尽移动端/轻薄本 GPU 合成显存，请仅在交互态按需提升`,
       });
     }
   }

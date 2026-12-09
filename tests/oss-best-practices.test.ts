@@ -1781,9 +1781,31 @@ try {
       ].join('\n'),
       'utf8'
     );
+    fs.writeFileSync(
+      path.join(abusedWs, 'public/jank.css'),
+      [
+        '* { will-change: all; }',
+        '.drawer { transition: width 0.3s ease, left 0.25s linear; }',
+        '@keyframes growBox { from { height: 20px; } to { height: 280px; } }',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(abusedWs, 'public/jank.js'),
+      [
+        'setInterval(() => { window.__tick = (window.__tick || 0) + 1; }, 16);',
+        'renderer.setPixelRatio(window.devicePixelRatio);',
+      ].join('\n'),
+      'utf8'
+    );
     const abuseFindings = runAntiSlopAudit(abusedWs);
     expect(abuseFindings.some((f) => f.rule === 'SLOP_HOSTILE_CONTROL_MOTION')).toBe(true);
     expect(abuseFindings.some((f) => f.rule === 'SLOP_EXCESSIVE_MOTION_OVERLOAD')).toBe(true);
+    expect(abuseFindings.some((f) => f.rule === 'PERF_NON_COMPOSITED_ANIMATION')).toBe(true);
+    expect(abuseFindings.some((f) => f.rule === 'PERF_WILL_CHANGE_ABUSE')).toBe(true);
+    const jankCodeFindings = runDeterministicAdversarialAudit(abusedWs);
+    expect(jankCodeFindings.some((f) => f.title.includes('setInterval'))).toBe(true);
+    expect(jankCodeFindings.some((f) => f.title.includes('devicePixelRatio'))).toBe(true);
 
     // Verify typecheck + quality gate + adversarial audit all pass with 0 blockers/warnings on clean scaffold
     execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: motionWs, stdio: 'pipe' });
@@ -1853,8 +1875,18 @@ try {
     try {
       const cssRes = await fetch(`${baseUrl}/motion-kit.css`);
       expect(cssRes.status).toBe(200);
-      const jsRes = await fetch(`${baseUrl}/motion-kit.js`);
+      const jsRes = await fetch(`${baseUrl}/motion-kit.js`, {
+        headers: { 'accept-encoding': 'gzip' },
+      });
       expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get('content-encoding')).toBe('gzip');
+      expect(jsRes.headers.get('vary')).toBe('Accept-Encoding');
+      const jsEtag = jsRes.headers.get('etag');
+      expect(jsEtag).toBeTruthy();
+      const cached304Res = await fetch(`${baseUrl}/motion-kit.js`, {
+        headers: { 'if-none-match': jsEtag! },
+      });
+      expect(cached304Res.status).toBe(304);
       const webglRes = await fetch(`${baseUrl}/webgl-stage.js`);
       expect(webglRes.status).toBe(200);
       const glbRes = await fetch(`${baseUrl}/models/prism.glb`);
@@ -1870,6 +1902,8 @@ try {
       if (browser.available && browser.executablePath) {
         const checks = await runRealWebBrowserChecks(motionWs, baseUrl);
         expect(checks.every((c) => c.passed)).toBe(true);
+        const perfCheck = checks.find((c) => c.id === 'WEB_FRONTEND_PERF_BUDGET');
+        expect(perfCheck?.passed).toBe(true);
 
         const chrome = await launchIsolatedHeadlessChrome(browser.executablePath);
         let cdp: Awaited<ReturnType<typeof MinimalCdpClient.connect>> | null = null;

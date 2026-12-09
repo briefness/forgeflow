@@ -229,11 +229,15 @@ console.log('[migrate] Applied 001_init.sql to', dbPath);
         'src/http-utils.mjs',
         `/**
  * HTTP transport utilities: defense-in-depth security headers, sliding-window rate guard,
- * bounded streaming JSON body reader, ETag/304 conditional asset responder, and error mapper.
+ * bounded streaming JSON body reader, mtime-validated RAM + Gzip ETag/304 static asset responder, and error mapper.
  */
+import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 
 export const MAX_BODY_BYTES = 256 * 1024;
+const STATIC_RAM_SLOTS = new Map();
+const COMPRESSIBLE_MIME_RE = /^(?:text\\/|application\\/(?:javascript|json|manifest\\+json)|image\\/svg\\+xml|model\\/gltf\\+json)/i;
 
 export const SEC_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
@@ -270,8 +274,71 @@ export function sendJson(res, status, data, extraHeaders = {}) {
   res.end(JSON.stringify(data));
 }
 
+function acceptsGzip(req) {
+  const enc = req.headers['accept-encoding'];
+  return typeof enc === 'string' && /\\bgzip\\b/i.test(enc);
+}
+
+function getCachedFileRecord(absPath, contentType) {
+  const st = fs.statSync(absPath, { throwIfNoEntry: false });
+  if (!st || !st.isFile()) return null;
+  const hit = STATIC_RAM_SLOTS.get(absPath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit;
+  const rawBuf = fs.readFileSync(absPath);
+  const etag = computeWeakEtag(rawBuf);
+  const gzipBuf =
+    rawBuf.length >= 512 && COMPRESSIBLE_MIME_RE.test(contentType)
+      ? zlib.gzipSync(rawBuf, { level: 6 })
+      : null;
+  if (STATIC_RAM_SLOTS.size >= 128) {
+    const oldest = STATIC_RAM_SLOTS.keys().next().value;
+    if (oldest) STATIC_RAM_SLOTS.delete(oldest);
+  }
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, rawBuf, utf8: null, gzipBuf, etag };
+  STATIC_RAM_SLOTS.set(absPath, entry);
+  return entry;
+}
+
+export function readCachedUtf8(absPath) {
+  const entry = getCachedFileRecord(absPath, 'text/plain');
+  if (!entry) return null;
+  if (entry.utf8 === null) entry.utf8 = entry.rawBuf.toString('utf8');
+  return entry.utf8;
+}
+
 /**
- * Serves cacheable text/static payloads with weak ETag negotiation (304 Not Modified).
+ * Serves static disk assets from mtime-validated RAM cache with pre-compressed Gzip + ETag 304.
+ */
+export function sendCachedFile(
+  req,
+  res,
+  absPath,
+  contentType,
+  cacheControl = 'public, max-age=0, must-revalidate'
+) {
+  const entry = getCachedFileRecord(absPath, contentType);
+  if (!entry) return false;
+  if (isFreshEtag(req, entry.etag)) {
+    res.writeHead(304, { ...SEC_HEADERS, etag: entry.etag, 'cache-control': cacheControl, vary: 'Accept-Encoding' });
+    res.end();
+    return true;
+  }
+  const useGzip = Boolean(entry.gzipBuf && acceptsGzip(req));
+  const headers = {
+    ...SEC_HEADERS,
+    etag: entry.etag,
+    vary: 'Accept-Encoding',
+    'cache-control': cacheControl,
+    'content-type': contentType,
+  };
+  if (useGzip) headers['content-encoding'] = 'gzip';
+  res.writeHead(200, headers);
+  res.end(useGzip ? entry.gzipBuf : entry.rawBuf);
+  return true;
+}
+
+/**
+ * Serves cacheable text/static payloads with weak ETag negotiation (304 Not Modified) and on-the-fly Gzip.
  */
 export function sendCacheableText(
   req,
@@ -280,19 +347,25 @@ export function sendCacheableText(
   body,
   cacheControl = 'public, max-age=0, must-revalidate'
 ) {
-  const etag = computeWeakEtag(body);
+  const rawBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  const etag = computeWeakEtag(rawBuf);
   if (isFreshEtag(req, etag)) {
-    res.writeHead(304, { ...SEC_HEADERS, etag, 'cache-control': cacheControl });
+    res.writeHead(304, { ...SEC_HEADERS, etag, 'cache-control': cacheControl, vary: 'Accept-Encoding' });
     res.end();
     return;
   }
-  res.writeHead(200, {
+  const canGzip = rawBuf.length >= 512 && COMPRESSIBLE_MIME_RE.test(contentType) && acceptsGzip(req);
+  const outBuf = canGzip ? zlib.gzipSync(rawBuf, { level: 6 }) : rawBuf;
+  const headers = {
     ...SEC_HEADERS,
     etag,
+    vary: 'Accept-Encoding',
     'cache-control': cacheControl,
     'content-type': contentType,
-  });
-  res.end(body);
+  };
+  if (canGzip) headers['content-encoding'] = 'gzip';
+  res.writeHead(200, headers);
+  res.end(outBuf);
 }
 
 /**
@@ -1001,8 +1074,10 @@ import {
   escapeHtml,
   hasSuspiciousPath,
   mapDomainErrorStatus,
+  readCachedUtf8,
   readJsonBody,
   sendCacheableText,
+  sendCachedFile,
   sendJson,
 } from './http-utils.mjs';
 import { createIdempotencyGuard, createObservabilityTracker } from './resilience.mjs';
@@ -1049,9 +1124,9 @@ function resolveSafePublicAsset(pathname) {
 
 function loadMergedStylesheet() {
   const tokenPath = path.resolve(ROOT_DIR, '.pipeline/design-tokens.css');
-  const tokensCss = fs.existsSync(tokenPath)
-    ? fs.readFileSync(tokenPath, 'utf8')
-    : \`:root {
+  const tokensCss =
+    readCachedUtf8(tokenPath) ??
+    \`:root {
   --ff-color-primary: #1e3a5f;
   --ff-color-on-primary: #ffffff;
   --ff-color-accent: #0d9488;
@@ -1070,8 +1145,7 @@ function loadMergedStylesheet() {
   --ff-ease: cubic-bezier(0.2, 0, 0, 1);
   --ff-press-scale: 0.97;
 }\`;
-  const baseCssPath = path.join(PUBLIC_DIR, 'styles.css');
-  const baseCss = fs.existsSync(baseCssPath) ? fs.readFileSync(baseCssPath, 'utf8') : '';
+  const baseCss = readCachedUtf8(path.join(PUBLIC_DIR, 'styles.css')) ?? '';
   return \`\${tokensCss}\\n\${baseCss}\`;
 }
 
@@ -1111,17 +1185,14 @@ function tryServePublicAsset(req, res, pathname) {
   if (Object.hasOwn(STATIC_ASSETS, pathname)) {
     const asset = STATIC_ASSETS[pathname];
     const absAsset = path.join(PUBLIC_DIR, asset.file);
-    if (!fs.existsSync(absAsset)) {
+    if (!sendCachedFile(req, res, absAsset, asset.type)) {
       sendJson(res, 404, { error: 'Asset not found' });
-      return true;
     }
-    sendCacheableText(req, res, asset.type, fs.readFileSync(absAsset, 'utf8'));
     return true;
   }
   if (!pathname.startsWith('/api/')) {
     const subAsset = resolveSafePublicAsset(pathname);
-    if (subAsset) {
-      sendCacheableText(req, res, subAsset.type, fs.readFileSync(subAsset.absPath));
+    if (subAsset && sendCachedFile(req, res, subAsset.absPath, subAsset.type)) {
       return true;
     }
   }
@@ -1212,7 +1283,7 @@ export function createAppServer(dbPath) {
     }
 
     if (req.method === 'GET' && url.pathname === '/') {
-      const tpl = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+      const tpl = readCachedUtf8(path.join(PUBLIC_DIR, 'index.html')) ?? '';
       const html = tpl.replaceAll('{{APP_TITLE}}', safeTitle);
       return sendCacheableText(req, res, 'text/html; charset=utf-8', html, 'no-cache');
     }

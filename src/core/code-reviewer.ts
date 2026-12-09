@@ -200,6 +200,32 @@ export function runDeterministicAdversarialAudit(
           });
         }
       }
+
+      // 10. Animation & UI Frame-Budget Killers: high-frequency setInterval (<50ms) or uncapped WebGL Retina DPR
+      if (changedSet === null || changedSet.has(rel)) {
+        if (
+          /\bsetInterval\s*\(\s*(?:[A-Za-z_$][\w$.]*|(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{[^{}]*\}|[^,()]+)|function\s*\([^()]*\)\s*\{[^{}]*\})\s*,\s*(?:[1-4]\d|[1-9])\s*\)/.test(
+            content
+          )
+        ) {
+          findings.push({
+            severity: 'medium',
+            category: 'logic',
+            file: rel,
+            title: '检测到使用高频 setInterval (<50ms) 驱动帧循环',
+            detail: '高频 setInterval 无法对齐屏幕垂直同步且在后台标签页持续耗电掉帧，动画必须改用 requestAnimationFrame 或 Web Animations API 并配合 IntersectionObserver 离屏暂停。',
+          });
+        }
+        if (/\.setPixelRatio\s*\(\s*window\.devicePixelRatio\s*\)/.test(content)) {
+          findings.push({
+            severity: 'medium',
+            category: 'logic',
+            file: rel,
+            title: 'WebGL / Three.js 渲染器未限制高分屏 devicePixelRatio 上限',
+            detail: '在 3x/4x Retina 屏幕上裸设 window.devicePixelRatio 会放大 9~16 倍片元着色负载导致严重发热掉帧，请统一限制为 Math.min(window.devicePixelRatio || 1, 2)。',
+          });
+        }
+      }
     }
   };
   walk(workspacePath);

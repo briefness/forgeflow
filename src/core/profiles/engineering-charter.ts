@@ -62,8 +62,12 @@ ${layoutGuide}
 ## 7. Full-Stack Observability (全链路可观测性)
 - Propagate \`X-Request-Id\` across frontend requests, backend logs, and async outbox events; emit structured JSON logs with automatic secret/PII redaction; expose non-sensitive DB/cache/circuit readiness metrics on \`GET /api/health\`.
 
-## 8. Explicit Frontend FSM, Shared Components & Intent JSDoc (前端状态机、公共组件与高价值注释)
+## 8. Explicit Frontend FSM, 120fps Compositor-Only Motion Performance & Intent JSDoc (前端状态机、极致渲染动效性能与高价值注释)
 - Drive UI lifecycles (\`idle | loading | ready | empty | submitting | error\`) through a dedicated FSM store, build views from reusable accessible components, and document module boundaries & exported contracts with concise JSDoc (zero \`// TODO\` placeholders).
+- **Extreme Frontend & Motion Performance Budget (Core Web Vitals: FCP/LCP, INP < 16ms, CLS = 0)**:
+  - **100% GPU Compositor Animations**: Animate ONLY \`transform\` (\`translate3d\` / \`scale\` / \`rotate\`) and \`opacity\`. NEVER animate layout/paint properties (\`width\`, \`height\`, \`top\`, \`left\`, \`margin\`, \`padding\`, \`filter\`, or per-frame \`radial-gradient\`/\`conic-gradient\` background positions).
+  - **Zero Layout Thrashing & Zero Timer Jank**: NEVER call \`getBoundingClientRect()\` / \`clientWidth\` / \`offsetTop\` on every \`pointermove\`/\`scroll\` or inside \`requestAnimationFrame\` (cache via \`ResizeObserver\` or \`pointerenter\`); NEVER use \`setInterval(..., 16)\` for animations; attach \`{ passive: true }\` to all \`scroll\`/\`touchmove\`/\`pointermove\` listeners.
+  - **GPU VRAM & Off-Screen Zero-Drain**: Never apply static \`will-change\` broadly (promote only on \`:hover\`/\`:focus-visible\`); cap WebGL/Canvas DPR to \`Math.min(window.devicePixelRatio || 1, 2)\` (and auto-degrade on \`isLowPowerDevice()\`); pause every 3D/Canvas RAF loop via \`IntersectionObserver\` + \`visibilitychange\` when off-screen or backgrounded; defer heavy 3D boot via \`schedulePostPaint\` (\`requestIdleCallback\`) so LCP paints immediately; use \`loading="lazy" decoding="async"\` on below-the-fold media and \`content-visibility: auto\` on long below-the-fold sections.
 `;
 }
 

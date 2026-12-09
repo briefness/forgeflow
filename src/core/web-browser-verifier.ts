@@ -736,6 +736,72 @@ export async function runRealWebBrowserChecks(
             : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}排版/布局缺陷：${layoutAudit.violations.join('；')}`,
       });
 
+      // 1a-bis. Deterministic Core Web Vitals, DOM Size, Canvas VRAM & GPU Compositor Animation Budget Gate
+      const tPerf = performance.now();
+      const perfAudit = await cdp.evaluate<{
+        violations: string[];
+        summary: string;
+      }>(`(() => {
+        const violations = [];
+        const domNodes = document.querySelectorAll('*').length;
+        if (domNodes > 2600) {
+          violations.push(\`页面 DOM 节点数膨胀 (\${domNodes} > 2600)，会严重拖慢样式重算与 INP 响应延迟（请启用分页/虚拟列表）\`);
+        }
+
+        const paints = typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('paint') : [];
+        const fcpEntry = paints.find((p) => p.name === 'first-contentful-paint');
+        const fcpMs = fcpEntry ? Math.round(fcpEntry.startTime) : 0;
+        if (fcpMs > 3000) {
+          violations.push(\`首屏首次内容绘制过慢 (FCP=\${fcpMs}ms > 3000ms)，存在阻塞首屏渲染的同步资源或重计算\`);
+        }
+
+        const canvases = Array.from(document.querySelectorAll('canvas'));
+        let maxCanvasPixels = 0;
+        for (const cv of canvases) {
+          const px = (cv.width || 0) * (cv.height || 0);
+          if (px > maxCanvasPixels) maxCanvasPixels = px;
+          if (px > 2560 * 2560) {
+            violations.push(\`Canvas/WebGL 像素缓冲区过大 (\${cv.width}x\${cv.height})，未限制高分屏 DPR<=2 会导致 GPU 显存暴涨掉帧\`);
+            break;
+          }
+        }
+
+        const runningAnims =
+          typeof document.getAnimations === 'function'
+            ? document.getAnimations().filter((a) => a.playState === 'running')
+            : [];
+        if (runningAnims.length > 18) {
+          violations.push(\`同屏并发持续运行动画过多 (\${runningAnims.length} > 18)，造成持续主线程/GPU 电量损耗\`);
+        }
+        const layoutProps = ['width', 'height', 'top', 'left', 'right', 'bottom', 'margin', 'padding'];
+        for (const anim of runningAnims.slice(0, 24)) {
+          const kfs = typeof anim.effect?.getKeyframes === 'function' ? anim.effect.getKeyframes() : [];
+          const badProp = layoutProps.find((prop) => kfs.some((kf) => Object.prototype.hasOwnProperty.call(kf, prop)));
+          if (badProp) {
+            violations.push(\`持续运行的动画直接修改非合成布局属性 ("\${badProp}")，引发高频 Reflow 掉帧（必须改用 transform/opacity）\`);
+            break;
+          }
+        }
+
+        return {
+          violations,
+          summary: \`FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 活跃动画=\${runningAnims.length}, Canvas=\${canvases.length}\`,
+        };
+      })()`);
+
+      const perfPassed = Boolean(options?.isBrownfield) ? true : perfAudit.violations.length === 0;
+      checks.push({
+        dimension: 'performance_baseline',
+        id: 'WEB_FRONTEND_PERF_BUDGET',
+        title: '真实浏览器前端渲染性能、FCP、DOM 规模与 GPU 合成层预算验收',
+        passed: perfPassed,
+        durationMs: Number((performance.now() - tPerf).toFixed(2)),
+        detail:
+          perfAudit.violations.length === 0
+            ? `前端渲染与动效合成性能达标（${perfAudit.summary}，零重排动画 / 零显存溢出）`
+            : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}前端性能隐患：${perfAudit.violations.join('；')}`,
+      });
+
       // 1b. Real interactive form submission check
       const markerText = 'RealChromeCDP-Verified-Item';
       let interactiveResult = { submitted: false, renderedInDom: false, heading: '' };

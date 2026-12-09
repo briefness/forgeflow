@@ -141,10 +141,12 @@ export class LivePreviewManager {
       ...req.headers,
       host: `127.0.0.1:${entry.app.port}`,
     };
-    // Never leak ForgeFlow platform session cookies, preview capability keys, or Bearer tokens upstream
+    // Never leak ForgeFlow platform session cookies, preview capability keys, or Bearer tokens upstream;
+    // request uncompressed identity encoding over 127.0.0.1 loopback so HTML/JS/CSS path rewriting never corrupts gzip/br streams.
     delete forwardHeaders.cookie;
     delete forwardHeaders.authorization;
     delete forwardHeaders['x-ff-preview-key'];
+    forwardHeaders['accept-encoding'] = 'identity';
 
     const upstreamReq = http.request(
       {
@@ -234,6 +236,7 @@ export class LivePreviewManager {
             if (
               v !== undefined &&
               lower !== 'content-length' &&
+              lower !== 'content-encoding' &&
               lower !== 'set-cookie' &&
               lower !== 'content-security-policy'
             ) {
