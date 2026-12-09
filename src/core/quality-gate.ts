@@ -103,6 +103,34 @@ function findOversizedFunctions(
   return results;
 }
 
+function findRunawayCssTypography(content: string): string | null {
+  const declRe = /font-size\s*:\s*([^;}\n]+)/gi;
+  let m: RegExpExecArray | null = declRe.exec(content);
+  while (m) {
+    const val = m[1]!.trim();
+    for (const remMatch of val.matchAll(/(\d+(?:\.\d+)?)\s*rem\b/gi)) {
+      const rem = Number(remMatch[1]);
+      if (rem > 4.25) {
+        return `font-size: ${val}（${rem}rem ≈ ${Math.round(rem * 16)}px 超出 Web 界面上限 4.25rem/68px，会导致标题撑爆首屏）`;
+      }
+    }
+    for (const pxMatch of val.matchAll(/(\d+(?:\.\d+)?)\s*px\b/gi)) {
+      const px = Number(pxMatch[1]);
+      if (px > 68) {
+        return `font-size: ${val}（${px}px 超出 Web 界面上限 68px，会导致排版比例失衡）`;
+      }
+    }
+    for (const vwMatch of val.matchAll(/(\d+(?:\.\d+)?)\s*vw\b/gi)) {
+      const vw = Number(vwMatch[1]);
+      if (vw >= 7) {
+        return `font-size: ${val}（${vw}vw 在桌面宽屏下超过 100px，流体字号请控制在 <= 4.5vw 且配合 <= 3.5rem 上限）`;
+      }
+    }
+    m = declRe.exec(content);
+  }
+  return null;
+}
+
 function hasAdequateIntentComments(content: string): boolean {
   if (/\/\*\*[\s\S]*?\*\//.test(content)) return true;
   const commentLines = content
@@ -322,10 +350,38 @@ export function evaluateWorkspaceQuality(
 
   for (const abs of allFiles) {
     const ext = path.extname(abs).toLowerCase();
-    if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
-
     const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
     const isUntouchedLegacy = changedSet !== null && !changedSet.has(rel);
+
+    if (
+      targetType === 'web' &&
+      !isUntouchedLegacy &&
+      ['.css', '.scss', '.html', '.vue'].includes(ext)
+    ) {
+      const styleContent = fs.readFileSync(abs, 'utf8');
+      const badTypo = findRunawayCssTypography(styleContent);
+      if (badTypo) {
+        if (isBrownfield) {
+          warnings.push({
+            severity: 'warning',
+            category: 'code_quality',
+            file: rel,
+            rule: 'LEGACY_RUNAWAY_DISPLAY_TYPOGRAPHY',
+            detail: `[存量仓库提示] ${badTypo}`,
+          });
+        } else {
+          blockers.push({
+            severity: 'blocker',
+            category: 'code_quality',
+            file: rel,
+            rule: 'RUNAWAY_DISPLAY_TYPOGRAPHY',
+            detail: `检测到失控超大字号 ${badTypo}；请收敛 H1 至 clamp(2rem, 3.6vw, 3.25rem)、H2 至 clamp(1.4rem, 2.4vw, 2.1rem)`,
+          });
+        }
+      }
+    }
+
+    if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
     const isTestOrScript =
       rel.startsWith('tests/') ||
       rel.startsWith('test/') ||

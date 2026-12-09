@@ -3481,6 +3481,11 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
     regex: /\boutline-none\b(?![^\n>]{0,120}\bfocus(?:-visible)?:(?:ring|outline|border))/,
     detail: '检测到移除焦点轮廓（outline-none）却未提供 focus-visible 替代高亮，破坏键盘无障碍体验',
   },
+  {
+    rule: 'SLOP_OVERSIZED_BILLBOARD_FONT',
+    regex: /font-size\s*:[^;}\n]*(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)/i,
+    detail: '检测到失控巨型字号（>=5rem / >=70px / >=7vw），会撑爆首屏视口并造成中文单字孤行；H1 请控制在 clamp(2rem, 3.6vw, 3.25rem) 以内',
+  },
 ];
 
 /**

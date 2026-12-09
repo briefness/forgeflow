@@ -155,10 +155,13 @@ export class LivePreviewManager {
         headers: forwardHeaders,
       },
       (upstreamRes) => {
-        const contentType = String(upstreamRes.headers['content-type'] ?? '');
+        const contentType = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
         const isHtml = contentType.includes('text/html');
+        const isJs =
+          contentType.includes('javascript') || contentType.includes('ecmascript');
+        const isCss = contentType.includes('text/css');
 
-        if (!isHtml) {
+        if (!isHtml && !isJs && !isCss) {
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
             const lower = k.toLowerCase();
@@ -192,24 +195,38 @@ export class LivePreviewManager {
             if (!res.headersSent) {
               res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' });
             }
-            res.end('预览页面 HTML 体积超出 2 MiB 安全上限');
+            res.end('预览页面资源体积超出 2 MiB 安全上限');
             return;
           }
           chunks.push(c);
         });
         upstreamRes.on('end', () => {
           if (overflowed) return;
-          const fetchShim = `<script>(function(){const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){const u=typeof i==='string'?i:(i&&i.url)||'';if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);return F.call(this,i,Object.assign({},init,{headers:h}));}return F.call(this,i,init);};}})();</script>`;
-          // Rewrite root-relative paths inside HTML/inline module script so navigation & fetch stay under /preview/:runId
-          const rewritten = Buffer.concat(chunks)
-            .toString('utf8')
-            .replace(/(href|action)="\/(?!\/)/g, `$1="${prefix}/`)
-            .replace(/fetch\('\/(?!\/)/g, `fetch('${prefix}/`)
-            .replace(/fetch\("\/(?!\/)/g, `fetch("${prefix}/`)
-            .replace(/link\.href\s*=\s*'\/(?!\/)/g, `link.href = '${prefix}/`);
-          const html = rewritten.includes('</head>')
-            ? rewritten.replace('</head>', `${fetchShim}</head>`)
-            : `${fetchShim}${rewritten}`;
+          const rawText = Buffer.concat(chunks).toString('utf8');
+          let bodyOut = rawText;
+
+          if (isHtml) {
+            // Runtime fetch shim rewrites root-relative fetch('/api/...') -> '/preview/:runId/api/...'
+            // and attaches the capability header x-ff-preview-key automatically.
+            const fetchShim = `<script>(function(){const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){let next=i;let u=typeof i==='string'?i:(i&&i.url)||'';if(typeof i==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P){u=P+u;next=u;}if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);return F.call(this,next,Object.assign({},init,{headers:h}));}return F.call(this,next,init);};}})();</script>`;
+            // Strip inline <meta http-equiv="Content-Security-Policy"> (authoritative sandbox CSP is sent via HTTP header)
+            // and rewrite root-relative href/src/action/fetch paths so /app.js, /styles.css, and sub-assets load under /preview/:runId/
+            const rewritten = rawText
+              .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
+              .replace(/\b(href|src|action)=(["'])\/(?!\/)/gi, `$1=$2${prefix}/`)
+              .replace(/fetch\((['"`])\/(?!\/)/g, `fetch($1${prefix}/`)
+              .replace(/link\.href\s*=\s*(['"`])\/(?!\/)/g, `link.href = $1${prefix}/`);
+            bodyOut = rewritten.includes('</head>')
+              ? rewritten.replace('</head>', `${fetchShim}</head>`)
+              : `${fetchShim}${rewritten}`;
+          } else if (isJs) {
+            // Rewrite root-relative ES module imports (`import ... from '/...'` / `import('/...')`) inside proxied JS modules
+            bodyOut = rawText
+              .replace(/(\bfrom\s*['"])\/(?!\/)/g, `$1${prefix}/`)
+              .replace(/(\bimport\s*\(\s*['"])\/(?!\/)/g, `$1${prefix}/`);
+          } else if (isCss) {
+            bodyOut = rawText.replace(/url\(\s*(['"]?)\/(?!\/)/gi, `url($1${prefix}/`);
+          }
 
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
@@ -224,11 +241,16 @@ export class LivePreviewManager {
             }
           }
           outHeaders['x-content-type-options'] = 'nosniff';
-          outHeaders['x-frame-options'] = 'SAMEORIGIN';
+          if (isHtml) {
+            outHeaders['x-frame-options'] = 'SAMEORIGIN';
+          }
           outHeaders['referrer-policy'] = 'same-origin';
           outHeaders['content-security-policy'] = PREVIEW_SANDBOX_CSP;
+          if (req.headers.origin === 'null') {
+            outHeaders['access-control-allow-origin'] = 'null';
+          }
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
-          res.end(html);
+          res.end(bodyOut);
         });
       }
     );

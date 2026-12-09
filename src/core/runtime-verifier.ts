@@ -691,7 +691,9 @@ export async function runRuntimeVerification(
 
       // ---- 1.4 Real Headless Chrome CDP Browser Verification for Web Targets (with Desktop/Mobile Screenshots & Offline Emulation) ----
       if (targetType === 'web') {
-        const browserChecks = await runRealWebBrowserChecks(workspacePath, app.baseUrl);
+        const browserChecks = await runRealWebBrowserChecks(workspacePath, app.baseUrl, {
+          isBrownfield: options?.isBrownfield,
+        });
         checks.push(...browserChecks);
       }
 

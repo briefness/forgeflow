@@ -1597,4 +1597,149 @@ try {
       await app.gracefulShutdown('test-done');
     }
   });
+
+  it('catches runaway 134px typography, below-fold CTAs, and stuck opacity:0 sections in S4/S5 while rewriting script src & ESM imports in LivePreviewManager', async () => {
+    const { runRealWebBrowserChecks } = await import('../src/core/web-browser-verifier.js');
+    const { LivePreviewManager } = await import('../src/core/preview-manager.js');
+
+    // 1. S4 L1 Static Quality Gate catches runaway clamp(3.3rem, 9vw, 8.4rem) / 5rem CSS typography
+    const badCssWs = makeTempDir('ff-bad-typo-');
+    getProfileById('web-fullstack')!.scaffold(badCssWs, {
+      projectName: '失控字号测试',
+      slug: 'bad-typo',
+      requirement: '虚拟币展示官网',
+    });
+    fs.appendFileSync(
+      path.join(badCssWs, 'public/styles.css'),
+      '\n.hero h1 { font-size: clamp(3.3rem, 9vw, 8.4rem); }\nh2 { font-size: clamp(2.25rem, 5vw, 5rem); }\n',
+      'utf8'
+    );
+    const qc = evaluateWorkspaceQuality(badCssWs, 'web');
+    expect(qc.blockers.some((b) => b.rule === 'RUNAWAY_DISPLAY_TYPOGRAPHY')).toBe(true);
+
+    // 2. LivePreviewManager rewrites <script src="/app.js">, strips inline <meta CSP>, and rewrites ESM imports in JS
+    const previewWs = makeTempDir('ff-preview-esm-');
+    fs.mkdirSync(path.join(previewWs, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(previewWs, 'src/server.mjs'),
+      [
+        "import http from 'node:http';",
+        'const port = Number(process.env.PORT || 3000);',
+        'http.createServer((req, res) => {',
+        "  if (req.url === '/api/health') { res.writeHead(200, {'content-type':'application/json'}); res.end('{\"ok\":true}'); return; }",
+        "  if (req.url === '/app.js') { res.writeHead(200, {'content-type':'text/javascript; charset=utf-8'}); res.end(\"import { boot } from '/web/fsm.mjs'; boot();\"); return; }",
+        "  res.writeHead(200, {'content-type':'text/html; charset=utf-8'});",
+        '  res.end(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'"><link rel="stylesheet" href="/styles.css"></head><body><script type="module" src="/app.js"></script></body></html>`);',
+        "}).listen(port, '127.0.0.1');",
+      ].join('\n'),
+      'utf8'
+    );
+
+    const pm = new LivePreviewManager({ ttlMs: 30_000 });
+    const proxyHost = http.createServer((req, res) => {
+      const m = (req.url || '').match(/^\/preview\/([^/]+)(\/.*)$/);
+      if (m) pm.proxyHttpRequest(m[1]!, m[2]!, req, res);
+      else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => proxyHost.listen(0, '127.0.0.1', () => resolve()));
+    const proxyPort = (proxyHost.address() as { port: number }).port;
+
+    try {
+      await pm.startPreview({
+        runId: 'run-esm-preview',
+        workspacePath: previewWs,
+        targetType: 'web',
+        boot: { startCommand: 'node src/server.mjs', healthPath: '/api/health' },
+      });
+      const proxiedHtml = await fetch(`http://127.0.0.1:${proxyPort}/preview/run-esm-preview/`).then(
+        (r) => r.text()
+      );
+      expect(proxiedHtml).not.toContain('http-equiv="Content-Security-Policy"');
+      expect(proxiedHtml).toContain('src="/preview/run-esm-preview/app.js"');
+      expect(proxiedHtml).toContain('href="/preview/run-esm-preview/styles.css"');
+
+      const proxiedJs = await fetch(
+        `http://127.0.0.1:${proxyPort}/preview/run-esm-preview/app.js`
+      ).then((r) => r.text());
+      expect(proxiedJs).toContain("from '/preview/run-esm-preview/web/fsm.mjs'");
+    } finally {
+      await pm.stopAll();
+      proxyHost.close();
+    }
+
+    // 3. S5 Headless Chrome CDP WEB_LAYOUT_TYPOGRAPHY_AUDIT rejects 134px H1 + 80px H2 + stuck opacity:0 cards,
+    //    and passes clean 42px H1 / 28px H2 / email-subscribe UI
+    const browser = detectBrowserToolchain(true);
+    if (!browser.available) return;
+
+    let serveCleanLayout = false;
+    const uiServer = http.createServer((req, res) => {
+      if (req.url === '/missing.css') {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      if (!serveCleanLayout) {
+        res.end(`<!doctype html><html lang="zh-CN"><head><style>
+          body { margin: 0; background: #05080a; color: #e8f4ef; font-family: sans-serif; }
+          h1 { font-size: 134px; line-height: 1.02; letter-spacing: -0.05em; margin: 40px 0; }
+          h2 { font-size: 80px; }
+          .stuck-card { opacity: 0; min-height: 200px; }
+        </style></head><body><main>
+          <section style="min-height: 1100px;">
+            <h1>在深空校准链上信号与星历轨道观测网络系统</h1>
+            <div style="margin-top: 760px;"><a class="btn" href="#m">开始探索</a></div>
+          </section>
+          <section class="stuck-card"><h2>五星历表</h2><p>行情卡片由于未渐进增强而透明不可见。</p></section>
+          <form><input type="text" /><button type="submit">Go</button></form>
+        </main></body></html>`);
+      } else {
+        res.end(`<!doctype html><html lang="zh-CN"><head><style>
+          body { margin: 0; background: #0b1114; color: #e8f4ef; font-family: -apple-system, "PingFang SC", sans-serif; }
+          main { max-width: 1080px; margin: 0 auto; padding: 32px 24px; }
+          h1 { font-size: 42px; line-height: 1.2; letter-spacing: -0.02em; margin: 0 0 16px; }
+          h2 { font-size: 28px; line-height: 1.3; margin: 0 0 12px; }
+          p { font-size: 16px; line-height: 1.65; color: #b6c8c1; }
+          .btn, button { min-height: 42px; padding: 0 18px; background: #5eead4; color: #00201c; border: 0; border-radius: 10px; font-size: 15px; font-weight: 600; }
+          input { min-height: 42px; padding: 0 12px; font-size: 15px; border-radius: 10px; border: 1px solid #283a40; background: #05080a; color: #e8f4ef; }
+        </style></head><body><main>
+          <section>
+            <h1>Nebula Chain 链上观测台</h1>
+            <p>提供清晰克制的行情概览、协议特性与代币分布演示。</p>
+            <form id="sub"><input id="em" type="email" /><button id="sub-btn" type="submit">订阅更新</button></form>
+            <div id="msg" role="status" aria-live="polite"></div>
+          </section>
+          <section><h2>核心行情</h2><p>全部卡片首屏默认可见，无静态透明隐藏漏洞。</p></section>
+          <script>
+            const f = document.getElementById('sub'), m = document.getElementById('msg');
+            f.addEventListener('submit', (e) => { e.preventDefault(); m.textContent = navigator.onLine ? '已订阅：' + document.getElementById('em').value : '当前处于离线状态'; });
+            window.addEventListener('offline', () => { m.textContent = '网络连接已断开'; });
+          </script>
+        </main></body></html>`);
+      }
+    });
+    await new Promise<void>((resolve) => uiServer.listen(0, '127.0.0.1', () => resolve()));
+    const uiPort = (uiServer.address() as { port: number }).port;
+    const shotWs = makeTempDir('ff-cdp-layout-');
+
+    try {
+      const brokenChecks = await runRealWebBrowserChecks(shotWs, `http://127.0.0.1:${uiPort}`);
+      const brokenLayout = brokenChecks.find((c) => c.id === 'WEB_LAYOUT_TYPOGRAPHY_AUDIT')!;
+      expect(brokenLayout).toBeDefined();
+      expect(brokenLayout.passed).toBe(false);
+      expect(brokenLayout.detail).toContain('H1 字号比例失衡');
+      expect(brokenLayout.detail).toContain('H2 章节标题字号失衡');
+      expect(brokenLayout.detail).toContain('opacity:0');
+
+      serveCleanLayout = true;
+      const cleanChecks = await runRealWebBrowserChecks(shotWs, `http://127.0.0.1:${uiPort}`);
+      expect(cleanChecks.every((c) => c.passed)).toBe(true);
+    } finally {
+      uiServer.close();
+    }
+  });
 });

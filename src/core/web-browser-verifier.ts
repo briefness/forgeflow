@@ -419,7 +419,8 @@ export async function waitForDebuggablePageTarget(port: number, timeoutMs = 15_0
 
 export async function runRealWebBrowserChecks(
   workspacePath: string,
-  baseUrl: string
+  baseUrl: string,
+  options?: { isBrownfield?: boolean }
 ): Promise<VerificationCheckItem[]> {
   if (process.env.FORGEFLOW_WEB_BROWSER_E2E === 'false') {
     return [
@@ -466,6 +467,7 @@ export async function runRealWebBrowserChecks(
 
     const consoleErrors: string[] = [];
     const pageExceptions: string[] = [];
+    const failedSubresources: string[] = [];
     let offlinePhase = false;
 
     cdp.on('Runtime.consoleAPICalled', (params) => {
@@ -479,6 +481,24 @@ export async function runRealWebBrowserChecks(
       if (offlinePhase) return;
       const details = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
       pageExceptions.push(details?.exception?.description ?? details?.text ?? 'Uncaught exception');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      if (offlinePhase) return;
+      const response = params.response as { url?: string; status?: number } | undefined;
+      const resType = String(params.type ?? '');
+      const url = String(response?.url ?? '');
+      const status = Number(response?.status ?? 200);
+      if (
+        url.startsWith(baseUrl) &&
+        !url.endsWith('/favicon.ico') &&
+        status >= 400 &&
+        (['Stylesheet', 'Script', 'Font', 'Image'].includes(resType) ||
+          /\.(?:css|mjs|js|woff2?|ttf|svg|png|jpe?g|webp)(?:\?|$)/i.test(url))
+      ) {
+        const shortPath = url.slice(baseUrl.length) || '/';
+        const entry = `${status} ${shortPath}`;
+        if (!failedSubresources.includes(entry)) failedSubresources.push(entry);
+      }
     });
 
       // 1. Desktop 1280x800 navigation + real interactive form submission
@@ -508,40 +528,280 @@ export async function runRealWebBrowserChecks(
       await cdp.send('Page.navigate', { url: `${baseUrl}/` });
       await loadDone;
 
-      const markerText = 'RealChromeCDP-Verified-Item';
-      const interactiveResult = await cdp.evaluate<{
-        submitted: boolean;
-        renderedInDom: boolean;
-        heading: string;
+      // 1a. Deterministic Lighthouse / Axe / Galen-style Live Typography, Fold Proportion, Contrast & Geometry Audit
+      //     Executed BEFORE form-submit clicks so we inspect clean first-paint layout even if a broken form reloads the page.
+      const tLayout = performance.now();
+      const layoutAudit = await cdp.evaluate<{
+        violations: string[];
+        metricsSummary: string;
       }>(`(async () => {
-        const waitReady = Date.now() + 6000;
+        const waitReady = Date.now() + 5000;
         while (
           (!window.location.href.startsWith(${JSON.stringify(baseUrl)}) ||
-            document.readyState !== 'complete' ||
-            !document.querySelector('form')) &&
+            document.readyState !== 'complete') &&
           Date.now() < waitReady
         ) {
           await new Promise((r) => setTimeout(r, 40));
         }
-        const heading = document.querySelector('h1')?.textContent?.trim() || '';
-        const form = document.querySelector('form');
-        const input = form?.querySelector('input[type="text"], input:not([type]), textarea');
-        const btn = form?.querySelector('button[type="submit"], button');
-        if (!form || !input || !btn) {
-          return { submitted: false, renderedInDom: false, heading };
+        const violations = [];
+        // Trigger scroll-driven IntersectionObservers across the full document, then return to top fold
+        const docHeight = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
+        for (const y of [Math.floor(docHeight * 0.35), Math.floor(docHeight * 0.7), docHeight, 0]) {
+          window.scrollTo(0, y);
+          await new Promise((r) => setTimeout(r, 45));
         }
-        input.value = ${JSON.stringify(markerText)};
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        btn.click();
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (document.body.innerText.includes(${JSON.stringify(markerText)})) {
-            return { submitted: true, renderedInDom: true, heading };
+
+        function parseRgba(str) {
+          const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+          if (!m) return null;
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+        }
+        function compositeOver(fg, bg) {
+          const a = fg[3];
+          return [
+            Math.round(fg[0] * a + bg[0] * (1 - a)),
+            Math.round(fg[1] * a + bg[1] * (1 - a)),
+            Math.round(fg[2] * a + bg[2] * (1 - a)),
+            1,
+          ];
+        }
+        function resolveEffectiveBg(el) {
+          const chain = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            const c = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (c && c[3] > 0) chain.push(c);
+            cur = cur.parentElement;
           }
-          await new Promise((r) => setTimeout(r, 60));
+          const darkScheme = (getComputedStyle(el).colorScheme || '').includes('dark');
+          let base = darkScheme ? [14, 17, 20, 1] : [255, 255, 255, 1];
+          for (let i = chain.length - 1; i >= 0; i -= 1) {
+            base = compositeOver(chain[i], base);
+          }
+          return base;
         }
-        return { submitted: true, renderedInDom: false, heading };
+        function relLum(rgb) {
+          const chan = [rgb[0], rgb[1], rgb[2]].map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
+        }
+        function contrastRatio(el) {
+          const bg = resolveEffectiveBg(el);
+          const fgRaw = parseRgba(getComputedStyle(el).color) || [0, 0, 0, 1];
+          const fg = fgRaw[3] < 1 ? compositeOver(fgRaw, bg) : fgRaw;
+          const l1 = relLum(fg);
+          const l2 = relLum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        }
+        function isVisibleFlowEl(el) {
+          if (!el || el.hidden || el.closest('[hidden]')) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 8 && r.height > 8;
+        }
+
+        const h1 = document.querySelector('h1');
+        let h1Px = 0;
+        if (h1 && isVisibleFlowEl(h1)) {
+          const st = getComputedStyle(h1);
+          const rect = h1.getBoundingClientRect();
+          h1Px = parseFloat(st.fontSize) || 0;
+          const lhPx = parseFloat(st.lineHeight) || h1Px * 1.2;
+          const lsPx = parseFloat(st.letterSpacing) || 0;
+          const hasCjk = /[\\u4e00-\\u9fff]/.test(h1.textContent || '');
+          if (h1Px > 64 || h1Px < 18) {
+            violations.push(\`H1 字号比例失衡 (\${h1Px.toFixed(1)}px，Web 界面规范区间 18px~64px)\`);
+          }
+          if (rect.height > 360) {
+            violations.push(\`H1 标题高度过大 (\${Math.round(rect.height)}px > 视口 45%)，挤压首屏核心内容\`);
+          }
+          if (hasCjk && (lhPx / h1Px < 1.08 || lsPx / h1Px < -0.035)) {
+            violations.push(\`中文 H1 行高或字距过紧 (line-height=\${(lhPx / h1Px).toFixed(2)}, letter-spacing=\${(lsPx / h1Px).toFixed(3)}em)，导致笔画拥挤\`);
+          }
+          const h1Contrast = contrastRatio(h1);
+          if (h1Contrast < 2.8) {
+            violations.push(\`H1 文本与背景对比度过低 (\${h1Contrast.toFixed(2)}:1 < 2.8:1)\`);
+          }
+        }
+
+        let maxH2Px = 0;
+        for (const h2 of Array.from(document.querySelectorAll('h2')).filter(isVisibleFlowEl).slice(0, 6)) {
+          const px = parseFloat(getComputedStyle(h2).fontSize) || 0;
+          if (px > maxH2Px) maxH2Px = px;
+          if (px > 44 || px < 15) {
+            violations.push(\`H2 章节标题字号失衡 ("\${(h2.textContent || '').trim().slice(0, 14)}" 为 \${px.toFixed(1)}px，规范区间 15px~44px)\`);
+            break;
+          }
+        }
+        if (h1Px > 0 && maxH2Px > h1Px + 1) {
+          violations.push(\`标题层级倒挂 (H2 \${maxH2Px.toFixed(1)}px 大于 H1 \${h1Px.toFixed(1)}px)\`);
+        }
+
+        const bodyParas = Array.from(document.querySelectorAll('main p, body p')).filter(
+          (p) => isVisibleFlowEl(p) && (p.textContent || '').trim().length >= 12
+        );
+        let bodyPx = 16;
+        if (bodyParas[0]) {
+          bodyPx = parseFloat(getComputedStyle(bodyParas[0]).fontSize) || 16;
+          if (bodyPx < 12 || bodyPx > 24) {
+            violations.push(\`正文字号可读性异常 (\${bodyPx.toFixed(1)}px，规范区间 12px~24px)\`);
+          }
+          const pContrast = contrastRatio(bodyParas[0]);
+          if (pContrast < 3.5) {
+            violations.push(\`正文与背景对比度不足 (\${pContrast.toFixed(2)}:1 < 3.5:1)\`);
+          }
+        }
+
+        // Hero above-the-fold primary CTA visibility check when hero section has interactive buttons/links
+        const firstSection = document.querySelector('main > section:first-of-type');
+        if (firstSection && isVisibleFlowEl(firstSection)) {
+          const heroControls = Array.from(
+            firstSection.querySelectorAll('button, input, a[class*="btn"], a[class*="cta"]')
+          ).filter(isVisibleFlowEl);
+          if (heroControls.length > 0) {
+            const anyAboveFold = heroControls.some((c) => {
+              const r = c.getBoundingClientRect();
+              return r.top >= 0 && r.top <= 760;
+            });
+            if (!anyAboveFold) {
+              const minTop = Math.round(
+                Math.min(...heroControls.map((c) => c.getBoundingClientRect().top))
+              );
+              violations.push(\`首屏 Hero 主操作按钮被超大排版挤出 800px 首屏视口外 (top=\${minTop}px)\`);
+            }
+          }
+        }
+
+        // Stuck opacity:0 invisible section/card trap after scrolling
+        const majorBlocks = Array.from(
+          document.querySelectorAll('main section, main article')
+        ).filter((el) => {
+          if (!el || el.hidden || el.closest('[hidden]')) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.position === 'fixed') return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 140 && r.height >= 80;
+        });
+        const stuckHidden = majorBlocks.filter((el) => parseFloat(getComputedStyle(el).opacity || '1') < 0.1);
+        if (stuckHidden.length > 0) {
+          violations.push(\`页面存在 \${stuckHidden.length} 个核心区块/卡片滚动后仍处于 opacity:0 透明空白状态（禁止无降级的静态隐藏样式）\`);
+        }
+
+        // Sibling interactive button/input bounding-box collision check
+        const controls = Array.from(
+          document.querySelectorAll('button, input, select, textarea, a[class*="btn"]')
+        ).filter(isVisibleFlowEl);
+        outer: for (let i = 0; i < Math.min(controls.length, 30); i += 1) {
+          for (let j = i + 1; j < Math.min(controls.length, 30); j += 1) {
+            if (controls[i].parentElement !== controls[j].parentElement) continue;
+            if (controls[i].contains(controls[j]) || controls[j].contains(controls[i])) continue;
+            const a = controls[i].getBoundingClientRect();
+            const b = controls[j].getBoundingClientRect();
+            const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+            const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+            const inter = ix * iy;
+            const minArea = Math.min(a.width * a.height, b.width * b.height);
+            if (minArea > 0 && inter > minArea * 0.3) {
+              violations.push('同容器交互按钮/输入框发生盒模型重叠挤压 (>30% 面积重叠)');
+              break outer;
+            }
+          }
+        }
+
+        return {
+          violations,
+          metricsSummary: \`H1=\${h1Px.toFixed(0)}px, H2=\${maxH2Px.toFixed(0)}px, Body=\${bodyPx.toFixed(0)}px, 检视区块=\${majorBlocks.length}\`,
+        };
       })()`);
+
+      if (failedSubresources.length > 0) {
+        layoutAudit.violations.unshift(
+          `静态样式/脚本子资源加载失败 (${failedSubresources.slice(0, 4).join(', ')})`
+        );
+      }
+      const layoutPassed =
+        Boolean(options?.isBrownfield) ? failedSubresources.length === 0 : layoutAudit.violations.length === 0;
+      checks.push({
+        dimension: 'ui_contract',
+        id: 'WEB_LAYOUT_TYPOGRAPHY_AUDIT',
+        title: '真实浏览器排版字号、首屏构图、对比度与盒模型几何验收',
+        passed: layoutPassed,
+        durationMs: Number((performance.now() - tLayout).toFixed(2)),
+        detail:
+          layoutAudit.violations.length === 0
+            ? `排版与布局几何合规（${layoutAudit.metricsSummary}，零子资源 404 / 零首屏挤压 / 零透明空洞 / 对比度达标）`
+            : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}排版/布局缺陷：${layoutAudit.violations.join('；')}`,
+      });
+
+      // 1b. Real interactive form submission check
+      const markerText = 'RealChromeCDP-Verified-Item';
+      let interactiveResult = { submitted: false, renderedInDom: false, heading: '' };
+      try {
+        interactiveResult = await cdp.evaluate<{
+          submitted: boolean;
+          renderedInDom: boolean;
+          heading: string;
+        }>(`(async () => {
+          const waitReady = Date.now() + 4000;
+          while (
+            (!window.location.href.startsWith(${JSON.stringify(baseUrl)}) ||
+              document.readyState !== 'complete' ||
+              !document.querySelector('form')) &&
+            Date.now() < waitReady
+          ) {
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const heading = document.querySelector('h1')?.textContent?.trim() || '';
+          const form = document.querySelector('form');
+          const input = form?.querySelector(
+            'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
+          );
+          const btn = form?.querySelector('button[type="submit"], button');
+          if (!form || !input || !btn) {
+            return { submitted: false, renderedInDom: false, heading };
+          }
+          const inType = (input.getAttribute('type') || 'text').toLowerCase();
+          const fillValue =
+            inType === 'email'
+              ? 'verify-cdp@example.com'
+              : inType === 'number'
+                ? '128'
+                : inType === 'url'
+                  ? 'https://example.com'
+                  : ${JSON.stringify(markerText)};
+          const liveFeedbackBefore = Array.from(
+            document.querySelectorAll('[role="status"], [role="alert"], [aria-live], .toast')
+          )
+            .map((n) => n.textContent?.trim() || '')
+            .join('|');
+          input.value = fillValue;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          btn.click();
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const bodyText = document.body.innerText || '';
+            const liveFeedbackNow = Array.from(
+              document.querySelectorAll('[role="status"], [role="alert"], [aria-live], .toast')
+            )
+              .map((n) => n.textContent?.trim() || '')
+              .join('|');
+            if (
+              bodyText.includes(fillValue) ||
+              (inType !== 'text' && liveFeedbackNow.length > 0 && liveFeedbackNow !== liveFeedbackBefore)
+            ) {
+              return { submitted: true, renderedInDom: true, heading };
+            }
+            await new Promise((r) => setTimeout(r, 60));
+          }
+          return { submitted: true, renderedInDom: false, heading };
+        })()`);
+      } catch {
+        // Non-SPA form triggered full page reload without preventDefault -> mark interactive check as not rendered
+      }
 
     const pipelineDir = path.join(workspacePath, '.pipeline');
     fs.mkdirSync(pipelineDir, { recursive: true });
@@ -611,22 +871,31 @@ export async function runRealWebBrowserChecks(
     const offlineState = await cdp.evaluate<{ statusText: string; buttonReenabled: boolean }>(`(async () => {
       window.dispatchEvent(new Event('offline'));
       const form = document.querySelector('form');
-      const input = form?.querySelector('input[type="text"], input:not([type]), textarea');
+      const input = form?.querySelector(
+        'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
+      );
       const btn = form?.querySelector('button[type="submit"], button');
       if (input && btn) {
-        input.value = 'Offline-Browser-Check';
+        const inType = (input.getAttribute('type') || 'text').toLowerCase();
+        input.value = inType === 'email' ? 'offline@example.com' : inType === 'number' ? '50' : 'Offline-Browser-Check';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
         btn.click();
       }
+      const readLiveNotice = () =>
+        Array.from(document.querySelectorAll('[role="status"], [role="alert"], [aria-live], .toast'))
+          .map((n) => n.textContent?.trim() || '')
+          .filter(Boolean)
+          .join(' ');
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
-        const statusText = document.querySelector('[role="status"]')?.textContent?.trim() || '';
+        const statusText = readLiveNotice();
         const buttonReenabled = btn ? !btn.disabled : true;
         if (statusText.length > 0 && buttonReenabled) {
           return { statusText, buttonReenabled };
         }
         await new Promise((r) => setTimeout(r, 60));
       }
-      const statusText = document.querySelector('[role="status"]')?.textContent?.trim() || '';
+      const statusText = readLiveNotice();
       const buttonReenabled = btn ? !btn.disabled : true;
       return { statusText, buttonReenabled };
     })()`);

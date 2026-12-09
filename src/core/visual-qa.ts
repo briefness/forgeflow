@@ -482,10 +482,14 @@ export async function runVisualQa(
 
   const prompt = [
     'Inspect these real screenshots captured during staging verification.',
-    'Check for: (1) blank/white crash screen, (2) severe layout overlap or clipped/occluded buttons, (3) garbled tofu boxes or overflowing text, (4) completely missing primary UI controls described in the requirement.',
+    'Check strictly for:',
+    '(1) Blank/white crash screen or large empty black/blank gaps where card sections failed to render (`opacity: 0` stuck elements);',
+    '(2) Disproportionate or broken typography: oversized billboard headings (>64px H1 or >44px H2 that swallow the viewport or push hero CTAs below the fold), crushed Chinese/CJK line-height or negative tracking, ugly 1-character orphan line wraps, or unreadable micro-text (<12px);',
+    '(3) Severe layout overlap, clipped/occluded buttons, misaligned/collapsed grids, or raw unstyled HTML controls;',
+    '(4) Completely missing primary UI controls or data sections described in the requirement.',
     ...designPromptLines,
     'Respond ONLY with JSON: { "passed": boolean, "score": number (0-100), "summary": "string", "findings": [{ "screenshot": "filename.png", "severity": "critical"|"warning", "category": "blank_screen"|"layout_overlap"|"text_overflow"|"missing_ui"|"design_mismatch"|"visual_polish", "title": "string", "detail": "string" }] }.',
-    'Set passed=false ONLY for critical visual regressions (blank screen, broken layout overlap, unreadable garbled text, missing core interactive UI). Clean minimal styling is acceptable.',
+    'Set passed=false (and severity="critical") for any blank/invisible section gaps, disproportionate oversized/crushed typography, hero CTAs pushed off-screen, layout overlap, or missing core UI.',
     `\nRequirement summary:\n${prdSnippet}`,
   ].join('\n');
 
@@ -725,8 +729,8 @@ export async function captureAndCritiqueDesignPrototype(
     'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot BEFORE it goes to the client.',
     'Evaluate ruthlessly across 3 axes:',
     '1) Anti-Slop Originality: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes)?',
-    '2) Spatial Composition & Typography: Does it have intentional asymmetry, strong typographic contrast, generous breathing room, and a clear signature interactive focal point tailored to the product?',
-    '3) Craft & Legibility: Are there any clipped/overlapping elements, broken contrast, or cramped paddings?',
+    '2) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–52px) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts that swallow the screen, push hero CTA buttons below the 840px fold, crush Chinese character spacing, or leave 1-character orphan line wraps!)?',
+    '3) Craft, Grid Alignment & Legibility: Are cards/metrics cleanly aligned with proper visual density, zero blank/invisible sections, zero clipped/overlapping elements, and WCAG AA contrast?',
     `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
     'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, color, typography, and signature-focal-piece improvements)" }.',
     'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
