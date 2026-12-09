@@ -1415,4 +1415,186 @@ try {
     expect(findings.some((f) => f.file === 'package.json' && f.title.includes('moment'))).toBe(true);
     expect(findings.some((f) => f.file === 'package.json' && f.title.includes('通配符版本'))).toBe(true);
   });
+
+  it('prevents src/server.mjs snapshot starvation, tolerates CRLF/indent drift in multi-hunk patches, and auto-heals PATCH_SEARCH_NOT_FOUND with on-disk file recovery', async () => {
+    const patchWs = makeTempDir('ff-patch-heal-');
+    fs.mkdirSync(path.join(patchWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(patchWs, 'public/js'), { recursive: true });
+    fs.mkdirSync(path.join(patchWs, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(patchWs, '.pipeline'), { recursive: true });
+
+    // 1. Simulate a 100KB+ multi-file workspace where public/ and DESIGN.md previously starved src/server.mjs
+    fs.writeFileSync(path.join(patchWs, 'DESIGN.md'), `# Design\n${'A'.repeat(12_000)}\n`, 'utf8');
+    fs.writeFileSync(path.join(patchWs, 'public/styles.css'), `body { color: #111; }\n${'/* css */\n'.repeat(2500)}`, 'utf8');
+    for (let i = 0; i < 8; i += 1) {
+      fs.writeFileSync(
+        path.join(patchWs, `public/js/view-${i}.mjs`),
+        `/** Frontend view ${i} */\nexport const viewName${i} = '${'v'.repeat(5000)}';\n`,
+        'utf8'
+      );
+    }
+    fs.writeFileSync(
+      path.join(patchWs, 'src/server.mjs'),
+      [
+        '/** Core HTTP router */',
+        'export function handleApiRequest(req, res) {',
+        "  if (req.url === '/api/health') {",
+        '    res.writeHead(200);   ',
+        "    res.end('ok');",
+        '    return true;',
+        '  }',
+        '  return false;',
+        '}',
+      ].join('\r\n'),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(patchWs, 'tests/acceptance.test.mjs'), '// locked test\n', 'utf8');
+
+    // Even under a tight 72KB cap, src/server.mjs MUST be prioritized ahead of public/styles.css & DESIGN.md!
+    const tightSnap = buildWorkspaceContextSnapshot(patchWs, 72_000, {
+      stageId: 'S4_BUILD_HEAL',
+      role: 'fullstack-coder',
+    });
+    expect(tightSnap).toContain('--- FILE: src/server.mjs ---');
+
+    // Default 160KB snapshot includes both src/server.mjs and all public/js/* modules
+    const fullSnap = buildWorkspaceContextSnapshot(patchWs, 160_000, {
+      stageId: 'S4_BUILD_HEAL',
+      role: 'fullstack-coder',
+    });
+    expect(fullSnap).toContain('--- FILE: src/server.mjs ---');
+    expect(fullSnap).toContain('--- FILE: public/js/view-7.mjs ---');
+
+    // 2. Multi-hunk under single FILE header + CRLF/trailing-space + 2-vs-4 space uniform indentation tolerance
+    const multiHunkRaw = [
+      'FILE: src/server.mjs',
+      '<<<<<<< SEARCH',
+      "    if (req.url === '/api/health') {",
+      '      res.writeHead(200);',
+      "      res.end('ok');",
+      '      return true;',
+      '    }',
+      '=======',
+      "    if (req.url === '/api/health') {",
+      '      res.writeHead(200);',
+      "      res.end('healthy');",
+      '      return true;',
+      '    }',
+      '>>>>>>> REPLACE',
+      '<<<<<<< SEARCH',
+      '  return false;',
+      '=======',
+      "  if (req.url === '/api/ping') { res.end('pong'); return true; }",
+      '  return false;',
+      '>>>>>>> REPLACE',
+    ].join('\n');
+
+    const parsedMulti = parseSearchReplaceBlocks(multiHunkRaw);
+    expect(parsedMulti).toHaveLength(1);
+    expect(parsedMulti[0]!.edits).toHaveLength(2);
+    applySearchReplacePatches(patchWs, parsedMulti, new Set(['tests/acceptance.test.mjs']));
+    const patchedServer = fs.readFileSync(path.join(patchWs, 'src/server.mjs'), 'utf8');
+    expect(patchedServer).toContain("res.end('healthy');");
+    expect(patchedServer).toContain("req.url === '/api/ping'");
+
+    // 3. End-to-end DirectApiAgentRunner self-correction when LLM still emits a non-matching SEARCH block
+    let llmCalls = 0;
+    let secondPromptSawExactOnDiskFile = false;
+    const mockLlm = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += String(c);
+      });
+      req.on('end', () => {
+        llmCalls += 1;
+        const payload = JSON.parse(body) as { messages: { role: string; content: string }[] };
+        const userMsg = payload.messages.find((m) => m.role === 'user')?.content ?? '';
+        let replyText: string;
+        if (llmCalls === 1) {
+          // Valid new file + broken SEARCH patch against hallucinated line in src/server.mjs
+          replyText = [
+            'SUMMARY: Add market order endpoint',
+            '<<<FILE: src/orders.mjs>>>',
+            '/** Market order service */\nexport function submitMarketOrder() { return { ok: true }; }\n',
+            '<<<END_FILE>>>',
+            'FILE: src/server.mjs',
+            '<<<<<<< SEARCH',
+            '  // THIS LINE DOES NOT EXIST IN src/server.mjs',
+            '  legacyRouter.dispatch(req, res);',
+            '=======',
+            '  submitMarketOrder();',
+            '>>>>>>> REPLACE',
+          ].join('\n');
+        } else {
+          secondPromptSawExactOnDiskFile =
+            userMsg.includes('CURRENT ON-DISK FILE: src/server.mjs') &&
+            userMsg.includes("res.end('healthy');");
+          replyText = [
+            'SUMMARY: Updated src/server.mjs against exact on-disk source',
+            '<<<FILE: src/server.mjs>>>',
+            [
+              '/** Core HTTP router with orders */',
+              "import { submitMarketOrder } from './orders.mjs';",
+              'export function handleApiRequest(req, res) {',
+              "  if (req.url === '/api/orders') { res.end(JSON.stringify(submitMarketOrder())); return true; }",
+              "  if (req.url === '/api/health') { res.writeHead(200); res.end('healthy'); return true; }",
+              '  return false;',
+              '}',
+            ].join('\n'),
+            '<<<END_FILE>>>',
+          ].join('\n');
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: replyText }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 200, completion_tokens: 120 },
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()));
+    const port = (mockLlm.address() as { port: number }).port;
+    const dataDir = makeTempDir('ff-patch-srv-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'ws'),
+    });
+
+    try {
+      app.db.upsertRunnerConfig({
+        runnerId: 'api-cn',
+        apiKey: 'ark-patch-heal-key',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        model: 'ark-code-latest',
+        enabled: true,
+      });
+
+      const res = await app.runners.get('api-cn').runTask({
+        role: 'fullstack-coder',
+        stageId: 'S4_BUILD_HEAL',
+        projectName: '虚拟币官网',
+        slug: 'crypto-portal',
+        requirement: '支持市价单与健康检查',
+        iterationNo: 1,
+        profile: getProfileById('web-fullstack')!,
+        workspacePath: patchWs,
+        lockedTestFiles: ['tests/acceptance.test.mjs'],
+      });
+
+      expect(llmCalls).toBe(2);
+      expect(secondPromptSawExactOnDiskFile).toBe(true);
+      expect(res.filesWritten).toEqual(expect.arrayContaining(['src/orders.mjs', 'src/server.mjs']));
+      expect(fs.readFileSync(path.join(patchWs, 'src/server.mjs'), 'utf8')).toContain(
+        "req.url === '/api/orders'"
+      );
+      expect(fs.readFileSync(path.join(patchWs, 'src/orders.mjs'), 'utf8')).toContain(
+        'submitMarketOrder'
+      );
+    } finally {
+      mockLlm.close();
+      await app.gracefulShutdown('test-done');
+    }
+  });
 });

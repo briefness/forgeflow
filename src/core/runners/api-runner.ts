@@ -728,7 +728,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       '<<<FILE: relative/path/to/file.ext>>>',
       '<complete raw file content — NEVER use placeholders like "// TODO" or "// rest unchanged", do NOT wrap inside triple backticks, and do NOT put <<<<<<< SEARCH markers inside <<<FILE>>> blocks>',
       '<<<END_FILE>>>',
-      'Alternatively, when modifying a small region of an existing file, output standalone Aider SEARCH/REPLACE blocks (`FILE: existing/file.ts` followed by `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`) OUTSIDE of <<<FILE>>> blocks.',
+      'Alternatively, when modifying a small region of an existing file whose --- FILE: ... --- block is shown verbatim below, output standalone Aider SEARCH/REPLACE blocks (`FILE: existing/file.ts` followed by `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`) OUTSIDE of <<<FILE>>> blocks. Every line in `<<<<<<< SEARCH` MUST match the current file contents verbatim; if rewriting multiple sections or unsure of exact surrounding lines, output the complete `<<<FILE: path>>>...<<<END_FILE>>>` block instead.',
     ].join('\n');
 
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
@@ -865,14 +865,137 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
     }
 
+    const normalizeDeliverableRel = (rawRel: string): string =>
+      path
+        .normalize(rawRel)
+        .replace(/^(\.\.[/\\])+/, '')
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '');
+
     const written: string[] = [];
-    if (parsed.patches.length > 0) {
-      const patched = applySearchReplacePatches(ctx.workspacePath, parsed.patches, lockedSet);
-      for (const p of patched) {
-        ctx.onLog?.(`✎ 已应用增量补丁：${p}\n`, 'stdout');
+    const fullFileSet = new Set(parsed.files.map((f) => normalizeDeliverableRel(f.path)));
+    // Full-file <<<FILE>>> blocks already contain the authoritative complete file and supersede any patch on the same path
+    const effectivePatches = parsed.patches.filter(
+      (p) => !fullFileSet.has(normalizeDeliverableRel(p.path))
+    );
+
+    if (effectivePatches.length > 0) {
+      const failedPatches: { patch: (typeof effectivePatches)[number]; errorMessage: string }[] = [];
+      for (const patch of effectivePatches) {
+        try {
+          const patched = applySearchReplacePatches(ctx.workspacePath, [patch], lockedSet);
+          for (const p of patched) {
+            ctx.onLog?.(`✎ 已应用增量补丁：${p}\n`, 'stdout');
+            if (!written.includes(p)) written.push(p);
+          }
+        } catch (patchErr) {
+          const errMsg = patchErr instanceof Error ? patchErr.message : String(patchErr);
+          if (errMsg.startsWith('PATCH_')) {
+            failedPatches.push({ patch, errorMessage: errMsg });
+          } else {
+            throw patchErr;
+          }
+        }
       }
-      written.push(...patched);
+
+      if (failedPatches.length > 0) {
+        const failedNames = failedPatches.map((f) => f.patch.path).join(', ');
+        ctx.onLog?.(
+          `⚠ 增量补丁未精确匹配磁盘最新源码（${failedNames}），正在载入目标文件完整源码自动纠偏 (1/1)...\n`,
+          'stderr'
+        );
+
+        const targetSnapshots: string[] = [];
+        for (const failed of failedPatches) {
+          const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(
+            ctx.workspacePath,
+            failed.patch.path,
+            lockedSet
+          );
+          const attemptedHunks = failed.patch.edits
+            .map(
+              (ed, idx) =>
+                `Attempted Edit #${idx + 1}:\n<<<<<<< SEARCH\n${ed.search}\n=======\n${ed.replace}\n>>>>>>> REPLACE`
+            )
+            .join('\n\n');
+          if (fs.existsSync(absPath)) {
+            const currentOnDisk = redactSecrets(fs.readFileSync(absPath, 'utf8')).slice(0, 48_000);
+            targetSnapshots.push(
+              `FAILED PATCH TARGET: ${normalized}\nError: ${failed.errorMessage}\n\n${attemptedHunks}\n\n--- CURRENT ON-DISK FILE: ${normalized} ---\n${currentOnDisk}\n--- END FILE ---`
+            );
+          } else {
+            targetSnapshots.push(
+              `FAILED PATCH TARGET: ${normalized}\nError: ${failed.errorMessage} (file does not exist on disk yet — create it with <<<FILE: ${normalized}>>>...<<<END_FILE>>>)\n\n${attemptedHunks}`
+            );
+          }
+        }
+
+        const patchRetryPrompt = [
+          `You are role "${ctx.role}" in stage "${ctx.stageId}" for project "${ctx.projectName}".`,
+          ctx.slice ? `Active Slice: ${ctx.slice.id} — ${ctx.slice.title}\n${ctx.slice.description}` : '',
+          ctx.repairContext
+            ? `Active Repair (${ctx.repairContext.gateLayer}):\n${ctx.repairContext.errorOutput.slice(0, 3000)}`
+            : '',
+          lockedSet.size > 0 ? `LOCKED FILES (DO NOT OUTPUT): ${[...lockedSet].join(', ')}` : '',
+          '\n[SYSTEM PATCH AUTO-CORRECTION]: One or more of your SEARCH/REPLACE patches did not match the current on-disk file contents.',
+          'Inspect the exact CURRENT ON-DISK FILE contents below, integrate your intended changes cleanly, and output the COMPLETE updated file(s) using `<<<FILE: path>>>...<<<END_FILE>>>` (do NOT use SEARCH/REPLACE or `// TODO` placeholders in this retry):',
+          '',
+          targetSnapshots.join('\n\n'),
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const patchRetryRes = await this.callProvider(
+          effectiveKey,
+          eff.baseUrl,
+          eff.model,
+          systemPrompt,
+          patchRetryPrompt,
+          ctx.signal,
+          ctx.onLog,
+          { reasoningEffort }
+        );
+        rawText = `${rawText}\n${patchRetryRes.text}`;
+        usage = {
+          inputTokens: usage.inputTokens + patchRetryRes.usage.inputTokens,
+          outputTokens: usage.outputTokens + patchRetryRes.usage.outputTokens,
+          estimatedCostUsd: Number(
+            (usage.estimatedCostUsd + patchRetryRes.usage.estimatedCostUsd).toFixed(4)
+          ),
+        };
+
+        const healed = filterLockedDeliverables(parseStructuredJson(patchRetryRes.text), true);
+        if (healed.files.length === 0 && healed.patches.length === 0) {
+          throw new Error(failedPatches[0]!.errorMessage);
+        }
+        const healedFileSet = new Set(healed.files.map((f) => normalizeDeliverableRel(f.path)));
+        const healedPatches = healed.patches.filter(
+          (p) => !healedFileSet.has(normalizeDeliverableRel(p.path))
+        );
+        if (healedPatches.length > 0) {
+          const patched = applySearchReplacePatches(ctx.workspacePath, healedPatches, lockedSet);
+          for (const p of patched) {
+            ctx.onLog?.(`✎ 已应用纠偏增量补丁：${p}\n`, 'stdout');
+            if (!written.includes(p)) written.push(p);
+          }
+        }
+        // Merge healed full files into parsed.files (overriding any earlier entry for the same path)
+        const mergedMap = new Map<string, { path: string; content: string }>();
+        for (const f of parsed.files) {
+          mergedMap.set(normalizeDeliverableRel(f.path), f);
+        }
+        for (const f of healed.files) {
+          mergedMap.set(normalizeDeliverableRel(f.path), f);
+        }
+        parsed = {
+          ...parsed,
+          summary: parsed.summary || healed.summary,
+          rootCause: parsed.rootCause ?? healed.rootCause,
+          files: [...mergedMap.values()],
+        };
+      }
     }
+
     for (const file of parsed.files) {
       const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(
         ctx.workspacePath,

@@ -29,11 +29,16 @@ export interface CliRunnerOptions {
 const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
 const CONTEXT_SKIPPED_PIPELINE_FILES = new Set([
   '.pipeline/design-spec.json',
+  '.pipeline/design-tokens.figma.json',
+  '.pipeline/design.figma.svg',
   '.pipeline/test-lock.json',
   '.pipeline/quality-scorecard.json',
+  '.pipeline/quality-report.json',
   '.pipeline/code-review.json',
   '.pipeline/verification-report.json',
   '.pipeline/brownfield-baseline.json',
+  '.pipeline/s4-progress.json',
+  '.pipeline/stack.json',
 ]);
 const DOC_STAGE_PRIORITY_FILES = [
   '.pipeline/lessons-learned.md',
@@ -237,8 +242,8 @@ export class CliAgentRunner implements AgentRunner {
  */
 export function buildWorkspaceContextSnapshot(
   workspacePath: string,
-  maxChars = 72_000,
-  options?: { stageId?: StageId; role?: AgentRole }
+  maxChars = 160_000,
+  options?: { stageId?: StageId; role?: AgentRole; focusHint?: string }
 ): string {
   if (!fs.existsSync(workspacePath)) return '';
 
@@ -309,7 +314,16 @@ export function buildWorkspaceContextSnapshot(
   };
 
   if (isCodeStage) {
-    for (const head of ['package.json', '.pipeline/03-tasks.json', '.pipeline/acceptance-scenarios.json']) {
+    // 0. Files explicitly referenced in slice objective or compiler/test stack trace come first!
+    if (options?.focusHint) {
+      const lowerHint = options.focusHint.toLowerCase();
+      for (const f of allFiles) {
+        if (!f.startsWith('.pipeline/') && lowerHint.includes(f.toLowerCase())) {
+          pushUnique(f);
+        }
+      }
+    }
+    for (const head of ['package.json', 'AGENTS.md', '.pipeline/02-spec.md', '.pipeline/03-tasks.json']) {
       pushUnique(head);
     }
     for (const f of allFiles) {
@@ -317,6 +331,24 @@ export function buildWorkspaceContextSnapshot(
     }
     for (const f of allFiles) {
       if (f.startsWith('migrations/') || f === '.pipeline/schema.sql') pushUnique(f);
+    }
+    // Prioritize core executable runtime code (src/, backend/, app/, lib/, server/) BEFORE static assets/docs
+    // so multi-file modular repositories never starve `src/server.mjs` behind `DESIGN.md` or `public/styles.css`!
+    for (const f of allFiles) {
+      if (
+        /^(?:src|backend|app|lib|server)\//.test(f) &&
+        sourceExts.has(path.extname(f).toLowerCase())
+      ) {
+        pushUnique(f);
+      }
+    }
+    for (const f of allFiles) {
+      if (
+        f.startsWith('public/') &&
+        ['.js', '.mjs', '.ts', '.tsx', '.vue'].includes(path.extname(f).toLowerCase())
+      ) {
+        pushUnique(f);
+      }
     }
     for (const f of allFiles) {
       if (!f.startsWith('.pipeline/') && sourceExts.has(path.extname(f).toLowerCase())) {
@@ -340,8 +372,12 @@ export function buildWorkspaceContextSnapshot(
     }
   }
 
+  const omittedSourceFiles: string[] = [];
   for (const rel of prioritized) {
-    if (budget <= 400) break;
+    if (budget <= 400) {
+      if (!rel.startsWith('.pipeline/')) omittedSourceFiles.push(rel);
+      continue;
+    }
     const abs = path.join(workspacePath, rel);
     const stat = fs.statSync(abs);
     if (stat.size > 96 * 1024) continue;
@@ -351,14 +387,23 @@ export function buildWorkspaceContextSnapshot(
       maxClip = options?.role === 'repair-engineer' ? 10_000 : 20_000;
     } else if (!rel.startsWith('.pipeline/')) {
       // Never truncate runnable source, migration, or locked acceptance test files mid-file during coding/repair!
-      maxClip = 36_000;
+      maxClip = 48_000;
     }
     const clipped =
       content.length > maxClip ? `${content.slice(0, maxClip)}\n/* ...truncated... */` : content;
     const block = `\n--- FILE: ${rel} ---\n${clipped}\n--- END FILE ---`;
-    if (block.length > budget) continue;
+    if (block.length > budget) {
+      if (!rel.startsWith('.pipeline/')) omittedSourceFiles.push(rel);
+      continue;
+    }
     lines.push(block);
     budget -= block.length;
+  }
+
+  if (omittedSourceFiles.length > 0) {
+    lines.push(
+      `\n[Snapshot Budget Notice: Omitted files: ${omittedSourceFiles.join(', ')} — NEVER emit blind SEARCH/REPLACE blocks for omitted files.]`
+    );
   }
 
   return lines.join('\n');
@@ -504,10 +549,23 @@ export function buildStagePrompt(
   }
 
   if (options?.includeWorkspaceSnapshot) {
-    const snapshot = buildWorkspaceContextSnapshot(ctx.workspacePath, 72_000, {
-      stageId: ctx.stageId,
-      role: ctx.role,
-    });
+    const isCodeStageSnapshot =
+      ctx.stageId === 'S3_TASKS_TESTS' ||
+      ctx.stageId === 'S4_BUILD_HEAL' ||
+      ctx.stageId === 'S5_STAGE_VERIFY' ||
+      ctx.stageId === 'S6_DEPLOY_VERIFY';
+    const focusHint = [ctx.slice?.title, ctx.slice?.description, ctx.repairContext?.errorOutput]
+      .filter(Boolean)
+      .join('\n');
+    const snapshot = buildWorkspaceContextSnapshot(
+      ctx.workspacePath,
+      isCodeStageSnapshot ? 160_000 : 72_000,
+      {
+        stageId: ctx.stageId,
+        role: ctx.role,
+        focusHint,
+      }
+    );
     if (snapshot) {
       lines.push(snapshot);
     }
