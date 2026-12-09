@@ -368,6 +368,53 @@ export function listAllMotionPresets(): MotionProfile[] {
   return Object.values(MOTION_PRESETS);
 }
 
+export type MotionBudgetTier = 'showcase-3d' | 'functional-product' | 'precision-minimal';
+
+export interface MotionBudgetGuide {
+  tier: MotionBudgetTier;
+  label: string;
+  directive: string;
+}
+
+/**
+ * Classifies a product requirement into a strict 3-tier Motion & 3D Restraint Budget
+ * so 3D/WebGL and interactive primitives enhance UX rather than turning data/admin UIs into noisy "Christmas trees".
+ */
+export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide {
+  const lower = requirement.toLowerCase();
+  if (
+    /后台|管理系统|erp|财务|账单|报表|审批|医疗|挂号|库存|表单|录入|运维|日志|pos|admin|backoffice|billing|accounting|medical/.test(
+      lower
+    ) &&
+    !/官网|落地页|landing|showcase|3d|展厅/.test(lower)
+  ) {
+    return {
+      tier: 'precision-minimal',
+      label: 'Tier C · 高密度专业克制档 (Precision Minimal)',
+      directive:
+        'Motion Restraint Budget [precision-minimal]: This is a high-density operational/data/form tool — ZERO decorative 3D/WebGL canvases, ZERO [data-ff-beam] spinning borders, ZERO [data-ff-tilt] 3D cards, ZERO [data-ff-marquee], and ZERO [data-ff-magnetic] buttons. Use ONLY crisp functional transitions (80–160ms state feedback, animateFlipLayout for list updates, tabular-nums for metrics).',
+    };
+  }
+  if (
+    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|3d|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|landing|hero|showcase|portfolio|studio/.test(
+      lower
+    )
+  ) {
+    return {
+      tier: 'showcase-3d',
+      label: 'Tier A · 品牌首屏 3D 舞台档 (Showcase 3D)',
+      directive:
+        'Motion Restraint Budget [showcase-3d]: Brand/Hero showcase — allow AT MOST ONE (<= 1) 3D/WebGL centerpiece above the fold (choose ONE of mountWebglStage({ preset: "prism" | "aurora" | "cosmos" }), mountInteractiveGlobe, or a same-origin local Three.js scene — NEVER stack multiple 3D canvases on one page!), <= 2 [data-ff-beam] focal panels, [data-ff-spotlight] on Bento cards, [data-ff-magnetic] ONLY on the single primary Hero CTA, and NEVER put [data-ff-tilt]/[data-ff-magnetic] on <form>, <input>, <table>, or secondary/destructive buttons.',
+    };
+  }
+  return {
+    tier: 'functional-product',
+    label: 'Tier B · 功能优先体验档 (Functional Product)',
+    directive:
+      'Motion Restraint Budget [functional-product]: Interactive product workspace — prioritize functional clarity (animateFlipLayout for list filter/sort/insert, withViewTransition for tab/view switches, [data-ff-ticker] for KPIs, subtle [data-ff-spotlight] hover feedback). Do NOT inject unrequested 3D globes/WebGL shaders unless directly visualizing real spatial/network data; <= 1 [data-ff-beam] max, and NEVER put [data-ff-tilt]/[data-ff-magnetic] on <form>, <input>, <table>, or destructive buttons.',
+  };
+}
+
 export function selectMotionProfile(
   requirement: string,
   archetypeId: DesignArchetypeId
@@ -3486,7 +3533,18 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
     regex: /font-size\s*:[^;}\n]*(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)/i,
     detail: '检测到失控巨型字号（>=5rem / >=70px / >=7vw），会撑爆首屏视口并造成中文单字孤行；H1 请控制在 clamp(2rem, 3.6vw, 3.25rem) 以内',
   },
+  {
+    rule: 'SLOP_HOSTILE_CONTROL_MOTION',
+    regex:
+      /<(?:form|table|thead|tbody|tr|input|textarea|select)\b[^>]*\bdata-ff-(?:tilt|magnetic)\b|<button\b[^>]*\bdata-ff-magnetic\b[^>]*>[^<]*(?:删除|移除|清空|注销|取消|delete|remove|destroy|cancel)/i,
+    detail: '检测到在表单/表格/输入框或危险删除/取消按钮上滥用 3D 倾斜（data-ff-tilt）或磁吸（data-ff-magnetic），严重干扰输入与点击精度',
+  },
 ];
+
+function countRegexMatches(source: string, pattern: RegExp): number {
+  const matches = source.match(pattern);
+  return matches ? matches.length : 0;
+}
 
 /**
  * Deterministic zero-cost Anti-Slop static audit on frontend UI files.
@@ -3533,6 +3591,15 @@ export function runAntiSlopAudit(
       if (rule.regex.test(content)) {
         findings.push({ file: rel, rule: rule.rule, detail: rule.detail });
       }
+    }
+    const beamCount = countRegexMatches(content, /\bdata-ff-beam\b/g);
+    const marqueeCount = countRegexMatches(content, /\bdata-ff-marquee\b/g);
+    if (beamCount > 3 || marqueeCount > 2) {
+      findings.push({
+        file: rel,
+        rule: 'SLOP_EXCESSIVE_MOTION_OVERLOAD',
+        detail: `检测到“圣诞树式”动效堆砌（data-ff-beam=${beamCount} 处 / data-ff-marquee=${marqueeCount} 处）；单页流光边框请控制在 <= 2 处、跑马灯 <= 1 处，保持视觉焦点克制`,
+      });
     }
   }
   return findings;

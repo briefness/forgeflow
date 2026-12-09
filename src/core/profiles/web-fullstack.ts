@@ -6,7 +6,12 @@ import {
   buildRecursiveTypecheckScript,
   buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
-import { buildGlobe3dJs, buildMotionKitCss, buildMotionKitJs } from './motion-kit-template.js';
+import {
+  buildGlobe3dJs,
+  buildMotionKitCss,
+  buildMotionKitJs,
+  buildWebglStageJs,
+} from './motion-kit-template.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -856,6 +861,7 @@ export function createEmptyStateNode(text = '暂无记录，可在上方输入�
     written.push(writeFileEnsure(workspacePath, 'public/motion-kit.css', buildMotionKitCss()));
     written.push(writeFileEnsure(workspacePath, 'public/motion-kit.js', buildMotionKitJs()));
     written.push(writeFileEnsure(workspacePath, 'public/globe-3d.js', buildGlobe3dJs()));
+    written.push(writeFileEnsure(workspacePath, 'public/webgl-stage.js', buildWebglStageJs()));
 
     written.push(
       writeFileEnsure(
@@ -958,13 +964,13 @@ mountDetailView();
   <link rel="stylesheet" href="/motion-kit.css">
 </head>
 <body>
-  <main data-ff-spotlight>
+  <main>
     <h1>{{APP_TITLE}}</h1>
     <div id="net-status" role="status" aria-live="polite"></div>
     <form id="item-form" action="/api/items" method="POST">
       <label for="item-title">标题</label>
       <input id="item-title" name="title" type="text" required maxlength="120" placeholder="输入记录标题" />
-      <button id="submit-btn" type="submit" data-ff-magnetic>创建记录</button>
+      <button id="submit-btn" type="submit">创建记录</button>
     </form>
     <ul id="item-list"></ul>
   </main>
@@ -1010,6 +1016,7 @@ const STATIC_ASSETS = Object.freeze({
   '/components.js': { file: 'components.js', type: 'text/javascript; charset=utf-8' },
   '/motion-kit.js': { file: 'motion-kit.js', type: 'text/javascript; charset=utf-8' },
   '/globe-3d.js': { file: 'globe-3d.js', type: 'text/javascript; charset=utf-8' },
+  '/webgl-stage.js': { file: 'webgl-stage.js', type: 'text/javascript; charset=utf-8' },
   '/motion-kit.css': { file: 'motion-kit.css', type: 'text/css; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
 });
@@ -1020,9 +1027,16 @@ const PUBLIC_MIME_MAP = Object.freeze({
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml; charset=utf-8',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.wasm': 'application/wasm',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
 });
 
-function resolveSafePublicTextAsset(pathname) {
+function resolveSafePublicAsset(pathname) {
   if (!pathname || pathname === '/' || pathname.endsWith('.html')) return null;
   const ext = path.extname(pathname).toLowerCase();
   const mime = Object.hasOwn(PUBLIC_MIME_MAP, ext) ? PUBLIC_MIME_MAP[ext] : null;
@@ -1105,9 +1119,9 @@ function tryServePublicAsset(req, res, pathname) {
     return true;
   }
   if (!pathname.startsWith('/api/')) {
-    const subAsset = resolveSafePublicTextAsset(pathname);
+    const subAsset = resolveSafePublicAsset(pathname);
     if (subAsset) {
-      sendCacheableText(req, res, subAsset.type, fs.readFileSync(subAsset.absPath, 'utf8'));
+      sendCacheableText(req, res, subAsset.type, fs.readFileSync(subAsset.absPath));
       return true;
     }
   }

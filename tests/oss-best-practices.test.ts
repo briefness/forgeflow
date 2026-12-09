@@ -1758,26 +1758,55 @@ try {
       requirement: '带 3D 星球、聚光灯卡片、数字跳动与弹簧物理交互的 Web3 官网',
     });
 
-    expect(written).toEqual(expect.arrayContaining(['public/motion-kit.css', 'public/motion-kit.js']));
-    expect(fs.readFileSync(path.join(motionWs, 'AGENTS.md'), 'utf8')).toContain('public/motion-kit.js');
+    expect(written).toEqual(
+      expect.arrayContaining(['public/motion-kit.css', 'public/motion-kit.js', 'public/webgl-stage.js'])
+    );
+    expect(fs.readFileSync(path.join(motionWs, 'AGENTS.md'), 'utf8')).toContain('public/webgl-stage.js');
 
-    // Verify typecheck + quality gate + adversarial audit all pass with 0 blockers/warnings
+    // Domain Motion Restraint Budget & Anti-Slop Motion Abuse Detection
+    const { deriveMotionBudgetGuide, runAntiSlopAudit } = await import('../src/core/design-system.js');
+    expect(deriveMotionBudgetGuide('做一个虚拟币 Web3 品牌官网').tier).toBe('showcase-3d');
+    expect(deriveMotionBudgetGuide('开发一个团队任务看板').tier).toBe('functional-product');
+    expect(deriveMotionBudgetGuide('开发一个企业财务报销与账单管理后台').tier).toBe('precision-minimal');
+
+    const abusedWs = makeTempDir('ff-motion-abuse-');
+    fs.mkdirSync(path.join(abusedWs, 'public'), { recursive: true });
+    fs.writeFileSync(
+      path.join(abusedWs, 'public/index.html'),
+      [
+        '<main>',
+        '  <div data-ff-beam>1</div><div data-ff-beam>2</div><div data-ff-beam>3</div><div data-ff-beam>4</div>',
+        '  <form data-ff-tilt><input type="text" /><button data-ff-magnetic>删除记录</button></form>',
+        '</main>',
+      ].join('\n'),
+      'utf8'
+    );
+    const abuseFindings = runAntiSlopAudit(abusedWs);
+    expect(abuseFindings.some((f) => f.rule === 'SLOP_HOSTILE_CONTROL_MOTION')).toBe(true);
+    expect(abuseFindings.some((f) => f.rule === 'SLOP_EXCESSIVE_MOTION_OVERLOAD')).toBe(true);
+
+    // Verify typecheck + quality gate + adversarial audit all pass with 0 blockers/warnings on clean scaffold
     execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: motionWs, stdio: 'pipe' });
     execFileSync(process.execPath, ['scripts/migrate.mjs'], { cwd: motionWs, stdio: 'pipe' });
     const score = evaluateWorkspaceQuality(motionWs, 'web');
     expect(score.passed).toBe(true);
+    expect(score.codeQualityScore).toBe(100);
     expect(score.blockers).toHaveLength(0);
     expect(runDeterministicAdversarialAudit(motionWs)).toHaveLength(0);
 
-    // Extra nested public/js/*.js module served safely via resolveSafePublicTextAsset
+    // Binary .glb 3D asset & nested public/js/*.js module served safely without UTF-8 corruption
+    fs.mkdirSync(path.join(motionWs, 'public/models'), { recursive: true });
+    const sampleGlbBytes = Buffer.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0xff, 0xfe]);
+    fs.writeFileSync(path.join(motionWs, 'public/models/prism.glb'), sampleGlbBytes);
+
     fs.mkdirSync(path.join(motionWs, 'public/js'), { recursive: true });
     fs.writeFileSync(
       path.join(motionWs, 'public/js/hero-globe.js'),
       [
-        "import { initMotionKit, mountInteractiveGlobe, animateSpring } from '/motion-kit.js';",
+        "import { initMotionKit, mountWebglStage, animateSpring } from '/motion-kit.js';",
         'initMotionKit();',
         "const canvas = document.getElementById('globe-canvas');",
-        'if (canvas) mountInteractiveGlobe(canvas, { dotCount: 160 });',
+        "if (canvas) window.__disposeStage = mountWebglStage(canvas, { preset: 'prism' });",
         'animateSpring(0, 100, (v) => { window.__springSettled = Math.round(v); });',
       ].join('\n'),
       'utf8'
@@ -1826,6 +1855,12 @@ try {
       expect(cssRes.status).toBe(200);
       const jsRes = await fetch(`${baseUrl}/motion-kit.js`);
       expect(jsRes.status).toBe(200);
+      const webglRes = await fetch(`${baseUrl}/webgl-stage.js`);
+      expect(webglRes.status).toBe(200);
+      const glbRes = await fetch(`${baseUrl}/models/prism.glb`);
+      expect(glbRes.status).toBe(200);
+      expect(glbRes.headers.get('content-type')).toBe('model/gltf-binary');
+      expect(Buffer.from(await glbRes.arrayBuffer()).equals(sampleGlbBytes)).toBe(true);
       const subJsRes = await fetch(`${baseUrl}/js/hero-globe.js`);
       expect(subJsRes.status).toBe(200);
       const traversalRes = await fetch(`${baseUrl}/%2e%2e/package.json`);
@@ -1856,17 +1891,20 @@ try {
             motionReady: boolean;
             revealed: boolean;
             globeRendered: boolean;
+            rendererMode: string;
             springVal: number;
             tickerText: string;
           }>(`({
             motionReady: document.documentElement.classList.contains('ff-motion-ready'),
             revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
             globeRendered: (document.getElementById('globe-canvas')?.width ?? 0) >= 260,
+            rendererMode: document.getElementById('globe-canvas')?.dataset?.ffRenderer ?? '',
             springVal: Number(window.__springSettled ?? 0),
             tickerText: document.getElementById('price-ticker')?.textContent ?? '',
           })`);
 
           expect(runtimeMotionState.globeRendered).toBe(true);
+          expect(['webgl', 'canvas2d-fallback']).toContain(runtimeMotionState.rendererMode);
           expect(runtimeMotionState.revealed).toBe(true);
           expect(runtimeMotionState.springVal).toBeGreaterThanOrEqual(80);
           expect(runtimeMotionState.tickerText).toContain('$67,240.50');
