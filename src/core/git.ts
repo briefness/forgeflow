@@ -209,12 +209,60 @@ export async function commitAllAsync(workspacePath: string, message: string): Pr
   return runGitAsync(workspacePath, ['rev-parse', 'HEAD']);
 }
 
+function formatUntrackedFilesAsUnifiedDiff(
+  workspacePath: string,
+  untrackedRelPaths: string[]
+): string {
+  const chunks: string[] = [];
+  for (const rel of untrackedRelPaths) {
+    const cleanRel = rel.trim().replace(/\\/g, '/');
+    if (!cleanRel || cleanRel.startsWith('.pipeline/')) continue;
+    const abs = path.join(workspacePath, cleanRel);
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 256 * 1024) continue;
+      const buf = fs.readFileSync(abs);
+      if (buf.includes(0)) continue;
+      const lines = buf.toString('utf8').split('\n');
+      if (lines.length > 0 && lines[lines.length - 1] === '') {
+        lines.pop();
+      }
+      chunks.push(
+        [
+          `diff --git a/${cleanRel} b/${cleanRel}`,
+          'new file mode 100644',
+          '--- /dev/null',
+          `+++ b/${cleanRel}`,
+          `@@ -0,0 +1,${lines.length} @@`,
+          ...lines.map((l) => `+${l}`),
+        ].join('\n')
+      );
+    } catch {
+      // Ignore transient unreadable untracked file
+    }
+  }
+  return chunks.join('\n');
+}
+
 export function getWorkingDiff(workspacePath: string): string {
   try {
     ensureGitRepo(workspacePath);
-    const diff = runGit(workspacePath, ['diff', '--no-color', '--', '.', ':(exclude).pipeline']);
-    if (diff) return diff;
-    return runGit(workspacePath, ['diff', '--cached', '--no-color', '--', '.', ':(exclude).pipeline']);
+    let diff = runGit(workspacePath, ['diff', '--no-color', '--', '.', ':(exclude).pipeline']);
+    if (!diff) {
+      diff = runGit(workspacePath, ['diff', '--cached', '--no-color', '--', '.', ':(exclude).pipeline']);
+    }
+    const untrackedRaw = runGit(workspacePath, [
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '--',
+      '.',
+      ':(exclude).pipeline',
+    ]);
+    const untrackedDiff = untrackedRaw
+      ? formatUntrackedFilesAsUnifiedDiff(workspacePath, untrackedRaw.split('\n'))
+      : '';
+    return [diff, untrackedDiff].filter(Boolean).join('\n');
   } catch {
     return '';
   }
@@ -223,22 +271,35 @@ export function getWorkingDiff(workspacePath: string): string {
 export async function getWorkingDiffAsync(workspacePath: string): Promise<string> {
   try {
     await ensureGitRepoAsync(workspacePath);
-    const diff = await runGitAsync(workspacePath, [
+    let diff = await runGitAsync(workspacePath, [
       'diff',
       '--no-color',
       '--',
       '.',
       ':(exclude).pipeline',
     ]);
-    if (diff) return diff;
-    return await runGitAsync(workspacePath, [
-      'diff',
-      '--cached',
-      '--no-color',
+    if (!diff) {
+      diff = await runGitAsync(workspacePath, [
+        'diff',
+        '--cached',
+        '--no-color',
+        '--',
+        '.',
+        ':(exclude).pipeline',
+      ]);
+    }
+    const untrackedRaw = await runGitAsync(workspacePath, [
+      'ls-files',
+      '--others',
+      '--exclude-standard',
       '--',
       '.',
       ':(exclude).pipeline',
     ]);
+    const untrackedDiff = untrackedRaw
+      ? formatUntrackedFilesAsUnifiedDiff(workspacePath, untrackedRaw.split('\n'))
+      : '';
+    return [diff, untrackedDiff].filter(Boolean).join('\n');
   } catch {
     return '';
   }
@@ -249,6 +310,9 @@ export function restoreFilesFromHead(workspacePath: string, relativeFiles: strin
   try {
     ensureGitRepo(workspacePath);
     runGit(workspacePath, ['checkout', 'HEAD', '--', ...relativeFiles]);
+    if (relativeFiles.includes('.')) {
+      runGit(workspacePath, ['clean', '-fd', '--', '.', ':(exclude).pipeline']);
+    }
   } catch {
     // Ignore if HEAD does not exist yet
   }
@@ -262,6 +326,9 @@ export async function restoreFilesFromHeadAsync(
   try {
     await ensureGitRepoAsync(workspacePath);
     await runGitAsync(workspacePath, ['checkout', 'HEAD', '--', ...relativeFiles]);
+    if (relativeFiles.includes('.')) {
+      await runGitAsync(workspacePath, ['clean', '-fd', '--', '.', ':(exclude).pipeline']);
+    }
   } catch {
     // Ignore if HEAD does not exist yet
   }

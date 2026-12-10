@@ -324,6 +324,39 @@ export function isLikelyTransientFlake(errorOutput: string): boolean {
 }
 
 /**
+ * Extracts high-signal failure lines from verbose TAP / Node / compiler output
+ * (stripping `TAP version 13`, Node `ExperimentalWarning`, and passing `ok N -` lines)
+ * so episodic memory always preserves the actual failing assertion or stack message.
+ */
+export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): string {
+  const lines = rawError
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      if (/^TAP version \d+$/i.test(l)) return false;
+      if (/^\(node:\d+\)\s*ExperimentalWarning:/i.test(l)) return false;
+      if (/^\(Use `node --trace-warnings/i.test(l)) return false;
+      if (/^1\.\.\d+$/.test(l)) return false;
+      if (/^ok \d+\b/i.test(l)) return false;
+      if (/^#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b/i.test(l)) return false;
+      return true;
+    });
+
+  if (lines.length === 0) {
+    return rawError.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+  }
+
+  const anchorIdx = lines.findIndex((l) =>
+    /^(?:not ok \d+\b|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|Error:|\[[A-Z0-9_-]+\])/i.test(
+      l
+    )
+  );
+  const startIdx = anchorIdx > 0 ? Math.max(0, anchorIdx - 1) : 0;
+  return lines.slice(startIdx, startIdx + 8).join(' | ').slice(0, maxChars);
+}
+
+/**
  * Normalizes volatile runtime details (timestamps, temp file paths, UUIDs, ports, PIDs, durations)
  * so the same underlying bug hashes to a stable fingerprint across repair rounds.
  */
@@ -437,12 +470,14 @@ export class RepairLoopGuard {
       const excerptPrefix =
         item.loopVerdict === 'revert_band_aid'
           ? 'BAND_AID_REJECTED (previous superficial band-aid was auto-reverted — fix true root cause): '
-          : '';
+          : item.loopVerdict === 'revert_regression' && !item.errorSummary.startsWith('[REVERTED')
+            ? 'REGRESSION_REVERTED (previous patch broke an earlier gate and was rolled back — preserve existing passing tests!): '
+            : '';
       this.history.push({
         attemptNo: item.attemptNo,
         gateLayer: item.gateLayer,
         errorFingerprint: item.errorFingerprint,
-        errorExcerpt: `${excerptPrefix}${item.errorSummary}`.slice(0, 300),
+        errorExcerpt: extractSalientErrorExcerpt(`${excerptPrefix}${item.errorSummary}`, 320),
         rootCause: item.rootCause,
         stateHash: `persisted-${item.attemptNo}`,
         verdict: item.loopVerdict,
@@ -651,8 +686,14 @@ export class RepairLoopGuard {
     if (this.history.length === 0) return '';
     const lines = ['PREVIOUS REPAIR ATTEMPTS (DO NOT REPEAT THESE FAILED APPROACHES):'];
     for (const h of this.history) {
+      const outcomeLabel =
+        h.verdict === 'revert_regression'
+          ? `REVERTED because patch regressed ${h.gateLayer}`
+          : h.verdict === 'revert_band_aid'
+            ? 'REVERTED band-aid anti-pattern'
+            : 'still failed';
       lines.push(
-        `- Attempt #${h.attemptNo} [${h.gateLayer}, fp=${h.errorFingerprint}, verdict=${h.verdict}]: tried "${h.rootCause}" -> still failed (${h.errorExcerpt.slice(0, 160)})`
+        `- Attempt #${h.attemptNo} [${h.gateLayer}, fp=${h.errorFingerprint}, verdict=${h.verdict}]: tried "${h.rootCause}" -> ${outcomeLabel} (${h.errorExcerpt.slice(0, 260)})`
       );
     }
     return lines.join('\n');
@@ -671,7 +712,7 @@ export class RepairLoopGuard {
       attemptNo,
       gateLayer,
       errorFingerprint,
-      errorExcerpt: errorExcerpt.slice(0, 300),
+      errorExcerpt: extractSalientErrorExcerpt(errorExcerpt, 320),
       rootCause,
       stateHash,
       verdict,

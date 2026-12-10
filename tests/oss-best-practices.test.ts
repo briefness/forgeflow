@@ -1995,4 +1995,202 @@ try {
     expect(findFirstPublicHttpsReferenceUrl('局域网 https://192.168.1.10/ui')).toBeNull();
     expect(findFirstPublicHttpsReferenceUrl('本地 https://localhost:3000/')).toBeNull();
   });
+
+  it('recovers from S5 revert_regression across rounds with salient episodic memory, exposes committed code to S5 reviewer, and verifies form-free showcase SPAs', async () => {
+    const { buildAdversarialReviewPrompt } = await import('../src/core/code-reviewer.js');
+    const { commitAll } = await import('../src/core/git.js');
+    const { bootWorkspaceServer } = await import('../src/core/runtime-verifier.js');
+    const { runRealWebBrowserChecks } = await import('../src/core/web-browser-verifier.js');
+
+    // 1. S5 revert_regression rolls back bad Attempt #1 (including untracked file), injects salient L2_TEST failure, and succeeds on Attempt #2
+    const root = makeTempDir('ff-s5-revert-heal-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(root, 'ff.sqlite'),
+      workspacesRoot: path.join(root, 'workspaces'),
+    });
+    const builtin = app.runners.get('builtin-sandbox');
+    let seenS5Round2Memory = '';
+    let leakedUntrackedExistsInRound2 = true;
+
+    app.runners.register({
+      info: {
+        id: 's5-regress-then-heal',
+        name: 'S5 Regress Then Heal Sim',
+        kind: 'builtin',
+        available: true,
+        description: 'Regresses L2_TEST on S5 attempt 1, then fixes L3_E2E cleanly on attempt 2',
+        detail: 'test',
+      },
+      async runTask(ctx) {
+        const svcPath = path.join(ctx.workspacePath, 'src/service.mjs');
+        const repoPath = path.join(ctx.workspacePath, 'src/repository.mjs');
+        const leakedFile = path.join(ctx.workspacePath, 'src/untracked-bad-helper.mjs');
+        if (
+          ctx.stageId === 'S4_BUILD_HEAL' &&
+          ctx.role === 'repair-engineer' &&
+          ctx.repairContext?.gateLayer === 'L3_E2E'
+        ) {
+          if (ctx.repairContext.attemptNo === 1) {
+            // Break L2_TEST (repository createJob invariant tested in tests/acceptance.test.mjs) + create an untracked file
+            const brokenL2 = fs
+              .readFileSync(repoPath, 'utf8')
+              .replace("status: 'queued'", "status: 'broken_l2'");
+            fs.writeFileSync(repoPath, brokenL2, 'utf8');
+            fs.writeFileSync(leakedFile, 'export const leaked = true;\n', 'utf8');
+            return {
+              summary: 'ROOT_CAUSE: Bad S5 patch #1 that accidentally broke L2 repository unit test',
+              rootCause: 'Accidentally broke createJob status in repository.mjs',
+              filesWritten: ['src/repository.mjs', 'src/untracked-bad-helper.mjs'],
+              rawOutput: 'bad patch 1',
+            };
+          }
+          seenS5Round2Memory = ctx.repairContext.previousAttemptsDigest ?? '';
+          leakedUntrackedExistsInRound2 = fs.existsSync(leakedFile);
+          const healed = fs
+            .readFileSync(svcPath, 'utf8')
+            .replace("'x-custom-tag': 'missing-nosniff',", "'x-content-type-options': 'nosniff',");
+          fs.writeFileSync(svcPath, healed, 'utf8');
+          return {
+            summary: 'ROOT_CAUSE: Restored nosniff security header without touching L2 contracts',
+            rootCause: 'Restored X-Content-Type-Options: nosniff cleanly',
+            filesWritten: ['src/service.mjs'],
+            rawOutput: 'clean patch 2',
+          };
+        }
+
+        const res = await builtin.runTask(ctx);
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder' && fs.existsSync(svcPath)) {
+          // Inject an S5-only DAST header defect that passes S4 unit tests
+          const missingHeader = fs
+            .readFileSync(svcPath, 'utf8')
+            .replace("'x-content-type-options': 'nosniff',", "'x-custom-tag': 'missing-nosniff',");
+          fs.writeFileSync(svcPath, missingHeader, 'utf8');
+        }
+        return res;
+      },
+    });
+
+    try {
+      const proj = app.orchestrator.createProject({
+        name: 'S5 回滚续跑闭环测试',
+        requirement: '测试 S5 门禁倒退自动回滚并进入第 2 轮根因修复成功',
+        requestedProfileId: 'api-service',
+        runnerId: 's5-regress-then-heal',
+        maxRepairAttempts: 3,
+        requireGate1: false,
+        requireGate2: false,
+      });
+      const run = app.orchestrator.startRun(proj.id);
+      await app.orchestrator.waitForRunIdle(run.id);
+
+      const detail = app.orchestrator.getRunDetail(run.id)!;
+      expect(detail.run.status, detail.run.errorMessage ?? '').toBe('completed');
+      const s5Repairs = detail.repairs.filter((r) => r.sliceId === 'S5_VERIFY');
+      expect(s5Repairs.length).toBe(2);
+      expect(s5Repairs[0]!.loopVerdict).toBe('revert_regression');
+      expect(s5Repairs[0]!.errorSummary).toContain('REVERTED revert_regression');
+      expect(s5Repairs[1]!.passed).toBe(true);
+      expect(leakedUntrackedExistsInRound2).toBe(false);
+      expect(seenS5Round2Memory).toContain('REVERTED because patch regressed L2_TEST');
+
+      // 2. Clean committed workspace still exposes real implementation source to S5 adversarial reviewer
+      commitAll(proj.workspacePath, 'test: ensure clean tree');
+      const reviewPrompt = buildAdversarialReviewPrompt(proj.workspacePath);
+      expect(reviewPrompt).toContain('COMMITTED IMPLEMENTATION SNAPSHOT');
+      expect(reviewPrompt).toContain('--- FILE: src/service.mjs ---');
+    } finally {
+      app.server.close();
+      app.db.close();
+    }
+
+    // 3. Task-bound AC traceability + form-free brand showcase SPA with staggered [data-ff-reveal] cards
+    const showcaseWs = makeTempDir('ff-showcase-spa-');
+    const webProfile = getProfileById('web-fullstack')!;
+    webProfile.scaffold(showcaseWs, {
+      projectName: 'NovaChain Showcase',
+      slug: 'novachain-showcase',
+      requirement: '纯web页面即可，数据可以mock，主要是官网的风格，炫酷和动画效果',
+    });
+    fs.mkdirSync(path.join(showcaseWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(showcaseWs, '.pipeline/02-spec.md'),
+      '# Spec\n- **AC-1**: build\n- **AC-2**: responsive\n- **AC-3**: bento\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(showcaseWs, '.pipeline/03-tasks.json'),
+      JSON.stringify({
+        tasks: [
+          {
+            id: 'slice-1',
+            title: 'Brand showcase',
+            acceptanceCriteria: ['AC-1: build', 'AC-2: responsive', 'AC-3: bento'],
+            testFiles: ['tests/acceptance.test.mjs'],
+          },
+        ],
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(showcaseWs, 'tests/acceptance.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('纯中文标题验收测试但已在 03-tasks.json 绑定 AC', () => { assert.equal(1, 1); });\n",
+      'utf8'
+    );
+    // Replace homepage with a form-free showcase SPA containing 6 staggered [data-ff-reveal] Bento cards
+    fs.writeFileSync(
+      path.join(showcaseWs, 'public/index.html'),
+      `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NovaChain Showcase</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/motion-kit.css">
+</head>
+<body>
+  <main id="main" style="max-width:1120px;margin:0 auto;padding:32px 20px;">
+    <section id="hero" data-ff-reveal style="padding:24px 0;">
+      <h1 style="font-size:clamp(2rem,3.4vw,3rem);line-height:1.2;">在无光机房中，校准每一笔链上价格</h1>
+      <p style="font-size:16px;line-height:1.65;">全息清算玻璃与零风险链上流动性模拟终端。</p>
+      <div style="display:flex;gap:12px;margin-top:18px;">
+        <input id="market-search" type="search" placeholder="搜索 NOVA / BTC" aria-label="搜索币种" style="min-height:44px;padding:0 12px;" />
+        <button id="open-swap" type="button" data-ff-magnetic style="min-height:44px;padding:0 18px;">启动模拟兑换</button>
+      </div>
+    </section>
+    <section id="bento" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:420px;">
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>零知识回执</h2><p>亚秒级批量结算管道验证签名。</p></article>
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>跨链清算桥</h2><p>十二条主流网络原子流动性路由。</p></article>
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>高频深度流</h2><p>实时聚合链上订单簿与滑点推演。</p></article>
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>节点质押池</h2><p>按季度合约节奏线性释放激励。</p></article>
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>风险隔离舱</h2><p>五秒内支持无损撤销模拟成交单。</p></article>
+      <article data-ff-reveal style="min-height:140px;padding:20px;border:1px solid #ccc;"><h2>审计回溯链</h2><p>全链路保留可验证哈希状态快照。</p></article>
+    </section>
+  </main>
+  <script type="module">
+    import { initMotionKit } from '/motion-kit.js';
+    initMotionKit();
+  </script>
+</body>
+</html>`,
+      'utf8'
+    );
+
+    const showcaseScore = evaluateWorkspaceQuality(showcaseWs, 'web');
+    expect(showcaseScore.acCoveragePercent).toBe(100);
+    expect(showcaseScore.missingAcIds).toEqual([]);
+
+    const bootedShowcase = (await bootWorkspaceServer(showcaseWs, 'web'))!;
+    try {
+      const browser = detectBrowserToolchain(true);
+      if (browser.available && browser.executablePath) {
+        const checks = await runRealWebBrowserChecks(showcaseWs, bootedShowcase.baseUrl);
+        for (const c of checks) {
+          expect(c.passed, `${c.id}: ${c.detail}`).toBe(true);
+        }
+      }
+    } finally {
+      await bootedShowcase.close();
+    }
+  });
 });

@@ -159,7 +159,8 @@ function collectSourceFiles(workspacePath: string): string[] {
 
 /**
  * Extracts AC-1, AC-2, ... identifiers declared in .pipeline/02-spec.md and checks
- * whether tests/ files reference every single AC item (Spec-to-Test Traceability Matrix).
+ * whether executable tests/ files, .pipeline/acceptance-scenarios.json, or S3 task-to-test
+ * bindings (.pipeline/03-tasks.json pointing to active non-skipped tests) cover every AC item.
  */
 function checkAcTraceability(workspacePath: string, allFiles: string[]): {
   specAcIds: string[];
@@ -180,14 +181,47 @@ function checkAcTraceability(workspacePath: string, allFiles: string[]): {
     return { specAcIds: [], coveredAcIds: [], missingAcIds: [], issues: [] };
   }
 
-  // Check tests/ and scripts/ (e.g. AC-1 migration/security, AC-4 e2e/healthcheck) plus test files
-  const verificationText = allFiles
-    .filter((f) => {
-      const rel = path.relative(workspacePath, f);
-      return rel.startsWith('tests/') || rel.includes('.test.') || rel.startsWith('.maestro/');
-    })
-    .map((f) => fs.readFileSync(f, 'utf8'))
-    .join('\n');
+  const testFiles = allFiles.filter((f) => {
+    const rel = path.relative(workspacePath, f).replace(/\\/g, '/');
+    return rel.startsWith('tests/') || rel.includes('.test.') || rel.startsWith('.maestro/');
+  });
+  const scenariosPath = path.join(workspacePath, '.pipeline/acceptance-scenarios.json');
+  const scenariosText = fs.existsSync(scenariosPath) ? fs.readFileSync(scenariosPath, 'utf8') : '';
+  const verificationText = [...testFiles.map((f) => fs.readFileSync(f, 'utf8')), scenariosText].join('\n');
+
+  // Check S3 task-to-test traceability bindings (.pipeline/03-tasks.json) against real non-skipped test suites
+  const taskMappedAcIds = new Set<string>();
+  const tasksJsonPath = path.join(workspacePath, '.pipeline/03-tasks.json');
+  if (fs.existsSync(tasksJsonPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(tasksJsonPath, 'utf8')) as {
+        tasks?: { acceptanceCriteria?: string[]; testFiles?: string[] }[];
+      };
+      for (const task of parsed.tasks ?? []) {
+        const boundTestFiles = (task.testFiles ?? []).filter((rel) => {
+          const cleanRel = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
+          if (!cleanRel) return false;
+          const abs = path.resolve(workspacePath, cleanRel);
+          if (!abs.startsWith(path.resolve(workspacePath) + path.sep) || !fs.existsSync(abs)) {
+            return false;
+          }
+          const src = fs.readFileSync(abs, 'utf8');
+          const hasExecutableCase = /\b(?:test|it)\s*\(/.test(src);
+          const hasSkipOrOnly = /\b(?:test|it|describe)\.(?:skip|only)\s*\(/.test(src);
+          return hasExecutableCase && !hasSkipOrOnly;
+        });
+        if (boundTestFiles.length > 0) {
+          for (const line of task.acceptanceCriteria ?? []) {
+            for (const match of String(line).match(/\bAC-\d+\b/gi) ?? []) {
+              taskMappedAcIds.add(match.toUpperCase());
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed tasks JSON here
+    }
+  }
 
   // AC-1 (migration/security) and AC-4 (e2e/healthcheck) are also verified by platform gates if present in scripts/
   const hasMigrateScript = allFiles.some((f) => path.relative(workspacePath, f).includes('migrate'));
@@ -198,7 +232,8 @@ function checkAcTraceability(workspacePath: string, allFiles: string[]): {
   const issues: QualityIssue[] = [];
 
   for (const acId of specAcIds) {
-    const directlyTested = new RegExp(`\\b${acId}\\b`).test(verificationText);
+    const directlyTested =
+      new RegExp(`\\b${acId}\\b`, 'i').test(verificationText) || taskMappedAcIds.has(acId.toUpperCase());
     const gateCovered =
       (acId === 'AC-1' && hasMigrateScript) || (acId === 'AC-4' && hasHealthScript);
 
@@ -211,7 +246,7 @@ function checkAcTraceability(workspacePath: string, allFiles: string[]): {
         category: 'ac_coverage',
         file: '.pipeline/02-spec.md',
         rule: 'UNCOVERED_ACCEPTANCE_CRITERION',
-        detail: `验收标准 ${acId} 未在 tests/ 自动化用例中覆盖，存在需求遗漏风险`,
+        detail: `验收标准 ${acId} 未在 tests/ 自动化用例或验收剧本中覆盖，存在需求遗漏风险`,
       });
     }
   }

@@ -315,6 +315,13 @@ export function buildWorkspaceContextSnapshot(
     prioritized.push(rel);
   };
 
+  const BUILTIN_READONLY_KIT_FILES = new Set([
+    'public/motion-kit.js',
+    'public/motion-kit.css',
+    'public/webgl-stage.js',
+    'public/globe-3d.js',
+  ]);
+
   if (isCodeStage) {
     // 0. Files explicitly referenced in slice objective or compiler/test stack trace come first!
     if (options?.focusHint) {
@@ -325,7 +332,13 @@ export function buildWorkspaceContextSnapshot(
         }
       }
     }
-    for (const head of ['package.json', 'AGENTS.md', '.pipeline/02-spec.md', '.pipeline/03-tasks.json']) {
+    for (const head of [
+      'package.json',
+      'AGENTS.md',
+      '.pipeline/02-spec.md',
+      '.pipeline/03-tasks.json',
+      '.pipeline/acceptance-scenarios.json',
+    ]) {
       pushUnique(head);
     }
     for (const f of allFiles) {
@@ -344,16 +357,22 @@ export function buildWorkspaceContextSnapshot(
         pushUnique(f);
       }
     }
+    // Prioritize application HTML entrypoints & frontend controllers ahead of built-in read-only motion/3D engine files
     for (const f of allFiles) {
       if (
         f.startsWith('public/') &&
-        ['.js', '.mjs', '.ts', '.tsx', '.vue'].includes(path.extname(f).toLowerCase())
+        !BUILTIN_READONLY_KIT_FILES.has(f) &&
+        ['.html', '.js', '.mjs', '.ts', '.tsx', '.vue'].includes(path.extname(f).toLowerCase())
       ) {
         pushUnique(f);
       }
     }
     for (const f of allFiles) {
-      if (!f.startsWith('.pipeline/') && sourceExts.has(path.extname(f).toLowerCase())) {
+      if (
+        !f.startsWith('.pipeline/') &&
+        !BUILTIN_READONLY_KIT_FILES.has(f) &&
+        sourceExts.has(path.extname(f).toLowerCase())
+      ) {
         pushUnique(f);
       }
     }
@@ -361,6 +380,11 @@ export function buildWorkspaceContextSnapshot(
       pushUnique(pf);
     }
     if (!hasRootDesignMd) pushUnique('.pipeline/DESIGN.md');
+    for (const f of allFiles) {
+      if (BUILTIN_READONLY_KIT_FILES.has(f)) {
+        pushUnique(f);
+      }
+    }
   } else {
     for (const pf of DOC_STAGE_PRIORITY_FILES) {
       pushUnique(pf);
@@ -387,6 +411,8 @@ export function buildWorkspaceContextSnapshot(
     let maxClip = 10_000;
     if (rel === '.pipeline/design-prototype.html') {
       maxClip = options?.role === 'repair-engineer' ? 10_000 : 20_000;
+    } else if (rel === '.pipeline/acceptance-scenarios.json' || rel === '.pipeline/03-tasks.json') {
+      maxClip = 32_000;
     } else if (!rel.startsWith('.pipeline/')) {
       // Never truncate runnable source, migration, or locked acceptance test files mid-file during coding/repair!
       maxClip = 48_000;
@@ -522,7 +548,7 @@ export function buildStagePrompt(
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
     lines.push(
-      '\nThe workspace already has the modular profile scaffold (including AGENTS.md, bounded Singleflight cache, resilience/outbox/observability module, HTTP utilities, domain module, and modular frontend api-client/state/components). Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices), create executable tests/acceptance.test.mjs covering all AC items (testing domain invariants, ACID transactions, idempotency, validation edge cases, and cache-consistent persistence cleanly), and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios verifying real user experience.'
+      '\nThe workspace already has the modular profile scaffold (including AGENTS.md, bounded Singleflight cache, resilience/outbox/observability module, HTTP utilities, domain module, and modular frontend api-client/state/components). Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices), create executable tests/acceptance.test.mjs covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`, testing domain invariants, ACID transactions, idempotency, validation edge cases, and cache-consistent persistence cleanly), and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios whose DOM selectors (`#id` / `[data-testid]`) strictly match .pipeline/02-spec.md & DESIGN.md.'
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     const designSpec = loadDesignSpec(ctx.workspacePath);
@@ -545,7 +571,7 @@ export function buildStagePrompt(
         ? `\n${resolveDynamicAestheticBlueprint(ctx.requirement, designSpec?.designNotes).promptBlock}`
         : '';
     lines.push(
-      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts and locked acceptance tests passing. Do NOT modify locked acceptance test files.${designRule}${aestheticBp}`,
+      `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts, locked acceptance tests, and every locked DOM selector (\`#id\` / \`[data-testid]\` / \`aria-label\`) declared in \`.pipeline/acceptance-scenarios.json\` passing. Do NOT modify locked acceptance test files.${designRule}${aestheticBp}`,
       '\nPrincipal Software Engineering, Security, Performance & Extensibility Standards (MANDATORY):',
       '1. Modular Ports & Adapters & Zero God Files: Keep files <= 300 lines (>550 lines is HARD-BLOCKED by `GOD_FILE_MONOLITH`) and functions <= 60 lines. Decouple pure domain logic from HTTP/UI, DB, Redis/CachePort, and Outbox/MQ adapters so both frontend and backend scale and refactor cleanly.',
       '2. Optimal Algorithms & Pragmatic Vetted Libraries: Use O(1) `Map`/`Set` lookups (never O(N^2) `.find()` inside `.map()`/`.filter()`), indexed SQL + cursor pagination (avoid deep OFFSET and N+1 SQL in loops). Leverage mature, secure, tree-shakeable third-party libraries via clean adapter wrappers when appropriate instead of reinventing complex wheels, while banning deprecated/bloated/wildcard-pinned packages.',

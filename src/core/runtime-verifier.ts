@@ -646,17 +646,25 @@ export async function runRuntimeVerification(
         if (targetType === 'web') {
           const res = await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) });
           const html = await res.text();
+          const hasSemanticRoot =
+            html.includes('<main') || /id=["'](?:app|root|main)["']/i.test(html);
+          const hasHeadingOrSpaBoot =
+            html.includes('<h1') || (hasSemanticRoot && /<script\b/i.test(html));
+          const hasInteractiveControl =
+            html.includes('<button') ||
+            html.includes('<form') ||
+            html.includes('<input') ||
+            /<a\s+[^>]*href=/i.test(html);
           const hasLandmarks =
             res.status === 200 &&
-            html.includes('<main') &&
-            html.includes('<h1') &&
-            html.includes('<form') &&
-            html.includes('<button');
+            hasSemanticRoot &&
+            hasHeadingOrSpaBoot &&
+            hasInteractiveControl;
           const noInlineJs = !/\bon\w+\s*=/i.test(html);
           if (!hasLandmarks) {
             return {
               passed: false,
-              detail: `Web 首页缺少语义化交互控件（status=${res.status}，需包含 <main>、<h1>、<form>、<button>）`,
+              detail: `Web 首页缺少语义化结构或可交互入口（status=${res.status}，需包含 <main>/#app、<h1> 及 <button>/<form>/<input>/<a> 交互控件）`,
             };
           }
           if (!noInlineJs) {
@@ -664,7 +672,7 @@ export async function runRuntimeVerification(
           }
           return {
             passed: true,
-            detail: 'Web 首页 HTTP 200，具备完整语义化 <main>/<h1>/<form>/<button> 交互结构且无内联事件脚本',
+            detail: 'Web 首页 HTTP 200，具备完整语义化容器、主标题与交互控件结构且无内联事件脚本',
           };
         }
 

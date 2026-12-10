@@ -292,16 +292,121 @@ export function runDeterministicAdversarialAudit(
   return findings;
 }
 
+const BUILTIN_KIT_REVIEW_SKIP = new Set([
+  'public/motion-kit.js',
+  'public/motion-kit.css',
+  'public/webgl-stage.js',
+  'public/globe-3d.js',
+]);
+
+function buildCommittedImplementationSnapshot(workspacePath: string, maxChars = 24_000): string {
+  if (!fs.existsSync(workspacePath)) return '';
+  const discovered: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.isFile() && CODE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+        discovered.push(abs);
+      }
+    }
+  };
+  walk(workspacePath);
+
+  const allFiles = discovered
+    .map((abs) => ({
+      abs,
+      rel: path.relative(workspacePath, abs).replace(/\\/g, '/'),
+    }))
+    .filter(
+      ({ rel }) =>
+        !rel.startsWith('tests/') &&
+        !rel.includes('.test.') &&
+        !rel.includes('.spec.') &&
+        !BUILTIN_KIT_REVIEW_SKIP.has(rel)
+    )
+    .sort((a, b) => {
+      const rank = (r: string) =>
+        /^(?:src|backend|server|app|lib)\//.test(r)
+          ? 0
+          : r.startsWith('migrations/')
+            ? 1
+            : r === 'public/index.html'
+              ? 2
+              : r.startsWith('public/')
+                ? 3
+                : 4;
+      return rank(a.rel) - rank(b.rel) || a.rel.localeCompare(b.rel);
+    });
+
+  // Also include public/index.html and migrations/*.sql if present (since collectCodeFiles only picks code extensions)
+  const extraCandidates: { abs: string; rel: string }[] = [];
+  const indexHtml = path.join(workspacePath, 'public/index.html');
+  if (fs.existsSync(indexHtml)) {
+    extraCandidates.push({ abs: indexHtml, rel: 'public/index.html' });
+  }
+  const migDir = path.join(workspacePath, 'migrations');
+  if (fs.existsSync(migDir)) {
+    for (const entry of fs.readdirSync(migDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.sql')) {
+        extraCandidates.push({
+          abs: path.join(migDir, entry.name),
+          rel: `migrations/${entry.name}`,
+        });
+      }
+    }
+  }
+  const pkgJson = path.join(workspacePath, 'package.json');
+  if (fs.existsSync(pkgJson)) {
+    extraCandidates.push({ abs: pkgJson, rel: 'package.json' });
+  }
+
+  const seen = new Set<string>();
+  const ordered = [...extraCandidates, ...allFiles].filter((item) => {
+    if (seen.has(item.rel)) return false;
+    seen.add(item.rel);
+    return true;
+  });
+
+  const blocks: string[] = [];
+  let budget = maxChars;
+  for (const { abs, rel } of ordered) {
+    if (budget <= 300) break;
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 96 * 1024) continue;
+      const raw = redactSecrets(fs.readFileSync(abs, 'utf8'));
+      const clipped = raw.length > 8000 ? `${raw.slice(0, 8000)}\n/* ...truncated... */` : raw;
+      const block = `--- FILE: ${rel} ---\n${clipped}`;
+      if (block.length > budget && blocks.length > 0) continue;
+      blocks.push(block.slice(0, budget));
+      budget -= block.length + 2;
+    } catch {
+      // Ignore unreadable file
+    }
+  }
+  return blocks.join('\n\n');
+}
+
 /**
  * Builds an isolated, read-only adversarial code-review prompt containing ONLY
- * the spec contract and the code diff (zero shared reasoning bias with the coder).
+ * the spec contract and the implementation diff / committed source snapshot
+ * (zero shared reasoning bias with the coder).
  */
 export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const specPath = path.join(workspacePath, '.pipeline/02-spec.md');
   const spec = fs.existsSync(specPath)
     ? redactSecrets(fs.readFileSync(specPath, 'utf8')).slice(0, 6000)
     : '(no spec file)';
-  const diff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 14_000);
+  const workingDiff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 18_000);
+  const committedSnapshot = workingDiff
+    ? ''
+    : buildCommittedImplementationSnapshot(workspacePath, 24_000);
+  const codePayload = workingDiff
+    ? `\n--- WORKING DIFF ---\n${workingDiff}`
+    : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${committedSnapshot || '(no implementation files found)'}`;
 
   return [
     'You are an independent, adversarial Senior Principal Architecture, Distributed Systems, Security & Performance Code Reviewer.',
@@ -317,7 +422,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
     'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.',
     'Mark approved=false ONLY if there is at least one concrete critical issue.',
     `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`,
-    `\n--- WORKING DIFF ---\n${diff || '(clean working tree — review workspace files directly)'}`,
+    codePayload,
   ].join('\n');
 }
 

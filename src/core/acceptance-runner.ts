@@ -551,7 +551,11 @@ async function runBrowserScenario(
     }
     let failureScreenshot: string | null = null;
     try {
-      const shot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data?: string };
+      const shot = (await cdp.send(
+        'Page.captureScreenshot',
+        { format: 'png', captureBeyondViewport: false },
+        15_000
+      )) as { data?: string };
       if (shot.data) {
         const fileName = `failure-${sanitizeName(scenario.id)}.png`;
         fs.writeFileSync(path.join(pipelineDir, fileName), Buffer.from(shot.data, 'base64'));
@@ -765,7 +769,11 @@ async function runBrowserScenario(
             break;
           }
           case 'screenshot': {
-            const shot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as {
+            const shot = (await cdp.send(
+              'Page.captureScreenshot',
+              { format: 'png', captureBeyondViewport: false },
+              15_000
+            )) as {
               data?: string;
             };
             if (shot.data) {

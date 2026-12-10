@@ -550,6 +550,21 @@ export async function runRealWebBrowserChecks(
           window.scrollTo(0, y);
           await new Promise((r) => setTimeout(r, 45));
         }
+        // Settle finite scroll-triggered CSS transitions/animations (e.g. staggered [data-ff-reveal])
+        // so mid-delay opacity transitions aren't misclassified as permanently stuck opacity:0 dead blocks.
+        if (typeof document.getAnimations === 'function') {
+          for (const anim of document.getAnimations()) {
+            const iters =
+              anim.effect?.getComputedTiming?.()?.iterations ?? anim.effect?.getTiming?.()?.iterations;
+            if (iters && iters !== Infinity && typeof anim.finish === 'function') {
+              try {
+                anim.finish();
+              } catch {
+                // ignore non-finishable animation
+              }
+            }
+          }
+        }
 
         function parseRgba(str) {
           const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
@@ -815,33 +830,82 @@ export async function runRealWebBrowserChecks(
             : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}前端性能隐患：${perfAudit.violations.join('；')}`,
       });
 
-      // 1b. Real interactive form submission check
+      // 1b. Real interactive control / form responsiveness check (supports both <form> CRUD apps and modal/filter SPAs)
       const markerText = 'RealChromeCDP-Verified-Item';
-      let interactiveResult = { submitted: false, renderedInDom: false, heading: '' };
+      let interactiveResult = {
+        mode: 'form' as 'form' | 'interactive-spa',
+        submitted: false,
+        renderedInDom: false,
+        heading: '',
+      };
       try {
         interactiveResult = await cdp.evaluate<{
+          mode: 'form' | 'interactive-spa';
           submitted: boolean;
           renderedInDom: boolean;
           heading: string;
         }>(`(async () => {
-          const waitReady = Date.now() + 4000;
+          const waitReady = Date.now() + 3500;
           while (
             (!window.location.href.startsWith(${JSON.stringify(baseUrl)}) ||
-              document.readyState !== 'complete' ||
-              !document.querySelector('form')) &&
+              document.readyState !== 'complete') &&
             Date.now() < waitReady
           ) {
             await new Promise((r) => setTimeout(r, 40));
           }
-          const heading = document.querySelector('h1')?.textContent?.trim() || '';
-          const form = document.querySelector('form');
-          const input = form?.querySelector(
-            'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
-          );
-          const btn = form?.querySelector('button[type="submit"], button');
-          if (!form || !input || !btn) {
-            return { submitted: false, renderedInDom: false, heading };
+          const mountWait = Date.now() + 350;
+          while (
+            !document.querySelector('form') &&
+            document.querySelectorAll('button, input, [role="button"]').length === 0 &&
+            Date.now() < mountWait
+          ) {
+            await new Promise((r) => setTimeout(r, 35));
           }
+          const isVisible = (el) => {
+            if (!el || el.hidden || el.closest('[hidden]')) return false;
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const heading = document.querySelector('h1')?.textContent?.trim() || '';
+          const form = Array.from(document.querySelectorAll('form')).find(isVisible) || null;
+          const input = form
+            ? Array.from(
+                form.querySelectorAll(
+                  'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
+                )
+              ).find(isVisible)
+            : null;
+          const btn = form
+            ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(isVisible)
+            : null;
+
+          if (!form || !input || !btn) {
+            // Showcase / Dashboard / Modal-driven SPA without an inline first-paint <form>:
+            // Verify visible interactive controls exist and exercise non-destructive input/focus responsiveness.
+            const visibleControls = Array.from(
+              document.querySelectorAll(
+                'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), summary, [role="button"], [role="tab"]'
+              )
+            ).filter(isVisible);
+            const standaloneInput = Array.from(
+              document.querySelectorAll('input[type="search"]:not([disabled]), input[type="text"]:not([disabled])')
+            ).find(isVisible);
+            if (standaloneInput) {
+              const prevVal = standaloneInput.value;
+              standaloneInput.value = ${JSON.stringify(markerText)};
+              standaloneInput.dispatchEvent(new Event('input', { bubbles: true }));
+              await new Promise((r) => setTimeout(r, 40));
+              standaloneInput.value = prevVal;
+              standaloneInput.dispatchEvent(new Event('input', { bubbles: true }));
+            } else if (visibleControls[0] && typeof visibleControls[0].focus === 'function') {
+              visibleControls[0].focus();
+            }
+            const ok = visibleControls.length > 0 && (heading.length > 0 || (document.body?.innerText || '').trim().length > 20);
+            return { mode: 'interactive-spa', submitted: ok, renderedInDom: ok, heading };
+          }
+
           const inType = (input.getAttribute('type') || 'text').toLowerCase();
           const fillValue =
             inType === 'email'
@@ -856,6 +920,7 @@ export async function runRealWebBrowserChecks(
           )
             .map((n) => n.textContent?.trim() || '')
             .join('|');
+          const domDigestBefore = (document.querySelector('main') || document.body)?.innerText?.length || 0;
           input.value = fillValue;
           input.dispatchEvent(new Event('input', { bubbles: true }));
           input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -868,15 +933,17 @@ export async function runRealWebBrowserChecks(
             )
               .map((n) => n.textContent?.trim() || '')
               .join('|');
+            const domDigestNow = (document.querySelector('main') || document.body)?.innerText?.length || 0;
             if (
               bodyText.includes(fillValue) ||
-              (inType !== 'text' && liveFeedbackNow.length > 0 && liveFeedbackNow !== liveFeedbackBefore)
+              (liveFeedbackNow.length > 0 && liveFeedbackNow !== liveFeedbackBefore) ||
+              (inType === 'search' && domDigestNow !== domDigestBefore)
             ) {
-              return { submitted: true, renderedInDom: true, heading };
+              return { mode: 'form', submitted: true, renderedInDom: true, heading };
             }
             await new Promise((r) => setTimeout(r, 60));
           }
-          return { submitted: true, renderedInDom: false, heading };
+          return { mode: 'form', submitted: true, renderedInDom: false, heading };
         })()`);
       } catch {
         // Non-SPA form triggered full page reload without preventDefault -> mark interactive check as not rendered
@@ -885,7 +952,11 @@ export async function runRealWebBrowserChecks(
     const pipelineDir = path.join(workspacePath, '.pipeline');
     fs.mkdirSync(pipelineDir, { recursive: true });
 
-    const desktopShot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as {
+    const desktopShot = (await cdp.send(
+      'Page.captureScreenshot',
+      { format: 'png', captureBeyondViewport: false },
+      15_000
+    )) as {
       data?: string;
     };
     if (desktopShot.data) {
@@ -910,7 +981,11 @@ export async function runRealWebBrowserChecks(
     })`);
     const mobileNoOverflow = mobileLayout.scrollWidth <= mobileLayout.innerWidth + 4;
 
-    const mobileShot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as {
+    const mobileShot = (await cdp.send(
+      'Page.captureScreenshot',
+      { format: 'png', captureBeyondViewport: false },
+      15_000
+    )) as {
       data?: string;
     };
     if (mobileShot.data) {
@@ -934,8 +1009,10 @@ export async function runRealWebBrowserChecks(
       passed: browserPassed,
       durationMs: Number((performance.now() - tStart).toFixed(2)),
       detail: browserPassed
-        ? `真实 Chrome CDP 填表提交并验证 DOM 渲染成功，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图`
-        : `真浏览器验收异常：submitted=${interactiveResult.submitted}, rendered=${interactiveResult.renderedInDom}, consoleErrors=${consoleErrors.length}(${consoleErrors.join('; ')}), exceptions=${pageExceptions.length}(${pageExceptions.join('; ')}), mobileOverflow=${!mobileNoOverflow}`,
+        ? interactiveResult.mode === 'form'
+          ? `真实 Chrome CDP 填表提交并验证 DOM 渲染成功，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图`
+          : `真实 Chrome CDP 交互式单页/展示控件响应校验通过，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图`
+        : `真浏览器验收异常：mode=${interactiveResult.mode}, submitted=${interactiveResult.submitted}, rendered=${interactiveResult.renderedInDom}, consoleErrors=${consoleErrors.length}(${consoleErrors.join('; ')}), exceptions=${pageExceptions.length}(${pageExceptions.join('; ')}), mobileOverflow=${!mobileNoOverflow}`,
     });
 
     // 3. Real Browser Offline Network Emulation (CDP Network.emulateNetworkConditions)
@@ -947,13 +1024,29 @@ export async function runRealWebBrowserChecks(
       downloadThroughput: 0,
       uploadThroughput: 0,
     });
-    const offlineState = await cdp.evaluate<{ statusText: string; buttonReenabled: boolean }>(`(async () => {
+    const offlineState = await cdp.evaluate<{
+      hasForm: boolean;
+      statusText: string;
+      buttonReenabled: boolean;
+    }>(`(async () => {
       window.dispatchEvent(new Event('offline'));
-      const form = document.querySelector('form');
-      const input = form?.querySelector(
-        'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
-      );
-      const btn = form?.querySelector('button[type="submit"], button');
+      const isVisible = (el) => {
+        if (!el || el.hidden || el.closest('[hidden]')) return false;
+        const st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      };
+      const form = Array.from(document.querySelectorAll('form')).find(isVisible) || null;
+      const input = form
+        ? Array.from(
+            form.querySelectorAll(
+              'input[type="text"], input[type="email"], input[type="search"], input[type="url"], input[type="tel"], input[type="number"], input:not([type]), textarea'
+            )
+          ).find(isVisible)
+        : null;
+      const btn = form
+        ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(isVisible)
+        : null;
+      const hasForm = Boolean(form && input && btn);
       if (input && btn) {
         const inType = (input.getAttribute('type') || 'text').toLowerCase();
         input.value = inType === 'email' ? 'offline@example.com' : inType === 'number' ? '50' : 'Offline-Browser-Check';
@@ -965,18 +1058,29 @@ export async function runRealWebBrowserChecks(
           .map((n) => n.textContent?.trim() || '')
           .filter(Boolean)
           .join(' ');
+      if (!hasForm) {
+        await new Promise((r) => setTimeout(r, 80));
+        const anyPrimaryLocked = Array.from(document.querySelectorAll('main button'))
+          .filter(isVisible)
+          .some((b) => b.disabled);
+        return {
+          hasForm: false,
+          statusText: readLiveNotice() || '纯前端/本地状态在断网模式下保持可交互无锁死',
+          buttonReenabled: !anyPrimaryLocked,
+        };
+      }
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
         const statusText = readLiveNotice();
         const buttonReenabled = btn ? !btn.disabled : true;
         if (statusText.length > 0 && buttonReenabled) {
-          return { statusText, buttonReenabled };
+          return { hasForm: true, statusText, buttonReenabled };
         }
         await new Promise((r) => setTimeout(r, 60));
       }
       const statusText = readLiveNotice();
       const buttonReenabled = btn ? !btn.disabled : true;
-      return { statusText, buttonReenabled };
+      return { hasForm: true, statusText, buttonReenabled };
     })()`);
 
     // Restore online condition cleanly
@@ -988,7 +1092,9 @@ export async function runRealWebBrowserChecks(
     });
     offlinePhase = false;
 
-    const offlineOk = offlineState.buttonReenabled && offlineState.statusText.length > 0;
+    const offlineOk =
+      offlineState.buttonReenabled &&
+      (offlineState.hasForm ? offlineState.statusText.length > 0 : true);
     checks.push({
       dimension: 'network_resilience',
       id: 'WEB_BROWSER_OFFLINE_UI',

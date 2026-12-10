@@ -43,6 +43,7 @@ import {
 } from './visual-qa.js';
 import {
   computeWorkspaceStateHash,
+  extractSalientErrorExcerpt,
   hasGateLayerProgressed,
   isLikelyTransientFlake,
   normalizeErrorFingerprint,
@@ -2557,7 +2558,7 @@ export class PipelineOrchestrator extends EventEmitter {
       );
       if (!stageDeploy.ok) throw new Error(`外部预发部署失败：${stageDeploy.detail}`);
 
-      const maxS5Repairs = Math.min(2, Math.max(0, run.maxRepairAttempts));
+      const maxS5Repairs = Math.min(3, Math.max(0, run.maxRepairAttempts));
       const s5LoopGuardApproved = this.db
         .listGates(run.id)
         .some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
@@ -2565,6 +2566,13 @@ export class PipelineOrchestrator extends EventEmitter {
         computeWorkspaceStateHash(project.workspacePath),
         s5LoopGuardApproved ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 } : undefined
       );
+      const persistedS5Repairs = this.db
+        .listRepairAttempts(run.id)
+        .filter((r) => r.sliceId === 'S5_VERIFY');
+      s5LoopGuard.hydrateFromPersistedAttempts(persistedS5Repairs, {
+        clearTerminalBlockForHumanOverride: true,
+      });
+      const s5AttemptOffset = persistedS5Repairs.length;
       const hasLockManifest = fs.existsSync(path.join(project.workspacePath, '.pipeline/test-lock.json'));
       const lockManifest = hasLockManifest ? this.loadTestLock(project.workspacePath) : null;
       const lockedTestFiles = lockManifest ? Object.keys(lockManifest.files) : [];
@@ -2575,128 +2583,133 @@ export class PipelineOrchestrator extends EventEmitter {
       let verification: RuntimeVerificationReport | null = null;
       let scorecard: QualityScorecard | null = null;
       let codeReview: CodeReviewReport | null = null;
+      let seededS5Failure = false;
+      let reusePreRevertResults = false;
 
       for (let s5Attempt = 0; s5Attempt <= maxS5Repairs; s5Attempt += 1) {
-        const liveBf = this.resolveBrownfieldContext(project, profile);
-        if (liveBf.commands.build) {
-          const buildRes = await this.runProfileCommand(
-            project,
-            run,
-            stageId,
-            'build',
-            liveBf.commands.build,
-            signal
+        if (!reusePreRevertResults || !verification || !scorecard || !codeReview) {
+          const liveBf = this.resolveBrownfieldContext(project, profile);
+          if (liveBf.commands.build) {
+            const buildRes = await this.runProfileCommand(
+              project,
+              run,
+              stageId,
+              'build',
+              liveBf.commands.build,
+              signal
+            );
+            if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
+          }
+          if (liveBf.commands.e2e) {
+            const e2eRes = await this.runProfileCommand(
+              project,
+              run,
+              stageId,
+              'e2e',
+              liveBf.commands.e2e,
+              signal
+            );
+            if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+          }
+
+          // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf + Mutation)
+          verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
+            mobile: {
+              target: project.mobileTestTarget,
+              endpoint: project.mobileDeviceEndpoint,
+              strictRealDevice: project.mobileStrictRealDevice,
+            },
+            boot: {
+              startCommand: project.appStartCommand,
+              healthPath: project.appHealthPath,
+            },
+            testCommand: liveBf.commands.test ?? undefined,
+            productionUrl: project.productionUrl,
+            changedFiles: liveBf.changedFilesOnly,
+            isBrownfield: liveBf.isBrownfield,
+            sandboxMode: project.sandboxMode,
+            dockerImage: project.sandboxImage,
+          });
+          fs.writeFileSync(
+            path.join(project.workspacePath, verifyReportRel),
+            `${JSON.stringify(verification, null, 2)}\n`,
+            'utf8'
           );
-          if (!buildRes.ok) throw new Error(`构建失败：${buildRes.output}`);
-        }
-        if (liveBf.commands.e2e) {
-          const e2eRes = await this.runProfileCommand(
-            project,
+          this.recordAudit(
             run,
+            verification.passed ? 'runtime_verification_passed' : 'runtime_verification_failed',
             stageId,
-            'e2e',
-            liveBf.commands.e2e,
-            signal
+            'runtime-verifier',
+            `四维运行时验证：综合 ${verification.overallScore}/100（UI ${verification.dimensions.uiContract.score} · 安全DAST ${verification.dimensions.securityDast.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 性能P95=${verification.performance?.p95Ms ?? 0}ms）`,
+            {
+              overallScore: verification.overallScore,
+              passed: verification.passed,
+              performance: verification.performance,
+              s5Attempt,
+            }
           );
-          if (!e2eRes.ok) throw new Error(`预发 E2E 冒烟失败：${e2eRes.output}`);
+
+          // Independent Quality Scorecard Gate (Diff-Only for brownfield legacy repos, full-repo for greenfield)
+          scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType, {
+            changedFilesOnly: liveBf.changedFilesOnly,
+            isBrownfield: liveBf.isBrownfield,
+          });
+          fs.writeFileSync(
+            path.join(project.workspacePath, reportRel),
+            `${JSON.stringify(scorecard, null, 2)}\n`,
+            'utf8'
+          );
+          this.recordAudit(
+            run,
+            scorecard.passed ? 'quality_gate_passed' : 'quality_gate_failed',
+            stageId,
+            'quality-gate',
+            `质量评分卡：综合 ${scorecard.overallScore}/100（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`,
+            {
+              overallScore: scorecard.overallScore,
+              acCoveragePercent: scorecard.acCoveragePercent,
+              blockers: scorecard.blockers.length,
+              s5Attempt,
+            }
+          );
+
+          // Independent Adversarial Code Review Agent (read-only diff + spec security/logic audit)
+          const reviewRes = await this.invokeRunner(project, run, {
+            role: 'code-reviewer',
+            stageId,
+            projectName: project.name,
+            slug: project.slug,
+            requirement: project.requirement,
+            profile,
+            workspacePath: project.workspacePath,
+            signal,
+          });
+          codeReview = buildCodeReviewReport({
+            workspacePath: project.workspacePath,
+            reviewerName: `adversarial-reviewer(${project.runnerId})`,
+            aiReviewRaw: reviewRes.rawOutput,
+            changedFilesOnly: liveBf.changedFilesOnly,
+          });
+          fs.writeFileSync(
+            path.join(project.workspacePath, reviewReportRel),
+            `${JSON.stringify(codeReview, null, 2)}\n`,
+            'utf8'
+          );
+          this.recordAudit(
+            run,
+            codeReview.approved ? 'code_review_passed' : 'code_review_blocked',
+            stageId,
+            'code-reviewer',
+            codeReview.summary,
+            {
+              approved: codeReview.approved,
+              findings: codeReview.findings.length,
+              critical: codeReview.findings.filter((f) => f.severity === 'critical').length,
+              s5Attempt,
+            }
+          );
         }
-
-        // 4-Dimensional Runtime Verification (UI DOM + Business Acceptance Scenarios + Dynamic Security DAST + Weak-Net/Disconnect Resilience + Concurrent P95 Perf + Mutation)
-        verification = await runRuntimeVerification(project.workspacePath, profile.targetType, {
-          mobile: {
-            target: project.mobileTestTarget,
-            endpoint: project.mobileDeviceEndpoint,
-            strictRealDevice: project.mobileStrictRealDevice,
-          },
-          boot: {
-            startCommand: project.appStartCommand,
-            healthPath: project.appHealthPath,
-          },
-          testCommand: liveBf.commands.test ?? undefined,
-          productionUrl: project.productionUrl,
-          changedFiles: liveBf.changedFilesOnly,
-          isBrownfield: liveBf.isBrownfield,
-          sandboxMode: project.sandboxMode,
-          dockerImage: project.sandboxImage,
-        });
-        fs.writeFileSync(
-          path.join(project.workspacePath, verifyReportRel),
-          `${JSON.stringify(verification, null, 2)}\n`,
-          'utf8'
-        );
-        this.recordAudit(
-          run,
-          verification.passed ? 'runtime_verification_passed' : 'runtime_verification_failed',
-          stageId,
-          'runtime-verifier',
-          `四维运行时验证：综合 ${verification.overallScore}/100（UI ${verification.dimensions.uiContract.score} · 安全DAST ${verification.dimensions.securityDast.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 性能P95=${verification.performance?.p95Ms ?? 0}ms）`,
-          {
-            overallScore: verification.overallScore,
-            passed: verification.passed,
-            performance: verification.performance,
-            s5Attempt,
-          }
-        );
-
-        // Independent Quality Scorecard Gate (Diff-Only for brownfield legacy repos, full-repo for greenfield)
-        scorecard = evaluateWorkspaceQuality(project.workspacePath, profile.targetType, {
-          changedFilesOnly: liveBf.changedFilesOnly,
-          isBrownfield: liveBf.isBrownfield,
-        });
-        fs.writeFileSync(
-          path.join(project.workspacePath, reportRel),
-          `${JSON.stringify(scorecard, null, 2)}\n`,
-          'utf8'
-        );
-        this.recordAudit(
-          run,
-          scorecard.passed ? 'quality_gate_passed' : 'quality_gate_failed',
-          stageId,
-          'quality-gate',
-          `质量评分卡：综合 ${scorecard.overallScore}/100（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`,
-          {
-            overallScore: scorecard.overallScore,
-            acCoveragePercent: scorecard.acCoveragePercent,
-            blockers: scorecard.blockers.length,
-            s5Attempt,
-          }
-        );
-
-        // Independent Adversarial Code Review Agent (read-only diff + spec security/logic audit)
-        const reviewRes = await this.invokeRunner(project, run, {
-          role: 'code-reviewer',
-          stageId,
-          projectName: project.name,
-          slug: project.slug,
-          requirement: project.requirement,
-          profile,
-          workspacePath: project.workspacePath,
-          signal,
-        });
-        codeReview = buildCodeReviewReport({
-          workspacePath: project.workspacePath,
-          reviewerName: `adversarial-reviewer(${project.runnerId})`,
-          aiReviewRaw: reviewRes.rawOutput,
-          changedFilesOnly: liveBf.changedFilesOnly,
-        });
-        fs.writeFileSync(
-          path.join(project.workspacePath, reviewReportRel),
-          `${JSON.stringify(codeReview, null, 2)}\n`,
-          'utf8'
-        );
-        this.recordAudit(
-          run,
-          codeReview.approved ? 'code_review_passed' : 'code_review_blocked',
-          stageId,
-          'code-reviewer',
-          codeReview.summary,
-          {
-            approved: codeReview.approved,
-            findings: codeReview.findings.length,
-            critical: codeReview.findings.filter((f) => f.severity === 'critical').length,
-            s5Attempt,
-          }
-        );
+        reusePreRevertResults = false;
 
         if (verification.passed && scorecard.passed && codeReview.approved) {
           break;
@@ -2739,20 +2752,22 @@ export class PipelineOrchestrator extends EventEmitter {
           throw new Error(combinedError);
         }
 
-        const repairRound = s5Attempt + 1;
-        const failureFp =
-          s5Attempt === 0
-            ? s5LoopGuard.recordInitialFailure('L3_E2E', combinedError)
-            : normalizeErrorFingerprint('L3_E2E', combinedError);
-        const strategy = selectRepairStrategy(repairRound);
+        const localRound = s5Attempt + 1;
+        const attemptNo = s5AttemptOffset + localRound;
+        const failureFp = !seededS5Failure
+          ? s5LoopGuard.recordInitialFailure('L3_E2E', combinedError)
+          : normalizeErrorFingerprint('L3_E2E', combinedError);
+        seededS5Failure = true;
+        const strategyStep = ((attemptNo - 1) % 3) + 1;
+        const strategy = selectRepairStrategy(strategyStep);
 
         this.recordAudit(
           run,
           's5_repair_triggered',
           stageId,
           'repair-engineer',
-          `S5 真实验收未通过，自动回流 S4 启动第 ${repairRound}/${maxS5Repairs} 轮现场自愈（fp=${failureFp} · ${strategy.strategy}）`,
-          { repairRound, errorFingerprint: failureFp, error: combinedError.slice(0, 600) }
+          `S5 真实验收未通过，自动回流 S4 启动第 ${localRound}/${maxS5Repairs} 轮现场自愈（累计 #${attemptNo} · fp=${failureFp} · ${strategy.strategy}）`,
+          { repairRound: localRound, attemptNo, errorFingerprint: failureFp, error: combinedError.slice(0, 600) }
         );
 
         const repairRes = await this.invokeRunner(project, run, {
@@ -2765,7 +2780,7 @@ export class PipelineOrchestrator extends EventEmitter {
           workspacePath: project.workspacePath,
           signal,
           repairContext: {
-            attemptNo: repairRound,
+            attemptNo,
             gateLayer: 'L3_E2E',
             errorFingerprint: failureFp,
             errorOutput: combinedError,
@@ -2795,7 +2810,7 @@ export class PipelineOrchestrator extends EventEmitter {
             };
 
         const evaluation = s5LoopGuard.evaluateAttempt({
-          attemptNo: repairRound,
+          attemptNo,
           previousLayer: 'L3_E2E',
           nextLayer: regressionCheck ? regressionCheck.layer : null,
           nextError: regressionCheck ? regressionCheck.output : null,
@@ -2805,16 +2820,21 @@ export class PipelineOrchestrator extends EventEmitter {
           allowModularRefactorSplit: combinedError.includes('GOD_FILE_MONOLITH'),
         });
 
+        const persistedErrorSummary =
+          evaluation.verdict === 'revert_regression' || evaluation.verdict === 'revert_band_aid'
+            ? `[REVERTED ${evaluation.verdict} -> ${regressionCheck?.layer ?? 'L3_E2E'}] ${extractSalientErrorExcerpt(regressionCheck?.output || evaluation.reason, 900)}`
+            : combinedError;
+
         const attemptRecord: RepairAttemptRecord = {
           id: crypto.randomUUID(),
           runId: run.id,
           sliceId: 'S5_VERIFY',
-          attemptNo: repairRound,
+          attemptNo,
           gateLayer: 'L3_E2E',
           testLockValid: postLock.valid,
           errorFingerprint: failureFp,
           loopVerdict: evaluation.verdict,
-          errorSummary: redactSecrets(combinedError).slice(0, 1200),
+          errorSummary: redactSecrets(persistedErrorSummary).slice(0, 1200),
           rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary),
           gitDiff: diff.slice(0, 4000) || '(no working diff captured)',
           passed: postLock.valid && regressionCheck === null && evaluation.verdict === 'continue',
@@ -2824,6 +2844,8 @@ export class PipelineOrchestrator extends EventEmitter {
         this.emitStream('repair_recorded', project.id, run.id, { repair: attemptRecord });
 
         if (!postLock.valid) {
+          await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.invalidateWorkspaceView(project.workspacePath);
           throw new Error(`S5 回流修复企图篡改锁定测试/业务剧本（已还原）：${postLock.tamperedFiles.join(', ')}`);
         }
 
@@ -2836,6 +2858,7 @@ export class PipelineOrchestrator extends EventEmitter {
         ) {
           if (evaluation.verdict === 'stop_blast_radius') {
             await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+            this.invalidateWorkspaceView(project.workspacePath);
           }
           this.recordAudit(
             run,
@@ -2843,7 +2866,7 @@ export class PipelineOrchestrator extends EventEmitter {
             stageId,
             'anti-loop-guard',
             `[S5 回流防死循环熔断 · ${evaluation.verdict}] ${evaluation.reason}`,
-            { attemptNo: repairRound, verdict: evaluation.verdict }
+            { attemptNo, verdict: evaluation.verdict }
           );
           throw new Error(`S5 回流自愈触发防死循环熔断 (${evaluation.verdict})：${evaluation.reason}`);
         }
@@ -2853,21 +2876,28 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'revert_band_aid'
         ) {
           await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.invalidateWorkspaceView(project.workspacePath);
           this.recordAudit(
             run,
             evaluation.verdict === 'revert_band_aid' ? 'band_aid_reverted' : 'regression_reverted',
             stageId,
             'anti-loop-guard',
-            `S5 回流修复被质量守卫回滚：${evaluation.reason}`,
-            { attemptNo: repairRound, verdict: evaluation.verdict }
+            `S5 回流修复被质量守卫回滚（第 ${localRound}/${maxS5Repairs} 轮）：${evaluation.reason}`,
+            { attemptNo, repairRound: localRound, verdict: evaluation.verdict }
           );
-          throw new Error(`S5 回流自愈被防退化/防创可贴守卫拦截并回滚：${evaluation.reason}`);
+          if (localRound >= maxS5Repairs) {
+            throw new Error(
+              `S5 回流自愈被防退化/防创可贴守卫拦截并回滚（已达 ${maxS5Repairs} 轮上限）：${evaluation.reason}\n原始待修问题：${combinedError}`
+            );
+          }
+          reusePreRevertResults = true;
+          continue;
         }
 
         await this.flushRunLogWrites(run.id);
         await commitAllAsync(
           project.workspacePath,
-          `fix(s5-verify): automated repair round ${repairRound} for ${failureFp}`
+          `fix(s5-verify): automated repair round ${attemptNo} for ${failureFp}`
         );
         this.invalidateWorkspaceView(project.workspacePath);
       }
@@ -3514,6 +3544,11 @@ export class PipelineOrchestrator extends EventEmitter {
           allowModularRefactorSplit: gateFailure.output.includes('GOD_FILE_MONOLITH'),
         });
 
+        const s4PersistedErrorSummary =
+          evaluation.verdict === 'revert_regression' || evaluation.verdict === 'revert_band_aid'
+            ? `[REVERTED ${evaluation.verdict} -> ${recheck?.layer ?? gateFailure.layer}] ${extractSalientErrorExcerpt(recheck?.output || evaluation.reason, 900)}`
+            : gateFailure.output;
+
         const attemptRecord: RepairAttemptRecord = {
           id: crypto.randomUUID(),
           runId: run.id,
@@ -3523,7 +3558,7 @@ export class PipelineOrchestrator extends EventEmitter {
           testLockValid: postLock.valid,
           errorFingerprint: failureFp,
           loopVerdict: evaluation.verdict,
-          errorSummary: redactSecrets(gateFailure.output).slice(0, 1200),
+          errorSummary: redactSecrets(s4PersistedErrorSummary).slice(0, 1200),
           rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary),
           gitDiff: diff.slice(0, 4000) || '(no working diff captured)',
           passed: postLock.valid && recheck === null && evaluation.verdict === 'continue',
