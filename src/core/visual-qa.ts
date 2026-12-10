@@ -1098,7 +1098,29 @@ export async function auditInteractiveDesignPrototype(
           }
         }
 
-        // 6. Live Mock Demo Interactivity & Operability Verification
+        // 6. Live Mock Demo Interactivity, Motion Kit & 3D Stage Verification
+        const ffStages = Array.from(document.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe]')).filter(isVisible);
+        for (const stage of ffStages) {
+          const renderer = stage.dataset && stage.dataset.ffRenderer;
+          if (renderer === 'webgl' || renderer === 'canvas2d-fallback') {
+            verifiedInteractions += 1;
+          } else {
+            pushUnique(
+              interactionViolations,
+              \`3D/WebGL 画布 (\${stage.getAttribute('data-ff-webgl') || 'globe'}) 未完成渲染挂载，请确保使用标准 data-ff-webgl/data-ff-globe 属性且无前置脚本报错\`
+            );
+          }
+        }
+        const hasFfPrimitives = Boolean(
+          document.querySelector('[data-ff-spotlight], [data-ff-tilt], [data-ff-magnetic], [data-ff-ticker], [data-ff-webgl], [data-ff-globe]')
+        );
+        if (hasFfPrimitives && !document.documentElement.classList.contains('ff-motion-ready')) {
+          pushUnique(
+            interactionViolations,
+            '页面声明了 data-ff-* 动效属性，但 ForgeFlow Motion Kit 未成功启动（可能被前端脚本异常阻断）'
+          );
+        }
+
         const visibleTables = Array.from(document.querySelectorAll('table')).filter(isVisible);
         for (const tbl of visibleTables) {
           const tbody = tbl.querySelector('tbody');
@@ -1348,22 +1370,37 @@ export async function captureAndCritiqueDesignPrototype(
 
   if (detAudit.screenshotCaptured && candidates.length > 0 && fs.existsSync(outPngAbs)) {
     const base64 = fs.readFileSync(outPngAbs).toString('base64');
+    const refShotAbs = path.join(workspacePath, '.pipeline', 'reference-url-desktop.png');
+    const hasRefShot = fs.existsSync(refShotAbs);
+    const images: Array<{ name: string; base64: string; mimeType: string }> = [
+      { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
+    ];
+    if (hasRefShot) {
+      images.push({
+        name: 'reference-url-desktop.png',
+        base64: fs.readFileSync(refShotAbs).toString('base64'),
+        mimeType: 'image/png',
+      });
+    }
     const prompt = [
-      'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot BEFORE it goes to the client.',
+      'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot (`design-prototype-preview.png`) BEFORE it goes to the client.',
+      hasRefShot
+        ? 'IMPORTANT: Image #2 (`reference-url-desktop.png`) is the LIVE BENCHMARK WEBSITE screenshot the user asked to replicate/match! Compare Image #1 directly against Image #2 on background polarity, accent color, top nav bar structure, Hero split/layout density, CTA styling, and visual craft. Penalize harshly (< 72) if Image #1 drifts into a generic template or ignores the benchmark visual identity!'
+        : '',
       'Evaluate ruthlessly across 3 axes:',
-      '1) Anti-Slop Originality: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes)?',
+      '1) Anti-Slop Originality & Benchmark Fidelity: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes, crude 2D hand-drawn star shapes)?',
       '2) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–52px) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts that swallow the screen, push hero CTA buttons below the 840px fold, crush Chinese character spacing, or leave 1-character orphan line wraps!)?',
       '3) Craft, Padding, Overflow & Grid Alignment: Check that every card has >=20px inner padding (NO text touching card borders!), sections have >=48px vertical spacing, text inside circular SVG rings never bleeds outside the ring, sticky headers never overlap body cards transparently, and zero empty icon boxes exist.',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
       'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, padding, overflow, and interactive improvements)" }.',
-      'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
-    ].join('\n');
+      'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell, benchmark mismatch, or layout defect is visible.',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     for (const cand of candidates) {
       try {
-        const raw = await callVlmVisionApi(cand, prompt, [
-          { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
-        ]);
+        const raw = await callVlmVisionApi(cand, prompt, images);
         const cleaned = raw
           .trim()
           .replace(/^```json\s*/i, '')

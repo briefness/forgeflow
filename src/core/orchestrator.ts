@@ -2359,18 +2359,40 @@ export class PipelineOrchestrator extends EventEmitter {
             `${project.requirement}\n${existingDs?.designNotes ?? ''}`
           );
           if (refUrl) {
-            const urlDna = await extractLiveWebsiteStyleDna(refUrl);
+            const refShotAbs = path.join(project.workspacePath, '.pipeline/reference-url-desktop.png');
+            const urlDna = await extractLiveWebsiteStyleDna(refUrl, {
+              saveScreenshotPath: refShotAbs,
+            });
             if (urlDna) {
               fs.mkdirSync(path.dirname(refDnaAbs), { recursive: true });
               fs.writeFileSync(refDnaAbs, `${JSON.stringify(urlDna, null, 2)}\n`, 'utf8');
               creativeFiles.push(refDnaRel);
+              if (urlDna.screenshotFile) {
+                creativeFiles.push(`.pipeline/${urlDna.screenshotFile}`);
+              }
               this.recordAudit(
                 run,
                 'reference_url_style_extracted',
                 stageId,
                 'aesthetic-intelligence',
-                `已从参考网站提取实时视觉 DNA（${urlDna.url} · ${urlDna.polarity} · 主强调色 ${urlDna.accentColor}）`,
-                { url: urlDna.url, polarity: urlDna.polarity }
+                `已实时解析对标网站结构与视觉 DNA（${urlDna.url} · ${urlDna.polarity} · 主强调色 ${urlDna.accentColor} · 导航 ${urlDna.navItems?.length ?? 0} 项 · 区块 ${urlDna.sections?.length ?? 0} 段）`,
+                {
+                  url: urlDna.url,
+                  polarity: urlDna.polarity,
+                  accentColor: urlDna.accentColor,
+                  navCount: urlDna.navItems?.length ?? 0,
+                  sectionCount: urlDna.sections?.length ?? 0,
+                  screenshotFile: urlDna.screenshotFile ?? null,
+                }
+              );
+            } else {
+              this.recordAudit(
+                run,
+                'reference_url_extract_failed',
+                stageId,
+                'aesthetic-intelligence',
+                `参考网站 ${refUrl} 当前无法由无头浏览器直接拉取（可能受反爬验证或网络阻断），已回退为领域审美引擎方案`,
+                { url: refUrl }
               );
             }
           }

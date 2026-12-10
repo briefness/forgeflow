@@ -371,8 +371,9 @@ export function mountMagneticControls(root = document) {
  */
 function parseTickerSpec(el) {
   const rawAttr = String(el.dataset.ffTicker ?? '').trim();
-  const explicitPrefix = el.dataset.ffPrefix || '';
-  const explicitSuffix = el.dataset.ffSuffix || '';
+  const explicitPrefix = el.dataset.ffPrefix || el.dataset.prefix || '';
+  const explicitSuffix = el.dataset.ffSuffix || el.dataset.suffix || '';
+  const explicitDecRaw = el.dataset.ffDecimals ?? el.dataset.decimals;
   if (rawAttr !== '') {
     const cleaned = rawAttr.replace(/,/g, '');
     const num = Number(cleaned);
@@ -381,7 +382,7 @@ function parseTickerSpec(el) {
       const autoDec = dotIdx >= 0 ? cleaned.length - dotIdx - 1 : 0;
       return {
         target: num,
-        decimals: el.dataset.ffDecimals !== undefined ? Number(el.dataset.ffDecimals) : autoDec,
+        decimals: explicitDecRaw !== undefined ? Number(explicitDecRaw) : autoDec,
         prefix: explicitPrefix,
         suffix: explicitSuffix,
       };
@@ -445,7 +446,11 @@ export function mountNumberTickers(root = document) {
     },
     { threshold: 0.15 }
   );
-  for (const el of root.querySelectorAll('[data-ff-ticker]')) io.observe(el);
+  for (const el of root.querySelectorAll('[data-ff-ticker]')) {
+    if (el.dataset.ffTickerBound === '1') continue;
+    el.dataset.ffTickerBound = '1';
+    io.observe(el);
+  }
 }
 
 export function mountStaggerReveals(root = document) {
@@ -484,19 +489,26 @@ export function mountStaggerReveals(root = document) {
 
 import { mountInteractiveGlobe } from './globe-3d.js';
 import { mountWebglStage } from './webgl-stage.js';
-
 export { mountInteractiveGlobe, mountWebglStage };
 
-let motionKitMounted = false;
+export function mountDeclarativeStages(root = document) {
+  for (const cv of root.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe]')) {
+    if (cv.dataset.ffStageBound === '1') continue;
+    cv.dataset.ffStageBound = '1';
+    const opts = { primaryColor: cv.dataset.ffPrimary || undefined, accentColor: cv.dataset.ffAccent || undefined };
+    if (cv.hasAttribute('data-ff-webgl')) mountWebglStage(cv, { preset: (cv.dataset.ffWebgl || 'prism').trim().toLowerCase(), ...opts });
+    else mountInteractiveGlobe(cv, opts);
+  }
+}
 
+let motionKitMounted = false;
 export function initMotionKit(root = document) {
+  if (!prefersReducedMotion()) document.documentElement.classList.add('ff-motion-ready');
   mountStaggerReveals(root);
   mountMagneticControls(root);
   mountNumberTickers(root);
-  if (!motionKitMounted) {
-    motionKitMounted = true;
-    mountSpotlightCards(document);
-  }
+  mountDeclarativeStages(root);
+  if (!motionKitMounted) { motionKitMounted = true; mountSpotlightCards(document); }
 }
 `;
 }
@@ -563,6 +575,7 @@ export function mountInteractiveGlobe(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') return () => {};
   const ctx = canvas.getContext('2d', { alpha: true });
   if (!ctx) return () => {};
+  canvas.dataset.ffRenderer = 'canvas2d-fallback';
   const lowPower = isLowPowerDevice();
   const maxDpr = lowPower ? 1 : 2;
   const dotColor = options.dotColor || 'rgba(148, 197, 214, 0.52)';
@@ -961,4 +974,56 @@ export function mountWebglStage(canvas, options = {}) {
   };
 }
 `;
+}
+
+/**
+ * Produces a self-contained, CSP `script-src 'unsafe-inline'`-compatible IIFE bundle of
+ * `motion-kit.js` + `globe-3d.js` + `webgl-stage.js` so standalone S2 `.pipeline/design-prototype.html`
+ * previews run the exact same 120fps GPU Motion & WebGL 3D engine as S4 production apps.
+ */
+export function buildInlineMotionKitBundleJs(): string {
+  const stripEsm = (src: string) =>
+    src
+      .replace(/^\s*import\s+\{[^}]*\}\s+from\s+['"][^'"]+['"];?\s*$/gm, '')
+      .replace(/^\s*export\s+\{[^}]*\};?\s*$/gm, '')
+      .replace(/^\s*export\s+(?=(?:async\s+)?function\b)/gm, '');
+
+  const body = [
+    stripEsm(buildMotionKitJs()),
+    stripEsm(buildGlobe3dJs()),
+    stripEsm(buildWebglStageJs()),
+  ].join('\n');
+
+  return `(function () {
+  'use strict';
+${body}
+  window.ForgeFlowMotion = {
+    prefersReducedMotion,
+    isLowPowerDevice,
+    schedulePostPaint,
+    withViewTransition,
+    animateSpring,
+    animateFlipLayout,
+    mountSpotlightCards,
+    mountMagneticControls,
+    mountNumberTickers,
+    mountStaggerReveals,
+    mountDeclarativeStages,
+    mountInteractiveGlobe,
+    mountWebglStage,
+    initMotionKit,
+  };
+  function bootForgeFlowMotion() {
+    try {
+      initMotionKit(document);
+    } catch (_err) {
+      // Fail-safe: prototype stays usable even if a custom canvas throws
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootForgeFlowMotion, { once: true });
+  } else {
+    bootForgeFlowMotion();
+  }
+})();`;
 }

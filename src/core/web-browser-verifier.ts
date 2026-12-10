@@ -310,32 +310,43 @@ export class MinimalCdpClient {
   }
 }
 
-export async function launchIsolatedHeadlessChrome(executablePath: string): Promise<{
+export async function launchIsolatedHeadlessChrome(
+  executablePath: string,
+  options?: { allowPublicNetwork?: boolean }
+): Promise<{
   port: number;
   close: () => Promise<void>;
 }> {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-chrome-cdp-'));
-  const child: ChildProcess = spawn(
-    executablePath,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-extensions',
-      '--disable-background-networking',
-      '--disable-file-cookies',
-      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost',
-      '--no-first-run',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    {
-      env: buildSafeSubprocessEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
+  const chromeArgs = [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-file-cookies',
+    '--no-first-run',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+  ];
+  if (options?.allowPublicNetwork) {
+    chromeArgs.push(
+      '--window-size=1440,900',
+      '--disable-blink-features=AutomationControlled',
+      '--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    );
+  } else {
+    chromeArgs.push(
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost'
+    );
+  }
+  chromeArgs.push('about:blank');
+
+  const child: ChildProcess = spawn(executablePath, chromeArgs, {
+    env: buildSafeSubprocessEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
   const port = await new Promise<number>((resolve, reject) => {
     let stderrBuf = '';

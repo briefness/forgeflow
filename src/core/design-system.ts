@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import {
+  buildInlineMotionKitBundleJs,
+  buildMotionKitCss,
+} from './profiles/motion-kit-template.js';
 import type { TargetType } from './types.js';
 
 export type DesignMode = 'auto' | 'generate' | 'preserve-existing' | 'imported';
@@ -769,7 +773,14 @@ export function prepareSandboxedPrototypeHtml(
     fs.existsSync(tokensAbs) && fs.statSync(tokensAbs).isFile()
       ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
       : '';
-  const injectedStyles = `<style id="ff-design-tokens-inline">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n${tokensCss}\n</style>`;
+  const usesMotionKit =
+    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee)\b|ForgeFlowMotion/.test(
+      rawHtml
+    );
+  const motionKitCssBlock = usesMotionKit
+    ? `\n<style id="ff-motion-kit-css">\n${buildMotionKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>`
+    : '';
+  const injectedStyles = `<style id="ff-design-tokens-inline">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n${tokensCss}\n</style>${motionKitCssBlock}`;
   const injectedHead =
     options?.includeStorageShim === false
       ? injectedStyles
@@ -780,13 +791,26 @@ export function prepareSandboxedPrototypeHtml(
     '<!-- external stylesheet link omitted under sandbox CSP -->'
   );
 
+  let outputHtml: string;
   if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
-    return cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${injectedHead}`);
+    outputHtml = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${injectedHead}`);
+  } else if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    outputHtml = cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${injectedHead}</head>`);
+  } else {
+    outputHtml = `${injectedHead}\n${cleanedHtml}`;
   }
-  if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
-    return cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${injectedHead}</head>`);
+
+  if (usesMotionKit) {
+    const safeMotionBundle = buildInlineMotionKitBundleJs().replace(/<\/script/gi, '<\\/script');
+    const motionRuntimeTag = `<script id="ff-motion-kit-runtime">\n${safeMotionBundle}\n</script>`;
+    if (/<\/body>/i.test(outputHtml)) {
+      outputHtml = outputHtml.replace(/<\/body>/i, `${motionRuntimeTag}\n</body>`);
+    } else {
+      outputHtml = `${outputHtml}\n${motionRuntimeTag}`;
+    }
   }
-  return `${injectedHead}\n${cleanedHtml}`;
+
+  return outputHtml;
 }
 
 export interface PrototypeStaticIntegrityReport {

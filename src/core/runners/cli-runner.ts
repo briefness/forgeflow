@@ -5,7 +5,11 @@ import type { StageId, TargetType } from '../types.js';
 import type { AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
 import { diagnoseCausalFaultContext } from '../anti-loop.js';
-import { resolveDynamicAestheticBlueprint, type ExtractedUrlStyleDna } from '../aesthetic-intelligence.js';
+import {
+  formatReferenceReplicaPromptBlock,
+  resolveDynamicAestheticBlueprint,
+  type ExtractedUrlStyleDna,
+} from '../aesthetic-intelligence.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
 import { buildRepoMap } from '../repo-map.js';
@@ -487,7 +491,12 @@ export function buildStagePrompt(
     if (fs.existsSync(refUrlDnaPath)) {
       try {
         const dna = JSON.parse(fs.readFileSync(refUrlDnaPath, 'utf8')) as ExtractedUrlStyleDna;
-        liveUrlDnaLine = `\n   - Live Benchmark Website Style DNA Extracted from ${dna.url}: Polarity=${dna.polarity}, Bg=${dna.backgroundColor}, Surface=${dna.surfaceColor}, Text=${dna.textColor}, Accent=${dna.accentColor}, HeadingFont=${dna.headingFont}, Radius=${dna.borderRadius}, Shadow=${dna.boxShadow}. Absorb this visual craft while tailoring content to the user's product!`;
+        const isReplica =
+          existingDesign?.referenceKind === 'exact-mockup' ||
+          /复刻|高仿|仿照|参照|参考|replica|clone|copy/i.test(
+            `${ctx.requirement}\n${existingDesign?.designNotes ?? ''}`
+          );
+        liveUrlDnaLine = `\n${formatReferenceReplicaPromptBlock(dna, isReplica)}`;
       } catch {
         // ignore malformed cache
       }
@@ -496,7 +505,9 @@ export function buildStagePrompt(
       '\nYou are the Lead Creative Art Director & Motion Choreographer (inspired by Apple Design, Linear, Pentagram, Anthropic frontend-design & Impeccable).',
       'Your SOLE focus in this pass is creating an unforgettable, bespoke, non-generic visual identity and interactive prototype for this specific product.',
       'First-Second Usability Rule: Read `.pipeline/01-prd.md` first — let the user immediately interact with the core product flow and realistic domain items on first paint (NEVER block the prototype behind an unrequested login wall!).',
-      `\n0. ${aestheticBp.promptBlock}${liveUrlDnaLine}`,
+      liveUrlDnaLine
+        ? `\n0. ${liveUrlDnaLine}\n\n   Dynamic Aesthetic & Motion Dials Supplement:\n   ${aestheticBp.promptBlock}`
+        : `\n0. ${aestheticBp.promptBlock}`,
       '\n1. Design Thinking Blueprint (commit BEFORE coding):',
       '   - Sensory/Physical Metaphor: Anchor the design in a vivid real-world material or spatial world tailored to this product (e.g., machined aluminum & acoustic silence, tactile analog instrument, warm archival monograph, architectural blueprint, botanical apothecary). NEVER settle for a safe middle-ground SaaS look.',
       '   - Modular Aesthetic Composition: You do NOT need one uniform look across every section — combine complementary aesthetic primitives per zone (e.g., restrained typographic hierarchy for headers + crisp 1px tabular hairline grid for data/metrics + asymmetric Bento focus for highlights).',
@@ -507,8 +518,10 @@ export function buildStagePrompt(
       '   - Anti-Cliché & Anti-Sparse-Empty-Box Law: DO NOT build the telltale AI template ("centered headline + 3/4 equal-width sparse cards with 01 + 1 sentence and 60% empty dark space") and DO NOT build bare single-row admin forms on brand websites! Use Asymmetric Bento Grids (`span 2` flagship visual card + `span 1` precision cards), embed inline `<svg>` gradient area charts / order-depth bars / schematic diagrams inside Hero & Bento cards, and craft domain-authentic consoles (e.g., dual-card Pay ⇄ Receive Swap console with `25% / 50% / MAX` quick pills for fintech/Web3).',
       '   - Spatial 3D / WebGL & Motion Choreography WITH Domain Restraint (合理克制使用 3D 与动效 — NO Christmas-Tree Overload!):',
       `     * ${motionBudget.directive}`,
-      '     * Built-in S4 Motion & 3D Primitives (`/motion-kit.css` + `/motion-kit.js`): `initMotionKit()`, `animateSpring`, `animateFlipLayout` (FLIP list morphing), `withViewTransition`, `mountWebglStage(canvas, { preset: "prism" | "aurora" | "cosmos" })` (Three.js/OGL-caliber GPU WebGL 3D polyhedral crystal, fluid GLSL shader, or 3D particle stage with off-screen 0% GPU pause & Canvas 2D fallback), `mountInteractiveGlobe(canvas)` (Cobe-style 3D lattice globe), plus `[data-ff-spotlight]`, `[data-ff-tilt]`, `[data-ff-beam]`, `[data-ff-magnetic]`, `[data-ff-ticker]`, `[data-ff-reveal]`, `[data-ff-marquee]`. (When a dedicated 3D configurator/GLTF viewer is explicitly requested, same-origin local `three` / `ogl` + `.glb` under `public/` is also supported.)',
-      '     * In `.pipeline/design-prototype.html`, NEVER set `.card` or `.reveal` to static `opacity: 0` unless scoped under `html.js-anim .reveal` with an automatic fallback timer.',
+      '     * Pre-Inlined Motion & 3D Engine (LIVE in BOTH S2 `.pipeline/design-prototype.html` preview AND S4 production app!): ForgeFlow automatically bundles `motion-kit.css` + `motion-kit.js` + `webgl-stage.js` + `globe-3d.js` into your prototype whenever you use `data-ff-*` attributes — NEVER hand-code crude 2D stick-figure shapes/pentagrams on `<canvas>`! Use declarative HTML attributes directly:',
+      '       - 3D WebGL Hero/Showcase Stage (max 1 per page, `height: 300px–420px`): `<canvas data-ff-webgl="prism" data-ff-primary="#00F0FF" data-ff-accent="#10B981" style="width:100%;height:360px;display:block"></canvas>` (`"prism"` for crypto/fintech/AI spatial crystal, `"aurora"` for fluid silk GLSL shader, `"cosmos"` for 3D particle galaxy) OR `<canvas data-ff-globe data-ff-primary="#00F0FF" style="width:100%;height:360px;display:block"></canvas>` (Cobe-style 3D interactive globe). All auto-mount with DPR<=2, off-screen 0% GPU pause, and Canvas2D fallback.',
+      '       - Micro-Interactions (use exact `data-ff-*` attributes, NEVER bare mismatched classes!): `[data-ff-spotlight]` (cursor radial spotlight on Bento cards), `[data-ff-tilt]` (subtle 3D card tilt), `[data-ff-beam]` (conic border sweep on flagship card), `[data-ff-magnetic]` (CTA magnetic pull), `[data-ff-ticker="84290.5" data-ff-prefix="$" data-ff-decimals="1"]` (spring KPI counter), `[data-ff-reveal]` (scroll reveal with automatic safe fallback), `[data-ff-marquee]` (GPU infinite ticker tape). You can also call `window.ForgeFlowMotion.animateSpring / animateFlipLayout / withViewTransition` inside your inline `<script>`.',
+      '     * In `.pipeline/design-prototype.html`, NEVER set `.card` or `.reveal` to static `opacity: 0` unless scoped under `html.js-anim .reveal` or `html.ff-motion-ready [data-ff-reveal]` with an automatic fallback timer.',
       '\n2. Output three cohesive files:',
       '   - DESIGN.md (document the bespoke metaphor, color story, typography scale, per-module aesthetic elements, signature motion choreography, and banned clichés)',
       '   - .pipeline/design-tokens.css (:root CSS variables --ff-color-primary, --ff-color-on-primary, --ff-color-accent, --ff-color-bg, --ff-color-surface, --ff-color-border, --ff-color-text, --ff-color-text-muted, --ff-radius, --ff-radius-inner, --ff-space-section, --ff-space-card, --ff-duration-fast, --ff-duration-base, --ff-duration-slow, --ff-ease with WCAG AA >= 4.5 contrast)',
@@ -571,9 +584,19 @@ export function buildStagePrompt(
         ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
     }
     const motionBudget = deriveMotionBudgetGuide(ctx.requirement);
+    let s4RefReplicaBlock = '';
+    const s4RefDnaPath = path.join(ctx.workspacePath, '.pipeline/reference-url-dna.json');
+    if (ctx.profile.targetType === 'web' && fs.existsSync(s4RefDnaPath)) {
+      try {
+        const dna = JSON.parse(fs.readFileSync(s4RefDnaPath, 'utf8')) as ExtractedUrlStyleDna;
+        s4RefReplicaBlock = `\n${formatReferenceReplicaPromptBlock(dna, designSpec?.referenceKind === 'exact-mockup')}`;
+      } catch {
+        // ignore malformed cache
+      }
+    }
     const aestheticBp =
       ctx.profile.targetType === 'web' && designSpec?.mode !== 'preserve-existing'
-        ? `\n${resolveDynamicAestheticBlueprint(ctx.requirement, designSpec?.designNotes).promptBlock}`
+        ? `${s4RefReplicaBlock}\n${resolveDynamicAestheticBlueprint(ctx.requirement, designSpec?.designNotes).promptBlock}`
         : '';
     lines.push(
       `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts, locked acceptance tests, and every locked DOM selector (\`#id\` / \`[data-testid]\` / \`aria-label\`) declared in \`.pipeline/acceptance-scenarios.json\` passing. Do NOT modify locked acceptance test files.${designRule}${aestheticBp}`,

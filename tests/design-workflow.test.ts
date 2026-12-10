@@ -2,8 +2,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  extractLiveWebsiteStyleDna,
+  formatReferenceReplicaPromptBlock,
+} from '../src/core/aesthetic-intelligence.js';
 import { captureBrownfieldBaseline } from '../src/core/brownfield.js';
+import { buildInlineMotionKitBundleJs } from '../src/core/profiles/motion-kit-template.js';
 import {
   DESIGN_PROTOTYPE_REL,
   DESIGN_SPEC_REL,
@@ -1144,6 +1150,143 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       ).toBe(true);
       expect(cleanLive.verifiedInteractions).toBeGreaterThanOrEqual(4);
       expect(cleanLive.screenshotCaptured).toBe(true);
+    }
+  });
+
+  it('auto-inlines 120fps Motion Kit + WebGL 3D engine into S2 prototypes and verifies live 3D mount in Headless Chrome', async () => {
+    // 1. Verify inline Motion+WebGL+Globe bundle compiles with zero JS syntax errors
+    const inlineJs = buildInlineMotionKitBundleJs();
+    expect(() => new vm.Script(inlineJs)).not.toThrow();
+    expect(inlineJs).toContain('window.ForgeFlowMotion');
+    expect(inlineJs).toContain('mountWebglStage');
+    expect(inlineJs).toContain('mountInteractiveGlobe');
+
+    // 2. Verify SSRF protection blocks loopback / RFC1918 / non-HTTPS targets before launching Chrome
+    expect(await extractLiveWebsiteStyleDna('http://example.com')).toBeNull();
+    expect(await extractLiveWebsiteStyleDna('https://127.0.0.1:8080/')).toBeNull();
+    expect(await extractLiveWebsiteStyleDna('https://localhost/')).toBeNull();
+    expect(await extractLiveWebsiteStyleDna('https://192.168.1.10/')).toBeNull();
+
+    // 3. Verify Replica Blueprint formatter emits authoritative color, nav, hero & section directives
+    const replicaPrompt = formatReferenceReplicaPromptBlock(
+      {
+        url: 'https://www.bitget.com/',
+        title: 'Bitget | The Universal Exchange',
+        polarity: 'dark',
+        backgroundColor: '#151517',
+        headerBackground: '#000000',
+        surfaceColor: '#1d1e22',
+        textColor: '#ffffff',
+        mutedTextColor: '#9ca3af',
+        accentColor: '#00f0ff',
+        accentTextColor: '#151517',
+        paletteSwatches: ['#00f0ff', '#151517', '#ffffff'],
+        headingFont: 'Pulse, Arial, sans-serif',
+        bodyFont: 'Pulse, Arial, sans-serif',
+        h1FontSize: '56px',
+        borderRadius: '8px',
+        ctaBorderRadius: '8px',
+        boxShadow: 'none',
+        navItems: ['Buy crypto', 'Markets', 'Trade', 'Futures', 'Earn'],
+        heroHeadline: 'GLOBAL ALPHA IN ONE',
+        heroSubheadline: 'Sign up to claim a 6200 USDT welcome pack',
+        heroCtas: ['Start now'],
+        heroLayout: 'split-2col',
+        sections: [
+          {
+            heading: 'Markets Overview',
+            subtext: 'Real-time spot and futures liquidity',
+            layoutHint: 'data-table',
+            itemCount: 8,
+            sampleLabels: ['BTC/USDT', 'ETH/USDT', 'BGB/USDT'],
+          },
+        ],
+      },
+      true
+    );
+    expect(replicaPrompt).toContain('REPLICA PRIORITY LAW');
+    expect(replicaPrompt).toContain('#00f0ff');
+    expect(replicaPrompt).toContain('Buy crypto | Markets | Trade | Futures | Earn');
+    expect(replicaPrompt).toContain('GLOBAL ALPHA IN ONE');
+    expect(replicaPrompt).toContain('Markets Overview');
+
+    // 4. Verify S2 prepareSandboxedPrototypeHtml auto-injects Motion Kit CSS + JS and mounts WebGL 3D in real Chrome
+    const { prepareSandboxedPrototypeHtml } = await import('../src/core/design-system.js');
+    const { auditInteractiveDesignPrototype } = await import('../src/core/visual-qa.js');
+    const { detectBrowserToolchain } = await import('../src/core/web-browser-verifier.js');
+
+    const ws = makeTempDir('ff-proto-motion-3d-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-tokens.css'),
+      ':root { --ff-color-primary: #00f0ff; --ff-color-bg: #151517; --ff-color-surface: #1c1d21; --ff-color-text: #ffffff; --ff-space-card: 24px; }\n',
+      'utf8'
+    );
+    const motionProtoHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Bitget-Caliber Spatial Exchange</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: var(--ff-color-bg, #151517); color: var(--ff-color-text, #fff); }
+    header { position: sticky; top: 0; z-index: 50; height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; background: rgba(16, 16, 19, 0.88); border-bottom: 1px solid rgba(255,255,255,0.08); }
+    main { max-width: 1180px; margin: 0 auto; padding: 48px 24px 80px; }
+    main > section { margin-bottom: 64px; }
+    .hero { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 32px; align-items: center; }
+    .card { padding: var(--ff-space-card, 24px); border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); background: var(--ff-color-surface, #1c1d21); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .btn { padding: 12px 22px; border-radius: 8px; border: 0; background: var(--ff-color-primary, #00f0ff); color: #151517; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>BitFlow Exchange</strong>
+    <nav style="display:flex;gap:18px;"><a href="#hero" style="color:#fff;text-decoration:none;">Markets</a><a href="#kpi" style="color:#fff;text-decoration:none;">Futures</a></nav>
+    <button class="btn" type="button" data-ff-magnetic>Start now</button>
+  </header>
+  <main>
+    <section id="hero" class="hero">
+      <div>
+        <h1 style="margin:0 0 14px;font-size:44px;line-height:1.15;">Global Alpha in One</h1>
+        <p style="margin:0 0 20px;color:#cbd5e1;line-height:1.6;">Trade spot, futures and cross-chain liquidity with 120fps spatial telemetry.</p>
+        <button class="btn" type="button" data-ff-magnetic>Launch Console</button>
+      </div>
+      <div class="card" data-ff-spotlight data-ff-tilt>
+        <canvas data-ff-webgl="prism" data-ff-primary="#00f0ff" data-ff-accent="#10b981" style="width:100%;height:320px;display:block;"></canvas>
+      </div>
+    </section>
+    <section id="kpi" class="kpi-grid">
+      <article class="card" data-ff-spotlight data-ff-reveal>
+        <h3 style="margin:0 0 8px;">24h Volume</h3>
+        <div style="font-size:28px;font-weight:700;" data-ff-ticker="4280" data-ff-prefix="$" data-ff-suffix="M">0</div>
+      </article>
+      <article class="card" data-ff-spotlight data-ff-reveal>
+        <h3 style="margin:0 0 8px;">Active Pairs</h3>
+        <div style="font-size:28px;font-weight:700;" data-ff-ticker="820" data-ff-suffix="+">0</div>
+      </article>
+      <article class="card" data-ff-spotlight data-ff-reveal>
+        <h3 style="margin:0 0 8px;">Reserve Ratio</h3>
+        <div style="font-size:28px;font-weight:700;" data-ff-ticker="186" data-ff-suffix="%">0</div>
+      </article>
+    </section>
+  </main>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(ws, '.pipeline/design-prototype.html'), motionProtoHtml, 'utf8');
+
+    const sandboxed = prepareSandboxedPrototypeHtml(ws, motionProtoHtml);
+    expect(sandboxed).toContain('ff-motion-kit-css');
+    expect(sandboxed).toContain('ff-motion-kit-runtime');
+
+    const browser = detectBrowserToolchain(true);
+    if (browser.available && browser.executablePath) {
+      const liveAudit = await auditInteractiveDesignPrototype(ws);
+      expect(
+        liveAudit.passed,
+        [...liveAudit.staticViolations, ...liveAudit.layoutViolations, ...liveAudit.interactionViolations].join(' | ')
+      ).toBe(true);
+      expect(liveAudit.verifiedInteractions).toBeGreaterThanOrEqual(1);
     }
   });
 });
