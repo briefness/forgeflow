@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import type { TargetType } from './types.js';
 
 export type DesignMode = 'auto' | 'generate' | 'preserve-existing' | 'imported';
@@ -713,6 +714,199 @@ export function readDesignPrototypeHtml(workspacePath: string): string | null {
   return fs.readFileSync(abs, 'utf8');
 }
 
+const SANDBOX_STORAGE_SHIM_SCRIPT = `<script id="ff-sandbox-storage-shim">
+(function(){
+  function makeMemStorage(){
+    var m = Object.create(null);
+    return {
+      get length(){ return Object.keys(m).length; },
+      key: function(i){ return Object.keys(m)[i] || null; },
+      getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+      setItem: function(k, v){ m[String(k)] = String(v); },
+      removeItem: function(k){ delete m[String(k)]; },
+      clear: function(){ m = Object.create(null); }
+    };
+  }
+  try {
+    window.localStorage.setItem('__ff_sbx__', '1');
+    window.localStorage.removeItem('__ff_sbx__');
+  } catch (_e) {
+    var ls = makeMemStorage(), ss = makeMemStorage();
+    try { Object.defineProperty(window, 'localStorage', { configurable: true, get: function(){ return ls; } }); } catch (_e2) {}
+    try { Object.defineProperty(window, 'sessionStorage', { configurable: true, get: function(){ return ss; } }); } catch (_e3) {}
+  }
+})();
+</script>`;
+
+const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root {
+  --ff-space-section: clamp(56px, 7vw, 88px);
+  --ff-space-card: 24px;
+  --ff-radius: 14px;
+  --ff-radius-inner: 8px;
+  --ff-duration-fast: 140ms;
+  --ff-duration-base: 220ms;
+  --ff-duration-slow: 420ms;
+  --ff-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ff-press-scale: 0.97;
+}`;
+
+/**
+ * Enriches a standalone S2 prototype HTML document for strict CSP (`default-src 'none'`) and
+ * opaque-origin `<iframe sandbox="allow-scripts">` previewing:
+ *  1) Prepends baseline spacing/motion fallbacks + `.pipeline/design-tokens.css` inside `<head>`
+ *     so `--ff-space-card` / `--ff-space-section` / brand tokens never collapse to `0px`.
+ *  2) Strips external `<link rel="stylesheet">` tags that `default-src 'none'` would block.
+ *  3) Injects an in-memory `localStorage` / `sessionStorage` fallback shim so mock transactions,
+ *     cart/wallet persistence, and reset actions never throw `SecurityError` in sandboxed iframes.
+ */
+export function prepareSandboxedPrototypeHtml(
+  workspacePath: string,
+  rawHtml: string,
+  options?: { includeStorageShim?: boolean }
+): string {
+  const tokensAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+  const tokensCss =
+    fs.existsSync(tokensAbs) && fs.statSync(tokensAbs).isFile()
+      ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
+      : '';
+  const injectedStyles = `<style id="ff-design-tokens-inline">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n${tokensCss}\n</style>`;
+  const injectedHead =
+    options?.includeStorageShim === false
+      ? injectedStyles
+      : `${injectedStyles}\n${SANDBOX_STORAGE_SHIM_SCRIPT}`;
+
+  const cleanedHtml = rawHtml.replace(
+    /<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi,
+    '<!-- external stylesheet link omitted under sandbox CSP -->'
+  );
+
+  if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    return cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${injectedHead}`);
+  }
+  if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    return cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${injectedHead}</head>`);
+  }
+  return `${injectedHead}\n${cleanedHtml}`;
+}
+
+export interface PrototypeStaticIntegrityReport {
+  valid: boolean;
+  hasFatalSyntaxOrTagError: boolean;
+  violations: string[];
+}
+
+const FUSED_HTML_TAG_RE =
+  /<(svg|div|span|button|input|img|path|circle|rect|g|section|article|header|footer|main|nav|aside|form|label|table|ul|ol|li|a|p|h[1-6])(width|height|viewBox|fill|stroke|class|id|style|href|src|type|role|tabindex|aria-[a-z-]+|data-[a-z-]+)\s*=/gi;
+
+/**
+ * Pure-Node (<1ms) structural integrity verifier for HTML prototypes and UI templates:
+ *  1) Compiles every inline `<script>` block with `node:vm` to catch `SyntaxError` typos
+ *     (which otherwise kill 100% of event listeners, tickers, modals, and scroll handlers).
+ *  2) Detects fused HTML tag names missing whitespace (e.g. `<svgwidth="19"` rendering blank icon boxes).
+ *  3) Verifies every fallback-less `var(--token)` is defined in `<style>`, `:root`, inline styles,
+ *     `.pipeline/design-tokens.css`, or JS `setProperty('--token', ...)`.
+ *  4) Runs `ANTI_SLOP_RULES` (including engineering prompt meta-copy leakage).
+ */
+export function inspectPrototypeStaticIntegrity(
+  html: string,
+  extraTokensCss?: string | null
+): PrototypeStaticIntegrityReport {
+  const violations: string[] = [];
+  let hasFatalSyntaxOrTagError = false;
+
+  // 1. Fused HTML tag attribute check (e.g. <svgwidth="19")
+  FUSED_HTML_TAG_RE.lastIndex = 0;
+  const fusedMatches: string[] = [];
+  let fm: RegExpExecArray | null = FUSED_HTML_TAG_RE.exec(html);
+  while (fm && fusedMatches.length < 4) {
+    const snippet = `<${fm[1]}${fm[2]}=` ;
+    if (!fusedMatches.includes(snippet)) fusedMatches.push(snippet);
+    fm = FUSED_HTML_TAG_RE.exec(html);
+  }
+  if (fusedMatches.length > 0) {
+    hasFatalSyntaxOrTagError = true;
+    violations.push(
+      `HTML 标签与属性缺少空格粘连 (${fusedMatches.join(', ')})，会导致浏览器识别为未知标签、SVG 图标渲染为空白方框`
+    );
+  }
+
+  // 2. Inline <script> JS syntax compilation check via node:vm
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let sm: RegExpExecArray | null = scriptRe.exec(html);
+  let scriptIdx = 0;
+  while (sm) {
+    scriptIdx += 1;
+    const attrs = sm[1] ?? '';
+    const code = sm[2] ?? '';
+    const isJsonOrImportMap = /\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|speculationrules)["']/i.test(
+      attrs
+    );
+    const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
+    if (!isJsonOrImportMap && code.trim().length > 0) {
+      // Strip top-level ESM import/export keywords lightly when syntax-checking module blocks via vm.Script
+      const syntaxProbe = isModule
+        ? code
+            .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"]\s*;?/gm, '')
+            .replace(/^\s*import\s+['"][^'"]+['"]\s*;?/gm, '')
+            .replace(/^\s*export\s+default\s+/gm, '')
+            .replace(/^\s*export\s+(?=(?:async\s+)?function|const|let|var|class|\{)/gm, '')
+        : code;
+      try {
+        new vm.Script(syntaxProbe, { filename: `prototype-inline-script-${scriptIdx}.js` });
+      } catch (err) {
+        hasFatalSyntaxOrTagError = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        const stackFirst = err instanceof Error ? (err.stack ?? '').split('\n').slice(0, 3).join(' ').trim() : msg;
+        violations.push(
+          `内联 <script> 存在 JavaScript 语法错误，导致页面全部点击/弹窗/折叠交互失效 (${stackFirst.slice(0, 220)})`
+        );
+      }
+    }
+    sm = scriptRe.exec(html);
+  }
+
+  // 3. Undefined fallback-less CSS custom property check
+  const combinedCss = [
+    extraTokensCss ?? '',
+    ...Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)).map((m) => m[1] ?? ''),
+    ...Array.from(html.matchAll(/\bstyle\s*=\s*["']([^"']+)["']/gi)).map((m) => m[1] ?? ''),
+  ].join('\n');
+  const definedVars = new Set<string>();
+  for (const dm of combinedCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+    if (dm[1]) definedVars.add(dm[1]);
+  }
+  for (const jm of html.matchAll(/setProperty\(\s*['"](--[a-zA-Z0-9_-]+)['"]/g)) {
+    if (jm[1]) definedVars.add(jm[1]);
+  }
+  const missingVars: string[] = [];
+  for (const um of combinedCss.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*([,)])/g)) {
+    const varName = um[1];
+    const sep = um[2];
+    // Only flag fallback-less `var(--foo)` whose `--foo` is never defined anywhere
+    if (varName && sep === ')' && !definedVars.has(varName) && !missingVars.includes(varName)) {
+      missingVars.push(varName);
+    }
+  }
+  if (missingVars.length > 0) {
+    violations.push(
+      `使用了未定义且无回退值的 CSS 变量 (${missingVars.slice(0, 6).join(', ')})，会导致卡片 padding 或区块间距坍缩为 0px`
+    );
+  }
+
+  // 4. Anti-Slop & Prompt Meta-Copy Leakage rules
+  for (const rule of ANTI_SLOP_RULES) {
+    if (rule.regex.test(html)) {
+      violations.push(`[${rule.rule}] ${rule.detail}`);
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    hasFatalSyntaxOrTagError,
+    violations,
+  };
+}
+
 export function readDesignReferenceBuffer(
   workspacePath: string,
   filename: string
@@ -1419,9 +1613,14 @@ export function buildDesignTokensCss(
   --ff-color-text-muted: ${tokens.mutedTextColor};
   --ff-radius: ${tokens.borderRadius};
   --ff-radius-inner: ${innerRadius};
+  --ff-space-section: clamp(56px, 7vw, 88px);
+  --ff-space-card: 24px;
   --ff-shadow: ${tokens.shadowStyle};
+  --ff-shadow-card: ${tokens.shadowStyle};
   --ff-font-body: ${tokens.fontFamily};
+  --ff-font-sans: ${tokens.fontFamily};
   --ff-font-heading: ${tokens.headingFontFamily};
+  --ff-font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   --ff-duration-fast: ${m.durationFast};
   --ff-duration-base: ${m.durationBase};
   --ff-duration-slow: ${m.durationSlow};
@@ -1763,9 +1962,14 @@ export function buildInteractivePrototypeHtml(params: {
       --ff-color-text-muted: ${muted};
       --ff-radius: ${radius};
       --ff-radius-inner: ${innerRadius};
+      --ff-space-section: clamp(56px, 7vw, 88px);
+      --ff-space-card: 20px;
       --ff-shadow: ${tokens.shadowStyle.replace(/[<>]/g, '')};
+      --ff-shadow-card: ${tokens.shadowStyle.replace(/[<>]/g, '')};
       --ff-font-body: ${tokens.fontFamily.replace(/[<>]/g, '')};
+      --ff-font-sans: ${tokens.fontFamily.replace(/[<>]/g, '')};
       --ff-font-heading: ${tokens.headingFontFamily.replace(/[<>]/g, '')};
+      --ff-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --ff-duration-fast: ${spec.motionProfile?.durationFast ?? '120ms'};
       --ff-duration-base: ${spec.motionProfile?.durationBase ?? '180ms'};
       --ff-duration-slow: ${spec.motionProfile?.durationSlow ?? '260ms'};
@@ -3307,7 +3511,13 @@ export function ensureDesignArtifactsForS2(params: {
     let existingProtoHasSlop = false;
     if (prototypeFile && fs.existsSync(protoAbs)) {
       const existingHtml = fs.readFileSync(protoAbs, 'utf8');
-      existingProtoHasSlop = ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
+      const existingTokensCss = fs.existsSync(agentCssAbs)
+        ? fs.readFileSync(agentCssAbs, 'utf8')
+        : BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS;
+      const staticCheck = inspectPrototypeStaticIntegrity(existingHtml, existingTokensCss);
+      existingProtoHasSlop =
+        staticCheck.hasFatalSyntaxOrTagError ||
+        ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
       if (existingProtoHasSlop) {
         healedSlopPrototype = true;
       } else if (preserveAgentAuthored) {
@@ -3569,6 +3779,12 @@ const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
     regex:
       /\b(?:Lorem ipsum|Revolutionize your workflow|Seamless AI-powered|Supercharge your productivity)\b|一站式智能赋能|颠覆传统工作流/i,
     detail: '检测到典型 AI 味空泛营销文案或 Lorem ipsum 占位文本，请替换为贴合业务的真实微文案',
+  },
+  {
+    rule: 'SLOP_PROMPT_META_LEAKAGE',
+    regex:
+      /不是三张空泛概念卡|骨架屏、异常重试和空态|异常重试和空态全部可直接体验|领域真实币种|支持\s*Tab\s*聚焦、?\s*Enter\s*展开/,
+    detail: '检测到将内部 PRD/提示词工程术语（如“骨架屏/异常重试和空态/不是三张空泛概念卡/支持Tab聚焦Enter展开”）直接暴露为面向终端用户的界面文案，请改为真实自然的产品业务表达',
   },
   {
     rule: 'SLOP_EMOJI_UI_ICONS',

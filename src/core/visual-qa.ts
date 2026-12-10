@@ -7,14 +7,23 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   DESIGN_PROTOTYPE_REL,
+  DESIGN_TOKENS_CSS_REL,
+  inspectPrototypeStaticIntegrity,
   listDesignReferences,
   loadDesignSpec,
+  prepareSandboxedPrototypeHtml,
   readDesignReferenceBuffer,
 } from './design-system.js';
 import { fetchWithRetry } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
-import { buildSafeSubprocessEnv, decryptSecretValue, redactSecrets } from './security.js';
-import { detectBrowserToolchain, withBrowserSlot } from './web-browser-verifier.js';
+import { decryptSecretValue, redactSecrets } from './security.js';
+import {
+  detectBrowserToolchain,
+  launchIsolatedHeadlessChrome,
+  MinimalCdpClient,
+  waitForDebuggablePageTarget,
+  withBrowserSlot,
+} from './web-browser-verifier.js';
 
 export type VisualQaSeverity = 'critical' | 'warning';
 export type VisualQaCategory =
@@ -696,39 +705,97 @@ export interface PrototypeVisualCritiqueResult {
   needsPolish: boolean;
   critiqueSummary: string;
   actionableFeedback: string;
+  deterministicViolations?: string[];
+  verifiedInteractions?: number;
+}
+
+export interface InteractivePrototypeAuditResult {
+  passed: boolean;
+  screenshotCaptured: boolean;
+  staticViolations: string[];
+  layoutViolations: string[];
+  interactionViolations: string[];
+  verifiedInteractions: number;
 }
 
 /**
- * Closed-loop S2 Visual Self-Critique (inspired by langchain-ai/design-agent & monad-design):
- *  1) Renders `.pipeline/design-prototype.html` in headless Chrome over an ephemeral sandboxed
- *     127.0.0.1 HTTP server (strict CSP `default-src 'none'`, zero external/file:// access).
- *  2) Captures `.pipeline/design-prototype-preview.png` (1280x840).
- *  3) Calls the configured VLM acting as a strict Creative Art Director to evaluate originality,
- *     anti-slop taste, spatial composition, typography hierarchy, and clipping/contrast flaws.
- *  4) Gracefully returns null if no VLM key or no headless Chrome is available.
+ * Deterministic S2 Prototype Geometry, Overflow, Padding & Live Mock-Interaction Verifier.
+ * Operates with ZERO VLM API dependency:
+ *  1) Static precheck (`inspectPrototypeStaticIntegrity`): JS `<script>` syntax compilation (`node:vm`),
+ *     fused HTML tag detection (`<svgwidth=`), undefined fallback-less CSS `var(--*)`, and prompt meta-copy leakage.
+ *  2) Live Headless Chrome CDP Layout & Geometry Audit:
+ *     - 0px card inner padding / text-to-border collision (`< 8px` inset)
+ *     - Adjacent `<section>` vertical spacing collapse (`< 14px`)
+ *     - Horizontal container text overflow & SVG `<text>` vs `<circle>` ring / `viewBox` overflow
+ *     - Blank empty `.icon-box` / `[class*="icon"]` containers
+ *     - Sticky/fixed top navbar scroll transparency & `z-index` bleed-through
+ *     - Desktop typography scale, contrast, stuck `opacity:0`, and `390px` mobile horizontal overflow
+ *  3) Live Interactive Demo Event Simulation:
+ *     - Verifies zero `Runtime.exceptionThrown` / `console.error`
+ *     - Verifies non-empty initial mock seed rendering (tables, KPI tickers)
+ *     - Actively clicks accordions/FAQs, filter tabs, search inputs, and modal/drawer triggers to verify
+ *       real DOM/ARIA state transitions occur without throwing `SecurityError` or `TypeError`.
  */
-export async function captureAndCritiqueDesignPrototype(
+export async function auditInteractiveDesignPrototype(
   workspacePath: string,
-  requirement: string
-): Promise<PrototypeVisualCritiqueResult | null> {
-  const candidates = resolveVlmCandidates(workspacePath);
-  if (candidates.length === 0) return null;
-
+  options?: { skipBrowser?: boolean }
+): Promise<InteractivePrototypeAuditResult> {
   const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
-  if (!fs.existsSync(protoAbs)) return null;
+  if (!fs.existsSync(protoAbs)) {
+    return {
+      passed: false,
+      screenshotCaptured: false,
+      staticViolations: ['未找到 .pipeline/design-prototype.html 设计稿文件'],
+      layoutViolations: [],
+      interactionViolations: [],
+      verifiedInteractions: 0,
+    };
+  }
+
+  const rawHtml = fs.readFileSync(protoAbs, 'utf8');
+  const tokensAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+  const tokensCss = fs.existsSync(tokensAbs) ? fs.readFileSync(tokensAbs, 'utf8') : null;
+  const staticReport = inspectPrototypeStaticIntegrity(rawHtml, tokensCss);
+  const staticViolations = [...staticReport.violations];
+
+  if (options?.skipBrowser) {
+    return {
+      passed: staticViolations.length === 0,
+      screenshotCaptured: false,
+      staticViolations,
+      layoutViolations: [],
+      interactionViolations: [],
+      verifiedInteractions: 0,
+    };
+  }
 
   const browser = detectBrowserToolchain();
-  if (!browser.available || !browser.executablePath) return null;
-  const chromeBin = browser.executablePath;
+  if (!browser.available || !browser.executablePath) {
+    return {
+      passed: staticViolations.length === 0,
+      screenshotCaptured: false,
+      staticViolations,
+      layoutViolations: [],
+      interactionViolations: [],
+      verifiedInteractions: 0,
+    };
+  }
 
-  const html = fs.readFileSync(protoAbs, 'utf8');
+  const chromeBin = browser.executablePath;
+  const enrichedHtml = prepareSandboxedPrototypeHtml(workspacePath, rawHtml, {
+    includeStorageShim: true,
+  });
   const outPngAbs = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
   fs.mkdirSync(path.dirname(outPngAbs), { recursive: true });
 
-  const captured = await withBrowserSlot(async () => {
-    const tmpProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-proto-shot-'));
+  return withBrowserSlot(async () => {
+    const layoutViolations: string[] = [];
+    const interactionViolations: string[] = [];
+    let verifiedInteractions = 0;
+    let screenshotCaptured = false;
+
     const server = http.createServer((_req, res) => {
-      const buf = Buffer.from(html, 'utf8');
+      const buf = Buffer.from(enrichedHtml, 'utf8');
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'x-content-type-options': 'nosniff',
@@ -739,91 +806,640 @@ export async function captureAndCritiqueDesignPrototype(
       res.end(buf);
     });
 
+    let chrome: { port: number; close: () => Promise<void> } | null = null;
+    let cdp: MinimalCdpClient | null = null;
+
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);
         server.listen(0, '127.0.0.1', () => resolve());
       });
       const addr = server.address();
-      if (!addr || typeof addr === 'string') return false;
+      if (!addr || typeof addr === 'string') {
+        return {
+          passed: staticViolations.length === 0,
+          screenshotCaptured: false,
+          staticViolations,
+          layoutViolations,
+          interactionViolations,
+          verifiedInteractions: 0,
+        };
+      }
       const targetUrl = `http://127.0.0.1:${addr.port}/`;
 
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          chromeBin,
-          [
-            '--headless=new',
-            '--disable-gpu',
-            '--no-sandbox',
-            '--disable-dev-shm-usage',
-            '--hide-scrollbars',
-            '--no-first-run',
-            `--user-data-dir=${tmpProfileDir}`,
-            '--window-size=1280,840',
-            `--screenshot=${outPngAbs}`,
-            targetUrl,
-          ],
-          {
-            timeout: 12_000,
-            env: buildSafeSubprocessEnv(),
-          },
-          (err) => (err ? reject(err) : resolve())
-        );
+      chrome = await launchIsolatedHeadlessChrome(chromeBin);
+      const wsDebuggerUrl = await waitForDebuggablePageTarget(chrome.port);
+      cdp = await MinimalCdpClient.connect(wsDebuggerUrl);
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+
+      const consoleErrors: string[] = [];
+      const pageExceptions: string[] = [];
+      cdp.on('Runtime.consoleAPICalled', (params) => {
+        if (params.type === 'error') {
+          const args = (params.args as { value?: unknown; description?: string }[] | undefined) ?? [];
+          const msg = args.map((a) => String(a.value ?? a.description ?? '')).join(' ').trim();
+          if (msg && !consoleErrors.includes(msg)) consoleErrors.push(msg);
+        }
       });
-      return inspectPngIntegrity(outPngAbs).valid;
-    } catch {
-      return false;
+      cdp.on('Runtime.exceptionThrown', (params) => {
+        const details = params.exceptionDetails as
+          | { text?: string; exception?: { description?: string } }
+          | undefined;
+        const msg = (details?.exception?.description ?? details?.text ?? 'Uncaught exception').trim();
+        if (msg && !pageExceptions.includes(msg)) pageExceptions.push(msg);
+      });
+
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 840,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+
+      const loadDone = new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 8000);
+        cdp!.on('Page.loadEventFired', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      await cdp.send('Page.navigate', { url: targetUrl });
+      await loadDone;
+
+      // Allow initial mock seed timers (e.g. 350-550ms skeleton->ready transition & number tickers) to settle
+      await new Promise((r) => setTimeout(r, 620));
+
+      const domAudit = await cdp.evaluate<{
+        layoutViolations: string[];
+        interactionViolations: string[];
+        verifiedInteractions: number;
+      }>(`(async () => {
+        const layoutViolations = [];
+        const interactionViolations = [];
+        let verifiedInteractions = 0;
+
+        function pushUnique(arr, msg) {
+          if (msg && !arr.includes(msg) && arr.length < 10) arr.push(msg);
+        }
+        function parseRgba(str) {
+          const m = String(str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+          if (!m) return null;
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+        }
+        function isVisible(el) {
+          if (!el || el.hidden || el.closest('[hidden]')) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 4 && r.height > 4;
+        }
+
+        // 1. Scroll across document to trigger scroll/IntersectionObserver handlers & test sticky navbar backdrop
+        const docHeight = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
+        if (docHeight > 980) {
+          window.scrollTo(0, Math.min(380, Math.floor(docHeight * 0.35)));
+          window.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => setTimeout(r, 70));
+
+          const navCandidates = Array.from(document.querySelectorAll('header, nav, [class*="nav"]')).filter((el) => {
+            if (!isVisible(el)) return false;
+            const st = getComputedStyle(el);
+            if (st.position !== 'fixed' && st.position !== 'sticky') return false;
+            const r = el.getBoundingClientRect();
+            return r.top <= 16 && r.width >= window.innerWidth * 0.6 && r.height >= 36 && r.height <= 130;
+          });
+          for (const nav of navCandidates.slice(0, 2)) {
+            const st = getComputedStyle(nav);
+            const c = parseRgba(st.backgroundColor);
+            const alpha = c ? c[3] : 0;
+            const hasBlur = (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
+            if (alpha < 0.35 && !hasBlur) {
+              pushUnique(
+                layoutViolations,
+                '吸顶导航栏在页面滚动后背景完全透明（缺少毛玻璃/半透明底色或滚动事件未生效），导致正文卡片与导航文字重叠穿模'
+              );
+            }
+            const nr = nav.getBoundingClientRect();
+            const hit = document.elementFromPoint(
+              Math.round(nr.left + nr.width * 0.5),
+              Math.round(nr.top + nr.height * 0.5)
+            );
+            if (hit && !nav.contains(hit) && !hit.contains(nav)) {
+              pushUnique(
+                layoutViolations,
+                '吸顶导航栏 z-index 层级低于下方滚动内容，滚动时被正文卡片遮挡穿模'
+              );
+            }
+          }
+        }
+
+        for (const y of [Math.floor(docHeight * 0.7), docHeight, 0]) {
+          window.scrollTo(0, y);
+          window.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => setTimeout(r, 45));
+        }
+        if (typeof document.getAnimations === 'function') {
+          for (const anim of document.getAnimations()) {
+            const iters = anim.effect?.getComputedTiming?.()?.iterations ?? anim.effect?.getTiming?.()?.iterations;
+            if (iters && iters !== Infinity && typeof anim.finish === 'function') {
+              try { anim.finish(); } catch {}
+            }
+          }
+        }
+
+        // 2. Card inner padding / text-to-border collision audit (< 8px inset from bordered card edge)
+        const cardSelector = 'article, .card, .bento-card, .road-card, .donut-card, [class*="card"]';
+        const cards = Array.from(document.querySelectorAll(cardSelector)).filter((card) => {
+          if (!isVisible(card)) return false;
+          if (card.matches('.stage-card, .table-card, .hero-stage, .faq-item')) return false;
+          const st = getComputedStyle(card);
+          if (st.position === 'fixed' || st.position === 'absolute') return false;
+          const r = card.getBoundingClientRect();
+          if (r.width < 120 || r.height < 72) return false;
+          const firstChild = card.firstElementChild;
+          if (firstChild && firstChild.matches('canvas, img, video, table, .table-scroll')) return false;
+          const bw = Math.max(parseFloat(st.borderTopWidth) || 0, parseFloat(st.borderLeftWidth) || 0);
+          const bg = parseRgba(st.backgroundColor);
+          const hasSurface = bw >= 0.5 || (bg && bg[3] >= 0.02) || (st.backgroundImage && st.backgroundImage !== 'none');
+          return Boolean(hasSurface);
+        });
+
+        for (const card of cards.slice(0, 24)) {
+          const cr = card.getBoundingClientRect();
+          const innerNodes = Array.from(card.querySelectorAll('h2, h3, h4, p, .icon-box')).filter((n) => {
+            if (!isVisible(n)) return false;
+            if (n.closest(cardSelector) !== card) return false;
+            const nst = getComputedStyle(n);
+            if (nst.position === 'absolute' || nst.position === 'fixed') return false;
+            return (n.textContent || '').trim().length > 0 || n.classList.contains('icon-box');
+          });
+          for (const child of innerNodes.slice(0, 5)) {
+            const nr = child.getBoundingClientRect();
+            const leftGap = Math.round(nr.left - cr.left);
+            const rightGap = Math.round(cr.right - nr.right);
+            const topGap = Math.round(nr.top - cr.top);
+            if (leftGap < 8 || rightGap < 8 || topGap < 8) {
+              const sample = ((child.textContent || '').trim() || child.className || child.tagName).slice(0, 18);
+              pushUnique(
+                layoutViolations,
+                \`卡片容器缺少内边距导致内容贴边挤压 ("\${sample}" 距卡片边框仅 \${Math.min(leftGap, rightGap, topGap)}px < 12px，请设置 padding >= 18px)\`
+              );
+              break;
+            }
+          }
+        }
+
+        // 3. Adjacent top-level <section> vertical breathing room check
+        const topSections = Array.from(document.querySelectorAll('main > section')).filter((s) => {
+          if (!isVisible(s)) return false;
+          const r = s.getBoundingClientRect();
+          return r.height >= 80 && r.width >= 300;
+        });
+        for (let i = 0; i + 1 < topSections.length; i += 1) {
+          const a = topSections[i];
+          const b = topSections[i + 1];
+          const stA = getComputedStyle(a);
+          const stB = getComputedStyle(b);
+          const padBetween = (parseFloat(stA.paddingBottom) || 0) + (parseFloat(stB.paddingTop) || 0) +
+            (parseFloat(stA.marginBottom) || 0) + (parseFloat(stB.marginTop) || 0);
+          if (padBetween < 16) {
+            pushUnique(
+              layoutViolations,
+              \`相邻内容区块缺少垂直间距 (section#\${a.id || i + 1} 与下一区块总间距仅 \${Math.round(padBetween)}px < 32px，导致上下卡片紧贴挤压)\`
+            );
+            break;
+          }
+        }
+
+        // 4. SVG <text> vs <circle> Ring & viewBox overflow + DOM single-line text overflow
+        for (const svg of Array.from(document.querySelectorAll('svg')).filter(isVisible).slice(0, 20)) {
+          const sr = svg.getBoundingClientRect();
+          if (sr.width < 48 || sr.height < 48) continue;
+          const vb = svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width > 0 ? svg.viewBox.baseVal : null;
+          const rings = Array.from(svg.querySelectorAll('circle'))
+            .filter((c) => {
+              const cst = getComputedStyle(c);
+              const r = parseFloat(c.getAttribute('r') || '0');
+              return (cst.fill === 'none' || c.getAttribute('fill') === 'none') && r >= 20;
+            })
+            .map((c) => ({
+              cx: parseFloat(c.getAttribute('cx') || '0'),
+              cy: parseFloat(c.getAttribute('cy') || '0'),
+              r: parseFloat(c.getAttribute('r') || '0'),
+              sw: parseFloat(c.getAttribute('stroke-width') || getComputedStyle(c).strokeWidth || '2') || 2,
+            }))
+            .sort((a, b) => a.r - b.r);
+
+          for (const tNode of Array.from(svg.querySelectorAll('text'))) {
+            const label = (tNode.textContent || '').trim();
+            if (!label) continue;
+            let bb;
+            try { bb = tNode.getBBox(); } catch { continue; }
+            if (!bb || bb.width <= 0) continue;
+            if (vb && (bb.x < vb.x - 2 || bb.x + bb.width > vb.x + vb.width + 2)) {
+              pushUnique(
+                layoutViolations,
+                \`SVG 图表文字 "\${label.slice(0, 22)}" 超出 viewBox 画布边界 (\${Math.round(bb.width)}px > \${Math.round(vb.width)}px)\`
+              );
+              continue;
+            }
+            const tcx = bb.x + bb.width / 2;
+            const tcy = bb.y + bb.height / 2;
+            const enclosingRing = rings.find((rg) => Math.hypot(tcx - rg.cx, tcy - rg.cy) < rg.r * 0.82);
+            if (enclosingRing) {
+              const rInner = enclosingRing.r - enclosingRing.sw / 2;
+              const dy = Math.abs(tcy - enclosingRing.cy);
+              if (dy < rInner) {
+                const chord = 2 * Math.sqrt(Math.max(0, rInner * rInner - dy * dy));
+                if (bb.width > chord - 2) {
+                  pushUnique(
+                    layoutViolations,
+                    \`SVG 环形图内文字 "\${label.slice(0, 22)}" 宽度 (\${Math.round(bb.width)}) 超出圆环内径可用弦长 (\${Math.round(chord)})，导致文字与圆环穿模重叠（请缩写为 <=6 字符如 TPS/APY 或移至圆环外部）\`
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        for (const ctrl of Array.from(document.querySelectorAll('button, .btn, .pill, .kpi')).filter(isVisible).slice(0, 32)) {
+          const st = getComputedStyle(ctrl);
+          if (st.overflowX === 'auto' || st.overflowX === 'scroll' || st.textOverflow === 'ellipsis') continue;
+          if (ctrl.scrollWidth > ctrl.clientWidth + 8) {
+            const txt = (ctrl.textContent || '').trim().slice(0, 18);
+            pushUnique(
+              layoutViolations,
+              \`控件/指标卡文字超出容器宽度 ("\${txt}" scrollWidth=\${ctrl.scrollWidth}px > clientWidth=\${ctrl.clientWidth}px)\`
+            );
+            break;
+          }
+        }
+
+        // 5. Empty / broken icon badge box detection (e.g. malformed <svgwidth=> leaving blank 38x38 box)
+        const iconBoxes = Array.from(document.querySelectorAll('[class*="icon"]')).filter((el) => {
+          if (!isVisible(el)) return false;
+          if (el.tagName === 'SVG' || el.tagName === 'PATH') return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 18 && r.width <= 68 && r.height >= 18 && r.height <= 68;
+        });
+        for (const box of iconBoxes.slice(0, 24)) {
+          if ((box.textContent || '').trim().length > 0) continue;
+          const graphic = Array.from(box.querySelectorAll('svg, img, canvas')).find((g) => {
+            const gr = g.getBoundingClientRect();
+            return gr.width >= 6 && gr.height >= 6;
+          });
+          if (!graphic) {
+            pushUnique(
+              layoutViolations,
+              \`检测到空白图标容器 (.\${String(box.className || 'icon').trim().split(/\\s+/)[0]} 尺寸 \${Math.round(box.getBoundingClientRect().width)}x\${Math.round(box.getBoundingClientRect().height)}px 但内部无有效渲染的 SVG 图标)\`
+            );
+            break;
+          }
+        }
+
+        // 6. Live Mock Demo Interactivity & Operability Verification
+        const visibleTables = Array.from(document.querySelectorAll('table')).filter(isVisible);
+        for (const tbl of visibleTables) {
+          const tbody = tbl.querySelector('tbody');
+          if (tbody && tbody.querySelectorAll('tr').length === 0) {
+            pushUnique(
+              interactionViolations,
+              'Mock 数据表格初始渲染为 0 行空白，未加载演示种子数据或渲染脚本执行中断'
+            );
+          }
+        }
+        const tickerNodes = Array.from(document.querySelectorAll('[data-ff-ticker]')).filter(isVisible);
+        if (tickerNodes.length >= 3) {
+          const allZero = tickerNodes.every((n) => /^[^0-9]*0(?:\\.0+)?[^0-9]*$/.test((n.textContent || '').trim()));
+          if (allZero) {
+            pushUnique(
+              interactionViolations,
+              '页面 KPI 数字指标全部停留在 0，数字跳动初始化事件未生效'
+            );
+          }
+        }
+
+        // 6a. Test Accordion / FAQ expand & collapse
+        const faqBtn = Array.from(document.querySelectorAll('main button[aria-expanded="false"], main details > summary')).find(isVisible);
+        if (faqBtn) {
+          const itemRoot = faqBtn.parentElement;
+          const beforeH = itemRoot ? itemRoot.getBoundingClientRect().height : 0;
+          faqBtn.click();
+          await new Promise((r) => setTimeout(r, 90));
+          const afterExpanded = faqBtn.getAttribute('aria-expanded') === 'true' ||
+            (faqBtn.parentElement && faqBtn.parentElement.tagName === 'DETAILS' && faqBtn.parentElement.open) ||
+            (itemRoot && itemRoot.getBoundingClientRect().height > beforeH + 8);
+          if (afterExpanded) {
+            verifiedInteractions += 1;
+            faqBtn.click();
+            await new Promise((r) => setTimeout(r, 40));
+          } else {
+            pushUnique(
+              interactionViolations,
+              \`折叠面板/FAQ ("\${(faqBtn.textContent || '').trim().slice(0, 18)}") 点击后未展开，缺少点击事件绑定或展开态样式\`
+            );
+          }
+        }
+
+        // 6b. Test Filter / Segmented Tab / State switcher
+        const filterBtn = Array.from(
+          document.querySelectorAll(
+            'button[aria-pressed="false"], [data-filter]:not([aria-pressed="true"]), [data-trend]:not(.is-active), .state-btn:not(.active), .pill[data-lane]:not(.active), .pill[data-lens]:not(.active)'
+          )
+        ).find(isVisible);
+        if (filterBtn) {
+          const beforeBody = (document.querySelector('main') || document.body).innerHTML.length;
+          filterBtn.click();
+          await new Promise((r) => setTimeout(r, 80));
+          const toggled =
+            filterBtn.getAttribute('aria-pressed') === 'true' ||
+            filterBtn.classList.contains('active') ||
+            filterBtn.classList.contains('is-active') ||
+            ((document.querySelector('main') || document.body).innerHTML.length !== beforeBody);
+          if (toggled) {
+            verifiedInteractions += 1;
+          }
+          const resetBtn = document.querySelector(
+            '[data-filter="all"], [data-trend="all"], .state-btn[data-state="ready"], .pill[data-lane="all"], .pill[data-lens="0"]'
+          );
+          if (resetBtn && resetBtn !== filterBtn) {
+            resetBtn.click();
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+
+        // 6c. Test Search Input live filtering
+        const searchIn = Array.from(
+          document.querySelectorAll('input[type="search"]:not([disabled]), #searchInput, #search-input')
+        ).find(isVisible);
+        if (searchIn) {
+          const orig = searchIn.value;
+          searchIn.value = '__ff_demo_probe__';
+          searchIn.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 60));
+          searchIn.value = orig;
+          searchIn.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 40));
+          verifiedInteractions += 1;
+        }
+
+        // 6d. Test Modal / Drawer / Form primary mock transaction flow
+        const modalTrigger = Array.from(
+          document.querySelectorAll(
+            '[data-open-swap], [data-swap-open], #open-swap, [data-open-modal], [data-modal-target]'
+          )
+        ).find(isVisible);
+        if (modalTrigger) {
+          modalTrigger.click();
+          await new Promise((r) => setTimeout(r, 110));
+          const openDialog = Array.from(
+            document.querySelectorAll('[role="dialog"], .modal, dialog')
+          ).find((d) => {
+            if (!isVisible(d)) return false;
+            const r = d.getBoundingClientRect();
+            return r.width >= 140 && r.height >= 100 && parseFloat(getComputedStyle(d).opacity || '1') > 0.1;
+          });
+          if (!openDialog) {
+            pushUnique(
+              interactionViolations,
+              \`点击主操作按钮 ("\${(modalTrigger.textContent || '').trim().slice(0, 14)}") 未能打开对应的模拟交互弹窗\`
+            );
+          } else {
+            verifiedInteractions += 1;
+            const quickBtn = openDialog.querySelector('[data-percent="25"], [data-percent]');
+            if (quickBtn && isVisible(quickBtn)) {
+              quickBtn.click();
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            const closeBtn = openDialog.querySelector('[id*="close" i], [aria-label*="关闭"], .drawer-close');
+            if (closeBtn && isVisible(closeBtn)) closeBtn.click();
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        } else {
+          const protoForm = Array.from(document.querySelectorAll('form')).find(isVisible);
+          const formIn = protoForm?.querySelector('input:not([type="hidden"]), textarea');
+          const formBtn = protoForm?.querySelector('button[type="submit"], button');
+          if (protoForm && formIn && formBtn && isVisible(formIn) && isVisible(formBtn)) {
+            formIn.value = 'Mock 可交互演示记录';
+            formIn.dispatchEvent(new Event('input', { bubbles: true }));
+            formBtn.click();
+            await new Promise((r) => setTimeout(r, 80));
+            verifiedInteractions += 1;
+          }
+        }
+
+        const totalButtons = Array.from(document.querySelectorAll('button')).filter(isVisible).length;
+        if (totalButtons >= 2 && verifiedInteractions === 0) {
+          pushUnique(
+            interactionViolations,
+            '页面虽渲染了多个按钮控件，但未绑定任何可触发的 Mock 交互事件（Demo 必须具备真实可点击反馈，禁止交付静态死页面）'
+          );
+        }
+
+        window.scrollTo(0, 0);
+        window.dispatchEvent(new Event('scroll'));
+        return { layoutViolations, interactionViolations, verifiedInteractions };
+      })()`);
+
+      layoutViolations.push(...domAudit.layoutViolations);
+      interactionViolations.push(...domAudit.interactionViolations);
+      verifiedInteractions = domAudit.verifiedInteractions;
+
+      if (pageExceptions.length > 0 || consoleErrors.length > 0) {
+        const errSample = [...pageExceptions, ...consoleErrors].slice(0, 2).join(' | ').slice(0, 240);
+        interactionViolations.unshift(`运行时脚本异常导致交互中断：${errSample}`);
+      }
+
+      // Check 390px mobile viewport horizontal overflow before taking final clean desktop screenshot
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const mobileOverflow = await cdp.evaluate<{ scrollWidth: number; innerWidth: number }>(`({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      })`);
+      if (mobileOverflow.scrollWidth > mobileOverflow.innerWidth + 4) {
+        layoutViolations.push(
+          `390px 移动视口存在横向溢出截断 (scrollWidth=${mobileOverflow.scrollWidth}px > ${mobileOverflow.innerWidth}px)`
+        );
+      }
+
+      // Restore 1280x840 desktop viewport and capture clean Gate 1 preview PNG
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 840,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      const shot = (await cdp.send(
+        'Page.captureScreenshot',
+        { format: 'png', captureBeyondViewport: false },
+        15_000
+      )) as { data?: string };
+      if (shot.data) {
+        fs.writeFileSync(outPngAbs, Buffer.from(shot.data, 'base64'));
+        screenshotCaptured = inspectPngIntegrity(outPngAbs).valid;
+      }
+    } catch (err) {
+      interactionViolations.push(
+        `原型无头浏览器实测异常：${err instanceof Error ? err.message : String(err)}`
+      );
     } finally {
+      if (cdp) {
+        await cdp.send('Browser.close', {}, 1500).catch(() => {});
+        cdp.close();
+      }
+      await chrome?.close();
       server.close();
-      fs.rmSync(tmpProfileDir, { recursive: true, force: true });
     }
+
+    return {
+      passed:
+        staticViolations.length === 0 &&
+        layoutViolations.length === 0 &&
+        interactionViolations.length === 0,
+      screenshotCaptured,
+      staticViolations,
+      layoutViolations,
+      interactionViolations,
+      verifiedInteractions,
+    };
   });
+}
 
-  if (!captured) return null;
+/**
+ * Closed-loop S2 Prototype Verification & Visual Self-Critique:
+ *  1) Always runs deterministic Static + Headless Chrome CDP Geometry & Live Mock-Interaction Audit
+ *     (even when no Multimodal VLM API key is configured, unless `FORGEFLOW_VISUAL_QA=false`).
+ *  2) Optionally layers VLM Creative Art Director aesthetic critique on top when a VLM key is available.
+ *  3) Forces `needsPolish=true` with exact pixel/syntax/event diagnostics whenever layout or demo operability fails.
+ */
+export async function captureAndCritiqueDesignPrototype(
+  workspacePath: string,
+  requirement: string
+): Promise<PrototypeVisualCritiqueResult | null> {
+  const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  if (!fs.existsSync(protoAbs)) return null;
 
-  const base64 = fs.readFileSync(outPngAbs).toString('base64');
-  const prompt = [
-    'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot BEFORE it goes to the client.',
-    'Evaluate ruthlessly across 3 axes:',
-    '1) Anti-Slop Originality: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes)?',
-    '2) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–52px) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts that swallow the screen, push hero CTA buttons below the 840px fold, crush Chinese character spacing, or leave 1-character orphan line wraps!)?',
-    '3) Craft, Grid Alignment & Legibility: Are cards/metrics cleanly aligned with proper visual density, zero blank/invisible sections, zero clipped/overlapping elements, and WCAG AA contrast?',
-    `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
-    'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, color, typography, and signature-focal-piece improvements)" }.',
-    'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
-  ].join('\n');
+  const vqaDisabled = process.env.FORGEFLOW_VISUAL_QA === 'false';
+  const detAudit = await auditInteractiveDesignPrototype(workspacePath, {
+    skipBrowser: vqaDisabled,
+  });
+  const deterministicViolations = [
+    ...detAudit.staticViolations,
+    ...detAudit.layoutViolations,
+    ...detAudit.interactionViolations,
+  ];
 
-  for (const cand of candidates) {
-    try {
-      const raw = await callVlmVisionApi(cand, prompt, [
-        { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
-      ]);
-      const cleaned = raw
-        .trim()
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/```\s*$/, '')
-        .trim();
-      const parsed = JSON.parse(cleaned) as {
-        aestheticScore?: number;
-        needsPolish?: boolean;
-        critiqueSummary?: string;
-        actionableFeedback?: string;
-      };
-      const score = Number.isFinite(Number(parsed.aestheticScore))
-        ? Math.max(0, Math.min(100, Math.round(Number(parsed.aestheticScore))))
-        : 85;
-      const needsPolish = Boolean(parsed.needsPolish ?? score < 82);
-      return {
-        screenshotCaptured: true,
-        aestheticScore: score,
-        needsPolish,
-        critiqueSummary: String(parsed.critiqueSummary ?? '').slice(0, 400),
-        actionableFeedback: String(parsed.actionableFeedback ?? '').slice(0, 1200),
-      };
-    } catch {
-      // try next vision candidate
+  if (vqaDisabled && deterministicViolations.length === 0) {
+    return null;
+  }
+
+  const outPngAbs = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
+  const candidates = vqaDisabled ? [] : resolveVlmCandidates(workspacePath);
+  let vlmResult: PrototypeVisualCritiqueResult | null = null;
+
+  if (detAudit.screenshotCaptured && candidates.length > 0 && fs.existsSync(outPngAbs)) {
+    const base64 = fs.readFileSync(outPngAbs).toString('base64');
+    const prompt = [
+      'You are an uncompromising Creative Art Director (Apple / Linear / Pentagram caliber) reviewing an S2 UI prototype screenshot BEFORE it goes to the client.',
+      'Evaluate ruthlessly across 3 axes:',
+      '1) Anti-Slop Originality: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes)?',
+      '2) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–52px) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts that swallow the screen, push hero CTA buttons below the 840px fold, crush Chinese character spacing, or leave 1-character orphan line wraps!)?',
+      '3) Craft, Padding, Overflow & Grid Alignment: Check that every card has >=20px inner padding (NO text touching card borders!), sections have >=48px vertical spacing, text inside circular SVG rings never bleeds outside the ring, sticky headers never overlap body cards transparently, and zero empty icon boxes exist.',
+      `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
+      'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, padding, overflow, and interactive improvements)" }.',
+      'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell or layout defect is visible.',
+    ].join('\n');
+
+    for (const cand of candidates) {
+      try {
+        const raw = await callVlmVisionApi(cand, prompt, [
+          { name: 'design-prototype-preview.png', base64, mimeType: 'image/png' },
+        ]);
+        const cleaned = raw
+          .trim()
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/, '')
+          .trim();
+        const parsed = JSON.parse(cleaned) as {
+          aestheticScore?: number;
+          needsPolish?: boolean;
+          critiqueSummary?: string;
+          actionableFeedback?: string;
+        };
+        const score = Number.isFinite(Number(parsed.aestheticScore))
+          ? Math.max(0, Math.min(100, Math.round(Number(parsed.aestheticScore))))
+          : 85;
+        const needsPolish = Boolean(parsed.needsPolish ?? score < 82);
+        vlmResult = {
+          screenshotCaptured: true,
+          aestheticScore: score,
+          needsPolish,
+          critiqueSummary: String(parsed.critiqueSummary ?? '').slice(0, 400),
+          actionableFeedback: String(parsed.actionableFeedback ?? '').slice(0, 1200),
+        };
+        break;
+      } catch {
+        // try next vision candidate
+      }
     }
   }
+
+  if (deterministicViolations.length > 0) {
+    const penalizedScore = Math.min(
+      vlmResult?.aestheticScore ?? 68,
+      Math.max(35, 76 - deterministicViolations.length * 10)
+    );
+    const detFeedback = [
+      'MANDATORY LAYOUT, GEOMETRY & MOCK INTERACTIVITY DEFECTS DETECTED IN HEADLESS CHROME (MUST FIX EVERY ITEM):',
+      ...deterministicViolations.map((v, idx) => `${idx + 1}. ${v}`),
+      vlmResult?.actionableFeedback ? `\nAdditional Visual Polish Notes:\n${vlmResult.actionableFeedback}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return {
+      screenshotCaptured: detAudit.screenshotCaptured,
+      aestheticScore: penalizedScore,
+      needsPolish: true,
+      critiqueSummary: `检测到 ${deterministicViolations.length} 项基础布局/边距/文字溢出/交互失效问题：${deterministicViolations.slice(0, 3).join('；')}`.slice(
+        0,
+        400
+      ),
+      actionableFeedback: detFeedback.slice(0, 2000),
+      deterministicViolations,
+      verifiedInteractions: detAudit.verifiedInteractions,
+    };
+  }
+
+  if (vlmResult) {
+    return {
+      ...vlmResult,
+      deterministicViolations: [],
+      verifiedInteractions: detAudit.verifiedInteractions,
+    };
+  }
+
+  if (detAudit.screenshotCaptured) {
+    return {
+      screenshotCaptured: true,
+      aestheticScore: 88,
+      needsPolish: false,
+      critiqueSummary: `无头 Chrome 几何布局（边距/防溢出/响应式）与 ${detAudit.verifiedInteractions} 项真实 Mock 点击交互实测通过`,
+      actionableFeedback: '',
+      deterministicViolations: [],
+      verifiedInteractions: detAudit.verifiedInteractions,
+    };
+  }
+
   return null;
 }

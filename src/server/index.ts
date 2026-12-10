@@ -1200,7 +1200,9 @@ export function createForgeFlowServer(options?: {
           const directionId = url.searchParams.get('direction');
           const topology = url.searchParams.get('topology');
           const wantDownload = url.searchParams.get('download') === '1';
-          const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId, topology);
+          const html = orchestrator.readDesignPrototypeHtmlForRun(runId, directionId, topology, {
+            rawDownload: wantDownload,
+          });
           const buf = Buffer.from(html, 'utf8');
           const runRec = db.getRun(runId);
           const slug = (runRec ? db.getProject(runRec.projectId)?.slug : null) || runId.slice(0, 8);

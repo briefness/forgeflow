@@ -26,6 +26,7 @@ import {
   listDesignReferences,
   loadDesignSpec,
   normalizeDesignMode,
+  prepareSandboxedPrototypeHtml,
   readDesignPrototypeHtml,
   readDesignReferenceBuffer,
   renderFigmaSvgForDirection,
@@ -1629,7 +1630,8 @@ export class PipelineOrchestrator extends EventEmitter {
   readDesignPrototypeHtmlForRun(
     runId: string,
     directionId?: string | null,
-    topology?: string | null
+    topology?: string | null,
+    options?: { rawDownload?: boolean }
   ): string {
     const run = this.db.getRun(runId);
     if (!run) throw new Error('Run not found');
@@ -1646,7 +1648,9 @@ export class PipelineOrchestrator extends EventEmitter {
           })
         : readDesignPrototypeHtml(project.workspacePath);
     if (!html) throw new Error('Design prototype not found');
-    return html;
+    return prepareSandboxedPrototypeHtml(project.workspacePath, html, {
+      includeStorageShim: !options?.rawDownload,
+    });
   }
 
   readDesignFigmaSvgForRun(
@@ -2385,38 +2389,51 @@ export class PipelineOrchestrator extends EventEmitter {
         });
         creativeFiles.push(...cdRes.filesWritten);
 
-        const critique = await captureAndCritiqueDesignPrototype(
-          project.workspacePath,
-          project.requirement
-        );
-        if (critique) {
+        const maxPrototypeVerifyPasses = 2;
+        for (let protoPass = 1; protoPass <= maxPrototypeVerifyPasses; protoPass += 1) {
+          const critique = await captureAndCritiqueDesignPrototype(
+            project.workspacePath,
+            project.requirement
+          );
+          if (!critique) break;
+
+          const hasDetBugs = (critique.deterministicViolations?.length ?? 0) > 0;
+          const shouldPolish =
+            critique.needsPolish &&
+            Boolean(critique.actionableFeedback) &&
+            !signal.aborted &&
+            (protoPass === 1 || hasDetBugs);
+
           this.recordAudit(
             run,
             'design_prototype_visual_critique',
             stageId,
             'creative-director-vlm',
-            `S2 原型无头渲染自审评分 ${critique.aestheticScore}/100${critique.needsPolish ? '（触发 1 轮视觉创意打磨）' : '（审美达标）'}：${critique.critiqueSummary}`,
+            `S2 原型无头渲染与交互实测（第 ${protoPass} 轮）评分 ${critique.aestheticScore}/100${shouldPolish ? '（触发自动修复打磨）' : '（布局与交互达标）'}：${critique.critiqueSummary}`,
             {
+              round: protoPass,
               aestheticScore: critique.aestheticScore,
               needsPolish: critique.needsPolish,
+              deterministicViolations: critique.deterministicViolations?.length ?? 0,
+              verifiedInteractions: critique.verifiedInteractions ?? 0,
             }
           );
 
-          if (critique.needsPolish && critique.actionableFeedback && !signal.aborted) {
-            const polishRes = await this.invokeRunner(project, run, {
-              role: 'creative-director',
-              stageId,
-              projectName: project.name,
-              slug: project.slug,
-              requirement: project.requirement,
-              profile,
-              workspacePath: project.workspacePath,
-              humanFeedback,
-              visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}`,
-              signal,
-            });
-            creativeFiles.push(...polishRes.filesWritten);
-          }
+          if (!shouldPolish) break;
+
+          const polishRes = await this.invokeRunner(project, run, {
+            role: 'creative-director',
+            stageId,
+            projectName: project.name,
+            slug: project.slug,
+            requirement: project.requirement,
+            profile,
+            workspacePath: project.workspacePath,
+            humanFeedback,
+            visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}`,
+            signal,
+          });
+          creativeFiles.push(...polishRes.filesWritten);
         }
       }
 

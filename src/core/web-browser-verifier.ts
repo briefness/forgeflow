@@ -544,11 +544,38 @@ export async function runRealWebBrowserChecks(
           await new Promise((r) => setTimeout(r, 40));
         }
         const violations = [];
-        // Trigger scroll-driven IntersectionObservers across the full document, then return to top fold
+        // Trigger scroll-driven IntersectionObservers & scroll listeners across the full document,
+        // probing sticky navbar scroll bleed-through mid-scroll before returning to top fold
         const docHeight = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
+        let stickyNavScrollViolation = '';
         for (const y of [Math.floor(docHeight * 0.35), Math.floor(docHeight * 0.7), docHeight, 0]) {
           window.scrollTo(0, y);
+          window.dispatchEvent(new Event('scroll'));
           await new Promise((r) => setTimeout(r, 45));
+          if (!stickyNavScrollViolation && y > 180 && docHeight > 1050) {
+            for (const nav of Array.from(document.querySelectorAll('header, nav, [class*="nav"]')).slice(0, 3)) {
+              if (!nav || nav.hidden) continue;
+              const nst = getComputedStyle(nav);
+              if ((nst.position !== 'fixed' && nst.position !== 'sticky') || nst.display === 'none') continue;
+              const nr = nav.getBoundingClientRect();
+              if (nr.top > 16 || nr.width < window.innerWidth * 0.6 || nr.height < 36 || nr.height > 130) continue;
+              const m = String(nst.backgroundColor || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+              const alpha = m ? (m[4] === undefined ? 1 : Number(m[4])) : 0;
+              const hasBlur = (nst.backdropFilter && nst.backdropFilter !== 'none') || (nst.webkitBackdropFilter && nst.webkitBackdropFilter !== 'none');
+              if (alpha < 0.35 && !hasBlur) {
+                stickyNavScrollViolation = '吸顶导航栏滚动后背景透明无底色，导致下方正文卡片与导航文字重叠穿模';
+                break;
+              }
+              const hit = document.elementFromPoint(Math.round(nr.left + nr.width * 0.5), Math.round(nr.top + nr.height * 0.5));
+              if (hit && !nav.contains(hit) && !hit.contains(nav)) {
+                stickyNavScrollViolation = '吸顶导航栏 z-index 低于正文卡片，滚动时被下方内容遮挡穿模';
+                break;
+              }
+            }
+          }
+        }
+        if (stickyNavScrollViolation) {
+          violations.push(stickyNavScrollViolation);
         }
         // Settle finite scroll-triggered CSS transitions/animations (e.g. staggered [data-ff-reveal])
         // so mid-delay opacity transitions aren't misclassified as permanently stuck opacity:0 dead blocks.
@@ -711,6 +738,84 @@ export async function runRealWebBrowserChecks(
           const allZero = tickerEls.every((el) => /^[^0-9]*0(?:\\.0+)?[^0-9]*$/.test((el.textContent || '').trim()));
           if (allZero) {
             violations.push(\`页面数据指标区 (\${tickerEls.length} 项 [data-ff-ticker]) 全部渲染为 0，疑似空属性值覆盖了真实指标数据\`);
+          }
+        }
+
+        // Card 0px-padding / text-to-border collision check (< 8px inset from bordered card edge)
+        const cardSel = 'article, .card, .bento-card, [class*="bento"]';
+        const borderedCards = Array.from(document.querySelectorAll(cardSel)).filter((card) => {
+          if (!isVisibleFlowEl(card)) return false;
+          if (card.matches('.bento-grid, .stage-card, .table-card, .hero-stage, .faq-item')) return false;
+          const st = getComputedStyle(card);
+          if (st.position === 'fixed' || st.position === 'absolute') return false;
+          const r = card.getBoundingClientRect();
+          if (r.width < 160 || r.height < 96 || card.children.length < 2) return false;
+          const first = card.firstElementChild;
+          if (first && first.matches('canvas, img, video, table, .table-scroll')) return false;
+          const bw = Math.max(parseFloat(st.borderTopWidth) || 0, parseFloat(st.borderLeftWidth) || 0);
+          return bw >= 0.5;
+        });
+        for (const card of borderedCards.slice(0, 20)) {
+          const cr = card.getBoundingClientRect();
+          const innerHeadings = Array.from(card.querySelectorAll('h2, h3, h4, p')).filter((n) => {
+            if (!isVisibleFlowEl(n) || n.closest(cardSel) !== card) return false;
+            const nst = getComputedStyle(n);
+            return nst.position !== 'absolute' && nst.position !== 'fixed' && (n.textContent || '').trim().length > 0;
+          });
+          const collided = innerHeadings.find((n) => {
+            const nr = n.getBoundingClientRect();
+            return nr.left - cr.left < 8 || cr.right - nr.right < 8 || nr.top - cr.top < 8;
+          });
+          if (collided) {
+            violations.push(\`卡片容器缺少内边距导致文字贴边挤压 ("\${(collided.textContent || '').trim().slice(0, 16)}" 距边框 < 8px，请设置 padding >= 18px)\`);
+            break;
+          }
+        }
+
+        // SVG circular ring / viewBox text overflow check (e.g. "transactions / sec" bleeding across r=37 ring)
+        svgOuter: for (const svg of Array.from(document.querySelectorAll('svg')).filter(isVisibleFlowEl).slice(0, 16)) {
+          const sr = svg.getBoundingClientRect();
+          if (sr.width < 48 || sr.height < 48) continue;
+          const rings = Array.from(svg.querySelectorAll('circle'))
+            .filter((c) => (getComputedStyle(c).fill === 'none' || c.getAttribute('fill') === 'none') && parseFloat(c.getAttribute('r') || '0') >= 20)
+            .map((c) => ({
+              cx: parseFloat(c.getAttribute('cx') || '0'),
+              cy: parseFloat(c.getAttribute('cy') || '0'),
+              r: parseFloat(c.getAttribute('r') || '0'),
+              sw: parseFloat(c.getAttribute('stroke-width') || getComputedStyle(c).strokeWidth || '2') || 2,
+            }))
+            .sort((a, b) => a.r - b.r);
+          if (rings.length === 0) continue;
+          for (const tNode of Array.from(svg.querySelectorAll('text'))) {
+            const label = (tNode.textContent || '').trim();
+            if (!label) continue;
+            let bb;
+            try { bb = tNode.getBBox(); } catch { continue; }
+            if (!bb || bb.width <= 0) continue;
+            const tcx = bb.x + bb.width / 2;
+            const tcy = bb.y + bb.height / 2;
+            const ring = rings.find((rg) => Math.hypot(tcx - rg.cx, tcy - rg.cy) < rg.r * 0.82);
+            if (ring) {
+              const rInner = ring.r - ring.sw / 2;
+              const dy = Math.abs(tcy - ring.cy);
+              if (dy < rInner && bb.width > 2 * Math.sqrt(Math.max(0, rInner * rInner - dy * dy)) - 2) {
+                violations.push(\`SVG 环形图内文字 "\${label.slice(0, 20)}" 超出圆环内径边界发生穿模重叠\`);
+                break svgOuter;
+              }
+            }
+          }
+        }
+
+        // Blank icon badge box check (e.g. malformed <svgwidth=> leaving an empty 38x38 icon square)
+        for (const box of Array.from(document.querySelectorAll('.icon-box, [class*="icon-box"]')).filter(isVisibleFlowEl).slice(0, 16)) {
+          if ((box.textContent || '').trim().length > 0) continue;
+          const hasGraphic = Array.from(box.querySelectorAll('svg, img, canvas')).some((g) => {
+            const gr = g.getBoundingClientRect();
+            return gr.width >= 6 && gr.height >= 6;
+          });
+          if (!hasGraphic) {
+            violations.push('检测到空白图标容器 (.icon-box 内部无有效渲染的 SVG 图标)');
+            break;
           }
         }
 

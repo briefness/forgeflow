@@ -940,4 +940,210 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       await srv.gracefulShutdown('test-done');
     }
   });
+
+  it('catches prototype 0px card padding, SVG ring text overflow, fused <svgwidth=> tags, transparent sticky nav, and dead JS events, and verifies operable mock demos', async () => {
+    const {
+      inspectPrototypeStaticIntegrity,
+      prepareSandboxedPrototypeHtml,
+    } = await import('../src/core/design-system.js');
+    const { auditInteractiveDesignPrototype } = await import('../src/core/visual-qa.js');
+    const { detectBrowserToolchain } = await import('../src/core/web-browser-verifier.js');
+
+    // 1. Broken prototype reproducing all 6 real defects:
+    //    - Fused <svgwidth="19"> leaving an empty .icon-box
+    //    - Undefined CSS variable var(--missing-card-pad) collapsing .bento-card padding to 0px
+    //    - SVG <text> "transactions / sec" overflowing r=37 ring stroke
+    //    - Transparent fixed .nav bleeding over scrolled content
+    //    - Leaked engineering meta-copy ("骨架屏、异常重试和空态")
+    //    - Inline <script> SyntaxError (`translate3d(...));`) killing FAQ/Swap click handlers
+    const brokenWs = makeTempDir('ff-proto-broken-');
+    fs.mkdirSync(path.join(brokenWs, '.pipeline'), { recursive: true });
+    const brokenHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #05070d; color: #f4f8fb; font-family: sans-serif; }
+    .nav { position: fixed; top: 0; left: 0; right: 0; height: 64px; z-index: 50; display: flex; align-items: center; padding: 0 24px; }
+    main > section { padding: var(--missing-sec-pad) 0; }
+    .bento-card { padding: var(--missing-card-pad); min-height: 180px; width: 360px; border: 1px solid rgba(255,255,255,0.2); border-radius: 16px; background: rgba(255,255,255,0.04); }
+    .icon-box { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; }
+  </style>
+</head>
+<body>
+  <nav class="nav">NovaChain</nav>
+  <main style="padding-top: 80px;">
+    <section id="features" style="min-height: 620px;">
+      <article class="bento-card">
+        <div style="display:flex;justify-content:space-between;">
+          <div><h3>跨链流动性桥</h3><p>资产路径自动选择。</p></div>
+          <span class="icon-box"><svgwidth="19" height="19" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/></svg></span>
+        </div>
+        <svg viewBox="0 0 120 120" style="width:168px;height:168px;">
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#22d3ee" stroke-width="10"/>
+          <circle cx="60" cy="60" r="37" fill="none" stroke="#34d399" stroke-width="2"/>
+          <text x="60" y="56" text-anchor="middle" fill="#f4f8fb" font-size="24">12k</text>
+          <text x="60" y="76" text-anchor="middle" fill="#9aa8ba" font-size="11">transactions / sec</text>
+        </svg>
+      </article>
+    </section>
+    <section id="market" style="min-height: 560px;">
+      <h2>实时行情</h2>
+      <p>搜索、筛选、骨架屏、异常重试和空态全部可直接体验。</p>
+      <table><tbody id="marketBody"></tbody></table>
+      <div class="faq-item"><button class="faq-q" aria-expanded="false">合约是否经过审计？</button><div class="faq-panel" style="max-height:0;overflow:hidden;"><p>三方机构审计。</p></div></div>
+      <button data-open-swap type="button">启动模拟兑换</button>
+    </section>
+  </main>
+  <script>
+    const bad = () => {
+      document.body.style.transform = \`translate3d(0,0,0)\`);
+    };
+  </script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(brokenWs, '.pipeline/design-prototype.html'), brokenHtml, 'utf8');
+
+    const staticBroken = inspectPrototypeStaticIntegrity(brokenHtml);
+    expect(staticBroken.valid).toBe(false);
+    expect(staticBroken.hasFatalSyntaxOrTagError).toBe(true);
+    expect(staticBroken.violations.some((v) => v.includes('<svgwidth='))).toBe(true);
+    expect(staticBroken.violations.some((v) => v.includes('JavaScript 语法错误'))).toBe(true);
+    expect(staticBroken.violations.some((v) => v.includes('--missing-card-pad'))).toBe(true);
+    expect(staticBroken.violations.some((v) => v.includes('SLOP_PROMPT_META_LEAKAGE'))).toBe(true);
+
+    const browser = detectBrowserToolchain(true);
+    if (browser.available && browser.executablePath) {
+      const brokenLive = await auditInteractiveDesignPrototype(brokenWs);
+      expect(brokenLive.passed).toBe(false);
+      expect(brokenLive.layoutViolations.some((v) => v.includes('卡片容器缺少内边距'))).toBe(true);
+      expect(brokenLive.layoutViolations.some((v) => v.includes('SVG 环形图内文字'))).toBe(true);
+      expect(brokenLive.layoutViolations.some((v) => v.includes('空白图标容器'))).toBe(true);
+      expect(brokenLive.layoutViolations.some((v) => v.includes('吸顶导航栏'))).toBe(true);
+      expect(brokenLive.interactionViolations.some((v) => v.includes('语法') || v.includes('异常') || v.includes('未展开'))).toBe(true);
+
+      // 2. Clean operable mock prototype with externalized design-tokens.css + localStorage usage passes 100%
+      const cleanWs = makeTempDir('ff-proto-clean-');
+      fs.mkdirSync(path.join(cleanWs, '.pipeline'), { recursive: true });
+      fs.writeFileSync(
+        path.join(cleanWs, '.pipeline/design-tokens.css'),
+        ':root { --ff-space-section: 64px; --ff-space-card: 24px; --ff-color-primary: #22d3ee; }\n',
+        'utf8'
+      );
+      const cleanHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #05070d; color: #f4f8fb; font-family: sans-serif; }
+    .nav { position: fixed; top: 0; left: 0; right: 0; height: 64px; z-index: 50; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; background: rgba(5,7,13,0.82); backdrop-filter: blur(16px); border-bottom: 1px solid rgba(255,255,255,0.08); }
+    main > section { padding: var(--ff-space-section) 28px; max-width: 1120px; margin: 0 auto; }
+    .bento-card { padding: var(--ff-space-card); min-height: 190px; border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; background: rgba(255,255,255,0.04); }
+    .icon-box { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; color: #22d3ee; }
+    .faq-panel { display: none; padding: 12px 0 4px; color: #9aa8ba; }
+    .faq-item.open .faq-panel { display: block; }
+    .modal-backdrop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(0,0,0,0.65); z-index: 80; }
+    .modal-backdrop.open { display: grid; }
+    .modal { width: 360px; padding: 24px; border-radius: 16px; background: #111827; border: 1px solid rgba(34,211,238,0.3); }
+  </style>
+</head>
+<body>
+  <nav class="nav"><strong>NovaChain</strong><button data-open-swap type="button" style="min-height:40px;padding:0 16px;">立即体验</button></nav>
+  <main style="padding-top: 72px;">
+    <section id="features">
+      <article class="bento-card">
+        <div style="display:flex;justify-content:space-between;align-items:start;gap:16px;">
+          <div><h3 style="margin:0 0 6px;">跨链流动性桥</h3><p style="margin:0;color:#9aa8ba;">十二条主流网络原子清算通路，亚秒级确认。</p></div>
+          <span class="icon-box"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:18px;margin-top:16px;">
+          <svg viewBox="0 0 120 120" style="width:140px;height:140px;">
+            <circle cx="60" cy="60" r="48" fill="none" stroke="#22d3ee" stroke-width="9"/>
+            <circle cx="60" cy="60" r="37" fill="none" stroke="#34d399" stroke-width="2"/>
+            <text x="60" y="57" text-anchor="middle" fill="#f4f8fb" font-size="22" font-weight="700">12k</text>
+            <text x="60" y="76" text-anchor="middle" fill="#9aa8ba" font-size="11">TPS</text>
+          </svg>
+          <span style="color:#9aa8ba;font-size:13px;">峰值每秒并发清算笔数</span>
+        </div>
+      </article>
+    </section>
+    <section id="market">
+      <h2 style="margin:0 0 16px;">实时链上行情</h2>
+      <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;">
+        <input id="searchInput" type="search" placeholder="搜索 NOVA / BTC" style="min-height:40px;padding:0 12px;" />
+        <button type="button" data-filter="all" aria-pressed="true" style="min-height:40px;padding:0 12px;">全部</button>
+        <button type="button" data-filter="up" aria-pressed="false" style="min-height:40px;padding:0 12px;">上涨</button>
+      </div>
+      <table style="width:100%;border-collapse:collapse;"><tbody id="marketBody"></tbody></table>
+    </section>
+    <section id="faq">
+      <h2 style="margin:0 0 14px;">常见问题</h2>
+      <div class="faq-item" style="padding:16px 20px;border:1px solid rgba(255,255,255,0.12);border-radius:12px;">
+        <button class="faq-q" type="button" aria-expanded="false" style="width:100%;background:none;border:0;color:#f4f8fb;text-align:left;font-size:15px;">NovaChain 是否经过合约审计？</button>
+        <div class="faq-panel">核心金库与跨链桥合约已完成三轮独立安全审计并公开链上时间锁。</div>
+      </div>
+    </section>
+  </main>
+  <div id="swapModal" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="模拟兑换">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong>模拟兑换</strong>
+        <button id="closeSwap" type="button" aria-label="关闭">×</button>
+      </div>
+      <input id="swapAmt" value="100" style="width:100%;min-height:40px;padding:0 10px;margin-bottom:10px;" />
+      <button type="button" data-percent="25" style="min-height:34px;padding:0 10px;">25%</button>
+    </div>
+  </div>
+  <script>
+    const coins = [{ s: 'NOVA', p: '2.418', up: true }, { s: 'BTC', p: '67,420', up: true }, { s: 'ETH', p: '3,580', up: false }];
+    let filter = 'all', q = '';
+    const tbody = document.getElementById('marketBody');
+    function render() {
+      const list = coins.filter(c => (filter === 'all' || c.up) && (!q || c.s.toLowerCase().includes(q)));
+      tbody.innerHTML = list.map(c => '<tr><td style="padding:10px;">' + c.s + '</td><td style="padding:10px;">$' + c.p + '</td></tr>').join('') || '<tr><td style="padding:10px;">无匹配币种</td></tr>';
+    }
+    render();
+    document.getElementById('searchInput').addEventListener('input', e => { q = e.target.value.trim().toLowerCase(); render(); });
+    document.querySelectorAll('[data-filter]').forEach(btn => btn.addEventListener('click', () => {
+      filter = btn.dataset.filter;
+      document.querySelectorAll('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      render();
+    }));
+    const faqItem = document.querySelector('.faq-item');
+    const faqBtn = document.querySelector('.faq-q');
+    faqBtn.addEventListener('click', () => {
+      const open = faqItem.classList.toggle('open');
+      faqBtn.setAttribute('aria-expanded', String(open));
+    });
+    const modal = document.getElementById('swapModal');
+    document.querySelector('[data-open-swap]').addEventListener('click', () => {
+      localStorage.setItem('novachain.lastOpen', '1');
+      modal.classList.add('open');
+    });
+    document.querySelector('[data-percent]').addEventListener('click', () => {
+      document.getElementById('swapAmt').value = '2500';
+      localStorage.setItem('novachain.quote', '2500');
+    });
+    document.getElementById('closeSwap').addEventListener('click', () => modal.classList.remove('open'));
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') modal.classList.remove('open'); });
+  </script>
+</body>
+</html>`;
+      fs.writeFileSync(path.join(cleanWs, '.pipeline/design-prototype.html'), cleanHtml, 'utf8');
+
+      const sandboxed = prepareSandboxedPrototypeHtml(cleanWs, cleanHtml);
+      expect(sandboxed).toContain('--ff-space-card: 24px');
+      expect(sandboxed).toContain('ff-sandbox-storage-shim');
+
+      const cleanLive = await auditInteractiveDesignPrototype(cleanWs);
+      expect(
+        cleanLive.passed,
+        [...cleanLive.staticViolations, ...cleanLive.layoutViolations, ...cleanLive.interactionViolations].join(' | ')
+      ).toBe(true);
+      expect(cleanLive.verifiedInteractions).toBeGreaterThanOrEqual(4);
+      expect(cleanLive.screenshotCaptured).toBe(true);
+    }
+  });
 });

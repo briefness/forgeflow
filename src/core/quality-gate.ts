@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { runAntiSlopAudit } from './design-system.js';
+import { inspectPrototypeStaticIntegrity, runAntiSlopAudit } from './design-system.js';
 import type { TargetType } from './types.js';
 
 export interface QualityIssue {
@@ -383,6 +383,29 @@ export function evaluateWorkspaceQuality(
       ? new Set(options.changedFilesOnly)
       : null;
 
+  // Pre-collect workspace-wide defined CSS custom properties (--var:) & JS setProperty('--var', ...)
+  const definedCssVars = new Set<string>();
+  if (targetType === 'web') {
+    const tokensFile = path.join(workspacePath, '.pipeline/design-tokens.css');
+    if (fs.existsSync(tokensFile)) {
+      const tk = fs.readFileSync(tokensFile, 'utf8');
+      for (const m of tk.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+        if (m[1]) definedCssVars.add(m[1]);
+      }
+    }
+    for (const abs of allFiles) {
+      const ext = path.extname(abs).toLowerCase();
+      if (!['.css', '.scss', '.html', '.vue', '.js', '.mjs', '.ts', '.tsx'].includes(ext)) continue;
+      const src = fs.readFileSync(abs, 'utf8');
+      for (const m of src.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+        if (m[1]) definedCssVars.add(m[1]);
+      }
+      for (const m of src.matchAll(/setProperty\(\s*['"](--[a-zA-Z0-9_-]+)['"]/g)) {
+        if (m[1]) definedCssVars.add(m[1]);
+      }
+    }
+  }
+
   for (const abs of allFiles) {
     const ext = path.extname(abs).toLowerCase();
     const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
@@ -412,6 +435,51 @@ export function evaluateWorkspaceQuality(
             rule: 'RUNAWAY_DISPLAY_TYPOGRAPHY',
             detail: `检测到失控超大字号 ${badTypo}；请收敛 H1 至 clamp(2rem, 3.6vw, 3.25rem)、H2 至 clamp(1.4rem, 2.4vw, 2.1rem)`,
           });
+        }
+      }
+
+      if (!isBrownfield) {
+        // Undefined fallback-less CSS custom property check (prevents silent 0px padding/margin collapse)
+        const missingVars: string[] = [];
+        for (const um of styleContent.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*([,)])/g)) {
+          const varName = um[1];
+          const sep = um[2];
+          if (varName && sep === ')' && !definedCssVars.has(varName) && !missingVars.includes(varName)) {
+            missingVars.push(varName);
+          }
+        }
+        if (missingVars.length > 0) {
+          blockers.push({
+            severity: 'blocker',
+            category: 'code_quality',
+            file: rel,
+            rule: 'UNDEFINED_CSS_VARIABLE',
+            detail: `使用了全仓未定义且无回退值的 CSS 变量 (${missingVars.slice(0, 5).join(', ')})，会导致卡片内边距或区块间距坍缩为 0px`,
+          });
+        }
+
+        // Malformed fused HTML tags (<svgwidth=) and inline <script> syntax errors in .html
+        if (ext === '.html') {
+          const htmlIntegrity = inspectPrototypeStaticIntegrity(styleContent, ':root {}');
+          for (const v of htmlIntegrity.violations) {
+            if (v.startsWith('HTML 标签与属性缺少空格粘连')) {
+              blockers.push({
+                severity: 'blocker',
+                category: 'code_quality',
+                file: rel,
+                rule: 'MALFORMED_HTML_TAG',
+                detail: v,
+              });
+            } else if (v.startsWith('内联 <script> 存在 JavaScript 语法错误')) {
+              blockers.push({
+                severity: 'blocker',
+                category: 'code_quality',
+                file: rel,
+                rule: 'INLINE_SCRIPT_SYNTAX_ERROR',
+                detail: v,
+              });
+            }
+          }
         }
       }
     }

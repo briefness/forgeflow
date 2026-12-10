@@ -1137,9 +1137,14 @@ function loadMergedStylesheet() {
   --ff-color-text-muted: #52525b;
   --ff-radius: 10px;
   --ff-radius-inner: 6px;
+  --ff-space-section: clamp(56px, 7vw, 88px);
+  --ff-space-card: 24px;
   --ff-shadow: 0 1px 3px rgba(24,24,27,0.06);
+  --ff-shadow-card: 0 1px 3px rgba(24,24,27,0.06);
   --ff-font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  --ff-font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
   --ff-font-heading: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --ff-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --ff-duration-fast: 120ms;
   --ff-duration-base: 180ms;
   --ff-ease: cubic-bezier(0.2, 0, 0, 1);
