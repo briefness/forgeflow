@@ -286,8 +286,35 @@ const isDesignPrototypeFile = computed(
 const isDesignFigmaSvgFile = computed(
   () => selectedFilePath.value === '.pipeline/design-figma.svg'
 );
+const canExportFigmaDesign = computed(() =>
+  Boolean(
+    runDetail.value?.designSpec &&
+      (runDetail.value.designSpec.mode === 'generate' ||
+        runDetail.value.designSpec.mode === 'imported')
+  )
+);
+const hasExportableDesign = computed(() =>
+  Boolean(runDetail.value && (runDetail.value.hasDesignPrototype || canExportFigmaDesign.value))
+);
+const designExportMenuOpen = ref(false);
+const designExportMenuRef = ref<HTMLElement | null>(null);
+
+function handleDesignMenuOutsideClick(event: MouseEvent) {
+  if (!designExportMenuOpen.value) return;
+  const target = event.target as Node | null;
+  if (designExportMenuRef.value && target && !designExportMenuRef.value.contains(target)) {
+    designExportMenuOpen.value = false;
+  }
+}
+
+function handleDesignMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && designExportMenuOpen.value) {
+    designExportMenuOpen.value = false;
+  }
+}
 
 async function handleCopyDesignToFigma(runId: string) {
+  designExportMenuOpen.value = false;
   try {
     const svg = await api.fetchDesignFigmaSvgText(runId);
     await navigator.clipboard.writeText(svg);
@@ -982,6 +1009,7 @@ function selectProject(proj: ProjectRecord) {
   selectedProjectId.value = proj.id;
   selectedRunId.value = proj.latestRunId;
   showIterationBox.value = false;
+  designExportMenuOpen.value = false;
 }
 
 function getStageRecord(stageId: StageId) {
@@ -1125,6 +1153,8 @@ function handleWindowOffline() {
 onMounted(() => {
   window.addEventListener('online', handleWindowOnline);
   window.addEventListener('offline', handleWindowOffline);
+  window.addEventListener('click', handleDesignMenuOutsideClick);
+  window.addEventListener('keydown', handleDesignMenuKeydown);
   syncLiveClockTicker();
   void bootApp();
 });
@@ -1132,6 +1162,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('online', handleWindowOnline);
   window.removeEventListener('offline', handleWindowOffline);
+  window.removeEventListener('click', handleDesignMenuOutsideClick);
+  window.removeEventListener('keydown', handleDesignMenuKeydown);
   unsubscribeSse?.();
   clearTimeout(refreshTimer);
   clearTimeout(sidebarRefreshTimer);
@@ -1575,6 +1607,90 @@ onBeforeUnmount(() => {
                 </span>
               </template>
 
+              <div
+                v-if="runDetail && hasExportableDesign"
+                ref="designExportMenuRef"
+                class="relative"
+              >
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  :aria-expanded="designExportMenuOpen"
+                  class="inline-flex items-center gap-1.5 h-10 px-4 rounded-xl text-sm font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-500/12 hover:bg-indigo-500/20 ring-1 ring-indigo-500/25 active:scale-[0.96] transition-[transform,background-color]"
+                  @click.stop="designExportMenuOpen = !designExportMenuOpen"
+                >
+                  <span>导出设计稿</span>
+                  <span class="text-[10px] opacity-80" aria-hidden="true">{{ designExportMenuOpen ? '▴' : '▾' }}</span>
+                </button>
+                <div
+                  v-if="designExportMenuOpen"
+                  role="menu"
+                  aria-label="设计稿预览与导出菜单"
+                  class="absolute right-0 mt-2 w-64 rounded-2xl surface-card ring-1 ring-slate-500/20 shadow-xl p-1.5 z-40 space-y-0.5"
+                >
+                  <a
+                    v-if="runDetail.hasDesignPrototype"
+                    role="menuitem"
+                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                    @click="designExportMenuOpen = false"
+                  >
+                    <span>新窗口预览设计稿</span>
+                    <span class="text-[11px] text-[var(--text-muted)]">↗</span>
+                  </a>
+                  <a
+                    v-if="runDetail.hasDesignPrototype"
+                    role="menuitem"
+                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
+                    download
+                    title="单文件离线可运行 HTML（含 Token 与 120fps 动效/3D，支持 Figma html.to.design 导入）"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                    @click="designExportMenuOpen = false"
+                  >
+                    <span>下载交互原型 (.html)</span>
+                    <span class="text-[11px] text-[var(--text-muted)]">离线可用</span>
+                  </a>
+                  <div
+                    v-if="runDetail.hasDesignPrototype && canExportFigmaDesign"
+                    class="my-1 border-t border-slate-500/15"
+                  ></div>
+                  <button
+                    v-if="canExportFigmaDesign"
+                    type="button"
+                    role="menuitem"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 hover:bg-blue-500/12 transition-colors text-left"
+                    @click="handleCopyDesignToFigma(runDetail.run.id)"
+                  >
+                    <span>复制至 Figma</span>
+                    <span class="text-[11px] opacity-80">⌘V 粘贴图层</span>
+                  </button>
+                  <a
+                    v-if="canExportFigmaDesign"
+                    role="menuitem"
+                    :href="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
+                    download
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                    @click="designExportMenuOpen = false"
+                  >
+                    <span>导出 Figma 分层稿</span>
+                    <span class="text-[11px] text-[var(--text-muted)]">.svg</span>
+                  </a>
+                  <a
+                    v-if="canExportFigmaDesign"
+                    role="menuitem"
+                    :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
+                    download
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                    @click="designExportMenuOpen = false"
+                  >
+                    <span>导出 Figma Variables</span>
+                    <span class="text-[11px] text-[var(--text-muted)]">.json</span>
+                  </a>
+                </div>
+              </div>
+
               <a
                 v-if="runDetail"
                 :href="api.getDownloadUrl(runDetail.run.id)"
@@ -1878,6 +1994,13 @@ onBeforeUnmount(() => {
                     class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
                   >
                     Variables (.json)
+                  </a>
+                  <a
+                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
+                    download
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    下载 .html
                   </a>
                   <a
                     :href="api.designPrototypeUrl(runDetail.run.id)"
