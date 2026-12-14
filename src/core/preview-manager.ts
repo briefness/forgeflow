@@ -142,10 +142,13 @@ export class LivePreviewManager {
       host: `127.0.0.1:${entry.app.port}`,
     };
     // Never leak ForgeFlow platform session cookies, preview capability keys, or Bearer tokens upstream;
-    // request uncompressed identity encoding over 127.0.0.1 loopback so HTML/JS/CSS path rewriting never corrupts gzip/br streams.
+    // strip conditional cache headers because proxied HTML/JS/CSS bodies are rewritten dynamically,
+    // and request identity encoding over 127.0.0.1 loopback so path rewriting never corrupts gzip/br streams.
     delete forwardHeaders.cookie;
     delete forwardHeaders.authorization;
     delete forwardHeaders['x-ff-preview-key'];
+    delete forwardHeaders['if-none-match'];
+    delete forwardHeaders['if-modified-since'];
     forwardHeaders['accept-encoding'] = 'identity';
 
     const upstreamReq = http.request(
@@ -163,7 +166,9 @@ export class LivePreviewManager {
           contentType.includes('javascript') || contentType.includes('ecmascript');
         const isCss = contentType.includes('text/css');
 
-        if (!isHtml && !isJs && !isCss) {
+        const statusCode = upstreamRes.statusCode ?? 200;
+        const isBodylessStatus = statusCode === 204 || statusCode === 304 || req.method === 'HEAD';
+        if (isBodylessStatus || (!isHtml && !isJs && !isCss)) {
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
             const lower = k.toLowerCase();
@@ -181,8 +186,13 @@ export class LivePreviewManager {
           if (req.headers.origin === 'null') {
             outHeaders['access-control-allow-origin'] = 'null';
           }
-          res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
-          upstreamRes.pipe(res);
+          res.writeHead(statusCode, outHeaders);
+          if (isBodylessStatus) {
+            upstreamRes.resume();
+            res.end();
+          } else {
+            upstreamRes.pipe(res);
+          }
           return;
         }
 
@@ -208,9 +218,10 @@ export class LivePreviewManager {
           let bodyOut = rawText;
 
           if (isHtml) {
-            // Runtime fetch shim rewrites root-relative fetch('/api/...') -> '/preview/:runId/api/...'
-            // and attaches the capability header x-ff-preview-key automatically.
-            const fetchShim = `<script>(function(){const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){let next=i;let u=typeof i==='string'?i:(i&&i.url)||'';if(typeof i==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P){u=P+u;next=u;}if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);return F.call(this,next,Object.assign({},init,{headers:h}));}return F.call(this,next,init);};}})();</script>`;
+            // 1) In-memory storage shim prevents SecurityError when sandbox CSP (`origin: null`) blocks real localStorage/sessionStorage
+            // 2) Runtime fetch shim rewrites root-relative fetch('/api/...') -> '/preview/:runId/api/...'
+            //    and attaches the capability header x-ff-preview-key automatically.
+            const previewRuntimeShim = `<script>(function(){try{window.localStorage&&window.localStorage.length}catch(_e){const mk=()=>{const m=new Map();return{get length(){return m.size},key(i){return Array.from(m.keys())[i]??null},getItem(k){const s=String(k);return m.has(s)?m.get(s):null},setItem(k,v){m.set(String(k),String(v))},removeItem(k){m.delete(String(k))},clear(){m.clear()}}};try{Object.defineProperty(window,'localStorage',{value:mk(),configurable:true})}catch(_e2){}try{Object.defineProperty(window,'sessionStorage',{value:mk(),configurable:true})}catch(_e3){}}const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){let next=i;let u=typeof i==='string'?i:(i&&i.url)||'';if(typeof i==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P){u=P+u;next=u;}if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);return F.call(this,next,Object.assign({},init,{headers:h}));}return F.call(this,next,init);};}})();</script>`;
             // Strip inline <meta http-equiv="Content-Security-Policy"> (authoritative sandbox CSP is sent via HTTP header)
             // and rewrite root-relative href/src/action/fetch paths so /app.js, /styles.css, and sub-assets load under /preview/:runId/
             const rewritten = rawText
@@ -219,8 +230,8 @@ export class LivePreviewManager {
               .replace(/fetch\((['"`])\/(?!\/)/g, `fetch($1${prefix}/`)
               .replace(/link\.href\s*=\s*(['"`])\/(?!\/)/g, `link.href = $1${prefix}/`);
             bodyOut = rewritten.includes('</head>')
-              ? rewritten.replace('</head>', `${fetchShim}</head>`)
-              : `${fetchShim}${rewritten}`;
+              ? rewritten.replace('</head>', `${previewRuntimeShim}</head>`)
+              : `${previewRuntimeShim}${rewritten}`;
           } else if (isJs) {
             // Rewrite root-relative ES module imports (`import ... from '/...'` / `import('/...')`) inside proxied JS modules
             bodyOut = rawText

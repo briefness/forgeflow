@@ -7,12 +7,13 @@ import type {
 } from '../../../src/core/design-system.js';
 import type { RunnerInfo } from '../../../src/core/runners/types.js';
 import type { SandboxMode } from '../../../src/core/sandbox.js';
-import type { DeployTarget, MobileTestTarget, ProjectRecord, UpdateProjectInput } from '../../../src/core/types.js';
+import type { DeployTarget, MobileTestTarget, ProjectRecord, StackPreferences, TargetType, UpdateProjectInput } from '../../../src/core/types.js';
 import type { DeployTargetMeta, MobileTestTargetMeta } from '../lib/api.js';
 import {
   attachAccessibleFormValidation,
   attachDialogLightDismissFallback,
 } from '../lib/form-a11y.js';
+import DynamicStackPicker from './DynamicStackPicker.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -33,6 +34,7 @@ const dialogRef = ref<HTMLDialogElement | null>(null);
 const formRef = ref<HTMLFormElement | null>(null);
 
 const name = ref('');
+const stackPreferences = ref<StackPreferences | null>(null);
 const runnerId = ref('builtin-sandbox');
 const sandboxMode = ref<SandboxMode>('host');
 const sandboxImage = ref('');
@@ -73,6 +75,12 @@ const selectedMobileTargetMeta = computed(
 const selectedDeployTargetMeta = computed(
   () => props.deployTargets.find((t) => t.id === deployTarget.value) ?? null
 );
+const projectTargetType = computed<TargetType>(() => {
+  const pid = props.project?.resolvedProfileId ?? props.project?.requestedProfileId ?? 'web-fullstack';
+  if (pid === 'mobile-expo') return 'mobile';
+  if (pid === 'api-service') return 'api';
+  return 'web';
+});
 
 let cleanupValidation: (() => void) | null = null;
 let cleanupDismiss: (() => void) | null = null;
@@ -80,6 +88,7 @@ let cleanupDismiss: (() => void) | null = null;
 function syncFromProject(p: ProjectRecord | null) {
   if (!p) return;
   name.value = p.name;
+  stackPreferences.value = p.stackPreferences ? { ...p.stackPreferences } : null;
   runnerId.value = p.runnerId;
   sandboxMode.value = p.sandboxMode;
   sandboxImage.value = p.sandboxImage ?? '';
@@ -199,6 +208,7 @@ function handleSubmit() {
     clearExistingDesignImages.value;
   emit('save', {
     name: name.value.trim(),
+    stackPreferences: stackPreferences.value,
     runnerId: runnerId.value,
     sandboxMode: sandboxMode.value,
     sandboxImage: sandboxImage.value.trim() || null,
@@ -258,7 +268,7 @@ function handleSubmit() {
       <button
         type="button"
         aria-label="关闭弹窗"
-        class="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-slate-500/10"
+        class="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-slate-500/10 active:scale-[0.96] transition-[transform,background-color] duration-150"
         @click="dialogRef?.close()"
       >
         ✕
@@ -308,6 +318,13 @@ function handleSubmit() {
           </select>
         </div>
       </div>
+
+      <DynamicStackPicker
+        v-model="stackPreferences"
+        :requirement="project?.requirement ?? ''"
+        :target-type="projectTargetType"
+        id-prefix="edit-stack"
+      />
 
       <div class="rounded-2xl p-3.5 surface-subtle space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">

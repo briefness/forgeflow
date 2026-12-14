@@ -14,6 +14,7 @@ import {
   prepareSandboxedPrototypeHtml,
   readDesignReferenceBuffer,
 } from './design-system.js';
+import { decodePngScanlines } from './shadow-replay.js';
 import { fetchWithRetry } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { decryptSecretValue, redactSecrets } from './security.js';
@@ -392,6 +393,195 @@ function collectCandidateScreenshots(workspacePath: string): string[] {
  *     text overflow/garbling, and missing UI controls.
  *  3) Automatically degrades gracefully when no VLM key is configured.
  */
+/**
+ * Zero-cost deterministic structural parity audit between the approved S2 design prototype
+ * (`.pipeline/design-prototype.html`) and the built production page (`public/index.html` + `public/motion-kit.css`).
+ * Catches catastrophic visual drift (dropped navbar links, dropped sections, broken reveal CSS hiding KPIs)
+ * even when no external VLM API key is available.
+ */
+export function auditPrototypeToProductionParity(
+  workspacePath: string,
+  options?: { forceCheck?: boolean }
+): VisualQaFinding[] {
+  const findings: VisualQaFinding[] = [];
+  const motionCssAbs = path.join(workspacePath, 'public', 'motion-kit.css');
+  if (fs.existsSync(motionCssAbs)) {
+    const motionCss = fs.readFileSync(motionCssAbs, 'utf8');
+    const hasUnscopedHiddenReveal =
+      /(?:^|\n)\s*\[data-ff-reveal\]\s*\{[^}]*\bopacity\s*:\s*0(?:\s*;|\s*\})/i.test(motionCss) &&
+      !motionCss.includes('html.ff-motion-ready [data-ff-reveal]:not(.is-revealed)');
+    if (hasUnscopedHiddenReveal) {
+      findings.push({
+        screenshot: 'web-desktop-screenshot.png',
+        severity: 'critical',
+        category: 'missing_ui',
+        title: 'public/motion-kit.css 被错误覆写导致 [data-ff-reveal] 首屏区块永久隐身 (opacity: 0)',
+        detail:
+          '检测到非作用域化的 `[data-ff-reveal] { opacity: 0 }`，会使首屏 KPI 栏或卡片区域完全不可见。请恢复内置 `public/motion-kit.css`（使用 `html.ff-motion-ready [data-ff-reveal]:not(.is-revealed)`）。',
+      });
+    }
+  }
+
+  const designSpec = loadDesignSpec(workspacePath);
+  if (
+    !options?.forceCheck &&
+    (!designSpec ||
+      designSpec.mode === 'preserve-existing' ||
+      (designSpec.authoredBy !== 'ai-art-director' && designSpec.authoredBy !== 'user-edited'))
+  ) {
+    return findings;
+  }
+
+  const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  const prodAbs = path.join(workspacePath, 'public', 'index.html');
+  if (!fs.existsSync(protoAbs) || !fs.existsSync(prodAbs)) {
+    return findings;
+  }
+
+  const protoHtml = fs.readFileSync(protoAbs, 'utf8');
+  const prodHtml = fs.readFileSync(prodAbs, 'utf8');
+
+  // 1. Compare top navigation link count
+  const firstNavLinks = (html: string): number => {
+    const navMatch = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/i);
+    if (!navMatch) return 0;
+    return (navMatch[1]!.match(/<a\b[^>]*>/gi) ?? []).length;
+  };
+  const protoNavCount = firstNavLinks(protoHtml);
+  const prodNavCount = firstNavLinks(prodHtml);
+  if (protoNavCount >= 4 && prodNavCount < Math.ceil(protoNavCount * 0.65)) {
+    const lost = protoNavCount - prodNavCount;
+    findings.push({
+      screenshot: 'web-desktop-screenshot.png',
+      severity: lost >= 3 ? 'critical' : 'warning',
+      category: 'design_mismatch',
+      title: `顶部导航栏与设计稿不一致（设计稿 ${protoNavCount} 项链接，成品仅保留 ${prodNavCount} 项）`,
+      detail:
+        'S4 成品擅自删减了已确认设计稿 `.pipeline/design-prototype.html` 的顶栏导航项，请直接沿用设计稿 `<nav>` 结构与链接文案。',
+    });
+  }
+
+  // 2. Compare major <section> landmark count
+  const sectionCount = (html: string): number => (html.match(/<section\b[^>]*>/gi) ?? []).length;
+  const protoSections = sectionCount(protoHtml);
+  const prodSections = sectionCount(prodHtml);
+  if (protoSections >= 4 && prodSections < protoSections - 1) {
+    findings.push({
+      screenshot: 'web-desktop-screenshot.png',
+      severity: 'critical',
+      category: 'design_mismatch',
+      title: `页面模块数量与设计稿偏离（设计稿 ${protoSections} 个区块，成品仅 ${prodSections} 个）`,
+      detail:
+        '成品遗漏了设计稿 `.pipeline/design-prototype.html` 中已确认的核心 `<section>` 区块，请与设计稿保持 1:1 模块结构一致。',
+    });
+  }
+
+  // 3. Verify primary <h1> headline presence
+  if (/<h1\b[^>]*>/i.test(protoHtml) && !/<h1\b[^>]*>/i.test(prodHtml)) {
+    findings.push({
+      screenshot: 'web-desktop-screenshot.png',
+      severity: 'critical',
+      category: 'design_mismatch',
+      title: '成品缺失设计稿首屏主标题 (<h1>)',
+      detail: '设计稿包含首屏 `<h1>` 主标题，但 `public/index.html` 缺失该元素。',
+    });
+  }
+
+  // 4. Verify declarative 3D WebGL / Globe stage preservation
+  const protoHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(protoHtml);
+  const prodHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(prodHtml);
+  if (protoHas3dStage && !prodHas3dStage) {
+    findings.push({
+      screenshot: 'web-desktop-screenshot.png',
+      severity: 'critical',
+      category: 'design_mismatch',
+      title: '成品丢失了设计稿中的 3D WebGL / 地球舞台 (<canvas data-ff-webgl/globe>)',
+      detail:
+        'S2 设计稿包含声明式 3D 舞台，但 `public/index.html` 将其删改或移除了 `data-ff-webgl` / `data-ff-globe` 属性，请完整保留原 `<canvas>` 标签。',
+    });
+  }
+
+  // 5. Real zero-dependency pixel-level fidelity comparison (design-prototype-preview.png vs web-desktop-screenshot.png)
+  const protoPngAbs = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
+  const prodPngAbs = path.join(workspacePath, '.pipeline', 'web-desktop-screenshot.png');
+  if (fs.existsSync(protoPngAbs) && fs.existsSync(prodPngAbs)) {
+    const pixelDiff = comparePrototypeToProductionPixels(protoPngAbs, prodPngAbs);
+    if (pixelDiff) {
+      if (pixelDiff.diffPercent > 38) {
+        findings.push({
+          screenshot: 'web-desktop-screenshot.png',
+          severity: 'critical',
+          category: 'design_mismatch',
+          title: `设计稿与成品首屏像素差异过大（差异 ${pixelDiff.diffPercent}% · 视觉还原度 ${pixelDiff.fidelityPercent}%）`,
+          detail:
+            'S5 成品首屏截图与已批准的 S2 设计稿截图存在大幅视觉偏离（疑似改写了 `public/styles.css` 配色/排版、丢失 3D 舞台或部分区块未渲染）。请严格保持与 `.pipeline/design-prototype.html` 1:1 视觉一致。',
+        });
+      } else if (pixelDiff.diffPercent > 22) {
+        findings.push({
+          screenshot: 'web-desktop-screenshot.png',
+          severity: 'warning',
+          category: 'design_mismatch',
+          title: `设计稿与成品首屏存在中度视觉偏移（差异 ${pixelDiff.diffPercent}% · 还原度 ${pixelDiff.fidelityPercent}%）`,
+          detail:
+            '请核对 Hero 留白、主色调、字体层级与卡片边框是否与已确认设计稿完全一致。',
+        });
+      }
+    }
+  }
+
+  return findings;
+}
+
+/**
+ * Deterministic zero-dependency pixel-level visual fidelity comparator between
+ * S2 approved prototype screenshot and S5 rendered production screenshot.
+ * Uses strided RGB channel tolerance (>24) so subtle live ticker numbers, font hinting,
+ * or 3D rotation frames do not false-alarm while real layout/theme/canvas regressions are caught immediately.
+ */
+export function comparePrototypeToProductionPixels(
+  protoPngPath: string,
+  prodPngPath: string
+): { diffPercent: number; fidelityPercent: number; comparedPixels: number } | null {
+  const protoPng = decodePngScanlines(protoPngPath);
+  const prodPng = decodePngScanlines(prodPngPath);
+  if (!protoPng || !prodPng) return null;
+  if (protoPng.width < 16 || protoPng.height < 16 || prodPng.width < 16 || prodPng.height < 16) {
+    return null;
+  }
+  const protoBpp = Math.round(protoPng.raw.length / Math.max(1, protoPng.width * protoPng.height));
+  const prodBpp = Math.round(prodPng.raw.length / Math.max(1, prodPng.width * prodPng.height));
+  if (protoBpp < 3 || prodBpp < 3) return null;
+
+  const sampleCols = Math.min(protoPng.width, prodPng.width, 320);
+  const sampleRows = Math.min(protoPng.height, prodPng.height, 200);
+  let compared = 0;
+  let differed = 0;
+
+  for (let sy = 0; sy < sampleRows; sy += 1) {
+    const py1 = Math.min(protoPng.height - 1, Math.floor((sy * protoPng.height) / sampleRows));
+    const py2 = Math.min(prodPng.height - 1, Math.floor((sy * prodPng.height) / sampleRows));
+    for (let sx = 0; sx < sampleCols; sx += 1) {
+      const px1 = Math.min(protoPng.width - 1, Math.floor((sx * protoPng.width) / sampleCols));
+      const px2 = Math.min(prodPng.width - 1, Math.floor((sx * prodPng.width) / sampleCols));
+      const idx1 = (py1 * protoPng.width + px1) * protoBpp;
+      const idx2 = (py2 * prodPng.width + px2) * prodBpp;
+      if (idx1 + 2 >= protoPng.raw.length || idx2 + 2 >= prodPng.raw.length) continue;
+      compared += 1;
+      const dr = Math.abs(protoPng.raw[idx1]! - prodPng.raw[idx2]!);
+      const dg = Math.abs(protoPng.raw[idx1 + 1]! - prodPng.raw[idx2 + 1]!);
+      const db = Math.abs(protoPng.raw[idx1 + 2]! - prodPng.raw[idx2 + 2]!);
+      if (dr > 24 || dg > 24 || db > 24) {
+        differed += 1;
+      }
+    }
+  }
+
+  if (compared === 0) return null;
+  const diffPercent = Number(((differed / compared) * 100).toFixed(1));
+  const fidelityPercent = Number(Math.max(0, 100 - diffPercent).toFixed(1));
+  return { diffPercent, fidelityPercent, comparedPixels: compared };
+}
+
 export async function runVisualQa(
   workspacePath: string
 ): Promise<{ report: VisualQaReport | null; check: VerificationCheckItem | null }> {
@@ -451,6 +641,9 @@ export async function runVisualQa(
   }
 
   const designSpec = loadDesignSpec(workspacePath);
+  const parityFindings = auditPrototypeToProductionParity(workspacePath);
+  const hasCriticalParityMismatch = parityFindings.some((f) => f.severity === 'critical');
+
   const designRefAssets = listDesignReferences(workspacePath).slice(0, 2);
   const designRefImages: { name: string; base64: string; mimeType: string }[] = [];
   for (const refAsset of designRefAssets) {
@@ -469,32 +662,56 @@ export async function runVisualQa(
   }
   const designRefNames = designRefAssets.map((r) => r.filename);
 
+  // Also attach the approved S2 design prototype screenshot for 1:1 visual parity inspection
+  let hasApprovedPrototypeShot = false;
+  const protoPreviewAbs = path.join(pipelineDir, 'design-prototype-preview.png');
+  if (designSpec?.mode !== 'preserve-existing' && fs.existsSync(protoPreviewAbs)) {
+    const protoInfo = inspectPngIntegrity(protoPreviewAbs);
+    if (protoInfo.valid) {
+      hasApprovedPrototypeShot = true;
+      designRefImages.push({
+        name: '[APPROVED_DESIGN_PROTOTYPE] (.pipeline/design-prototype-preview.png)',
+        base64: fs.readFileSync(protoPreviewAbs).toString('base64'),
+        mimeType: 'image/png',
+      });
+      designRefNames.push('design-prototype-preview.png');
+    }
+  }
+
   const candidates = resolveVlmCandidates(workspacePath);
   const provider = candidates[0] ?? null;
   if (!provider) {
     const dims = validImages.map((i) => `${i.name}(${i.width}×${i.height})`).join(', ');
     const refNote =
       designRefNames.length > 0
-        ? `；已挂载 ${designRefNames.length} 张导入设计稿待 VLM 双图对比`
+        ? `；已挂载 ${designRefNames.length} 张设计稿待对比`
         : '';
+    const passed = !hasCriticalParityMismatch;
+    const score = hasCriticalParityMismatch ? 50 : parityFindings.length > 0 ? 82 : 100;
+    const paritySummary = hasCriticalParityMismatch
+      ? `设计稿与成品结构一致性校验失败：${parityFindings
+          .filter((f) => f.severity === 'critical')
+          .map((f) => f.title)
+          .join('；')}`
+      : `已完成 ${validImages.length} 张真实截图 PNG 完整性校验（${dims}）${refNote}；未配置视觉模型 API Key，已自动降级（配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 即可开启多模态 VLM 看图验收）`;
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(),
       mode: 'deterministic_fallback',
       provider: 'png-integrity-fallback',
-      passed: true,
-      score: 100,
-      summary: `已完成 ${validImages.length} 张真实截图 PNG 完整性校验（${dims}）${refNote}；未配置视觉模型 API Key，已自动降级（配置 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 即可开启多模态 VLM 看图验收）`,
+      passed,
+      score,
+      summary: paritySummary,
       screenshotsInspected: shotNames,
       designReferencesCompared: designRefNames.length > 0 ? designRefNames : undefined,
-      findings: [],
+      findings: parityFindings,
     };
     return {
       report,
       check: {
         dimension: 'ui_contract',
         id: 'VISUAL_QA_INSPECTION',
-        title: '多模态 AI 视觉 QA（截图完整性与排版检查）',
-        passed: true,
+        title: '多模态 AI 视觉 QA（截图完整性与设计稿一致性检查）',
+        passed,
         durationMs: Number((performance.now() - t0).toFixed(2)),
         detail: report.summary,
       },
@@ -507,7 +724,12 @@ export async function runVisualQa(
     : '(no PRD summary)';
 
   const designPromptLines: string[] = [];
-  if (designRefImages.length > 0) {
+  if (hasApprovedPrototypeShot) {
+    designPromptLines.push(
+      'APPROVED S2 DESIGN PROTOTYPE COMPARISON (STRICT 1:1 FIDELITY): Image labeled [APPROVED_DESIGN_PROTOTYPE] is the approved S2 design draft. Compare web-desktop-screenshot.png directly against [APPROVED_DESIGN_PROTOTYPE] for top navigation items, brand logo, hero headline & KPI strip, primary showcase card stats/icons, color palette, and section structure. Flag dropped KPI strips, missing nav links, missing icons, or major layout divergence as category="design_mismatch" (severity="critical" when a primary hero element or section is missing or visibly divergent).'
+    );
+  }
+  if (designRefAssets.length > 0) {
     if (designSpec?.referenceKind === 'style-moodboard') {
       designPromptLines.push(
         'IMPORTED STYLE MOODBOARD COMPARISON: Images labeled [DESIGN_REFERENCE] are visual style moodboards (not exact wireframes). Verify that the runtime screenshots carry a coherent palette, typography craft, and spacing feel inspired by the moodboard without looking like generic purple/blue AI slop. Report severe style clash as category="design_mismatch" (warning).'
@@ -521,7 +743,7 @@ export async function runVisualQa(
     designPromptLines.push(
       'BROWNFIELD LEGACY PROJECT: This project preserves its existing visual style. Do NOT penalize legacy aesthetics; focus on real visual regressions (blank screen, overlap, overflow, broken controls).'
     );
-  } else if (designSpec?.mode === 'generate') {
+  } else if (designSpec?.mode === 'generate' && !hasApprovedPrototypeShot) {
     designPromptLines.push(
       `GREENFIELD ANTI-SLOP DESIGN CONTRACT: Primary=${designSpec.tokens.primaryColor}, Accent=${designSpec.tokens.accentColor}, Bg=${designSpec.tokens.backgroundColor}, StyleTone=${designSpec.tokens.styleTone}. Flag generic purple/blue AI-slop gradients or placeholder Lorem ipsum copy as warning (category="visual_polish").`
     );
@@ -567,23 +789,35 @@ export async function runVisualQa(
       throw new Error('VLM 返回了无法解析的非 JSON 响应');
     }
 
+    const mergedFindings = [...parityFindings, ...parsed.findings];
+    const finalPassed = parsed.passed && !hasCriticalParityMismatch;
+    const finalScore = hasCriticalParityMismatch
+      ? Math.min(parsed.score, 55)
+      : parityFindings.length > 0
+        ? Math.min(parsed.score, 85)
+        : parsed.score;
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(),
       mode: 'vlm',
       provider: `${activeProvider.provider}:${activeProvider.model}`,
-      passed: parsed.passed,
-      score: parsed.score,
+      passed: finalPassed,
+      score: finalScore,
       summary:
-        parsed.summary ||
-        (parsed.passed
-          ? `VLM 多模态视觉验收通过（${parsed.score}/100，检查 ${validImages.length} 张真实截图${designRefNames.length > 0 ? `并对比 ${designRefNames.length} 张设计稿` : ''}，零严重排版/白屏缺陷）`
-          : `VLM 多模态视觉验收发现严重缺陷（${parsed.findings.filter((f) => f.severity === 'critical').length} 项 Critical）`),
+        hasCriticalParityMismatch
+          ? `设计稿与成品一致性校验未通过：${parityFindings
+              .filter((f) => f.severity === 'critical')
+              .map((f) => f.title)
+              .join('；')}`
+          : parsed.summary ||
+            (finalPassed
+              ? `VLM 多模态视觉验收通过（${finalScore}/100，检查 ${validImages.length} 张真实截图${designRefNames.length > 0 ? `并对比 ${designRefNames.length} 张设计稿` : ''}，零严重排版/白屏缺陷）`
+              : `VLM 多模态视觉验收发现严重缺陷（${mergedFindings.filter((f) => f.severity === 'critical').length} 项 Critical）`),
       screenshotsInspected: shotNames,
       designReferencesCompared: designRefNames.length > 0 ? designRefNames : undefined,
-      findings: parsed.findings,
+      findings: mergedFindings,
     };
 
-    const critDetail = parsed.findings
+    const critDetail = mergedFindings
       .filter((f) => f.severity === 'critical')
       .map((f) => `[${f.screenshot} · ${f.category}] ${f.title}: ${f.detail}`)
       .join('; ');
@@ -601,15 +835,24 @@ export async function runVisualQa(
     };
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+    const fallbackPassed = !hasCriticalParityMismatch;
+    const fallbackScore = hasCriticalParityMismatch ? 50 : parityFindings.length > 0 ? 78 : 90;
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(),
       mode: 'deterministic_fallback',
       provider: `${provider.provider}:fallback`,
-      passed: true,
-      score: 90,
-      summary: `视觉模型调用异常已降级保留 PNG 完整性校验（${msg.slice(0, 140)}）`,
+      passed: fallbackPassed,
+      score: fallbackScore,
+      summary: hasCriticalParityMismatch
+        ? `设计稿与成品一致性校验失败：${parityFindings
+            .filter((f) => f.severity === 'critical')
+            .map((f) => f.title)
+            .join('；')}（同时 VLM 视觉接口异常已降级）`
+        : `视觉模型调用异常已降级保留 PNG 完整性校验（${msg.slice(0, 140)}）`,
       screenshotsInspected: shotNames,
+      designReferencesCompared: designRefNames.length > 0 ? designRefNames : undefined,
       findings: [
+        ...parityFindings,
         {
           screenshot: shotNames[0]!,
           severity: 'warning',
@@ -625,7 +868,7 @@ export async function runVisualQa(
         dimension: 'ui_contract',
         id: 'VISUAL_QA_INSPECTION',
         title: '多模态 AI 视觉 QA（降级兜底）',
-        passed: true,
+        passed: fallbackPassed,
         durationMs: Number((performance.now() - t0).toFixed(2)),
         detail: report.summary,
       },
@@ -836,10 +1079,15 @@ export async function auditInteractiveDesignPrototype(
       const consoleErrors: string[] = [];
       const pageExceptions: string[] = [];
       cdp.on('Runtime.consoleAPICalled', (params) => {
-        if (params.type === 'error') {
+        if (params.type === 'error' || params.type === 'warning') {
           const args = (params.args as { value?: unknown; description?: string }[] | undefined) ?? [];
           const msg = args.map((a) => String(a.value ?? a.description ?? '')).join(' ').trim();
-          if (msg && !consoleErrors.includes(msg)) consoleErrors.push(msg);
+          const isFatalSwallowedWarning =
+            params.type === 'warning' &&
+            /\b(?:TypeError|ReferenceError|SyntaxError|RangeError)\b/.test(msg);
+          if (msg && (params.type === 'error' || isFatalSwallowedWarning) && !consoleErrors.includes(msg)) {
+            consoleErrors.push(msg);
+          }
         }
       });
       cdp.on('Runtime.exceptionThrown', (params) => {
@@ -1131,13 +1379,15 @@ export async function auditInteractiveDesignPrototype(
             );
           }
         }
-        const tickerNodes = Array.from(document.querySelectorAll('[data-ff-ticker]')).filter(isVisible);
+        const tickerNodes = Array.from(
+          document.querySelectorAll('[data-ff-ticker], [data-ticker], .kpi strong, .kpi-mini strong, .ff-kpi-value')
+        ).filter(isVisible);
         if (tickerNodes.length >= 3) {
-          const allZero = tickerNodes.every((n) => /^[^0-9]*0(?:\\.0+)?[^0-9]*$/.test((n.textContent || '').trim()));
+          const allZero = tickerNodes.every((n) => /^[^0-9]*0(?:\.0+)?[^0-9]*$/.test((n.textContent || '').trim()));
           if (allZero) {
             pushUnique(
               interactionViolations,
-              '页面 KPI 数字指标全部停留在 0，数字跳动初始化事件未生效'
+              '页面 KPI 数字指标全部停留在 0，数字跳动初始化事件未生效或前端脚本执行中断'
             );
           }
         }

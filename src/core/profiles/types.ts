@@ -1,4 +1,5 @@
 import type { TargetType } from '../types.js';
+import type { StackPreferences } from './framework-catalog.js';
 
 export interface ProfileCommandContract {
   init: string;
@@ -28,6 +29,7 @@ export interface ScaffoldContext {
   projectName: string;
   slug: string;
   requirement: string;
+  stackPreferences?: StackPreferences | null;
 }
 
 export interface StackProfile extends ProfileMeta {

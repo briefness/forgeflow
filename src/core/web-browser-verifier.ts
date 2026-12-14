@@ -912,7 +912,17 @@ export async function runRealWebBrowserChecks(
             : [];
         const infiniteAnims = runningAnims.filter((a) => {
           const iters = a.effect?.getComputedTiming?.()?.iterations ?? a.effect?.getTiming?.()?.iterations;
-          return iters === Infinity;
+          if (iters !== Infinity) return false;
+          const target = a.effect && 'target' in a.effect ? a.effect.target : null;
+          if (target instanceof Element) {
+            const cls = typeof target.className === 'string' ? target.className : '';
+            if (/\bskeleton\b/i.test(cls)) return false;
+            const st = getComputedStyle(target);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) {
+              return false;
+            }
+          }
+          return true;
         });
         if (infiniteAnims.length > 16) {
           violations.push(\`同屏并发无限循环动画过多 (\${infiniteAnims.length} > 16)，造成持续主线程/GPU 电量损耗\`);

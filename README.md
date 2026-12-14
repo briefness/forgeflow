@@ -7,7 +7,7 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(Zero%20Backend%20NPM%20Deps)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/E2E%20%26%20Security%20Tests-63%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/E2E%20%26%20Security%20Tests-93%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/Deploy-Single%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **English** · **[简体中文](./README.zh-CN.md)**
@@ -29,7 +29,8 @@ Most AI coding agents stop at generating code snippets and trust the LLM when it
 | Real-World Pain Point | Typical Vibe Coding / Generic Agents | How ForgeFlow Solves It |
 | :--- | :--- | :--- |
 | **AI deletes or weakens tests** to fake a green build | Silently passes broken business logic | **SHA-256 Cryptographic Test Lock** auto-restores tampered test files from Git + **Stryker-style Mutation Testing** catches hollow assertions |
-| **Generic purple-gradient "AI Slop" UI** that designers cannot edit | Static HTML/CSS locked away from design tools | **Dedicated Creative Art Director + Anti-Slop Guardrails** + **1-Click `⌘V` Paste into Figma** as editable vector artboards (`.svg`) & **W3C Figma Variables** (`.json`) |
+| **Generic purple-gradient "AI Slop" UI** that designers cannot edit | Static HTML/CSS locked away from design tools | **Dedicated Creative Art Director + Anti-Slop Guardrails** + **Built-in Shadcn/Lucide UI & 120fps Motion Kits** + **Bidirectional Design Studio** (export/edit/re-import HTML, Figma SVG & W3C Variables anytime) + **S5 Pixel-Level Design Fidelity Gate** |
+| **Locked into one rigid framework or hand-rolled UI** | One-size-fits-all template with monolithic files | **4-Dimension Dynamic Stack Picker** (Frontend `Vanilla/Vue 3/React/Next/Astro/SvelteKit/Expo`, UI Library `Built-in UI Kit/shadcn/ui/shadcn-vue/Magic/Element Plus/Naive UI/Ant Design/DaisyUI/None`, Backend `Static Mock/Node Native/Hono/Fastify/Express/NestJS/FastAPI/Go`, DB) + **Ports & Adapters Modular Architecture Charter** |
 | **Legacy (Brownfield) repos** get restyled or broken | Overwrites existing UI frameworks & fails on old tech debt | **Auto `preserve-existing` Style Detection**, **Diff-Only Quality/Security Gates**, native `Node/Python/Go/Rust/Java` command discovery & **GitHub PR delivery** |
 | **Infinite repair loops** burn $50 in tokens or run `DROP TABLE` | Loops on the same stack trace or wipes production data | **6-Layer Anti-Loop Engine** (fingerprint dedup, Git state oscillation, blast-radius cap) + **Pre-Migration `GATE_DESTRUCTIVE_SQL` Human Guard** + hard USD budget cap |
 | **"Works in mocked tests," crashes in real browsers** | No real browser, network fault, or security check | **Zero-dep Headless Chrome CDP** (Desktop + Mobile screenshots), **Multimodal VLM Visual QA**, live **DAST** (SQLi/XSS/Traversal), **Chaos TCP faults** & **30-concurrency P95 baseline** |
@@ -100,7 +101,7 @@ flowchart LR
 
 - **Creative Art Director + VLM Self-Critique**: When paired with a generative LLM runner, Stage S2 separates system architecture from a dedicated `creative-director` pass that derives domain metaphors, authors `DESIGN.md`, physical single-source `.pipeline/design-tokens.css`, and an interactive `.pipeline/design-prototype.html`, then renders it in headless Chrome for VLM aesthetic critique and polish.
 - **1-Click Editable Figma Vector Artboards & Variables**: Every UI specification automatically generates pure-vector multi-artboard `.pipeline/design-figma.svg` (**Design System & WCAG Swatches + Desktop `1440×900` + Mobile `390×844`**, zero `<foreignObject>`) and **W3C DTCG** `.pipeline/design-tokens.figma.json`. Click **Copy to Figma (`⌘V`)** in Gate 1 and paste straight onto any Figma canvas as native editable frames, shapes, and text layers.
-- **Mockup / Moodboard Import & Brownfield Style Preservation**: Upload up to 4 reference images (`exact-mockup` vs `style-moodboard`) or W3C/Figma tokens for VLM Visual DNA extraction; existing repositories imported via `repoUrl` automatically enter `preserve-existing` mode so ForgeFlow never overwrites legacy styles.
+- **Bidirectional Design Studio (Export → Edit → Re-Import Anytime) & 1:1 Visual Fidelity**: Export and re-import edited HTML prototypes (`.html`), Figma layered vector artboards (`.svg` / Copy as SVG), W3C Variables / CSS tokens (`.json` / `.css`), and up to 4 reference images (`exact-mockup` vs `style-moodboard`) at any stage; Stage S3 promotes the approved prototype 1:1 into `public/` and Stage S5 verifies visual & DOM parity against the approved design draft. Existing repositories imported via `repoUrl` automatically enter `preserve-existing` mode so ForgeFlow never overwrites legacy styles.
 
 ![ForgeFlow Generated 3-Artboard Editable Figma Vector Output](./docs/assets/figma-artboards-preview.svg)
 

@@ -165,6 +165,7 @@ export function attachDialogLightDismissFallback(dialog: HTMLDialogElement): () 
   };
   const onUp = (e: PointerEvent) => {
     if (pressedOutside && isOutside(e)) {
+      if (dialog.getAttribute('closedby') !== 'any') return;
       dialog.close();
     }
   };

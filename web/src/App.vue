@@ -11,12 +11,15 @@ import type {
   RunDetail,
   StageId,
   StageRunRecord,
+  TargetType,
   UpdateProjectInput,
 } from '../../src/core/types.js';
+import { resolveFrameworkPlan } from '../../src/core/profiles/framework-catalog.js';
 import type { AuthStatePayload, MetaPayload } from './lib/api.js';
 import { api } from './lib/api.js';
 import { parseMarkdownBlocks } from './lib/markdown.js';
 import CreateProjectModal from './components/CreateProjectModal.vue';
+import DesignStudioModal, { type DesignStudioTab } from './components/DesignStudioModal.vue';
 import GateBanner from './components/GateBanner.vue';
 import OpsPanel from './components/OpsPanel.vue';
 import ProjectSettingsModal from './components/ProjectSettingsModal.vue';
@@ -107,6 +110,19 @@ const selectedProject = computed(
 const selectedProjectRunnerInfo = computed(
   () => meta.value?.runners.find((r) => r.id === selectedProject.value?.runnerId) ?? null
 );
+
+const selectedProjectStackPlan = computed(() => {
+  const proj = selectedProject.value;
+  if (!proj) return null;
+  const pid = proj.resolvedProfileId ?? proj.requestedProfileId;
+  const targetType: TargetType =
+    pid === 'mobile-expo' ? 'mobile' : pid === 'api-service' ? 'api' : 'web';
+  return resolveFrameworkPlan({
+    requirement: proj.requirement,
+    targetType,
+    preferences: proj.stackPreferences ?? null,
+  });
+});
 
 const alternateReadyRealRunner = computed(() => {
   const list = meta.value?.runners ?? [];
@@ -286,6 +302,11 @@ const isDesignPrototypeFile = computed(
 const isDesignFigmaSvgFile = computed(
   () => selectedFilePath.value === '.pipeline/design-figma.svg'
 );
+const isDesignTokensFile = computed(
+  () =>
+    selectedFilePath.value === '.pipeline/design-tokens.figma.json' ||
+    selectedFilePath.value === '.pipeline/design-tokens.css'
+);
 const canExportFigmaDesign = computed(() =>
   Boolean(
     runDetail.value?.designSpec &&
@@ -298,6 +319,14 @@ const hasExportableDesign = computed(() =>
 );
 const designExportMenuOpen = ref(false);
 const designExportMenuRef = ref<HTMLElement | null>(null);
+const designStudioOpen = ref(false);
+const designStudioTab = ref<DesignStudioTab>('prototype');
+
+function openDesignStudio(tab: DesignStudioTab = 'prototype') {
+  designExportMenuOpen.value = false;
+  designStudioTab.value = tab;
+  designStudioOpen.value = true;
+}
 
 function handleDesignMenuOutsideClick(event: MouseEvent) {
   if (!designExportMenuOpen.value) return;
@@ -745,6 +774,28 @@ async function handleUpdateDesignComposition(payload: {
   } finally {
     gateBusy.value = false;
   }
+}
+
+async function handleDesignStudioSaved(updated: {
+  designMode: ProjectRecord['designMode'];
+  designSpec: NonNullable<RunDetail['designSpec']>;
+  hasDesignPrototype: boolean;
+  designRefs: RunDetail['designRefs'];
+}) {
+  if (runDetail.value) {
+    runDetail.value = {
+      ...runDetail.value,
+      designSpec: updated.designSpec,
+      hasDesignPrototype: updated.hasDesignPrototype,
+      designRefs: updated.designRefs,
+    };
+  }
+  const currentFile = selectedFilePath.value;
+  await refreshProjectsAndRun();
+  if (currentFile && currentFile.startsWith('.pipeline/design-')) {
+    await openWorkspaceFile(currentFile);
+  }
+  showToast(updated.designSpec.summary);
 }
 
 async function handleSaveProjectSettings(patch: UpdateProjectInput) {
@@ -1230,6 +1281,16 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <DesignStudioModal
+      :open="designStudioOpen"
+      :project="selectedProject"
+      :can-write="canWrite"
+      :has-built-run="isAppCodeBuiltForPreview"
+      :initial-tab="designStudioTab"
+      @close="designStudioOpen = false"
+      @saved="handleDesignStudioSaved"
+    />
+
     <TeamAuthModal
       :open="teamModalOpen"
       :team-auth-active="Boolean(authState?.teamAuthActive)"
@@ -1495,6 +1556,15 @@ onBeforeUnmount(() => {
                 <span class="text-xs px-2.5 py-0.5 rounded-full surface-subtle font-mono">
                   {{ selectedProject.resolvedProfileId ?? selectedProject.requestedProfileId }} · {{ selectedProject.sandboxMode }}
                 </span>
+                <button
+                  v-if="selectedProjectStackPlan"
+                  type="button"
+                  title="点击动态调整前端、UI 组件库、后端与数据库选型"
+                  class="text-xs px-2.5 py-0.5 rounded-full bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 active:scale-[0.96] transition-[transform,background-color] duration-150 font-medium"
+                  @click="settingsModalOpen = true"
+                >
+                  {{ selectedProjectStackPlan.frontend.shortName }} · {{ selectedProjectStackPlan.uiLibrary.shortName }} · {{ selectedProjectStackPlan.backend.shortName }}
+                </button>
                 <span
                   v-if="runDetail?.run.releaseTag"
                   class="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono"
@@ -1562,7 +1632,7 @@ onBeforeUnmount(() => {
               <template v-if="runDetail && canWrite">
                 <a
                   v-if="!isAppCodeBuiltForPreview && runDetail.hasDesignPrototype"
-                  :href="api.designPrototypeUrl(runDetail.run.id)"
+                  :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
                   target="_blank"
                   rel="noopener noreferrer"
                   title="S4 正式应用仍在构建或待续跑，点击直接预览 S2 生成的完整交互设计原型"
@@ -1608,7 +1678,7 @@ onBeforeUnmount(() => {
               </template>
 
               <div
-                v-if="runDetail && hasExportableDesign"
+                v-if="selectedProject && (hasExportableDesign || canWrite)"
                 ref="designExportMenuRef"
                 class="relative"
               >
@@ -1619,75 +1689,102 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 h-10 px-4 rounded-xl text-sm font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-500/12 hover:bg-indigo-500/20 ring-1 ring-indigo-500/25 active:scale-[0.96] transition-[transform,background-color]"
                   @click.stop="designExportMenuOpen = !designExportMenuOpen"
                 >
-                  <span>导出设计稿</span>
+                  <span>设计稿</span>
                   <span class="text-[10px] opacity-80" aria-hidden="true">{{ designExportMenuOpen ? '▴' : '▾' }}</span>
                 </button>
                 <div
                   v-if="designExportMenuOpen"
                   role="menu"
-                  aria-label="设计稿预览与导出菜单"
+                  aria-label="设计稿导出与再导入菜单"
                   class="absolute right-0 mt-2 w-64 rounded-2xl surface-card ring-1 ring-slate-500/20 shadow-xl p-1.5 z-40 space-y-0.5"
                 >
-                  <a
-                    v-if="runDetail.hasDesignPrototype"
-                    role="menuitem"
-                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
-                    @click="designExportMenuOpen = false"
-                  >
-                    <span>新窗口预览设计稿</span>
-                    <span class="text-[11px] text-[var(--text-muted)]">↗</span>
-                  </a>
-                  <a
-                    v-if="runDetail.hasDesignPrototype"
-                    role="menuitem"
-                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
-                    download
-                    title="单文件离线可运行 HTML（含 Token 与 120fps 动效/3D，支持 Figma html.to.design 导入）"
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
-                    @click="designExportMenuOpen = false"
-                  >
-                    <span>下载交互原型 (.html)</span>
-                    <span class="text-[11px] text-[var(--text-muted)]">离线可用</span>
-                  </a>
-                  <div
-                    v-if="runDetail.hasDesignPrototype && canExportFigmaDesign"
-                    class="my-1 border-t border-slate-500/15"
-                  ></div>
                   <button
-                    v-if="canExportFigmaDesign"
+                    v-if="canWrite"
                     type="button"
                     role="menuitem"
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 hover:bg-blue-500/12 transition-colors text-left"
-                    @click="handleCopyDesignToFigma(runDetail.run.id)"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-500/10 hover:bg-indigo-500/20 transition-colors text-left"
+                    @click="openDesignStudio('prototype')"
                   >
-                    <span>复制至 Figma</span>
-                    <span class="text-[11px] opacity-80">⌘V 粘贴图层</span>
+                    <span>导入 / 调整设计稿…</span>
+                    <span class="text-[11px] opacity-80">随时生效</span>
                   </button>
-                  <a
-                    v-if="canExportFigmaDesign"
-                    role="menuitem"
-                    :href="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
-                    download
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
-                    @click="designExportMenuOpen = false"
-                  >
-                    <span>导出 Figma 分层稿</span>
-                    <span class="text-[11px] text-[var(--text-muted)]">.svg</span>
-                  </a>
-                  <a
-                    v-if="canExportFigmaDesign"
-                    role="menuitem"
-                    :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
-                    download
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
-                    @click="designExportMenuOpen = false"
-                  >
-                    <span>导出 Figma Variables</span>
-                    <span class="text-[11px] text-[var(--text-muted)]">.json</span>
-                  </a>
+                  <div
+                    v-if="canWrite && runDetail && hasExportableDesign"
+                    class="my-1 border-t border-slate-500/15"
+                  ></div>
+                  <template v-if="runDetail && hasExportableDesign">
+                    <a
+                      v-if="runDetail.hasDesignPrototype"
+                      role="menuitem"
+                      :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      @click="designExportMenuOpen = false"
+                    >
+                      <span>新窗口预览设计稿</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">↗</span>
+                    </a>
+                    <a
+                      v-if="runDetail.hasDesignPrototype"
+                      role="menuitem"
+                      :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
+                      download
+                      title="单文件离线可运行 HTML（含 Token 与 120fps 动效/3D，支持修改后再导入）"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      @click="designExportMenuOpen = false"
+                    >
+                      <span>下载交互原型 (.html)</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">离线可改</span>
+                    </a>
+                    <div
+                      v-if="runDetail.hasDesignPrototype && canExportFigmaDesign"
+                      class="my-1 border-t border-slate-500/15"
+                    ></div>
+                    <button
+                      v-if="canExportFigmaDesign"
+                      type="button"
+                      role="menuitem"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 hover:bg-blue-500/12 transition-colors text-left"
+                      @click="handleCopyDesignToFigma(runDetail.run.id)"
+                    >
+                      <span>复制至 Figma</span>
+                      <span class="text-[11px] opacity-80">⌘V 粘贴图层</span>
+                    </button>
+                    <a
+                      v-if="canExportFigmaDesign"
+                      role="menuitem"
+                      :href="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
+                      download
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      @click="designExportMenuOpen = false"
+                    >
+                      <span>导出 Figma 分层稿</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">.svg</span>
+                    </a>
+                    <a
+                      v-if="canExportFigmaDesign"
+                      role="menuitem"
+                      :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
+                      download
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      @click="designExportMenuOpen = false"
+                    >
+                      <span>导出 Figma Variables</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">.json</span>
+                    </a>
+                    <a
+                      v-if="selectedProject && runDetail.designSpec?.tokensCssFile"
+                      role="menuitem"
+                      :href="api.projectDesignArtifactUrl(selectedProject.id, 'tokens-css', { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
+                      download
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      @click="designExportMenuOpen = false"
+                    >
+                      <span>导出 CSS Tokens</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">.css</span>
+                    </a>
+                  </template>
                 </div>
               </div>
 
@@ -1842,6 +1939,7 @@ onBeforeUnmount(() => {
           :available-topologies="meta?.designCatalog?.topologies"
           @resolve="handleResolveGate"
           @start-preview="handleStartPreview"
+          @open-design-studio="openDesignStudio($event ?? 'prototype')"
           @update-design="handleUpdateDesignComposition"
         />
 
@@ -2002,8 +2100,16 @@ onBeforeUnmount(() => {
                   >
                     下载 .html
                   </a>
+                  <button
+                    v-if="canWrite"
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
+                    @click="openDesignStudio('prototype')"
+                  >
+                    导入修改稿
+                  </button>
                   <a
-                    :href="api.designPrototypeUrl(runDetail.run.id)"
+                    :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
@@ -2029,6 +2135,14 @@ onBeforeUnmount(() => {
                     SVG 源码
                   </button>
                   <button
+                    v-if="canWrite"
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
+                    @click="openDesignStudio('svg')"
+                  >
+                    导入修改稿
+                  </button>
+                  <button
                     type="button"
                     class="h-7 px-2.5 rounded-lg font-semibold bg-blue-600 text-white hover:bg-blue-500"
                     @click="handleCopyDesignToFigma(runDetail.run.id)"
@@ -2041,6 +2155,29 @@ onBeforeUnmount(() => {
                     class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
                   >
                     下载 .svg
+                  </a>
+                </div>
+                <div v-else-if="isDesignTokensFile && selectedProject" class="flex flex-wrap items-center gap-1 text-xs">
+                  <button
+                    v-if="canWrite"
+                    type="button"
+                    class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
+                    @click="openDesignStudio('tokens')"
+                  >
+                    导入修改稿 / 在线编辑
+                  </button>
+                  <a
+                    :href="
+                      api.projectDesignArtifactUrl(
+                        selectedProject.id,
+                        selectedFilePath === '.pipeline/design-tokens.css' ? 'tokens-css' : 'figma-tokens',
+                        { rev: runDetail?.designSpec?.generatedAt ?? '', download: true }
+                      )
+                    "
+                    download
+                    class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
+                  >
+                    下载
                   </a>
                 </div>
                 <div v-else-if="isMarkdownFile" class="flex items-center gap-1 text-xs">
@@ -2069,7 +2206,7 @@ onBeforeUnmount(() => {
                   class="w-full"
                 >
                   <iframe
-                    :src="api.designPrototypeUrl(runDetail.run.id)"
+                    :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
                     title="交互设计原型预览"
                     sandbox="allow-scripts"
                     class="w-full h-[460px] rounded-xl border border-slate-500/20 bg-white"
@@ -2082,7 +2219,9 @@ onBeforeUnmount(() => {
                   <img
                     :src="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '' })"
                     alt="Figma 多画板矢量分层设计稿预览"
-                    class="min-w-[860px] w-full rounded-xl border border-slate-500/20 bg-slate-200"
+                    loading="lazy"
+                    decoding="async"
+                    class="min-w-[860px] w-full rounded-xl bg-slate-200 ff-img-outline"
                   />
                 </div>
                 <div
@@ -2466,6 +2605,16 @@ onBeforeUnmount(() => {
       :saving="settingsSaving"
       @close="settingsModalOpen = false"
       @save="handleSaveProjectSettings"
+    />
+
+    <DesignStudioModal
+      :open="designStudioOpen"
+      :project="selectedProject"
+      :can-write="canWrite"
+      :has-built-run="isAppCodeBuiltForPreview"
+      :initial-tab="designStudioTab"
+      @close="designStudioOpen = false"
+      @saved="handleDesignStudioSaved"
     />
 
     <TeamAuthModal

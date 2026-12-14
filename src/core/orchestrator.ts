@@ -19,6 +19,7 @@ import {
   validateSandboxImage,
 } from './brownfield.js';
 import { buildCodeReviewReport, type CodeReviewReport } from './code-reviewer.js';
+import { normalizeStackPreferences } from './profiles/framework-catalog.js';
 import {
   attachVisualDnaToDesignSpec,
   ensureDesignArtifactsForS2,
@@ -27,8 +28,12 @@ import {
   loadDesignSpec,
   normalizeDesignMode,
   prepareSandboxedPrototypeHtml,
+  promoteDesignPrototypeToPublic,
+  readDesignFigmaSvgRaw,
+  readDesignMarkdown,
   readDesignPrototypeHtml,
   readDesignReferenceBuffer,
+  readDesignTokensCss,
   renderFigmaSvgForDirection,
   renderFigmaTokensForWorkspace,
   renderPrototypeHtmlForDirection,
@@ -361,6 +366,7 @@ export class PipelineOrchestrator extends EventEmitter {
       requirement: cleanReq,
       requestedProfileId: input.requestedProfileId || 'auto',
       resolvedProfileId: null,
+      stackPreferences: normalizeStackPreferences(input.stackPreferences),
       workspacePath,
       runnerId: input.runnerId,
       sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
@@ -511,6 +517,10 @@ export class PipelineOrchestrator extends EventEmitter {
     const updated = this.db.updateProjectSettings(projectId, {
       name: cleanName,
       requirement: cleanReq,
+      stackPreferences:
+        input.stackPreferences !== undefined
+          ? normalizeStackPreferences(input.stackPreferences)
+          : undefined,
       runnerId: input.runnerId,
       sandboxMode:
         input.sandboxMode !== undefined
@@ -1257,6 +1267,7 @@ export class PipelineOrchestrator extends EventEmitter {
     if (controller) {
       controller.abort();
     }
+    void this.previewManager?.stopPreview(runId);
 
     const msg = reason?.trim() || '用户手动中止运行';
     const finishedAt = new Date().toISOString();
@@ -1333,9 +1344,20 @@ export class PipelineOrchestrator extends EventEmitter {
         }
       }
 
+      const wantsS3TestLockRewind =
+        gate.stageId === 'S4_BUILD_HEAL' &&
+        (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER') &&
+        Boolean(
+          cleanNote &&
+            /回退\s*s3|修正.*测试|重写.*测试|测试锁|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)
+        );
       const rewindStage: StageId =
-        gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : gate.stageId;
-      if (rewindStage === 'S4_BUILD_HEAL') {
+        gate.gateKey === 'GATE_2_RELEASE'
+          ? 'S4_BUILD_HEAL'
+          : wantsS3TestLockRewind
+            ? 'S3_TASKS_TESTS'
+            : gate.stageId;
+      if (rewindStage === 'S4_BUILD_HEAL' || rewindStage === 'S3_TASKS_TESTS') {
         this.clearS4Progress(project.workspacePath);
       }
       this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });
@@ -1564,14 +1586,23 @@ export class PipelineOrchestrator extends EventEmitter {
     designMode: ProjectRecord['designMode'];
     designSpec: DesignSpec | null;
     hasDesignPrototype: boolean;
+    hasFigmaSvg: boolean;
+    hasFigmaTokens: boolean;
+    hasDesignTokensCss: boolean;
     designRefs: DesignReferenceAsset[];
   } {
     const project = this.db.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
+    const spec = loadDesignSpec(project.workspacePath);
+    const hasProto = hasDesignPrototype(project.workspacePath);
+    const canFigma = Boolean(spec && (spec.mode === 'generate' || spec.mode === 'imported'));
     return {
       designMode: project.designMode,
-      designSpec: loadDesignSpec(project.workspacePath),
-      hasDesignPrototype: hasDesignPrototype(project.workspacePath),
+      designSpec: spec,
+      hasDesignPrototype: hasProto,
+      hasFigmaSvg: Boolean(readDesignFigmaSvgRaw(project.workspacePath) || canFigma),
+      hasFigmaTokens: canFigma,
+      hasDesignTokensCss: Boolean(readDesignTokensCss(project.workspacePath)),
       designRefs: listDesignReferences(project.workspacePath),
     };
   }
@@ -1584,6 +1615,9 @@ export class PipelineOrchestrator extends EventEmitter {
     designMode: ProjectRecord['designMode'];
     designSpec: DesignSpec;
     hasDesignPrototype: boolean;
+    hasFigmaSvg: boolean;
+    hasFigmaTokens: boolean;
+    hasDesignTokensCss: boolean;
     designRefs: DesignReferenceAsset[];
   } {
     const project = this.db.getProject(projectId);
@@ -1614,17 +1648,108 @@ export class PipelineOrchestrator extends EventEmitter {
           'design_assets_updated',
           latestRun.currentStage,
           actor,
-          `已更新项目设计配置（模式: ${spec.mode} · 参考图: ${spec.references.length} 张）`,
-          { mode: spec.mode, refCount: spec.references.length }
+          spec.summary,
+          {
+            mode: spec.mode,
+            refCount: spec.references.length,
+            hasPrototype: Boolean(spec.prototypeFile),
+            customPrototypeImported: Boolean(spec.customPrototypeImported),
+            customFigmaSvgImported: Boolean(spec.customFigmaSvgImported),
+          }
         );
       }
     }
+    const canFigma = spec.mode === 'generate' || spec.mode === 'imported';
     return {
       designMode: nextMode,
       designSpec: spec,
       hasDesignPrototype: hasDesignPrototype(project.workspacePath),
+      hasFigmaSvg: Boolean(readDesignFigmaSvgRaw(project.workspacePath) || canFigma),
+      hasFigmaTokens: canFigma,
+      hasDesignTokensCss: Boolean(readDesignTokensCss(project.workspacePath)),
       designRefs: spec.references,
     };
+  }
+
+  readProjectDesignArtifact(
+    projectId: string,
+    kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md',
+    options?: { raw?: boolean; rawDownload?: boolean }
+  ): { content: string; contentType: string; filename: string } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    const slug = project.slug || projectId.slice(0, 8);
+
+    if (kind === 'prototype') {
+      const rawHtml = readDesignPrototypeHtml(project.workspacePath);
+      if (!rawHtml) throw new Error('Design prototype not found');
+      const content = options?.raw
+        ? rawHtml
+        : prepareSandboxedPrototypeHtml(project.workspacePath, rawHtml, {
+            includeStorageShim: !options?.rawDownload,
+          });
+      return {
+        content,
+        contentType: 'text/html; charset=utf-8',
+        filename: `forgeflow-${slug}-prototype.html`,
+      };
+    }
+
+    if (kind === 'figma-svg') {
+      const svg =
+        readDesignFigmaSvgRaw(project.workspacePath) ??
+        renderFigmaSvgForDirection({
+          workspacePath: project.workspacePath,
+          projectName: project.name,
+          requirement: project.requirement,
+        });
+      if (!svg) throw new Error('Figma SVG design export not found');
+      return {
+        content: svg,
+        contentType: 'image/svg+xml; charset=utf-8',
+        filename: `forgeflow-${slug}-figma.svg`,
+      };
+    }
+
+    if (kind === 'figma-tokens') {
+      const json = renderFigmaTokensForWorkspace(project.workspacePath, project.name);
+      if (!json) throw new Error('Figma Variables JSON not found');
+      return {
+        content: json,
+        contentType: 'application/json; charset=utf-8',
+        filename: `forgeflow-${slug}-figma-tokens.json`,
+      };
+    }
+
+    if (kind === 'tokens-css') {
+      const css = readDesignTokensCss(project.workspacePath);
+      if (!css) throw new Error('Design tokens CSS not found');
+      return {
+        content: css,
+        contentType: 'text/css; charset=utf-8',
+        filename: `forgeflow-${slug}-design-tokens.css`,
+      };
+    }
+
+    const md = readDesignMarkdown(project.workspacePath);
+    if (!md) throw new Error('DESIGN.md not found');
+    return {
+      content: md,
+      contentType: 'text/markdown; charset=utf-8',
+      filename: `forgeflow-${slug}-DESIGN.md`,
+    };
+  }
+
+  readProjectDesignReference(
+    projectId: string,
+    filename: string
+  ): { buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    const safeName = path.basename(filename);
+    const ref = readDesignReferenceBuffer(project.workspacePath, safeName);
+    if (!ref) throw new Error(`Design reference not found: ${safeName}`);
+    return ref;
   }
 
   readDesignPrototypeHtmlForRun(
@@ -2183,6 +2308,7 @@ export class PipelineOrchestrator extends EventEmitter {
     const runner = this.runners.get(project.runnerId);
     const res = await runner.runTask({
       ...ctx,
+      stackPreferences: ctx.stackPreferences ?? project.stackPreferences ?? null,
       iterationNo: run.iterationNo,
       changeRequest: run.changeRequest,
       onLog: (chunk, stream) => {
@@ -2311,6 +2437,7 @@ export class PipelineOrchestrator extends EventEmitter {
         isGenerativeRunner &&
         !isBrownfield &&
         !hasPriorGreenfieldPrototype &&
+        !(existingDesign?.customPrototypeImported && !asksForVisualChange) &&
         profile.targetType !== 'api' &&
         project.designMode !== 'preserve-existing' &&
         project.designMode !== 'imported' &&
@@ -2468,7 +2595,9 @@ export class PipelineOrchestrator extends EventEmitter {
         isBrownfield,
         targetType: profile.targetType,
         humanFeedback: wantsCreativeDirectorPass ? null : humanFeedback,
-        preserveAgentAuthored: wantsCreativeDirectorPass || hasPriorGreenfieldPrototype,
+        preserveAgentAuthored:
+          wantsCreativeDirectorPass ||
+          (hasPriorGreenfieldPrototype && existingDesign?.authoredBy === 'ai-art-director'),
       });
       this.recordAudit(
         run,
@@ -2509,6 +2638,7 @@ export class PipelineOrchestrator extends EventEmitter {
             projectName: project.name,
             slug: project.slug,
             requirement: project.requirement,
+            stackPreferences: project.stackPreferences ?? null,
           })
         );
         this.recordAudit(
@@ -2519,6 +2649,28 @@ export class PipelineOrchestrator extends EventEmitter {
           `已初始化 ${profile.id} 基础契约骨架（${scaffoldFiles.length} 个文件）`,
           { profileId: profile.id, files: scaffoldFiles }
         );
+
+        const designSpec = loadDesignSpec(project.workspacePath);
+        const runner = this.runners.get(project.runnerId);
+        if (
+          profile.targetType === 'web' &&
+          designSpec?.mode !== 'preserve-existing' &&
+          hasDesignPrototype(project.workspacePath) &&
+          (runner.info.kind !== 'builtin' || designSpec?.authoredBy === 'user-edited')
+        ) {
+          const promoted = promoteDesignPrototypeToPublic(project.workspacePath);
+          if (promoted.promoted) {
+            scaffoldFiles.push(...promoted.filesWritten);
+            this.recordAudit(
+              run,
+              'design_prototype_promoted',
+              stageId,
+              'design-system',
+              `已将确认后的 S2 设计稿 1:1 注入前端骨架（${promoted.filesWritten.join(', ')}），确保成品与设计稿像素级同源`,
+              { files: promoted.filesWritten }
+            );
+          }
+        }
       }
 
       const res = await this.invokeRunner(project, run, {
@@ -2543,6 +2695,61 @@ export class PipelineOrchestrator extends EventEmitter {
         lockedSet.add(ACCEPTANCE_SCENARIOS_FILE);
       }
       const lockedFiles = [...lockedSet];
+
+      // Pre-lock sanity check: never SHA-256 lock a syntactically broken JS/MJS test file or invalid JSON scenarios file
+      const validateLockedFilesSyntax = (): string[] => {
+        const errors: string[] = [];
+        for (const rel of lockedFiles) {
+          const abs = path.join(project.workspacePath, rel);
+          if (!fs.existsSync(abs)) continue;
+          if (rel.endsWith('.json')) {
+            try {
+              JSON.parse(fs.readFileSync(abs, 'utf8'));
+            } catch (e) {
+              errors.push(`${rel}: JSON 解析失败 (${e instanceof Error ? e.message : String(e)})`);
+            }
+          } else if (/\.(?:m?js|cjs)$/i.test(rel)) {
+            try {
+              execFileSync(process.execPath, ['--check', abs], {
+                stdio: 'pipe',
+                timeout: 10_000,
+              });
+            } catch (e) {
+              const stderr =
+                e && typeof e === 'object' && 'stderr' in e
+                  ? String((e as { stderr?: Buffer | string }).stderr ?? '').trim()
+                  : '';
+              errors.push(`${rel}: JS 语法校验失败 (${(stderr || String(e)).slice(0, 260)})`);
+            }
+          }
+        }
+        return errors;
+      };
+
+      const preLockErrors = validateLockedFilesSyntax();
+      if (preLockErrors.length > 0 && this.runners.get(project.runnerId).info.kind !== 'builtin') {
+        this.recordAudit(
+          run,
+          'test_prelock_syntax_heal',
+          stageId,
+          'qa-engineer',
+          `加锁前检测到验收测试/剧本语法异常，自动触发 1 轮修复后再加锁：${preLockErrors.join('；')}`,
+          { errors: preLockErrors }
+        );
+        const healRes = await this.invokeRunner(project, run, {
+          role: 'qa-engineer',
+          stageId,
+          projectName: project.name,
+          slug: project.slug,
+          requirement: project.requirement,
+          profile,
+          workspacePath: project.workspacePath,
+          humanFeedback: `Pre-lock syntax check failed on your generated test/scenario files — fix these syntax/JSON errors cleanly before locking:\n${preLockErrors.join('\n')}`,
+          signal,
+        });
+        res.filesWritten.push(...healRes.filesWritten);
+      }
+
       const manifest = computeTestLock(project.workspacePath, lockedFiles);
       const lockRel = '.pipeline/test-lock.json';
       fs.writeFileSync(
@@ -2770,7 +2977,7 @@ export class PipelineOrchestrator extends EventEmitter {
           for (const sc of verification.scenarioResults.filter((s) => !s.passed)) {
             if (sc.forensics) {
               failureParts.push(
-                `剧本[${sc.id}]失败现场：Step #${sc.forensics.failedStepIndex}, URL=${sc.forensics.currentUrl ?? 'unknown'}, consoleErrors=${sc.forensics.consoleErrors.join(' | ') || 'none'}, failedAPI=${sc.forensics.failedNetworkRequests.map((r) => `${r.method} ${r.url} -> ${r.status}`).join(', ') || 'none'}`
+                `剧本[${sc.id}]失败现场：Step #${sc.forensics.failedStepIndex}, URL=${sc.forensics.currentUrl ?? 'unknown'}, pageExceptions=${sc.forensics.pageExceptions.join(' | ') || 'none'}, consoleErrors=${sc.forensics.consoleErrors.join(' | ') || 'none'}, failedAPI=${sc.forensics.failedNetworkRequests.map((r) => `${r.method} ${r.url} -> ${r.status}`).join(', ') || 'none'}`
               );
             }
           }
@@ -2784,6 +2991,10 @@ export class PipelineOrchestrator extends EventEmitter {
           );
         }
         const combinedError = failureParts.join('\n');
+
+        if (signal.aborted) {
+          throw new Error('RUN_CANCELLED');
+        }
 
         // Exhausted automated S5->S4 repair budget or budget exceeded -> fail cleanly with full forensics
         const currentRun = this.db.getRun(run.id)!;
@@ -2899,15 +3110,19 @@ export class PipelineOrchestrator extends EventEmitter {
             await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
             this.invalidateWorkspaceView(project.workspacePath);
           }
+          const s5StopReason =
+            evaluation.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length
+              ? `检测到只读文件死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）被安全护栏拦截为空改动。`
+              : evaluation.reason;
           this.recordAudit(
             run,
             'loop_guard_stopped',
             stageId,
             'anti-loop-guard',
-            `[S5 回流防死循环熔断 · ${evaluation.verdict}] ${evaluation.reason}`,
+            `[S5 回流防死循环熔断 · ${evaluation.verdict}] ${s5StopReason}`,
             { attemptNo, verdict: evaluation.verdict }
           );
-          throw new Error(`S5 回流自愈触发防死循环熔断 (${evaluation.verdict})：${evaluation.reason}`);
+          throw new Error(`S5 回流自愈触发防死循环熔断 (${evaluation.verdict})：${s5StopReason}`);
         }
 
         if (
@@ -3639,7 +3854,12 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_stagnation'
         ) {
           let gateReason = evaluation.reason;
-          if (evaluation.verdict === 'stop_blast_radius') {
+          const salientFailure = redactSecrets(
+            extractSalientErrorExcerpt(gateFailure.output, 280)
+          ).replace(/\s+/g, ' ');
+          if (evaluation.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length) {
+            gateReason = `检测到只读文件与测试锁死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）以满足被锁定的测试，导致补丁被安全护栏拦截为空改动。失败门禁（${gateFailure.layer}）：${salientFailure}。建议点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
+          } else if (evaluation.verdict === 'stop_blast_radius') {
             const progressedCleanly =
               postLock.valid &&
               hasGateLayerProgressed(gateFailure.layer, recheck ? recheck.layer : null);
@@ -3655,6 +3875,8 @@ export class PipelineOrchestrator extends EventEmitter {
               await restoreFilesFromHeadAsync(project.workspacePath, ['.', ':(exclude).pipeline']);
               this.invalidateWorkspaceView(project.workspacePath);
             }
+          } else if (salientFailure) {
+            gateReason = `${evaluation.reason}（当前失败门禁 ${gateFailure.layer}：${salientFailure}）`;
           }
           this.recordAudit(
             run,

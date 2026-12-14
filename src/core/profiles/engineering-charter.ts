@@ -1,7 +1,13 @@
 import type { ScaffoldContext } from './types.js';
 import type { TargetType } from '../types.js';
+import { resolveFrameworkPlan } from './framework-catalog.js';
 
 export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: TargetType): string {
+  const frameworkPlan = resolveFrameworkPlan({
+    requirement: ctx.requirement,
+    targetType,
+    preferences: ctx.stackPreferences,
+  });
   const layoutGuide =
     targetType === 'web'
       ? [
@@ -13,6 +19,11 @@ export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: Targ
           '- `public/api-client.js`: Extensible frontend transport adapter (`X-Request-Id`, `Idempotency-Key` on mutations, timeout & transient retry).',
           '- `public/state.js`: Explicit Frontend Finite State Machine / Store (`idle | loading | ready | empty | submitting | error`) with in-flight request deduplication.',
           '- `public/motion-kit.js`, `public/motion-kit.css`, `public/globe-3d.js`, `public/webgl-stage.js`: Built-in zero-dependency GPU Motion, WebGL 3D & Interactive UI Engine (`initMotionKit`, `animateSpring` Hooke spring physics, `animateFlipLayout` FLIP list morphing, `withViewTransition`, `mountWebglStage` GPU WebGL 3D prism/aurora-shader/cosmos stage with Canvas 2D fallback & off-screen 0% GPU pause, `mountInteractiveGlobe` 3D lattice globe, plus `[data-ff-spotlight]`, `[data-ff-tilt]`, `[data-ff-beam]`, `[data-ff-magnetic]`, `[data-ff-ticker]`, `[data-ff-reveal]`, `[data-ff-marquee]`). For dedicated complex 3D scene-graph requirements (e.g. GLTF/3D product configurators), bundle or serve local same-origin `three` / `ogl` + `.glb` assets under `public/` (never unpinned external CDNs), and ALWAYS enforce Domain Motion Restraint (`<= 1` 3D canvas per page, `<= 2` border beams, zero 3D/beams/marquees on dense admin/finance/medical tools, and NEVER put `data-ff-tilt`/`data-ff-magnetic` on `<form>`, `<input>`, `<table>`, or destructive buttons).',
+          ...(frameworkPlan.usesBuiltinUiKit
+            ? [
+                '- `public/ui-kit.css`, `public/ui-kit.js`: Built-in zero-dependency Shadcn/Radix/Lucide/Sonner-style UI & Vector Icon Kit (`.ff-btn`, `.ff-card`, `.ff-badge`, `.ff-input`, `.ff-table-wrap`/`.ff-table`, `.ff-kpi`, `.ff-empty`, `<i data-ff-icon="..."></i>`, `ForgeFlowUI.toast`, `openOverlay`/`closeOverlay`, `[data-ff-accordion]`, XSS-safe `el()`). Read-only pre-installed asset — compose directly without overwriting.',
+              ]
+            : []),
           '- `public/components.js`, `public/app.js`, `public/styles.css`, `public/index.html`: Reusable XSS-safe DOM component primitives, view controller, design-token stylesheet, and semantic HTML shell.',
         ].join('\n')
       : targetType === 'mobile'
@@ -37,6 +48,11 @@ All AI agents and contributors MUST uphold these eight production engineering st
 ## 1. Modular Ports & Adapters Extensibility & Zero God Files (模块化可扩展架构与拒绝大单文件)
 - **File & function granularity**: Keep every file single-responsibility (**<= 300 lines** target; **> 350 lines** warning; **> 550 lines** hard blocker \`GOD_FILE_MONOLITH\`) and every function concise (**<= 60 lines** target; **> 110 lines** warning).
 - **Hexagonal Ports & Adapters**: Decouple pure domain business rules from infrastructure adapters (HTTP/UI, SQLite/PostgreSQL, L1 Memory/L2 Redis cache, in-process Outbox/external MQ) so storage, middleware, or UI components can be extended or swapped without rewriting core business logic.
+- **No Circular Dependencies & Explicit Contracts**: Keep dependency arrows unidirectional (\`UI / Routes -> Services / State -> Domain <- Adapters\`); every module exposes narrow, typed/JSDoc-documented exports with explicit error handling.
+
+${frameworkPlan.charterBlock}
+
+### Sandbox Runtime Baseline Layout
 ${layoutGuide}
 
 ## 2. Optimal Algorithms, Complexity & Data Structures (最优算法与数据结构)

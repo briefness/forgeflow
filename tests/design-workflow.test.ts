@@ -5,11 +5,22 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  EFFECT_PRIMITIVES,
+  LAYOUT_PATTERNS,
+  SURFACE_MATERIALS,
+  resolveDynamicAestheticBlueprint,
+} from '../src/core/aesthetic-taxonomy.js';
+import {
   extractLiveWebsiteStyleDna,
   formatReferenceReplicaPromptBlock,
 } from '../src/core/aesthetic-intelligence.js';
 import { captureBrownfieldBaseline } from '../src/core/brownfield.js';
-import { buildInlineMotionKitBundleJs } from '../src/core/profiles/motion-kit-template.js';
+import {
+  buildInlineMotionKitBundleJs,
+  buildMotionKitCss,
+  buildMotionKitJs,
+} from '../src/core/profiles/motion-kit-template.js';
+import { evaluateWorkspaceQuality } from '../src/core/quality-gate.js';
 import {
   DESIGN_PROTOTYPE_REL,
   DESIGN_SPEC_REL,
@@ -22,7 +33,9 @@ import {
   listDesignReferences,
   loadDesignSpec,
   mergeCustomTokens,
+  promoteDesignPrototypeToPublic,
   runAntiSlopAudit,
+  sanitizeImportedFigmaSvg,
   saveImportedDesignAssets,
   scanExistingProjectStyle,
   selectDesignDirectionForWorkspace,
@@ -35,7 +48,8 @@ import {
   parsePrdUxExpansionSections,
 } from '../src/core/runners/cli-runner.js';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult } from '../src/core/runners/types.js';
-import { runVisualQa } from '../src/core/visual-qa.js';
+import { buildAdversarialReviewPrompt } from '../src/core/code-reviewer.js';
+import { auditPrototypeToProductionParity, runVisualQa } from '../src/core/visual-qa.js';
 import { createForgeFlowServer } from '../src/server/index.js';
 
 // Valid minimal 1x1 PNG (67 bytes)
@@ -1288,5 +1302,451 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
       ).toBe(true);
       expect(liveAudit.verifiedInteractions).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it('supports anytime export -> edit -> re-import round-trip for HTML prototype, Figma SVG, Variables JSON, and reference images', async () => {
+    const dataDir = makeTempDir('ff-design-roundtrip-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => srv.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '双向设计稿联调',
+        requirement: '做一个极简财务看板与报销审批平台',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'builtin-sandbox',
+        requireGate1: true,
+        requireGate2: false,
+      });
+
+      const run = srv.orchestrator.startRun(proj.id);
+      await srv.orchestrator.waitForRunIdle(run.id);
+      const detail = srv.orchestrator.getRunDetail(run.id)!;
+      expect(detail.run.status).toBe('waiting_gate');
+      const selectedDirId = detail.designSpec!.selectedDirectionId!;
+
+      // 1. Export HTML prototype (standalone download), edit title & CSS token, re-import
+      const exportedProtoRes = await fetch(
+        `${base}/api/projects/${proj.id}/design/artifacts/prototype?download=1`
+      );
+      expect(exportedProtoRes.status).toBe(200);
+      const exportedHtml = await exportedProtoRes.text();
+      expect(exportedHtml).toContain('双向设计稿联调');
+
+      const editedHtml = exportedHtml
+        .replace('双向设计稿联调', '双向设计稿联调 · 精修版 V2')
+        .replace(/--ff-color-primary:\s*#[0-9a-fA-F]{3,8};/, '--ff-color-primary: #c2410c;');
+
+      const reimportProtoRes = await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({ prototypeHtml: editedHtml }),
+      });
+      expect(reimportProtoRes.status).toBe(200);
+      const reimportedProto = (await reimportProtoRes.json()) as {
+        designSpec: {
+          authoredBy?: string;
+          customPrototypeImported?: boolean;
+          tokens: { primaryColor: string };
+        };
+      };
+      expect(reimportedProto.designSpec.authoredBy).toBe('user-edited');
+      expect(reimportedProto.designSpec.customPrototypeImported).toBe(true);
+      expect(reimportedProto.designSpec.tokens.primaryColor.toLowerCase()).toBe('#c2410c');
+
+      // Verify Gate 1 preview with current selectedDirectionId serves the edited HTML without duplicating injected tags
+      const previewRes = await fetch(
+        `${base}/api/runs/${run.id}/design-prototype?direction=${encodeURIComponent(selectedDirId)}`
+      );
+      expect(previewRes.status).toBe(200);
+      const previewHtml = await previewRes.text();
+      expect(previewHtml).toContain('双向设计稿联调 · 精修版 V2');
+      expect(previewHtml.match(/id="ff-design-tokens-inline"/g)?.length).toBe(1);
+      expect(previewHtml.match(/id="ff-sandbox-storage-shim"/g)?.length).toBe(1);
+
+      // 2. Export Figma SVG, edit it (with an XSS probe), re-import & verify sanitization + persistence
+      const exportedSvgRes = await fetch(
+        `${base}/api/projects/${proj.id}/design/artifacts/figma-svg?download=1`
+      );
+      expect(exportedSvgRes.status).toBe(200);
+      const exportedSvg = await exportedSvgRes.text();
+      const editedSvg = exportedSvg.replace(
+        '</svg>',
+        '<g id="User_Edited_Badge" onload="alert(1)"><text x="40" y="40">Figma_Custom_Header_V2</text></g><script>alert(1)</script></svg>'
+      );
+      const reimportSvgRes = await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({ figmaSvg: editedSvg }),
+      });
+      expect(reimportSvgRes.status).toBe(200);
+      const runSvgAfter = await (await fetch(`${base}/api/runs/${run.id}/design-figma.svg`)).text();
+      expect(runSvgAfter).toContain('Figma_Custom_Header_V2');
+      expect(runSvgAfter).not.toContain('<script>');
+      expect(runSvgAfter).not.toContain('onload=');
+
+      // 3. Export Figma Variables JSON, edit primary + textMuted + radius.outer, re-import & verify full round-trip
+      const exportedTokensRes = await fetch(
+        `${base}/api/projects/${proj.id}/design/artifacts/figma-tokens?download=1`
+      );
+      expect(exportedTokensRes.status).toBe(200);
+      const exportedTokens = (await exportedTokensRes.json()) as {
+        color: { primary: { $value: string }; textMuted: { $value: string } };
+        radius: { outer: { $value: string } };
+      };
+      exportedTokens.color.primary.$value = '#0f766e';
+      exportedTokens.color.textMuted.$value = '#64748b';
+      exportedTokens.radius.outer.$value = '18px';
+
+      const reimportTokensRes = await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({ designTokensJson: JSON.stringify(exportedTokens) }),
+      });
+      expect(reimportTokensRes.status).toBe(200);
+      const afterTokens = (await reimportTokensRes.json()) as {
+        designSpec: {
+          tokens: { primaryColor: string; mutedTextColor: string; borderRadius: string };
+        };
+      };
+      expect(afterTokens.designSpec.tokens.primaryColor).toBe('#0f766e');
+      expect(afterTokens.designSpec.tokens.mutedTextColor).toBe('#64748b');
+      expect(afterTokens.designSpec.tokens.borderRadius).toBe('18px');
+
+      const tokensCssAfter = await (
+        await fetch(`${base}/api/projects/${proj.id}/design/artifacts/tokens-css`)
+      ).text();
+      expect(tokensCssAfter).toContain('--ff-color-primary: #0f766e;');
+      expect(tokensCssAfter).toContain('--ff-color-text-muted: #64748b;');
+      expect(tokensCssAfter).toContain('--ff-radius: 18px;');
+
+      // Custom Figma SVG must still be preserved after token update
+      const svgStillPreserved = await (
+        await fetch(`${base}/api/projects/${proj.id}/design/artifacts/figma-svg`)
+      ).text();
+      expect(svgStillPreserved).toContain('Figma_Custom_Header_V2');
+
+      // 4. Verify ensureDesignArtifactsForS2 preserves user-edited HTML & SVG
+      const s2Check = ensureDesignArtifactsForS2({
+        workspacePath: proj.workspacePath,
+        projectName: proj.name,
+        requirement: proj.requirement,
+        requestedMode: proj.designMode,
+        isBrownfield: false,
+        targetType: 'web',
+      });
+      expect(s2Check.spec.authoredBy).toBe('user-edited');
+      expect(s2Check.spec.customPrototypeImported).toBe(true);
+      expect(s2Check.spec.customFigmaSvgImported).toBe(true);
+      expect(
+        fs.readFileSync(path.join(proj.workspacePath, DESIGN_PROTOTYPE_REL), 'utf8')
+      ).toContain('双向设计稿联调 · 精修版 V2');
+
+      // 5. Upload 2 reference images and remove 1 individually via removeImageFilenames
+      const addImgsRes = await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          images: [
+            { name: 'screen-a.png', label: '首页稿', dataUrl: TINY_PNG_DATA_URL },
+            { name: 'screen-b.png', label: '详情稿', dataUrl: TINY_PNG_DATA_URL },
+          ],
+        }),
+      });
+      expect(addImgsRes.status).toBe(200);
+      const addedImgs = (await addImgsRes.json()) as {
+        designRefs: { filename: string }[];
+      };
+      expect(addedImgs.designRefs).toHaveLength(2);
+
+      const removeOneRes = await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          removeImageFilenames: [addedImgs.designRefs[0]!.filename],
+        }),
+      });
+      expect(removeOneRes.status).toBe(200);
+      const afterRemove = (await removeOneRes.json()) as {
+        designRefs: { filename: string }[];
+      };
+      expect(afterRemove.designRefs).toHaveLength(1);
+      expect(afterRemove.designRefs[0]!.filename).toBe(addedImgs.designRefs[1]!.filename);
+
+      const refFetchRes = await fetch(
+        `${base}/api/projects/${proj.id}/design-refs/${encodeURIComponent(afterRemove.designRefs[0]!.filename)}`
+      );
+      expect(refFetchRes.status).toBe(200);
+      expect(refFetchRes.headers.get('content-type')).toBe('image/png');
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
+
+  it('promotes S2 design prototype 1:1 into public/, preserves <body> in S4 snapshots, and flags visual/DOM drift in S5 parity audit', () => {
+    const ws = makeTempDir('ff-design-parity-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    const hugeStylePad = Array.from(
+      { length: 450 },
+      (_, i) => `.pad-${i} { color: var(--ff-color-text); margin: 0; padding: 0; }`
+    ).join('\n');
+    const prototypeHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>NEXA | 全球虚拟资产交易平台</title>
+  <link rel="stylesheet" href="./design-tokens.css">
+  <style>
+    body { background: var(--ff-color-bg); color: var(--ff-color-text); }
+    ${hugeStylePad}
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a href="#buy">Buy crypto</a>
+    <a href="#markets">Markets</a>
+    <a href="#trade">Trade</a>
+    <a href="#futures">Futures</a>
+    <a href="#earn">Earn</a>
+    <a href="#inst">Institution</a>
+    <a href="#ai">AI &amp; more</a>
+  </nav>
+  <main>
+    <section id="hero"><h1>GLOBAL ALPHA IN ONE</h1><div class="hero-kpis" data-ff-reveal>$28.6B</div></section>
+    <section id="markets"><h2>Markets</h2></section>
+    <section id="bento"><h2>Capabilities</h2></section>
+    <section id="console"><h2>Console</h2></section>
+    <section id="security"><h2>Security</h2></section>
+    <section id="faq"><h2>FAQ</h2></section>
+  </main>
+  <script>window.__NEXA_BOOTED__ = true;</script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(ws, DESIGN_PROTOTYPE_REL), prototypeHtml, 'utf8');
+    fs.writeFileSync(
+      path.join(ws, DESIGN_SPEC_REL),
+      JSON.stringify({ mode: 'generate', authoredBy: 'ai-art-director', tokens: { primaryColor: '#00f0ff' } }),
+      'utf8'
+    );
+
+    // 1. S4 workspace snapshot preserves <body> even when <style> exceeds 25KB
+    const snapshot = buildWorkspaceContextSnapshot(ws, 180_000, {
+      stageId: 'S4_BUILD_HEAL',
+      role: 'fullstack-coder',
+    });
+    expect(snapshot).toContain('GLOBAL ALPHA IN ONE');
+    expect(snapshot).toContain('Buy crypto');
+    expect(snapshot).toContain('id="faq"');
+
+    // 2. promoteDesignPrototypeToPublic extracts CSS/JS into CSP-safe public/ files with 1:1 DOM fidelity
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.promoted).toBe(true);
+    expect(promoted.filesWritten).toContain('public/index.html');
+    expect(promoted.filesWritten).toContain('public/styles.css');
+    expect(promoted.filesWritten).toContain('public/app.js');
+    expect(promoted.filesWritten).toContain('public/prototype-runtime.js');
+
+    const prodHtml = fs.readFileSync(path.join(ws, 'public/index.html'), 'utf8');
+    expect(prodHtml).toContain('GLOBAL ALPHA IN ONE');
+    expect(prodHtml).toContain('Buy crypto');
+    expect(prodHtml).toContain('href="/styles.css"');
+    expect(prodHtml).toContain('href="/motion-kit.css"');
+    expect(prodHtml).toContain('src="/app.js"');
+    expect(prodHtml).toContain('src="/prototype-runtime.js"');
+    expect(prodHtml).not.toContain('window.__NEXA_BOOTED__'); // No inline script violating script-src 'self'
+
+    const runtimeJs = fs.readFileSync(path.join(ws, 'public/prototype-runtime.js'), 'utf8');
+    expect(runtimeJs).toContain('window.__NEXA_BOOTED__ = true');
+
+    // 3. Faithfully promoted production page passes S5 deterministic parity audit with 0 findings
+    expect(auditPrototypeToProductionParity(ws)).toHaveLength(0);
+
+    // 4. Rewriting public/index.html (dropping nav links & sections) or breaking motion-kit.css is caught immediately!
+    fs.writeFileSync(
+      path.join(ws, 'public/index.html'),
+      `<!doctype html><html><body><nav><a href="#m">行情</a><a href="#t">交易</a></nav><main><section id="hero"><h1>GLOBAL ALPHA</h1></section><section id="m"></section></main></body></html>`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'public/motion-kit.css'),
+      `[data-ff-reveal] {\n  opacity: 0;\n  transform: translate3d(0, 16px, 0);\n}\n`,
+      'utf8'
+    );
+    const driftFindings = auditPrototypeToProductionParity(ws);
+    expect(driftFindings.some((f) => f.category === 'missing_ui' && f.severity === 'critical')).toBe(true);
+    expect(driftFindings.some((f) => f.category === 'design_mismatch' && f.title.includes('顶部导航栏'))).toBe(true);
+    expect(driftFindings.some((f) => f.category === 'design_mismatch' && f.title.includes('页面模块数量'))).toBe(true);
+
+    // 5. Static/mock showcase PRD switches code-reviewer to frontend static review mode (no bogus SQLite/Outbox demand)
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/01-prd.md'),
+      '# PRD\n就一个页面即可，不要后端服务，纯web页面即可，数据可以mock，主要是官网的风格，炫酷的动画效果\n',
+      'utf8'
+    );
+    const reviewPrompt = buildAdversarialReviewPrompt(ws);
+    expect(reviewPrompt).toContain('STATIC / MOCK-DATA WEB SHOWCASE');
+    expect(reviewPrompt).toContain('do NOT fail or demand SQLite tables');
+
+    // 6. S3 qa-engineer prompt warns that motion-kit.js is DOM-only & read-only so it never locks impossible DPR assertions
+    const s3Prompt = buildStagePrompt({
+      role: 'qa-engineer',
+      stageId: 'S3_TASKS_TESTS',
+      projectName: '虚拟币官网',
+      slug: 'crypto-site',
+      requirement: '就一个页面即可，不要后端服务，纯web页面即可，数据可以mock',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      workspacePath: ws,
+    });
+    expect(s3Prompt).toContain('IMMUTABLE BUILT-IN KIT FILES');
+    expect(s3Prompt).toContain('public/motion-kit.js');
+    expect(s3Prompt).toContain('devicePixelRatio');
+  });
+
+  it('hardens SVG XSS sanitization, separates ESM module scripts during prototype promotion, and serves ETag/304 on design artifacts', async () => {
+    // 1. Hardened SVG XSS sanitization
+    const hostileSvg = `<svg xmlns="http://www.w3.org/2000/svg" onload="evil()">
+      <style>@import url("https://evil.test/x.css"); .a { fill: url(javascript:alert(1)); }</style>
+      <foreignObject width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></body></foreignObject>
+      <a href="data:text/html,<script>alert(1)</script>" xlink:href="vbscript:msgbox(1)"><rect width="40" height="40"/></a>
+      <g id="Safe_Layer"><text x="10" y="20">Clean Vector</text></g>
+    </svg>`;
+    const cleanSvg = sanitizeImportedFigmaSvg(hostileSvg);
+    expect(cleanSvg).toContain('Clean Vector');
+    expect(cleanSvg).not.toMatch(/<script|<foreignObject|onload=|@import|javascript:|vbscript:|data:text\/html/i);
+
+    // 2. promoteDesignPrototypeToPublic keeps <script type="module"> in prototype-module.js and strips <base>
+    const ws = makeTempDir('ff-esm-promote-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html><head><base href="https://evil.test/"><title>ESM Proto</title></head><body><h1>Hello</h1><script type="module">import { initMotionKit } from './motion-kit.js'; initMotionKit();</script><script>window.__classic = 1;</script></body></html>`,
+      'utf8'
+    );
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.filesWritten).toContain('public/prototype-module.js');
+    expect(promoted.filesWritten).toContain('public/prototype-runtime.js');
+    const promotedHtml = fs.readFileSync(path.join(ws, 'public/index.html'), 'utf8');
+    expect(promotedHtml).not.toContain('<base');
+    expect(promotedHtml).toContain('src="/prototype-module.js"');
+    const modJs = fs.readFileSync(path.join(ws, 'public/prototype-module.js'), 'utf8');
+    expect(modJs).toContain("import { initMotionKit } from './motion-kit.js';");
+    expect(modJs).not.toContain('(function(){');
+
+    // 3. HTTP ETag + 304 Not Modified and automatic invalidation on re-import
+    const dataDir = makeTempDir('ff-etag-srv-');
+    const srv = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'ff.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => srv.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const proj = srv.orchestrator.createProject({
+        name: '缓存联调项目',
+        requirement: '做一个极简展示页',
+        requestedProfileId: 'web-fullstack',
+        runnerId: 'builtin-sandbox',
+      });
+      await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          prototypeHtml: '<!doctype html><html><head><title>V1</title></head><body><h1>V1</h1></body></html>',
+        }),
+      });
+      const first = await fetch(`${base}/api/projects/${proj.id}/design/artifacts/prototype`);
+      expect(first.status).toBe(200);
+      const etag1 = first.headers.get('etag');
+      expect(etag1).toBeTruthy();
+
+      const cached = await fetch(`${base}/api/projects/${proj.id}/design/artifacts/prototype`, {
+        headers: { 'if-none-match': etag1! },
+      });
+      expect(cached.status).toBe(304);
+
+      // Re-import edited prototype -> ETag changes -> 200 with fresh HTML
+      await fetch(`${base}/api/projects/${proj.id}/design`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1' },
+        body: JSON.stringify({
+          prototypeHtml: '<!doctype html><html><head><title>V2</title></head><body><h1>V2</h1></body></html>',
+        }),
+      });
+      const updated = await fetch(`${base}/api/projects/${proj.id}/design/artifacts/prototype`, {
+        headers: { 'if-none-match': etag1! },
+      });
+      expect(updated.status).toBe(200);
+      expect(updated.headers.get('etag')).not.toBe(etag1);
+      expect(await updated.text()).toContain('<h1>V2</h1>');
+    } finally {
+      await srv.gracefulShutdown('test-done');
+    }
+  });
+
+  it('provides structured layout/surface/effect registries, compiles extended 120fps motion-kit cleanly, and keeps promoted prototypes + readonly kit blocker-free', () => {
+    // 1. Structured aesthetic library: showcase vs restrained admin
+    expect(Object.keys(LAYOUT_PATTERNS)).toHaveLength(5);
+    expect(Object.keys(SURFACE_MATERIALS)).toHaveLength(6);
+    expect(EFFECT_PRIMITIVES.length).toBeGreaterThanOrEqual(8);
+
+    const cryptoBp = resolveDynamicAestheticBlueprint('做一个炫酷动效的虚拟币交易官网');
+    expect(cryptoBp.layoutPattern.id).toBe('asymmetric-split-stage');
+    expect(cryptoBp.surfaceMaterial.id).toBe('obsidian-glass');
+    expect(cryptoBp.recommendedEffects).toContain('[data-ff-tabs]');
+    expect(cryptoBp.promptBlock).toContain('Layout Architecture');
+    expect(cryptoBp.promptBlock).toContain('Optical Surface Material');
+
+    const adminBp = resolveDynamicAestheticBlueprint('做一个高密度财务报销ERP后台管理系统，不要动画');
+    expect(adminBp.layoutPattern.id).toBe('command-workbench');
+    expect(adminBp.surfaceMaterial.id).toBe('swiss-hairline');
+    expect(adminBp.recommendedEffects.some((e) => /webgl|globe|beam|marquee/.test(e))).toBe(false);
+
+    // 2. Upgraded motion-kit CSS + JS bundle compiles with 0 syntax errors & exports new primitives
+    const kitCss = buildMotionKitCss();
+    expect(kitCss).toContain('.ff-bento');
+    expect(kitCss).toContain('.ff-glass');
+    expect(kitCss).toContain('.ff-pressable');
+    expect(kitCss).toContain('[data-ff-tabs]');
+    expect(kitCss).toContain('[data-ff-shimmer]');
+    expect(kitCss).toContain('[data-ff-scroll-progress]');
+    expect(kitCss).toContain('[data-ff-grid-bg]');
+
+    const inlineBundle = buildInlineMotionKitBundleJs();
+    expect(() => new vm.Script(inlineBundle)).not.toThrow();
+    expect(inlineBundle).toContain('mountSlidingTabs');
+    expect(inlineBundle).toContain('mountScrollEffects');
+
+    // 3. Promoted prototype normalizes empty catch {} and built-in motion-kit.js is exempt from GOD_FILE_MONOLITH
+    const ws = makeTempDir('ff-aesthetic-stability-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'public'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'public/motion-kit.js'), buildMotionKitJs(), 'utf8');
+    fs.writeFileSync(path.join(ws, 'public/motion-kit.css'), kitCss, 'utf8');
+    fs.writeFileSync(
+      path.join(ws, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html><head><title>Stable</title></head><body><div data-ff-tabs><button aria-selected="true">A</button></div><script>try { localStorage.setItem('k','1'); } catch {}</script></body></html>`,
+      'utf8'
+    );
+
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.promoted).toBe(true);
+    const runtimeJs = fs.readFileSync(path.join(ws, 'public/prototype-runtime.js'), 'utf8');
+    expect(runtimeJs).not.toMatch(/catch\s*\{\s*\}/);
+    expect(runtimeJs).toContain('console.warn');
+
+    const quality = evaluateWorkspaceQuality(ws, 'web');
+    expect(quality.blockers.filter((f) => f.rule === 'NO_SWALLOWED_ERRORS' || f.rule === 'GOD_FILE_MONOLITH')).toHaveLength(0);
+    expect([...quality.blockers, ...quality.warnings].some((f) => f.file === 'public/motion-kit.js')).toBe(false);
   });
 });

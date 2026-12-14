@@ -5,6 +5,10 @@ import {
   buildInlineMotionKitBundleJs,
   buildMotionKitCss,
 } from './profiles/motion-kit-template.js';
+import {
+  buildInlineUiKitBundleJs,
+  buildUiKitCss,
+} from './profiles/ui-kit-template.js';
 import type { TargetType } from './types.js';
 
 export type DesignMode = 'auto' | 'generate' | 'preserve-existing' | 'imported';
@@ -141,7 +145,9 @@ export interface DesignSpec {
   targetType: TargetType;
   generatedAt: string;
   summary: string;
-  authoredBy?: 'ai-art-director' | 'deterministic-engine';
+  authoredBy?: 'ai-art-director' | 'deterministic-engine' | 'user-edited';
+  customPrototypeImported?: boolean;
+  customFigmaSvgImported?: boolean;
   designNotes: string | null;
   visualDna?: string | null;
   selectedDirectionId: DesignArchetypeId | null;
@@ -172,7 +178,10 @@ export interface DesignUploadInput {
   referenceKind?: DesignReferenceKind;
   designNotes?: string | null;
   designTokensJson?: string | null;
+  prototypeHtml?: string | null;
+  figmaSvg?: string | null;
   images?: DesignUploadImageInput[];
+  removeImageFilenames?: string[];
   clearExistingImages?: boolean;
 }
 
@@ -193,6 +202,7 @@ export const DESIGN_REFS_DIR_REL = '.pipeline/design-refs';
 
 const MAX_DESIGN_IMAGES = 4;
 const MAX_DESIGN_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB per image
+const MAX_DESIGN_TEXT_BYTES = 4 * 1024 * 1024; // 4 MiB for imported HTML / SVG
 const ALLOWED_REF_FILENAME_RE = /^ref-[a-zA-Z0-9_-]{1,48}\.(?:png|jpg|jpeg|webp)$/;
 
 export const CORE_ANTI_SLOP_RULES: readonly string[] = [
@@ -718,6 +728,312 @@ export function readDesignPrototypeHtml(workspacePath: string): string | null {
   return fs.readFileSync(abs, 'utf8');
 }
 
+export function readDesignTokensCss(workspacePath: string): string | null {
+  const abs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+  if (!fs.existsSync(abs)) return null;
+  return fs.readFileSync(abs, 'utf8');
+}
+
+export function readDesignFigmaSvgRaw(workspacePath: string): string | null {
+  const abs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
+  if (!fs.existsSync(abs)) return null;
+  return fs.readFileSync(abs, 'utf8');
+}
+
+export function readDesignMarkdown(workspacePath: string): string | null {
+  const pipelineAbs = path.join(workspacePath, PIPELINE_DESIGN_MD_REL);
+  if (fs.existsSync(pipelineAbs)) return fs.readFileSync(pipelineAbs, 'utf8');
+  const rootAbs = path.join(workspacePath, ROOT_DESIGN_MD_REL);
+  if (fs.existsSync(rootAbs)) return fs.readFileSync(rootAbs, 'utf8');
+  return null;
+}
+
+/**
+ * Promotes the approved S2 `.pipeline/design-prototype.html` directly into `public/index.html`,
+ * `public/styles.css`, `public/app.js`, and (when inline scripts exist) `public/prototype-runtime.js`
+ * so S3 tests and S4 production implementation start from a 1:1 visual replica of the approved design
+ * draft instead of a generic placeholder template. Output is 100% compliant with `script-src 'self'` CSP.
+ */
+export function promoteDesignPrototypeToPublic(workspacePath: string): {
+  promoted: boolean;
+  filesWritten: string[];
+} {
+  const rawProto = readDesignPrototypeHtml(workspacePath);
+  if (!rawProto || !rawProto.trim()) {
+    return { promoted: false, filesWritten: [] };
+  }
+
+  let html = stripSandboxedPrototypeInjections(rawProto);
+  const styleBlocks: string[] = [];
+  html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>\s*/gi, (_m, cssBody: string) => {
+    const trimmed = cssBody.trim();
+    if (trimmed) styleBlocks.push(trimmed);
+    return '';
+  });
+
+  // Remove relative `./design-tokens.css` link because `src/server.mjs` merges `.pipeline/design-tokens.css` into `/styles.css`
+  html = html.replace(
+    /<link\b[^>]*href=["'](?:\.\/|\/)?(?:\.pipeline\/)?design-tokens\.css["'][^>]*>\s*/gi,
+    ''
+  );
+
+  const classicScriptBlocks: string[] = [];
+  const moduleScriptBlocks: string[] = [];
+  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>\s*/gi, (full, attrs: string, body: string) => {
+    const isDataScript = /\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|speculationrules)["']/i.test(
+      attrs
+    );
+    const hasSrc = /\bsrc\s*=\s*["'][^"']+["']/i.test(attrs);
+    if (isDataScript || hasSrc) return full;
+    const trimmed = body.trim();
+    if (!trimmed) return '';
+    if (/\btype\s*=\s*["']module["']/i.test(attrs)) {
+      moduleScriptBlocks.push(trimmed);
+    } else {
+      classicScriptBlocks.push(trimmed);
+    }
+    return '';
+  });
+
+  // Neutralize any <base> tag to prevent relative asset path hijacking under strict CSP
+  html = html.replace(/<base\b[^>]*>\s*/gi, '');
+
+  const hasUiKitFiles =
+    fs.existsSync(path.join(workspacePath, 'public/ui-kit.css')) ||
+    /\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/.test(
+      html
+    );
+  const headLinks: string[] = [];
+  if (!/href=["']\/styles\.css["']/i.test(html)) {
+    headLinks.push('  <link rel="stylesheet" href="/styles.css">');
+  }
+  if (!/href=["']\/motion-kit\.css["']/i.test(html)) {
+    headLinks.push('  <link rel="stylesheet" href="/motion-kit.css">');
+  }
+  if (hasUiKitFiles && !/href=["']\/ui-kit\.css["']/i.test(html)) {
+    headLinks.push('  <link rel="stylesheet" href="/ui-kit.css">');
+  }
+  if (headLinks.length > 0) {
+    const linkBlock = `${headLinks.join('\n')}\n`;
+    if (/<\/head>/i.test(html)) {
+      html = html.replace(/<\/head>/i, `${linkBlock}</head>`);
+    } else if (/<head(?:\s[^>]*)?>/i.test(html)) {
+      html = html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${linkBlock}`);
+    } else {
+      html = `${linkBlock}${html}`;
+    }
+  }
+
+  const bodyScripts: string[] = [];
+  if (hasUiKitFiles && !/src=["']\/ui-kit\.js["']/i.test(html)) {
+    bodyScripts.push('  <script type="module" src="/ui-kit.js"></script>');
+  }
+  if (!/src=["']\/motion-kit\.js["']/i.test(html)) {
+    bodyScripts.push('  <script type="module" src="/motion-kit.js"></script>');
+  }
+  if (!/src=["']\/app\.js["']/i.test(html)) {
+    bodyScripts.push('  <script type="module" src="/app.js"></script>');
+  }
+  if (classicScriptBlocks.length > 0 && !/src=["']\/prototype-runtime\.js["']/i.test(html)) {
+    bodyScripts.push('  <script defer src="/prototype-runtime.js"></script>');
+  }
+  if (moduleScriptBlocks.length > 0 && !/src=["']\/prototype-module\.js["']/i.test(html)) {
+    bodyScripts.push('  <script type="module" src="/prototype-module.js"></script>');
+  }
+  if (bodyScripts.length > 0) {
+    const scriptTagBlock = `${bodyScripts.join('\n')}\n`;
+    if (/<\/body>/i.test(html)) {
+      html = html.replace(/<\/body>/i, `${scriptTagBlock}</body>`);
+    } else {
+      html = `${html}\n${scriptTagBlock}`;
+    }
+  }
+
+  const publicDir = path.join(workspacePath, 'public');
+  fs.mkdirSync(publicDir, { recursive: true });
+  const filesWritten: string[] = [];
+
+  fs.writeFileSync(path.join(publicDir, 'index.html'), `${html.trim()}\n`, 'utf8');
+  filesWritten.push('public/index.html');
+
+  const rawMergedCss =
+    styleBlocks.length > 0
+      ? `/* Promoted 1:1 from approved .pipeline/design-prototype.html */\n${styleBlocks.join('\n\n')}\n`
+      : '/* Promoted from approved .pipeline/design-prototype.html */\n';
+  // Guard bare static `[data-ff-reveal]{opacity:0...}` and `html.js-anim [data-ff-reveal]:not(.in)`
+  // rules promoted from prototypes so elements never stay permanently invisible when MotionKit toggles `.is-revealed` / `.in`
+  const mergedCss = rawMergedCss
+    .replace(
+      /(^|[\n}])\s*\[data-ff-reveal\]\s*(\{[^}]*opacity\s*:\s*0(?:\.0+)?[^}]*\})/gi,
+      '$1html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible)$2'
+    )
+    .replace(
+      /\[data-ff-reveal\]:not\(\.in\)(?!:not\(\.is-revealed\))/gi,
+      '[data-ff-reveal]:not(.in):not(.is-revealed)'
+    );
+  fs.writeFileSync(path.join(publicDir, 'styles.css'), mergedCss, 'utf8');
+  filesWritten.push('public/styles.css');
+
+  const bootAppJs = `/**
+ * Production UI Entrypoint — seeded 1:1 from approved .pipeline/design-prototype.html.
+ * Mounts the built-in 120fps Motion Kit & WebGL 3D engine; extend or wire live API calls here
+ * while strictly preserving the approved DOM structure and visual design tokens.
+ */
+import * as MotionKit from './motion-kit.js';
+import { mountWebglStage } from './webgl-stage.js';
+import { mountInteractiveGlobe } from './globe-3d.js';
+
+if (typeof window !== 'undefined' && !window.ForgeFlowMotion) {
+  window.ForgeFlowMotion = { ...MotionKit, mountWebglStage, mountInteractiveGlobe };
+}
+
+function bootMotion() {
+  MotionKit.initMotionKit(document);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootMotion, { once: true });
+} else {
+  bootMotion();
+}
+`;
+  fs.writeFileSync(path.join(publicDir, 'app.js'), bootAppJs, 'utf8');
+  filesWritten.push('public/app.js');
+
+  const normalizeSwallowedCatches = (src: string) =>
+    src.replace(
+      /\bcatch\s*(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\))?\s*\{\s*\}/g,
+      (_m, errVar?: string) => {
+        const name = errVar || '_err';
+        return `catch (${name}) { console.warn('[prototype]', ${name}); }`;
+      }
+    );
+
+  if (classicScriptBlocks.length > 0) {
+    const runtimeJs = `/* Extracted from approved .pipeline/design-prototype.html (CSP script-src 'self' compliant) */\n${classicScriptBlocks
+      .map((blk) => `(function(){\n${normalizeSwallowedCatches(blk)}\n})();`)
+      .join('\n\n')}\n`;
+    fs.writeFileSync(path.join(publicDir, 'prototype-runtime.js'), runtimeJs, 'utf8');
+    filesWritten.push('public/prototype-runtime.js');
+  }
+
+  if (moduleScriptBlocks.length > 0) {
+    const moduleJs = `/* Extracted ESM module scripts from approved .pipeline/design-prototype.html */\n${moduleScriptBlocks
+      .map((blk) => normalizeSwallowedCatches(blk))
+      .join('\n\n')}\n`;
+    fs.writeFileSync(path.join(publicDir, 'prototype-module.js'), moduleJs, 'utf8');
+    filesWritten.push('public/prototype-module.js');
+  }
+
+  return { promoted: true, filesWritten };
+}
+
+/**
+ * Strips ForgeFlow's preview-time injected style/script wrappers so exporting a prototype HTML,
+ * editing it locally, and re-importing it back is 100% idempotent with zero duplicated blocks.
+ */
+export function stripSandboxedPrototypeInjections(rawHtml: string): string {
+  return rawHtml
+    .replace(/<style\b[^>]*\bid=["']ff-design-tokens-fallback["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-design-tokens-inline["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-motion-kit-css["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-ui-kit-css["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<script\b[^>]*\bid=["']ff-sandbox-storage-shim["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
+    .replace(/<script\b[^>]*\bid=["']ff-motion-kit-runtime["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
+    .replace(/<script\b[^>]*\bid=["']ff-ui-kit-runtime["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
+    .replace(/<!--\s*external stylesheet link omitted under sandbox CSP\s*-->\s*/gi, '');
+}
+
+function parseCssCustomPropMap(cssText: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const m of cssText.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;\n}]+)/g)) {
+    const key = m[1]?.toLowerCase();
+    const val = m[2]?.trim();
+    if (key && val) map[key] = val;
+  }
+  return map;
+}
+
+/**
+ * Extracts `:root` CSS variables edited inside an imported prototype HTML document.
+ * Checks both the prototype's own `<style>` blocks and any exported `#ff-design-tokens-inline`
+ * block, preferring whichever block changed compared to the workspace's previous `design-tokens.css`.
+ */
+function extractEditedCssVarsFromPrototypeHtml(
+  rawHtml: string,
+  existingTokensCss?: string | null
+): string | null {
+  const baseline = existingTokensCss ? parseCssCustomPropMap(existingTokensCss) : {};
+  const inlineVars: Record<string, string> = {};
+  const authorVars: Record<string, string> = {};
+
+  for (const m of rawHtml.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi)) {
+    const attrs = m[1] ?? '';
+    const body = m[2] ?? '';
+    if (/\bid=["'](?:ff-design-tokens-fallback|ff-motion-kit-css)["']/i.test(attrs)) continue;
+    const extracted = parseCssCustomPropMap(body);
+    if (/\bid=["']ff-design-tokens-inline["']/i.test(attrs)) {
+      Object.assign(inlineVars, extracted);
+    } else {
+      Object.assign(authorVars, extracted);
+    }
+  }
+
+  const allKeys = new Set([...Object.keys(inlineVars), ...Object.keys(authorVars)]);
+  if (allKeys.size === 0) return null;
+
+  const resolved: string[] = [];
+  for (const key of allKeys) {
+    const prev = baseline[key];
+    const fromAuthor = authorVars[key];
+    const fromInline = inlineVars[key];
+    let chosen: string | undefined;
+    if (fromAuthor && prev && fromAuthor !== prev) {
+      chosen = fromAuthor;
+    } else if (fromInline && prev && fromInline !== prev) {
+      chosen = fromInline;
+    } else {
+      chosen = fromAuthor ?? fromInline;
+    }
+    if (chosen) {
+      resolved.push(`  ${key}: ${chosen};`);
+    }
+  }
+
+  return resolved.length > 0 ? `:root {\n${resolved.join('\n')}\n}` : null;
+}
+
+/**
+ * Validates and sanitizes a user-imported Figma / vector SVG artboard, stripping script tags
+ * and inline event handlers / `javascript:` URLs while preserving vector groups, fills & text.
+ */
+export function sanitizeImportedFigmaSvg(rawSvg: string): string {
+  const trimmed = rawSvg.trim();
+  if (!trimmed) {
+    throw new Error('导入的 Figma SVG 内容为空');
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_DESIGN_TEXT_BYTES) {
+    throw new Error('导入的 Figma SVG 体积超过 4MB 上限');
+  }
+  const lower = trimmed.toLowerCase();
+  const openIdx = lower.indexOf('<svg');
+  const closeIdx = lower.lastIndexOf('</svg>');
+  if (openIdx === -1 || closeIdx === -1 || closeIdx <= openIdx) {
+    throw new Error('仅支持有效的 SVG 矢量文件（须包含完整的 <svg>…</svg> 标签）');
+  }
+  const sanitized = trimmed
+    .replace(/<(script|foreignObject|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(?:iframe|object|embed|script|foreignObject)\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /(?:href|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi,
+      ''
+    )
+    .replace(/@import\b[^;]*;?/gi, '')
+    .replace(/url\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^)]*\)/gi, 'none');
+  return `${sanitized}\n`;
+}
+
 const SANDBOX_STORAGE_SHIM_SCRIPT = `<script id="ff-sandbox-storage-shim">
 (function(){
   function makeMemStorage(){
@@ -768,36 +1084,70 @@ export function prepareSandboxedPrototypeHtml(
   rawHtml: string,
   options?: { includeStorageShim?: boolean }
 ): string {
+  const baseHtml = stripSandboxedPrototypeInjections(rawHtml);
   const tokensAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
   const tokensCss =
     fs.existsSync(tokensAbs) && fs.statSync(tokensAbs).isFile()
       ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
       : '';
   const usesMotionKit =
-    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee)\b|ForgeFlowMotion/.test(
-      rawHtml
+    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|tabs|shimmer|text-reveal|scroll-progress|parallax|grid-bg|aurora-bg)\b|\bff-(?:bento|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
+      baseHtml
+    );
+  const usesUiKit =
+    /\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/.test(
+      baseHtml
     );
   const motionKitCssBlock = usesMotionKit
     ? `\n<style id="ff-motion-kit-css">\n${buildMotionKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>`
     : '';
-  const injectedStyles = `<style id="ff-design-tokens-inline">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n${tokensCss}\n</style>${motionKitCssBlock}`;
-  const injectedHead =
+  const uiKitCssBlock = usesUiKit
+    ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>`
+    : '';
+  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n</style>`;
+  const headStartInject =
     options?.includeStorageShim === false
-      ? injectedStyles
-      : `${injectedStyles}\n${SANDBOX_STORAGE_SHIM_SCRIPT}`;
+      ? fallbackBlock
+      : `${fallbackBlock}\n${SANDBOX_STORAGE_SHIM_SCRIPT}`;
+  const tokensBlock = tokensCss
+    ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>${uiKitCssBlock}${motionKitCssBlock}`
+    : `${uiKitCssBlock}${motionKitCssBlock}`;
 
-  const cleanedHtml = rawHtml.replace(
+  const cleanedHtml = baseHtml.replace(
     /<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi,
     '<!-- external stylesheet link omitted under sandbox CSP -->'
   );
 
   let outputHtml: string;
   if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
-    outputHtml = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${injectedHead}`);
+    outputHtml = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${headStartInject}`);
+    if (tokensBlock) {
+      if (/<\/head>/i.test(outputHtml)) {
+        outputHtml = outputHtml.replace(/<\/head>/i, `${tokensBlock}\n</head>`);
+      } else {
+        outputHtml = outputHtml.replace(
+          /<head(?:\s[^>]*)?>/i,
+          (m) => `${m}\n${tokensBlock}`
+        );
+      }
+    }
   } else if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
-    outputHtml = cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${injectedHead}</head>`);
+    outputHtml = cleanedHtml.replace(
+      /<html(?:\s[^>]*)?>/i,
+      (m) => `${m}\n<head>${headStartInject}\n${tokensBlock}</head>`
+    );
   } else {
-    outputHtml = `${injectedHead}\n${cleanedHtml}`;
+    outputHtml = `${headStartInject}\n${tokensBlock}\n${cleanedHtml}`;
+  }
+
+  if (usesUiKit) {
+    const safeUiBundle = buildInlineUiKitBundleJs().replace(/<\/script/gi, '<\\/script');
+    const uiRuntimeTag = `<script id="ff-ui-kit-runtime">\n${safeUiBundle}\n</script>`;
+    if (/<\/body>/i.test(outputHtml)) {
+      outputHtml = outputHtml.replace(/<\/body>/i, `${uiRuntimeTag}\n</body>`);
+    } else {
+      outputHtml = `${outputHtml}\n${uiRuntimeTag}`;
+    }
   }
 
   if (usesMotionKit) {
@@ -854,7 +1204,39 @@ export function inspectPrototypeStaticIntegrity(
     );
   }
 
-  // 2. Inline <script> JS syntax compilation check via node:vm
+  // 1b. Unclosed attribute quote inside HTML opening tags (e.g. `<div class="kpi-mini>`)
+  const markupWithoutScriptsAndStyles = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const unclosedTagHits: string[] = [];
+  const openTagRe = /<[a-z][a-z0-9-]*\s+[^>]*>/gi;
+  let tm: RegExpExecArray | null = openTagRe.exec(markupWithoutScriptsAndStyles);
+  while (tm && unclosedTagHits.length < 3) {
+    const tagText = tm[0]!;
+    const stripped = tagText
+      .replace(/=\s*"[^"]*"/g, '=')
+      .replace(/=\s*'[^']*'/g, '=');
+    if (/=\s*["']/.test(stripped)) {
+      unclosedTagHits.push(tagText.slice(0, 64));
+    }
+    tm = openTagRe.exec(markupWithoutScriptsAndStyles);
+  }
+  if (unclosedTagHits.length > 0) {
+    hasFatalSyntaxOrTagError = true;
+    violations.push(
+      `HTML 标签属性引号未闭合 (${unclosedTagHits.join(' ; ')})，会吞噬后续 DOM 节点导致卡片样式错乱`
+    );
+  }
+
+  // 2. Inline <script> JS syntax compilation & DOM-ID function shadowing check via node:vm
+  const htmlIds = new Set<string>();
+  const idAttrRe = /\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/gi;
+  let idm: RegExpExecArray | null = idAttrRe.exec(markupWithoutScriptsAndStyles);
+  while (idm) {
+    if (idm[1]) htmlIds.add(idm[1]);
+    idm = idAttrRe.exec(markupWithoutScriptsAndStyles);
+  }
   const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   let sm: RegExpExecArray | null = scriptRe.exec(html);
   let scriptIdx = 0;
@@ -884,6 +1266,19 @@ export function inspectPrototypeStaticIntegrity(
         violations.push(
           `内联 <script> 存在 JavaScript 语法错误，导致页面全部点击/弹窗/折叠交互失效 (${stackFirst.slice(0, 220)})`
         );
+      }
+      // Catch `function foo()` shadowing HTML `id="foo"` followed by `foo.addEventListener(...)` TypeError crash
+      const fnDeclRe = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+      let fnm: RegExpExecArray | null = fnDeclRe.exec(code);
+      while (fnm) {
+        const fnName = fnm[1]!;
+        if (htmlIds.has(fnName) && new RegExp(`\\b${fnName}\\s*\\.\\s*addEventListener\\s*\\(`).test(code)) {
+          hasFatalSyntaxOrTagError = true;
+          violations.push(
+            `内联 <script> 中函数名 "${fnName}()" 与 HTML id="${fnName}" 重名并直接调用了 ${fnName}.addEventListener(...)，会导致运行时 TypeError 崩溃；请改用 document.getElementById('${fnName}')`
+          );
+        }
+        fnm = fnDeclRe.exec(code);
       }
     }
     sm = scriptRe.exec(html);
@@ -1440,20 +1835,30 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
     }
     const pickCss = (...keys: string[]) => {
       for (const k of keys) {
+        if (cssMap[k]) return cssMap[k];
+        if (cssMap[`ff-${k}`]) return cssMap[`ff-${k}`];
+      }
+      for (const k of keys) {
         for (const [ck, cv] of Object.entries(cssMap)) {
-          if (ck === k || ck.endsWith(`-${k}`)) return cv;
+          if (k === 'primary' && ck.endsWith('-on-primary')) continue;
+          if (ck.endsWith(`-${k}`)) return cv;
         }
       }
       return undefined;
     };
-    overrides.primaryColor = pickCss('primary', 'color-primary', 'brand');
-    overrides.accentColor = pickCss('accent', 'color-accent', 'secondary');
-    overrides.backgroundColor = pickCss('bg', 'background', 'color-bg', 'canvas');
-    overrides.surfaceColor = pickCss('surface', 'card', 'color-surface');
-    overrides.borderColor = pickCss('border', 'color-border');
-    overrides.textColor = pickCss('text', 'foreground', 'color-text');
-    overrides.mutedTextColor = pickCss('muted', 'text-muted', 'muted-foreground');
+    overrides.primaryColor = pickCss('color-primary', 'primary', 'brand');
+    overrides.onPrimaryColor = pickCss('color-on-primary', 'on-primary');
+    overrides.accentColor = pickCss('color-accent', 'accent', 'secondary');
+    overrides.backgroundColor = pickCss('color-bg', 'bg', 'background', 'canvas');
+    overrides.surfaceColor = pickCss('color-surface', 'surface', 'card');
+    overrides.borderColor = pickCss('color-border', 'border');
+    overrides.textColor = pickCss('color-text', 'text', 'foreground');
+    overrides.mutedTextColor = pickCss('color-text-muted', 'text-muted', 'muted', 'muted-foreground');
     overrides.borderRadius = pickCss('radius', 'border-radius');
+    overrides.innerBorderRadius = pickCss('radius-inner', 'inner-radius');
+    overrides.shadowStyle = pickCss('shadow', 'shadow-card');
+    overrides.fontFamily = pickCss('font-body', 'font-sans');
+    overrides.headingFontFamily = pickCss('font-heading');
   } else {
     // Case B: Flat JSON or W3C Design Tokens (`$value` / `value`)
     try {
@@ -1486,13 +1891,15 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
         };
 
         overrides.primaryColor = findToken('primaryColor', 'color.primary', 'primary', 'brand');
+        overrides.onPrimaryColor = findToken('onPrimaryColor', 'color.onPrimary', 'onPrimary');
         overrides.accentColor = findToken('accentColor', 'color.accent', 'accent', 'secondary');
         overrides.surfaceColor = findToken('surfaceColor', 'color.surface', 'surface', 'card');
         overrides.backgroundColor = findToken('backgroundColor', 'color.background', 'color.bg', 'background', 'bg');
         overrides.borderColor = findToken('borderColor', 'color.border', 'border');
         overrides.textColor = findToken('textColor', 'color.text', 'text', 'foreground');
-        overrides.mutedTextColor = findToken('mutedTextColor', 'color.muted', 'muted');
-        overrides.borderRadius = findToken('borderRadius', 'radius.base', 'radius.md', 'radius');
+        overrides.mutedTextColor = findToken('mutedTextColor', 'color.textMuted', 'color.muted', 'textMuted', 'muted');
+        overrides.borderRadius = findToken('borderRadius', 'radius.outer', 'radius.base', 'radius.md', 'radius');
+        overrides.innerBorderRadius = findToken('innerBorderRadius', 'radius.inner');
         overrides.shadowStyle = findToken('shadowStyle', 'shadow.base', 'shadow');
         overrides.fontFamily = findToken('fontFamily', 'font.body', 'typography.body');
         overrides.headingFontFamily = findToken('headingFontFamily', 'font.heading', 'typography.heading');
@@ -1506,7 +1913,7 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
 
   const merged: DesignTokens = {
     primaryColor: overrides.primaryColor || base.primaryColor,
-    onPrimaryColor: base.onPrimaryColor,
+    onPrimaryColor: overrides.onPrimaryColor || base.onPrimaryColor,
     accentColor: overrides.accentColor || base.accentColor,
     surfaceColor: overrides.surfaceColor || base.surfaceColor,
     backgroundColor: overrides.backgroundColor || base.backgroundColor,
@@ -1514,7 +1921,8 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
     textColor: overrides.textColor || base.textColor,
     mutedTextColor: overrides.mutedTextColor || base.mutedTextColor,
     borderRadius: overrides.borderRadius || base.borderRadius,
-    innerBorderRadius: computeConcentricInnerRadius(overrides.borderRadius || base.borderRadius),
+    innerBorderRadius:
+      overrides.innerBorderRadius || computeConcentricInnerRadius(overrides.borderRadius || base.borderRadius),
     shadowStyle: overrides.shadowStyle || base.shadowStyle,
     fontFamily: overrides.fontFamily || base.fontFamily,
     headingFontFamily: overrides.headingFontFamily || base.headingFontFamily,
@@ -1522,7 +1930,7 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
     styleTone: overrides.styleTone || base.styleTone,
   };
 
-  if (hexToRgb(merged.primaryColor)) {
+  if (!overrides.onPrimaryColor && hexToRgb(merged.primaryColor)) {
     merged.onPrimaryColor =
       computeContrastRatio('#ffffff', merged.primaryColor) >= 4.5 ? '#ffffff' : '#0f172a';
   }
@@ -1703,6 +2111,17 @@ export function buildDesignMarkdown(spec: DesignSpec, projectName: string): stri
     );
   }
 
+  if (spec.customPrototypeImported) {
+    lines.push(
+      `- **用户自定义交互原型**: \`.pipeline/design-prototype.html\`（用户编辑并重新导入的最新设计稿，S4 前端实现必须严格以该原型的布局层级、文案与交互状态为准）`
+    );
+  }
+  if (spec.customFigmaSvgImported) {
+    lines.push(
+      `- **用户自定义 Figma 矢量稿**: \`.pipeline/design-figma.svg\`（用户从 Figma 编辑后重新导入的矢量分层画板，请严格参考其版式与组件结构）`
+    );
+  }
+
   if (spec.designNotes) {
     lines.push('', '## 2. 项目补充设计说明', spec.designNotes);
   }
@@ -1779,7 +2198,7 @@ export function buildInteractivePrototypeHtml(params: {
     spec.candidates.find((c) => c.id === spec.selectedDirectionId) ??
     spec.candidates[0] ??
     null;
-  const tokens = activeDir?.tokens ?? spec.tokens;
+  const tokens = directionOverride?.tokens ?? spec.tokens ?? activeDir?.tokens;
   const archetypeId = activeDir?.id ?? 'calm-utility';
   const topology: InteractionTopologyId =
     topologyOverride ?? spec.topology ?? detectInteractionTopology(requirement);
@@ -2738,7 +3157,7 @@ export function buildFigmaExportSvg(params: {
     spec.candidates.find((c) => c.id === spec.selectedDirectionId) ??
     spec.candidates[0] ??
     null;
-  const tokens = activeDir?.tokens ?? spec.tokens;
+  const tokens = directionOverride?.tokens ?? spec.tokens ?? activeDir?.tokens;
   const topology: InteractionTopologyId =
     topologyOverride ?? spec.topology ?? detectInteractionTopology(requirement);
   const topoMeta = INTERACTION_TOPOLOGIES[topology];
@@ -3145,7 +3564,7 @@ function writeDesignContractFiles(
   workspacePath: string,
   spec: DesignSpec,
   projectName: string,
-  options?: { preserveExistingFiles?: boolean; requirement?: string }
+  options?: { preserveExistingFiles?: boolean; preserveCustomFigmaSvg?: boolean; requirement?: string }
 ): {
   tokensCssFile: string | null;
   designMdFile: string | null;
@@ -3165,6 +3584,7 @@ function writeDesignContractFiles(
   }
 
   const preserve = Boolean(options?.preserveExistingFiles);
+  const preserveSvg = Boolean(options?.preserveCustomFigmaSvg ?? spec.customFigmaSvgImported);
   const activeDir = spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0];
   let tokensCssFile: string | null = null;
   let designMdFile: string | null = null;
@@ -3210,28 +3630,35 @@ function writeDesignContractFiles(
     figmaTokensFile = DESIGN_FIGMA_TOKENS_REL;
     filesWritten.push(DESIGN_FIGMA_TOKENS_REL);
 
-    const protoHtml = readDesignPrototypeHtml(workspacePath);
     const figmaSvgAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
-    fs.writeFileSync(
-      figmaSvgAbs,
-      buildFigmaExportSvg({
-        projectName,
-        requirement: options?.requirement ?? spec.designNotes ?? spec.summary,
-        spec,
-        prototypeHtml: protoHtml,
-      }),
-      'utf8'
-    );
+    const hasCustomSvg = preserveSvg && fs.existsSync(figmaSvgAbs) && fs.statSync(figmaSvgAbs).size > 20;
+    if (!hasCustomSvg) {
+      const protoHtml = readDesignPrototypeHtml(workspacePath);
+      fs.writeFileSync(
+        figmaSvgAbs,
+        buildFigmaExportSvg({
+          projectName,
+          requirement: options?.requirement ?? spec.designNotes ?? spec.summary,
+          spec,
+          prototypeHtml: protoHtml,
+        }),
+        'utf8'
+      );
+      filesWritten.push(DESIGN_FIGMA_SVG_REL);
+    }
     figmaSvgFile = DESIGN_FIGMA_SVG_REL;
-    filesWritten.push(DESIGN_FIGMA_SVG_REL);
   }
 
   return { tokensCssFile, designMdFile, figmaSvgFile, figmaTokensFile, filesWritten };
 }
 
 /**
- * Validates and persists user-imported design reference images (PNG/JPEG/WebP) and optional
- * design notes / Design Tokens JSON into `.pipeline/design-refs/` and `.pipeline/design-spec.json`.
+ * Validates and persists user-imported / re-imported design assets:
+ *  - Reference images (PNG/JPEG/WebP, with optional individual removal or clear-all)
+ *  - Edited interactive HTML prototype (`.pipeline/design-prototype.html`)
+ *  - Edited Figma layered vector SVG (`.pipeline/design-figma.svg`)
+ *  - Design Tokens / Figma Variables JSON or `:root` CSS
+ *  - Design notes & mode
  */
 export function saveImportedDesignAssets(
   workspacePath: string,
@@ -3251,6 +3678,13 @@ export function saveImportedDesignAssets(
     for (const f of fs.readdirSync(refsDir)) {
       if (isAllowedDesignRefFilename(f)) {
         fs.rmSync(path.join(refsDir, f), { force: true });
+      }
+    }
+  } else if (Array.isArray(input.removeImageFilenames) && input.removeImageFilenames.length > 0) {
+    for (const rawName of input.removeImageFilenames) {
+      const safeName = path.basename(String(rawName ?? '').trim());
+      if (isAllowedDesignRefFilename(safeName)) {
+        fs.rmSync(path.join(refsDir, safeName), { force: true });
       }
     }
   }
@@ -3288,7 +3722,13 @@ export function saveImportedDesignAssets(
         .replace(/[^a-z0-9_-]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 24) || `screen-${savedRefs.length + 1}`;
-    const filename = `ref-${savedRefs.length + 1}-${baseSlug}.${detected.ext}`;
+    const usedNames = new Set(savedRefs.map((r) => r.filename));
+    let seq = savedRefs.length + 1;
+    let filename = `ref-${seq}-${baseSlug}.${detected.ext}`;
+    while (usedNames.has(filename)) {
+      seq += 1;
+      filename = `ref-${seq}-${baseSlug}.${detected.ext}`;
+    }
     if (!isAllowedDesignRefFilename(filename)) {
       throw new Error('生成的设计稿文件名不合法');
     }
@@ -3304,6 +3744,37 @@ export function saveImportedDesignAssets(
   }
 
   const existingSpec = loadDesignSpec(workspacePath);
+  const existingTokensCss = readDesignTokensCss(workspacePath);
+
+  // Optional user-edited interactive HTML prototype re-import
+  let importedPrototypeHtml = false;
+  let extractedProtoTokensCss: string | null = null;
+  if (typeof input.prototypeHtml === 'string' && input.prototypeHtml.trim().length > 0) {
+    const rawProto = input.prototypeHtml.trim();
+    if (Buffer.byteLength(rawProto, 'utf8') > MAX_DESIGN_TEXT_BYTES) {
+      throw new Error('导入的 HTML 交互原型体积超过 4MB 上限');
+    }
+    if (!/<[a-z][\s\S]*>/i.test(rawProto)) {
+      throw new Error('导入的交互原型不是有效的 HTML 文档');
+    }
+    extractedProtoTokensCss = extractEditedCssVarsFromPrototypeHtml(rawProto, existingTokensCss);
+    const cleanedProto = `${stripSandboxedPrototypeInjections(rawProto).trim()}\n`;
+    const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+    fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
+    fs.writeFileSync(protoAbs, cleanedProto, 'utf8');
+    importedPrototypeHtml = true;
+  }
+
+  // Optional user-edited Figma layered vector SVG re-import
+  let importedFigmaSvg = false;
+  if (typeof input.figmaSvg === 'string' && input.figmaSvg.trim().length > 0) {
+    const cleanSvg = sanitizeImportedFigmaSvg(input.figmaSvg);
+    const svgAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
+    fs.mkdirSync(path.dirname(svgAbs), { recursive: true });
+    fs.writeFileSync(svgAbs, cleanSvg, 'utf8');
+    importedFigmaSvg = true;
+  }
+
   const designNotes =
     input.designNotes !== undefined
       ? input.designNotes?.trim().slice(0, 8000) || null
@@ -3313,13 +3784,16 @@ export function saveImportedDesignAssets(
       ? normalizeDesignReferenceKind(input.referenceKind)
       : existingSpec?.referenceKind ?? 'exact-mockup';
 
+  const hasCustomTokensInput = Boolean(input.designTokensJson && input.designTokensJson.trim().length > 0);
   const requestedMode = input.designMode ?? context.requestedMode;
   const effectiveMode = resolveEffectiveDesignMode({
     requestedMode,
     isBrownfield: context.isBrownfield,
     targetType: context.targetType,
     hasImportedRefs: savedRefs.length > 0,
-    hasImportedNotes: Boolean(designNotes),
+    hasImportedNotes: Boolean(
+      designNotes || importedPrototypeHtml || importedFigmaSvg || hasCustomTokensInput
+    ),
   });
 
   const candidates =
@@ -3329,18 +3803,44 @@ export function saveImportedDesignAssets(
   const selectedDirectionId = existingSpec?.selectedDirectionId ?? candidates[0]!.id;
   const topology = existingSpec?.topology ?? detectInteractionTopology(context.requirement);
   const baseTokens = existingSpec?.tokens ?? candidates[0]!.tokens;
-  const tokens = mergeCustomTokens(baseTokens, input.designTokensJson);
+  let tokens = extractedProtoTokensCss ? mergeCustomTokens(baseTokens, extractedProtoTokensCss) : baseTokens;
+  if (hasCustomTokensInput) {
+    tokens = mergeCustomTokens(tokens, input.designTokensJson);
+  }
   const existingStyle = context.isBrownfield ? scanExistingProjectStyle(workspacePath) : null;
+
+  const customPrototypeImported = importedPrototypeHtml || Boolean(existingSpec?.customPrototypeImported);
+  const customFigmaSvgImported = importedFigmaSvg || Boolean(existingSpec?.customFigmaSvgImported);
+  const hasUserEdit = importedPrototypeHtml || importedFigmaSvg || hasCustomTokensInput;
+
+  const importedParts: string[] = [];
+  if (importedPrototypeHtml || (customPrototypeImported && hasDesignPrototype(workspacePath))) {
+    importedParts.push('自定义 HTML 原型');
+  }
+  if (importedFigmaSvg || customFigmaSvgImported) {
+    importedParts.push('Figma 矢量稿 (.svg)');
+  }
+  if (hasCustomTokensInput) {
+    importedParts.push(`Design Tokens (${tokens.primaryColor})`);
+  }
+  if (savedRefs.length > 0) {
+    importedParts.push(`${savedRefs.length} 张参考图`);
+  }
+  if (designNotes) {
+    importedParts.push('设计规范说明');
+  }
 
   const refKindLabel = referenceKind === 'style-moodboard' ? '风格情绪板' : '精确设计稿';
   const summary =
-    effectiveMode === 'imported'
-      ? `已导入${refKindLabel}基线（${savedRefs.length} 张参考图${designNotes ? ' + 设计规范说明' : ''}），S4 编码与 S5 视觉 QA 将按此基线对齐。`
-      : effectiveMode === 'preserve-existing'
-        ? existingStyle?.summary || '存量项目保持现有风格，不生成新设计稿。'
-        : effectiveMode === 'none'
-          ? '纯后端 API 项目，无需前端视觉设计稿。'
-          : '新项目将在 S2 自动生成 3 套差异化美学方向与可交互 HTML 设计原型。';
+    hasUserEdit
+      ? `已重新导入并同步最新设计稿（${importedParts.join(' + ')}），预览、导出与后续编码/视觉 QA 已即时对齐。`
+      : effectiveMode === 'imported'
+        ? `已导入${refKindLabel}基线（${importedParts.join(' + ') || '自定义规范'}），S4 编码与 S5 视觉 QA 将按此基线对齐。`
+        : effectiveMode === 'preserve-existing'
+          ? existingStyle?.summary || '存量项目保持现有风格，不生成新设计稿。'
+          : effectiveMode === 'none'
+            ? '纯后端 API 项目，无需前端视觉设计稿。'
+            : '新项目将在 S2 自动生成 3 套差异化美学方向与可交互 HTML 设计原型。';
 
   const spec: DesignSpec = {
     version: 2,
@@ -3351,6 +3851,9 @@ export function saveImportedDesignAssets(
     targetType: context.targetType,
     generatedAt: now,
     summary,
+    authoredBy: hasUserEdit ? 'user-edited' : existingSpec?.authoredBy,
+    customPrototypeImported,
+    customFigmaSvgImported,
     designNotes,
     visualDna: existingSpec?.visualDna ?? null,
     selectedDirectionId: effectiveMode === 'none' ? null : selectedDirectionId,
@@ -3376,6 +3879,7 @@ export function saveImportedDesignAssets(
 
   const contract = writeDesignContractFiles(workspacePath, spec, context.projectName, {
     requirement: context.requirement,
+    preserveCustomFigmaSvg: customFigmaSvgImported,
   });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
@@ -3529,11 +4033,25 @@ export function ensureDesignArtifactsForS2(params: {
     designMdFile: null,
   };
 
+  const preserveUserPrototype =
+    Boolean(existingSpec?.customPrototypeImported) &&
+    Boolean(prototypeFile) &&
+    !forceRefreshPrototype &&
+    !humanFeedback?.trim();
+  const preserveUserFigmaSvg =
+    Boolean(existingSpec?.customFigmaSvgImported) &&
+    !forceRefreshPrototype &&
+    !humanFeedback?.trim();
+
+  if (preserveUserPrototype && existingSpec?.tokens) {
+    tokens = existingSpec.tokens;
+  }
+
   let agentAuthoredCleanProto = false;
   if (effectiveMode === 'generate') {
     const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
     let existingProtoHasSlop = false;
-    if (prototypeFile && fs.existsSync(protoAbs)) {
+    if (!preserveUserPrototype && prototypeFile && fs.existsSync(protoAbs)) {
       const existingHtml = fs.readFileSync(protoAbs, 'utf8');
       const existingTokensCss = fs.existsSync(agentCssAbs)
         ? fs.readFileSync(agentCssAbs, 'utf8')
@@ -3550,6 +4068,7 @@ export function ensureDesignArtifactsForS2(params: {
     }
 
     if (
+      !preserveUserPrototype &&
       !agentAuthoredCleanProto &&
       (!prototypeFile || Boolean(forceRefreshPrototype) || Boolean(humanFeedback?.trim()) || existingProtoHasSlop)
     ) {
@@ -3563,13 +4082,22 @@ export function ensureDesignArtifactsForS2(params: {
     prototypeFile = null;
   }
 
-  spec.authoredBy = agentAuthoredCleanProto ? 'ai-art-director' : 'deterministic-engine';
-  if (agentAuthoredCleanProto) {
+  spec.authoredBy = preserveUserPrototype || preserveUserFigmaSvg
+    ? 'user-edited'
+    : agentAuthoredCleanProto
+      ? 'ai-art-director'
+      : 'deterministic-engine';
+  spec.customPrototypeImported = preserveUserPrototype;
+  spec.customFigmaSvgImported = preserveUserFigmaSvg;
+  if (preserveUserPrototype || preserveUserFigmaSvg) {
+    spec.summary = `采用用户编辑并重新导入的设计稿（主色 ${spec.tokens.primaryColor} · S4 编码与 S5 视觉 QA 将严格对齐）`;
+  } else if (agentAuthoredCleanProto) {
     spec.summary = `已由 AI 创意主创从零构思专属视觉隐喻与交互原型（主色 ${spec.tokens.primaryColor} · 已通过 Anti-Slop 审美校验）`;
   }
   spec.prototypeFile = prototypeFile;
   const contract = writeDesignContractFiles(workspacePath, spec, projectName, {
     preserveExistingFiles: agentAuthoredCleanProto || hasAgentAuthoredCss,
+    preserveCustomFigmaSvg: preserveUserFigmaSvg,
     requirement,
   });
   spec.tokensCssFile = contract.tokensCssFile;
@@ -3601,7 +4129,9 @@ export function renderPrototypeHtmlForDirection(params: {
   const spec = loadDesignSpec(workspacePath);
   const validTopo =
     topology && topology in INTERACTION_TOPOLOGIES ? (topology as InteractionTopologyId) : null;
-  if (spec && (directionId || validTopo)) {
+  const isDifferentDirection = Boolean(directionId && spec && directionId !== spec.selectedDirectionId);
+  const isDifferentTopo = Boolean(validTopo && spec && validTopo !== spec.topology);
+  if (spec && (isDifferentDirection || isDifferentTopo)) {
     const match = directionId ? spec.candidates.find((c) => c.id === directionId) ?? null : null;
     if (match || validTopo) {
       return buildInteractivePrototypeHtml({
@@ -3632,16 +4162,20 @@ export function renderFigmaSvgForDirection(params: {
   if (!spec || spec.mode === 'none') return null;
   const validTopo =
     topology && topology in INTERACTION_TOPOLOGIES ? (topology as InteractionTopologyId) : null;
-  const match = directionId ? spec.candidates.find((c) => c.id === directionId) ?? null : null;
-  if (match || validTopo) {
-    return buildFigmaExportSvg({
-      projectName,
-      requirement,
-      spec,
-      prototypeHtml: readDesignPrototypeHtml(workspacePath),
-      directionOverride: match,
-      topologyOverride: validTopo,
-    });
+  const isDifferentDirection = Boolean(directionId && directionId !== spec.selectedDirectionId);
+  const isDifferentTopo = Boolean(validTopo && validTopo !== spec.topology);
+  if (isDifferentDirection || isDifferentTopo) {
+    const match = directionId ? spec.candidates.find((c) => c.id === directionId) ?? null : null;
+    if (match || validTopo) {
+      return buildFigmaExportSvg({
+        projectName,
+        requirement,
+        spec,
+        prototypeHtml: readDesignPrototypeHtml(workspacePath),
+        directionOverride: match,
+        topologyOverride: validTopo,
+      });
+    }
   }
   const savedAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
   if (fs.existsSync(savedAbs)) {
@@ -3740,6 +4274,9 @@ export function selectDesignDirectionForWorkspace(params: {
 
   const topoName = INTERACTION_TOPOLOGIES[spec.topology ?? 'kanban'].name;
   spec.generatedAt = new Date().toISOString();
+  spec.authoredBy = 'deterministic-engine';
+  spec.customPrototypeImported = false;
+  spec.customFigmaSvgImported = false;
   spec.summary = activeDir
     ? `已锁定「${activeDir.name}」· ${topoName} + ${spec.aestheticElements.length} 个模块化原语 + ${spec.motionProfile.name}`
     : `已更新拓扑（${topoName}）、原语（${spec.aestheticElements.length} 个）与动效（${spec.motionProfile.name}）`;
@@ -3757,7 +4294,10 @@ export function selectDesignDirectionForWorkspace(params: {
     spec.prototypeFile = DESIGN_PROTOTYPE_REL;
   }
 
-  const contract = writeDesignContractFiles(workspacePath, spec, projectName, { requirement });
+  const contract = writeDesignContractFiles(workspacePath, spec, projectName, {
+    requirement,
+    preserveCustomFigmaSvg: false,
+  });
   spec.tokensCssFile = contract.tokensCssFile;
   spec.designMdFile = contract.designMdFile;
   spec.figmaSvgFile = contract.figmaSvgFile;

@@ -1,0 +1,667 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runAcceptanceScenarios } from '../src/core/acceptance-runner.js';
+import { buildAdversarialReviewPrompt, runDeterministicAdversarialAudit } from '../src/core/code-reviewer.js';
+import { LivePreviewManager } from '../src/core/preview-manager.js';
+import {
+  inspectPrototypeStaticIntegrity,
+  prepareSandboxedPrototypeHtml,
+  promoteDesignPrototypeToPublic,
+  stripSandboxedPrototypeInjections,
+} from '../src/core/design-system.js';
+import { runIncrementalMutationTesting } from '../src/core/mutation-tester.js';
+import { buildProjectAgentsCharter } from '../src/core/profiles/engineering-charter.js';
+import {
+  BACKEND_FRAMEWORKS,
+  DATABASE_CHOICES,
+  FRONTEND_FRAMEWORKS,
+  UI_LIBRARIES,
+  normalizeStackPreferences,
+  resolveFrameworkPlan,
+} from '../src/core/profiles/framework-catalog.js';
+import { buildMotionKitCss, buildMotionKitJs } from '../src/core/profiles/motion-kit-template.js';
+import { buildUiKitCss, buildUiKitJs } from '../src/core/profiles/ui-kit-template.js';
+import { webFullstackProfile } from '../src/core/profiles/web-fullstack.js';
+import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
+import { DeterministicRunner } from '../src/core/runners/deterministic-runner.js';
+import {
+  auditPrototypeToProductionParity,
+  comparePrototypeToProductionPixels,
+} from '../src/core/visual-qa.js';
+import { createForgeFlowServer } from '../src/server/index.js';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Dynamic Framework & Modular Architecture System', () => {
+  it('auto-infers diverse frontend, backend, and database combinations from requirement text', () => {
+    const vueFastapi = resolveFrameworkPlan({
+      requirement: '用 Vue 3 和 Python FastAPI + PostgreSQL 构建企业数据分析工作台',
+      targetType: 'web',
+    });
+    expect(vueFastapi.frontend.id).toBe('vue3-vite');
+    expect(vueFastapi.uiLibrary.id).toBe('shadcn-vue');
+    expect(vueFastapi.backend.id).toBe('python-fastapi');
+    expect(vueFastapi.database.id).toBe('postgresql');
+    expect(vueFastapi.isStaticMockOnly).toBe(false);
+    expect(vueFastapi.inferred).toEqual({
+      frontend: true,
+      backend: true,
+      database: true,
+      uiLibrary: true,
+    });
+
+    const reactHono = resolveFrameworkPlan({
+      requirement: 'Build a modern SaaS with React, shadcn, and Hono edge API',
+      targetType: 'web',
+    });
+    expect(reactHono.frontend.id).toBe('react-vite');
+    expect(reactHono.backend.id).toBe('hono-ts');
+    expect(reactHono.database.id).toBe('sqlite');
+
+    const staticShowcase = resolveFrameworkPlan({
+      requirement: '做一个极简品牌展示官网，纯前端不要后端，数据可以 mock',
+      targetType: 'web',
+    });
+    expect(staticShowcase.backend.id).toBe('static-mock');
+    expect(staticShowcase.database.id).toBe('none-mock');
+    expect(staticShowcase.isStaticMockOnly).toBe(true);
+
+    const apiOnly = resolveFrameworkPlan({
+      requirement: '高并发结算网关，使用 Go Gin',
+      targetType: 'api',
+    });
+    expect(apiOnly.frontend.id).toBe('none');
+    expect(apiOnly.backend.id).toBe('go-gin');
+
+    const mobileDefault = resolveFrameworkPlan({
+      requirement: '习惯打卡移动端 App',
+      targetType: 'mobile',
+    });
+    expect(mobileDefault.frontend.id).toBe('expo-rn');
+  });
+
+  it('normalizes stackPreferences safely and prioritizes explicit user overrides over text cues', () => {
+    expect(normalizeStackPreferences(null)).toBeNull();
+    expect(
+      normalizeStackPreferences({
+        frontendFramework: 'auto',
+        backendFramework: 'auto',
+        database: 'auto',
+      })
+    ).toBeNull();
+    expect(
+      normalizeStackPreferences({
+        frontendFramework: 'invalid-fw' as never,
+        backendFramework: 'fastify-ts',
+      })
+    ).toEqual({
+      frontendFramework: 'auto',
+      backendFramework: 'fastify-ts',
+      database: 'auto',
+      uiLibrary: 'auto',
+    });
+
+    const overridden = resolveFrameworkPlan({
+      requirement: '用 React 和 Express 做一个看板',
+      targetType: 'web',
+      preferences: {
+        frontendFramework: 'astro-islands',
+        uiLibrary: 'none',
+        backendFramework: 'go-gin',
+        database: 'postgresql',
+      },
+    });
+    expect(overridden.frontend.id).toBe('astro-islands');
+    expect(overridden.uiLibrary.id).toBe('none');
+    expect(overridden.usesBuiltinUiKit).toBe(false);
+    expect(overridden.backend.id).toBe('go-gin');
+    expect(overridden.database.id).toBe('postgresql');
+    expect(overridden.inferred).toEqual({
+      frontend: false,
+      backend: false,
+      database: false,
+      uiLibrary: false,
+    });
+  });
+
+  it('injects dynamic framework modular boundaries into AGENTS.md and S1/S2/S4 stage prompts', async () => {
+    const ws = createTempDir('ff-fw-charter-');
+    const prefs = {
+      frontendFramework: 'vue3-vite' as const,
+      backendFramework: 'hono-ts' as const,
+      database: 'postgresql' as const,
+    };
+
+    const charter = buildProjectAgentsCharter(
+      {
+        projectName: 'Aurora Console',
+        slug: 'aurora-console',
+        requirement: '构建多团队研发度量看板',
+        stackPreferences: prefs,
+      },
+      'web'
+    );
+    expect(charter).toContain('Selected Stack Blueprint');
+    expect(charter).toContain('Vue 3 (<script setup>)');
+    expect(charter).toContain('Hono + TypeScript + Zod');
+    expect(charter).toContain('PostgreSQL');
+    expect(charter).toContain('composables/');
+
+    const s1Prompt = buildStagePrompt({
+      role: 'product-analyst',
+      stageId: 'S1_PRD_STACK',
+      projectName: 'Aurora Console',
+      slug: 'aurora-console',
+      requirement: '构建多团队研发度量看板',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      stackPreferences: prefs,
+      workspacePath: ws,
+    });
+    expect(s1Prompt).toContain('Dynamic Stack: Vue 3 + shadcn-vue + Hono + PostgreSQL');
+    expect(s1Prompt).toContain('Dynamic Framework, UI Library & Modular Architecture Plan');
+
+    const s4StaticPrompt = buildStagePrompt({
+      role: 'fullstack-coder',
+      stageId: 'S4_BUILD_HEAL',
+      projectName: 'Brand Site',
+      slug: 'brand-site',
+      requirement: '展示智能硬件产品特性',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      stackPreferences: {
+        frontendFramework: 'vanilla-esm',
+        backendFramework: 'static-mock',
+        database: 'none-mock',
+      },
+      workspacePath: ws,
+    });
+    expect(s4StaticPrompt).toContain('Static/Mock Showcase Priority');
+    expect(s4StaticPrompt).toContain('public/adapters/mock-*-repository.js');
+
+    // DeterministicRunner writes resolved framework IDs into .pipeline/stack.json and code-reviewer respects static-mock
+    const runner = new DeterministicRunner();
+    await runner.runTask({
+      role: 'product-analyst',
+      stageId: 'S1_PRD_STACK',
+      projectName: 'Brand Site',
+      slug: 'brand-site',
+      requirement: '展示智能硬件产品特性',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      stackPreferences: {
+        frontendFramework: 'vanilla-esm',
+        backendFramework: 'static-mock',
+        database: 'none-mock',
+      },
+      workspacePath: ws,
+    });
+    const stackJson = JSON.parse(fs.readFileSync(path.join(ws, '.pipeline/stack.json'), 'utf8')) as {
+      frontendFramework: string;
+      backendFramework: string;
+      databaseChoice: string;
+    };
+    expect(stackJson.frontendFramework).toBe('vanilla-esm');
+    expect(stackJson.backendFramework).toBe('static-mock');
+    expect(stackJson.databaseChoice).toBe('none-mock');
+
+    const reviewPrompt = buildAdversarialReviewPrompt(ws);
+    expect(reviewPrompt).toContain('STATIC / MOCK-DATA WEB SHOWCASE');
+  });
+
+  it('persists and updates stackPreferences via HTTP API and exposes frameworkCatalog on /api/meta', async () => {
+    const tmp = createTempDir('ff-fw-api-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(tmp, 'test.sqlite'),
+      workspacesRoot: path.join(tmp, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+
+    await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const addr = app.server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind ephemeral port');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const metaRes = await fetch(`${baseUrl}/api/meta`);
+      expect(metaRes.status).toBe(200);
+      const meta = (await metaRes.json()) as {
+        frameworkCatalog: {
+          frontend: { id: string }[];
+          backend: { id: string }[];
+          database: { id: string }[];
+          uiLibraries: { id: string }[];
+        };
+      };
+      expect(meta.frameworkCatalog.frontend.length).toBe(FRONTEND_FRAMEWORKS.length);
+      expect(meta.frameworkCatalog.backend.length).toBe(BACKEND_FRAMEWORKS.length);
+      expect(meta.frameworkCatalog.database.length).toBe(DATABASE_CHOICES.length);
+      expect(meta.frameworkCatalog.uiLibraries.length).toBe(UI_LIBRARIES.length);
+
+      const createRes = await fetch(`${baseUrl}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dynamic Stack App',
+          requirement: '做一个高质感交互产品官网',
+          requestedProfileId: 'web-fullstack',
+          runnerId: 'builtin-sandbox',
+          autoStart: false,
+          stackPreferences: {
+            frontendFramework: 'vue3-vite',
+            uiLibrary: 'naive-ui',
+            backendFramework: 'python-fastapi',
+            database: 'postgresql',
+          },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        project: { id: string; stackPreferences: Record<string, string> | null };
+      };
+      expect(created.project.stackPreferences).toEqual({
+        frontendFramework: 'vue3-vite',
+        uiLibrary: 'naive-ui',
+        backendFramework: 'python-fastapi',
+        database: 'postgresql',
+      });
+
+      const patchRes = await fetch(`${baseUrl}/api/projects/${created.project.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          stackPreferences: {
+            frontendFramework: 'react-vite',
+            uiLibrary: 'shadcn-ui',
+            backendFramework: 'static-mock',
+            database: 'none-mock',
+          },
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as {
+        project: { stackPreferences: Record<string, string> | null };
+      };
+      expect(patched.project.stackPreferences).toEqual({
+        frontendFramework: 'react-vite',
+        uiLibrary: 'shadcn-ui',
+        backendFramework: 'static-mock',
+        database: 'none-mock',
+      });
+
+      const resetRes = await fetch(`${baseUrl}/api/projects/${created.project.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ stackPreferences: null }),
+      });
+      expect(resetRes.status).toBe(200);
+      const reset = (await resetRes.json()) as {
+        project: { stackPreferences: Record<string, string> | null };
+      };
+      expect(reset.project.stackPreferences).toBeNull();
+    } finally {
+      await app.gracefulShutdown('test');
+    }
+  });
+
+  it('prevents XML <search>/<replace> and stray patch-prose corruption inside <<<FILE>>> blocks', () => {
+    const xmlWrapped = [
+      'SUMMARY: patch script tag',
+      '<<<FILE: public/index.html>>>',
+      '<search>',
+      '  <script src="/old.js"></script>',
+      '</search>',
+      '<replace>',
+      '  <script type="module" src="/app.js"></script>',
+      '</replace>',
+      '<<<END_FILE>>>',
+    ].join('\n');
+    const parsed = parseStructuredJson(xmlWrapped);
+    expect(parsed.files).toHaveLength(0);
+    expect(parsed.patches).toHaveLength(1);
+    expect(parsed.patches[0]?.path).toBe('public/index.html');
+    expect(parsed.patches[0]?.edits[0]?.search).toContain('<script src="/old.js"></script>');
+    expect(parsed.patches[0]?.edits[0]?.replace).toContain('<script type="module" src="/app.js"></script>');
+
+    const strayProse = [
+      'SUMMARY: oops',
+      '<<<FILE: public/index.html>>>',
+      'SEARCH/REPLACE block outside of <<<FILE>>> failed',
+      '<<<END_FILE>>>',
+    ].join('\n');
+    expect(() => parseStructuredJson(strayProse)).toThrow(/CORRUPTED_CONFLICT_MARKERS/);
+  });
+
+  it('prevents [data-ff-reveal] opacity:0 traps, skips orphan prototype scripts in audit, and mutates frontend domain on static-mock apps', async () => {
+    const ws = createTempDir('ff-root-cause-regressions-');
+
+    // 1. Motion kit self-boots 1:1 with S2 preview, reveals both .is-revealed and .in, and guards bare + html.js-anim opacity:0
+    expect(buildMotionKitCss()).toContain('html [data-ff-reveal].in');
+    expect(buildMotionKitJs()).toContain("classList.add('is-revealed', 'in')");
+    expect(buildMotionKitJs()).toContain('autoBootMotionKit');
+
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-prototype.html'),
+      `<!doctype html><html><head><style>[data-ff-reveal]{opacity:0;transform:translateY(16px)}html.js-anim [data-ff-reveal]:not(.in){opacity:0}</style></head><body><section data-ff-reveal>Hero</section><script>document.body.innerHTML = '<span>demo</span>';</script></body></html>`,
+      'utf8'
+    );
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.promoted).toBe(true);
+    const promotedHtml = fs.readFileSync(path.join(ws, 'public/index.html'), 'utf8');
+    expect(promotedHtml).toContain('<script type="module" src="/motion-kit.js"></script>');
+    expect(promotedHtml.indexOf('/motion-kit.js')).toBeLessThan(promotedHtml.indexOf('/app.js'));
+    const promotedCss = fs.readFileSync(path.join(ws, 'public/styles.css'), 'utf8');
+    expect(promotedCss).toContain('html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible)');
+    expect(promotedCss).toContain('html.js-anim [data-ff-reveal]:not(.in):not(.is-revealed)');
+    expect(fs.existsSync(path.join(ws, 'public/prototype-runtime.js'))).toBe(true);
+
+    // 2. Once S4 removes prototype-runtime.js from public/index.html, deterministic audit ignores the orphan file
+    fs.writeFileSync(
+      path.join(ws, 'public/index.html'),
+      '<!doctype html><html><body><main id="app"></main><script type="module" src="/app.js"></script></body></html>',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(ws, 'public/app.js'), 'export const ok = true;\n', 'utf8');
+    const findings = runDeterministicAdversarialAudit(ws);
+    expect(findings.some((f) => f.file === 'public/prototype-runtime.js')).toBe(false);
+
+    // 3. Static-mock mutation testing targets public/domain/*.js instead of unused src/domain.mjs
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'public/domain'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/stack.json'),
+      JSON.stringify({ backendFramework: 'static-mock' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'src/domain.mjs'),
+      'export function unused(x) { if (!x) return false; return true; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'public/domain/swap.js'),
+      'export function isValidAmount(n, enabled) { if (!enabled) return false; return n >= 1; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'tests/acceptance.test.mjs'),
+      `import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { isValidAmount } from '../public/domain/swap.js';\ntest('validates amount', () => { assert.equal(isValidAmount(5, false), false); assert.equal(isValidAmount(0, true), false); assert.equal(isValidAmount(1, true), true); });\n`,
+      'utf8'
+    );
+    const { report } = await runIncrementalMutationTesting(ws, 'node --test tests/acceptance.test.mjs', 2);
+    expect(report.totalMutants).toBeGreaterThan(0);
+    expect(report.details.every((d) => d.file === 'public/domain/swap.js')).toBe(true);
+    expect(report.scorePercent).toBe(100);
+    expect(report.passed).toBe(true);
+
+    // 4. Chinese static-mock stack.json without public/domain/*.js never mutates unused src/domain.mjs
+    const cnStaticWs = createTempDir('ff-cn-static-mock-');
+    fs.mkdirSync(path.join(cnStaticWs, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(cnStaticWs, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cnStaticWs, '.pipeline/stack.json'),
+      JSON.stringify({ backendFramework: '纯前端 Mock 适配器（无后端服务）' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(cnStaticWs, 'src/domain.mjs'),
+      'export function unused(x) { if (!x) return false; return true; }\n',
+      'utf8'
+    );
+    const cnMut = await runIncrementalMutationTesting(cnStaticWs, 'node -e "process.exit(0)"', 2);
+    expect(cnMut.report.totalMutants).toBe(0);
+    expect(cnMut.report.passed).toBe(true);
+
+    // 5. acceptance-runner supports expectStatusOneOf, expectTextContains, and expectHeaders cleanly
+    const apiWs = createTempDir('ff-api-assert-');
+    fs.mkdirSync(path.join(apiWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(apiWs, '.pipeline/acceptance-scenarios.json'),
+      JSON.stringify({
+        version: 1,
+        scenarios: [
+          {
+            id: 'static-delivery-rules',
+            title: 'Multi-status & header assertions',
+            kind: 'api',
+            steps: [
+              {
+                action: 'api_assert',
+                method: 'GET',
+                path: '/',
+                expectStatus: 200,
+                expectTextContains: 'NovaX',
+                expectHeaders: { 'x-frame-options': 'DENY' },
+              },
+              {
+                action: 'api_assert',
+                method: 'GET',
+                path: '/%2e%2e/src/server.mjs',
+                expectStatusOneOf: [400, 404],
+              },
+            ],
+          },
+        ],
+      }),
+      'utf8'
+    );
+    const srv = http.createServer((req, res) => {
+      if ((req.url ?? '') === '/') {
+        res.writeHead(200, { 'content-type': 'text/html', 'x-frame-options': 'DENY' });
+        res.end('<h1>NovaX</h1>');
+        return;
+      }
+      if ((req.url ?? '').includes('%2e%2e')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid request path' }));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const res = await runAcceptanceScenarios(apiWs, `http://127.0.0.1:${port}`);
+      expect(res.results).toHaveLength(1);
+      expect(res.results[0]?.passed).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('dynamically toggles built-in UI/Icon kit and enforces S2 static & S5 pixel-level design fidelity', async () => {
+    // 1. Dynamic opt-in vs opt-out of built-in UI/Icon kit in scaffold
+    const wsWithUi = createTempDir('ff-ui-kit-on-');
+    webFullstackProfile.scaffold(wsWithUi, {
+      projectName: 'With UI Kit',
+      slug: 'with-ui-kit',
+      requirement: '做一个极简产品官网',
+      stackPreferences: { uiLibrary: 'forgeflow-ui' },
+    });
+    expect(fs.existsSync(path.join(wsWithUi, 'public/ui-kit.css'))).toBe(true);
+    expect(fs.existsSync(path.join(wsWithUi, 'public/ui-kit.js'))).toBe(true);
+    expect(buildUiKitCss()).toContain('.ff-btn-primary');
+    expect(buildUiKitJs()).toContain('ffIcon');
+
+    const wsNoUi = createTempDir('ff-ui-kit-off-');
+    webFullstackProfile.scaffold(wsNoUi, {
+      projectName: 'No UI Kit',
+      slug: 'no-ui-kit',
+      requirement: '做一个极简产品官网',
+      stackPreferences: { uiLibrary: 'none' },
+    });
+    expect(fs.existsSync(path.join(wsNoUi, 'public/ui-kit.css'))).toBe(false);
+    expect(fs.existsSync(path.join(wsNoUi, 'public/ui-kit.js'))).toBe(false);
+
+    // 2. S2 sandboxed preview auto-inlines UI kit when used & strips cleanly on round-trip export
+    const protoRaw =
+      '<!doctype html><html><head><title>Demo</title></head><body><button class="ff-btn ff-btn-primary"><i data-ff-icon="shield-check"></i>Go</button></body></html>';
+    const sandboxed = prepareSandboxedPrototypeHtml(wsWithUi, protoRaw);
+    expect(sandboxed).toContain('id="ff-ui-kit-css"');
+    expect(sandboxed).toContain('id="ff-ui-kit-runtime"');
+    const stripped = stripSandboxedPrototypeInjections(sandboxed);
+    expect(stripped).not.toContain('id="ff-ui-kit-css"');
+    expect(stripped).not.toContain('id="ff-ui-kit-runtime"');
+
+    // 3. S2 static integrity catches unclosed attribute quotes & DOM-ID function shadowing
+    const brokenProto = `<!doctype html><html><body>
+      <div class="kpi-mini><strong>0</strong></div>
+      <button id="submitTrade">Go</button>
+      <script>function submitTrade(){} submitTrade.addEventListener('click', submitTrade);</script>
+    </body></html>`;
+    const integrity = inspectPrototypeStaticIntegrity(brokenProto);
+    expect(integrity.valid).toBe(false);
+    expect(integrity.hasFatalSyntaxOrTagError).toBe(true);
+    expect(integrity.violations.some((v) => v.includes('引号未闭合'))).toBe(true);
+    expect(integrity.violations.some((v) => v.includes('submitTrade'))).toBe(true);
+
+    // 4. S5 parity gate catches dropped 3D stage AND pixel drift between real PNGs
+    const parityWs = createTempDir('ff-parity-pixel-');
+    fs.mkdirSync(path.join(parityWs, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(parityWs, 'public'), { recursive: true });
+    fs.writeFileSync(
+      path.join(parityWs, '.pipeline/design-prototype.html'),
+      '<!doctype html><html><body><h1>NovaX</h1><canvas id="stage" data-ff-webgl="prism"></canvas></body></html>',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(parityWs, 'public/index.html'),
+      '<!doctype html><html><body><h1>NovaX</h1><div id="stage"></div></body></html>',
+      'utf8'
+    );
+    const findings = auditPrototypeToProductionParity(parityWs, { forceCheck: true });
+    expect(findings.some((f) => f.severity === 'critical' && f.title.includes('3D WebGL'))).toBe(true);
+
+    // Build two valid 32x32 uncompressed-IDAT PNGs (solid dark vs solid white) to test comparePrototypeToProductionPixels
+    const zlib = await import('node:zlib');
+    const makeSolidPng = (r: number, g: number, b: number) => {
+      const w = 32;
+      const h = 32;
+      const raw = Buffer.alloc(h * (1 + w * 3));
+      for (let y = 0; y < h; y += 1) {
+        const row = y * (1 + w * 3);
+        raw[row] = 0;
+        for (let x = 0; x < w; x += 1) {
+          raw[row + 1 + x * 3] = r;
+          raw[row + 1 + x * 3 + 1] = g;
+          raw[row + 1 + x * 3 + 2] = b;
+        }
+      }
+      const crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i += 1) {
+        let c = i;
+        for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[i] = c >>> 0;
+      }
+      const chunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const tb = Buffer.from(type, 'ascii');
+        const body = Buffer.concat([tb, data]);
+        let crc = 0xffffffff;
+        for (const byte of body) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+        return Buffer.concat([len, body, crcBuf]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2; // RGB
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk('IHDR', ihdr),
+        chunk('IDAT', zlib.deflateSync(raw)),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+    const pngA = path.join(parityWs, '.pipeline/design-prototype-preview.png');
+    const pngB = path.join(parityWs, '.pipeline/web-desktop-screenshot.png');
+    fs.writeFileSync(pngA, makeSolidPng(15, 18, 24));
+    fs.writeFileSync(pngB, makeSolidPng(15, 18, 24));
+    const identical = comparePrototypeToProductionPixels(pngA, pngB);
+    expect(identical?.fidelityPercent).toBe(100);
+
+    fs.writeFileSync(pngB, makeSolidPng(245, 245, 245));
+    const drifted = comparePrototypeToProductionPixels(pngA, pngB);
+    expect(drifted?.diffPercent).toBe(100);
+    expect(drifted?.fidelityPercent).toBe(0);
+    const driftFindings = auditPrototypeToProductionParity(parityWs, { forceCheck: true });
+    expect(driftFindings.some((f) => f.severity === 'critical' && f.title.includes('像素差异过大'))).toBe(true);
+  });
+
+  it('prevents HTTP 304 body corruption and injects sandbox localStorage shim in LivePreviewManager', async () => {
+    const upstream = http.createServer((req, res) => {
+      if (req.headers['if-none-match'] === '"v1"') {
+        res.writeHead(304, { etag: '"v1"' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', etag: '"v1"' });
+      res.end('<!doctype html><html><head><title>Preview</title></head><body><script type="module" src="/app.js"></script></body></html>');
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const preview = new LivePreviewManager();
+    // Register synthetic upstream entry via proxy server
+    (preview as unknown as { active: Map<string, unknown> }).active.set('run-304', {
+      info: {
+        runId: 'run-304',
+        active: true,
+        previewUrl: '/preview/run-304/',
+        port: upstreamPort,
+        startedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      app: {
+        port: upstreamPort,
+        close: async () => {},
+      },
+      accessKey: 'test-key-123',
+      expireTimer: setTimeout(() => {}, 60_000).unref(),
+    });
+
+    const proxy = http.createServer((req, res) => {
+      preview.proxyHttpRequest('run-304', req.url || '/', req, res);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+      // Even when browser sends If-None-Match, proxy strips it and returns valid rewritten 200 HTML with localStorage shim
+      const res = await fetch(`http://127.0.0.1:${proxyPort}/`, {
+        headers: { 'if-none-match': '"v1"' },
+      });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('localStorage');
+      expect(html).toContain('src="/preview/run-304/app.js"');
+    } finally {
+      await preview.stopAll();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+});

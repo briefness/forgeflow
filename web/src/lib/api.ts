@@ -74,6 +74,38 @@ export interface MetaPayload {
     motionPresets: MotionProfile[];
     topologies?: InteractionTopologyMeta[];
   };
+  frameworkCatalog?: {
+    frontend: {
+      id: string;
+      name: string;
+      shortName: string;
+      tagline: string;
+      bestFor: string;
+      moduleLayout: string;
+    }[];
+    backend: {
+      id: string;
+      name: string;
+      shortName: string;
+      tagline: string;
+      bestFor: string;
+      moduleLayout: string;
+    }[];
+    database: {
+      id: string;
+      name: string;
+      shortName: string;
+      tagline: string;
+    }[];
+    uiLibraries?: {
+      id: string;
+      name: string;
+      shortName: string;
+      tagline: string;
+      bestFor: string;
+      usesBuiltinUiKit: boolean;
+    }[];
+  };
   queue: QueueStatus;
   teamAuthActive: boolean;
   currentUser: AuthenticatedActor;
@@ -499,6 +531,9 @@ export const api = {
     designMode: DesignMode;
     designSpec: DesignSpec | null;
     hasDesignPrototype: boolean;
+    hasFigmaSvg: boolean;
+    hasFigmaTokens: boolean;
+    hasDesignTokensCss: boolean;
     designRefs: DesignReferenceAsset[];
   }> {
     return request(`/api/projects/${encodeURIComponent(projectId)}/design`);
@@ -511,6 +546,9 @@ export const api = {
     designMode: DesignMode;
     designSpec: DesignSpec;
     hasDesignPrototype: boolean;
+    hasFigmaSvg: boolean;
+    hasFigmaTokens: boolean;
+    hasDesignTokensCss: boolean;
     designRefs: DesignReferenceAsset[];
   }> {
     return request(`/api/projects/${encodeURIComponent(projectId)}/design`, {
@@ -518,6 +556,45 @@ export const api = {
       body: JSON.stringify(payload),
       timeoutMs: 30_000,
     });
+  },
+
+  projectDesignArtifactUrl(
+    projectId: string,
+    kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md',
+    options?: { rev?: string | number | null; download?: boolean; raw?: boolean }
+  ): string {
+    const base = `/api/projects/${encodeURIComponent(projectId)}/design/artifacts/${encodeURIComponent(kind)}`;
+    const params = new URLSearchParams();
+    if (options?.rev !== undefined && options?.rev !== null && options?.rev !== '') {
+      params.set('v', String(options.rev));
+    }
+    if (options?.download) params.set('download', '1');
+    if (options?.raw) params.set('raw', '1');
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
+  },
+
+  async fetchProjectDesignArtifactText(
+    projectId: string,
+    kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md',
+    options?: { raw?: boolean }
+  ): Promise<string> {
+    const url = api.projectDesignArtifactUrl(projectId, kind, {
+      raw: options?.raw,
+      rev: Date.now(),
+    });
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      headers: { 'x-forgeflow-request': '1' },
+    });
+    if (!res.ok) {
+      throw new Error(`读取设计稿产物失败 (${res.status})`);
+    }
+    return res.text();
+  },
+
+  projectDesignRefUrl(projectId: string, filename: string): string {
+    return `/api/projects/${encodeURIComponent(projectId)}/design-refs/${encodeURIComponent(filename)}`;
   },
 
   designPrototypeUrl(

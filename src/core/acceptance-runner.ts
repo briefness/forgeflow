@@ -15,6 +15,7 @@ export type AcceptanceStep =
   | { action: 'goto'; path: string; note?: string }
   | { action: 'fill'; selector: string; value: string; note?: string }
   | { action: 'select'; selector: string; value: string; note?: string }
+  | { action: 'select_option'; selector: string; value: string; note?: string }
   | { action: 'click'; selector: string; note?: string }
   | { action: 'wait_for'; selector?: string; text?: string; timeoutMs?: number; note?: string }
   | { action: 'reload'; note?: string }
@@ -28,7 +29,11 @@ export type AcceptanceStep =
       path: string;
       headers?: Record<string, string>;
       body?: unknown;
-      expectStatus: number;
+      expectStatus?: number | number[];
+      expectStatusOneOf?: number[];
+      expectStatuses?: number[];
+      expectTextContains?: string;
+      expectHeaders?: Record<string, string>;
       expectJsonContains?: Record<string, unknown>;
       saveJsonPath?: { from: string; as: string };
       note?: string;
@@ -221,6 +226,7 @@ function describeStep(step: AcceptanceStep, vars: Record<string, string>): strin
     case 'fill':
       return `输入 ${step.selector} = "${interpolateString(step.value, vars).slice(0, 40)}"`;
     case 'select':
+    case 'select_option':
       return `选择 ${step.selector} = "${interpolateString(step.value, vars)}"`;
     case 'click':
       return `点击 ${interpolateString(step.selector, vars)}`;
@@ -236,8 +242,10 @@ function describeStep(step: AcceptanceStep, vars: Record<string, string>): strin
       return `断言元素/文本不存在 (${step.selector ?? step.text ?? ''})`;
     case 'assert_value':
       return `断言输入值 ${step.selector} === "${interpolateString(step.equals, vars)}"`;
-    case 'api_assert':
-      return `业务接口 ${step.method} ${interpolateString(step.path, vars)} -> 期望 HTTP ${step.expectStatus}`;
+    case 'api_assert': {
+      const allowed = resolveExpectedHttpStatuses(step);
+      return `业务接口 ${step.method} ${interpolateString(step.path, vars)} -> 期望 HTTP ${allowed.join('/')}`;
+    }
     case 'screenshot':
       return `截取关键节点图 ${step.name}`;
   }
@@ -278,6 +286,24 @@ function resolveStagingOnlyUrl(rawPathOrUrl: string, baseUrl: string): string {
   return `${baseUrl}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
 }
 
+function resolveExpectedHttpStatuses(
+  step: Extract<AcceptanceStep, { action: 'api_assert' }>
+): number[] {
+  const candidates: unknown[] = [];
+  if (Array.isArray(step.expectStatus)) candidates.push(...step.expectStatus);
+  else if (typeof step.expectStatus === 'number') candidates.push(step.expectStatus);
+  if (Array.isArray(step.expectStatusOneOf)) candidates.push(...step.expectStatusOneOf);
+  if (Array.isArray(step.expectStatuses)) candidates.push(...step.expectStatuses);
+  const valid = [
+    ...new Set(
+      candidates
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n >= 100 && n < 600)
+    ),
+  ];
+  return valid.length > 0 ? valid : [200];
+}
+
 async function executeApiAssertStep(
   step: Extract<AcceptanceStep, { action: 'api_assert' }>,
   baseUrl: string,
@@ -306,10 +332,28 @@ async function executeApiAssertStep(
   });
 
   const rawText = await res.text();
-  if (res.status !== step.expectStatus) {
+  const allowedStatuses = resolveExpectedHttpStatuses(step);
+  if (!allowedStatuses.includes(res.status)) {
     throw new Error(
-      `期望 HTTP ${step.expectStatus}，实际返回 ${res.status} (${rawText.slice(0, 220)})`
+      `期望 HTTP ${allowedStatuses.join(' / ')}，实际返回 ${res.status} (${rawText.slice(0, 220)})`
     );
+  }
+
+  if (step.expectTextContains) {
+    const wanted = interpolateString(step.expectTextContains, vars);
+    if (!rawText.includes(wanted)) {
+      throw new Error(`响应正文未包含期望内容 "${wanted}"`);
+    }
+  }
+
+  if (step.expectHeaders) {
+    for (const [hdrKey, expectedVal] of Object.entries(step.expectHeaders)) {
+      const actual = res.headers.get(hdrKey) ?? '';
+      const wanted = interpolateString(expectedVal, vars);
+      if (!actual.toLowerCase().includes(wanted.toLowerCase())) {
+        throw new Error(`响应头 ${hdrKey} 期望包含 "${wanted}"，实际为 "${actual || '(missing)'}"`);
+      }
+    }
   }
 
   let parsedJson: unknown = null;
@@ -628,7 +672,8 @@ async function runBrowserScenario(
             if (!ok) throw new Error(`未找到可见且可输入元素：${sel}`);
             break;
           }
-          case 'select': {
+          case 'select':
+          case 'select_option': {
             const sel = interpolateString(step.selector, vars);
             const val = interpolateString(step.value, vars);
             const ok = await cdp.evaluate<boolean>(`(async () => {

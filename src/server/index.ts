@@ -37,6 +37,12 @@ import { bootWorkspaceServer } from '../core/runtime-verifier.js';
 import { runShadowTrafficReplay } from '../core/shadow-replay.js';
 import { ProductionWatchdog } from '../core/watchdog.js';
 import { getProfileById, listProfiles, recommendProfile } from '../core/profiles/registry.js';
+import {
+  BACKEND_FRAMEWORKS,
+  DATABASE_CHOICES,
+  FRONTEND_FRAMEWORKS,
+  UI_LIBRARIES,
+} from '../core/profiles/framework-catalog.js';
 import { RunnerRegistry } from '../core/runners/registry.js';
 import { isDockerAvailable } from '../core/sandbox.js';
 import {
@@ -153,6 +159,33 @@ const MIME_TYPES: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
 };
+
+function sanitizeDownloadFilename(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'download';
+}
+
+function sendCacheableBuffer(
+  req: IncomingMessage,
+  res: ServerResponse,
+  buf: Buffer,
+  headers: Record<string, string>
+): void {
+  const etag = `"${crypto.createHash('sha1').update(buf).digest('base64url')}"`;
+  const finalHeaders: Record<string, string> = {
+    ...headers,
+    etag,
+    'cache-control': headers['cache-control'] ?? 'private, no-cache',
+  };
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === etag) {
+    res.writeHead(304, finalHeaders);
+    res.end();
+    return;
+  }
+  finalHeaders['content-length'] = String(buf.length);
+  res.writeHead(200, finalHeaders);
+  res.end(buf);
+}
 
 function sendJson(
   res: ServerResponse,
@@ -558,6 +591,38 @@ export function createForgeFlowServer(options?: {
               motionPresets: listAllMotionPresets(),
               topologies: listAllInteractionTopologies(),
             },
+            frameworkCatalog: {
+              frontend: FRONTEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout }) => ({
+                id,
+                name,
+                shortName,
+                tagline,
+                bestFor,
+                moduleLayout,
+              })),
+              backend: BACKEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout }) => ({
+                id,
+                name,
+                shortName,
+                tagline,
+                bestFor,
+                moduleLayout,
+              })),
+              database: DATABASE_CHOICES.map(({ id, name, shortName, tagline }) => ({
+                id,
+                name,
+                shortName,
+                tagline,
+              })),
+              uiLibraries: UI_LIBRARIES.map(({ id, name, shortName, tagline, bestFor, usesBuiltinUiKit }) => ({
+                id,
+                name,
+                shortName,
+                tagline,
+                bestFor,
+                usesBuiltinUiKit,
+              })),
+            },
             queue: orchestrator.getQueueStatus(),
             teamAuthActive: auth.isTeamAuthActive(),
             currentUser: actor,
@@ -810,6 +875,58 @@ export function createForgeFlowServer(options?: {
             const updated = orchestrator.updateProjectDesign(projectId, body, actorTag);
             return sendJson(res, 200, updated);
           }
+        }
+
+        const projectDesignArtifactMatch = pathname.match(
+          /^\/api\/projects\/([^/]+)\/design\/artifacts\/(prototype|figma-svg|figma-tokens|tokens-css|design-md)$/
+        );
+        if (projectDesignArtifactMatch && method === 'GET') {
+          const projectId = decodeURIComponent(projectDesignArtifactMatch[1]!);
+          const kind = projectDesignArtifactMatch[2] as
+            | 'prototype'
+            | 'figma-svg'
+            | 'figma-tokens'
+            | 'tokens-css'
+            | 'design-md';
+          const wantDownload = url.searchParams.get('download') === '1';
+          const wantRaw = url.searchParams.get('raw') === '1';
+          const artifact = orchestrator.readProjectDesignArtifact(projectId, kind, {
+            raw: wantRaw,
+            rawDownload: wantDownload,
+          });
+          const buf = Buffer.from(artifact.content, 'utf8');
+          const headers: Record<string, string> = {
+            ...SECURITY_HEADERS,
+            'content-type': artifact.contentType,
+          };
+          if (kind === 'prototype') {
+            headers['x-frame-options'] = 'SAMEORIGIN';
+            headers['content-security-policy'] =
+              "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
+          } else if (kind === 'figma-svg') {
+            headers['x-frame-options'] = 'SAMEORIGIN';
+            headers['content-security-policy'] =
+              "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'";
+          }
+          if (wantDownload) {
+            headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(artifact.filename)}"`;
+          }
+          sendCacheableBuffer(req, res, buf, headers);
+          return;
+        }
+
+        const projectDesignRefMatch = pathname.match(
+          /^\/api\/projects\/([^/]+)\/design-refs\/([^/]+)$/
+        );
+        if (projectDesignRefMatch && method === 'GET') {
+          const projectId = decodeURIComponent(projectDesignRefMatch[1]!);
+          const filename = decodeURIComponent(projectDesignRefMatch[2]!);
+          const ref = orchestrator.readProjectDesignReference(projectId, filename);
+          sendCacheableBuffer(req, res, ref.buffer, {
+            ...SECURITY_HEADERS,
+            'content-type': ref.mimeType,
+          });
+          return;
         }
 
         // ---- Project Secrets (.env.local) ----
@@ -1212,14 +1329,11 @@ export function createForgeFlowServer(options?: {
             'content-security-policy':
               "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
             'content-type': 'text/html; charset=utf-8',
-            'cache-control': 'no-store',
-            'content-length': String(buf.length),
           };
           if (wantDownload) {
-            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-prototype.html"`;
+            headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(`forgeflow-${slug}-prototype.html`)}"`;
           }
-          res.writeHead(200, headers);
-          res.end(buf);
+          sendCacheableBuffer(req, res, buf, headers);
           return;
         }
 
@@ -1239,14 +1353,11 @@ export function createForgeFlowServer(options?: {
             'content-security-policy':
               "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
             'content-type': 'image/svg+xml; charset=utf-8',
-            'cache-control': 'no-store',
-            'content-length': String(buf.length),
           };
           if (wantDownload) {
-            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-figma.svg"`;
+            headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(`forgeflow-${slug}-figma.svg`)}"`;
           }
-          res.writeHead(200, headers);
-          res.end(buf);
+          sendCacheableBuffer(req, res, buf, headers);
           return;
         }
 
@@ -1263,14 +1374,11 @@ export function createForgeFlowServer(options?: {
           const headers: Record<string, string> = {
             ...SECURITY_HEADERS,
             'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-            'content-length': String(buf.length),
           };
           if (wantDownload) {
-            headers['content-disposition'] = `attachment; filename="forgeflow-${slug}-figma-tokens.json"`;
+            headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(`forgeflow-${slug}-figma-tokens.json`)}"`;
           }
-          res.writeHead(200, headers);
-          res.end(buf);
+          sendCacheableBuffer(req, res, buf, headers);
           return;
         }
 

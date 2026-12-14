@@ -5,6 +5,7 @@ import type { LoopGuardVerdict } from './anti-loop.js';
 import type { UserRecord, UserRole } from './auth.js';
 import type { ProjectCustomCommands } from './brownfield.js';
 import { normalizeDesignMode } from './design-system.js';
+import { normalizeStackPreferences } from './profiles/framework-catalog.js';
 import type { RunnerRuntimeConfig } from './runners/types.js';
 import type { SandboxMode } from './sandbox.js';
 import { decryptSecretValue, encryptSecretValue } from './security.js';
@@ -77,6 +78,7 @@ export class ForgeFlowDB {
         requirement TEXT NOT NULL,
         requested_profile_id TEXT NOT NULL,
         resolved_profile_id TEXT,
+        stack_preferences_json TEXT,
         workspace_path TEXT NOT NULL,
         runner_id TEXT NOT NULL,
         sandbox_mode TEXT NOT NULL DEFAULT 'host',
@@ -222,6 +224,7 @@ export class ForgeFlowDB {
       CREATE INDEX IF NOT EXISTS idx_incidents_project ON incidents(project_id, created_at);
     `);
 
+    this.ensureColumn('projects', 'stack_preferences_json', 'TEXT');
     this.ensureColumn('projects', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'host'");
     this.ensureColumn('projects', 'sandbox_image', 'TEXT');
     this.ensureColumn('projects', 'custom_commands_json', 'TEXT');
@@ -452,7 +455,7 @@ export class ForgeFlowDB {
     this.db
       .prepare(
         `INSERT INTO projects (
-          id, name, slug, requirement, requested_profile_id, resolved_profile_id,
+          id, name, slug, requirement, requested_profile_id, resolved_profile_id, stack_preferences_json,
           workspace_path, runner_id, sandbox_mode, sandbox_image, custom_commands_json, design_mode, webhook_url, repo_url,
           git_delivery_mode, canary_enabled, freeze_windows,
           mobile_test_target, mobile_device_endpoint, mobile_strict_real_device,
@@ -460,7 +463,7 @@ export class ForgeFlowDB {
           production_url, auto_rollback_on_incident, auto_hotfix_on_incident,
           created_by, max_repair_attempts, max_budget_usd,
           require_prd_gate, require_gate_1, require_test_gate, require_gate_2, status, latest_run_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         project.id,
@@ -469,6 +472,7 @@ export class ForgeFlowDB {
         project.requirement,
         project.requestedProfileId,
         project.resolvedProfileId,
+        project.stackPreferences ? JSON.stringify(project.stackPreferences) : null,
         project.workspacePath,
         project.runnerId,
         project.sandboxMode,
@@ -550,6 +554,7 @@ export class ForgeFlowDB {
         ProjectRecord,
         | 'name'
         | 'requirement'
+        | 'stackPreferences'
         | 'runnerId'
         | 'sandboxMode'
         | 'sandboxImage'
@@ -584,7 +589,7 @@ export class ForgeFlowDB {
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, requirement = ?, runner_id = ?, sandbox_mode = ?, sandbox_image = ?, custom_commands_json = ?, design_mode = ?, webhook_url = ?,
+         SET name = ?, requirement = ?, stack_preferences_json = ?, runner_id = ?, sandbox_mode = ?, sandbox_image = ?, custom_commands_json = ?, design_mode = ?, webhook_url = ?,
              repo_url = ?, git_delivery_mode = ?, canary_enabled = ?, freeze_windows = ?,
              mobile_test_target = ?, mobile_device_endpoint = ?,
              mobile_strict_real_device = ?, deploy_target = ?, deploy_endpoint = ?,
@@ -597,6 +602,13 @@ export class ForgeFlowDB {
       .run(
         patch.name ?? current.name,
         patch.requirement ?? current.requirement,
+        patch.stackPreferences !== undefined
+          ? patch.stackPreferences
+            ? JSON.stringify(normalizeStackPreferences(patch.stackPreferences))
+            : null
+          : current.stackPreferences
+            ? JSON.stringify(current.stackPreferences)
+            : null,
         patch.runnerId ?? current.runnerId,
         patch.sandboxMode ?? current.sandboxMode,
         patch.sandboxImage !== undefined ? patch.sandboxImage : current.sandboxImage,
@@ -1090,6 +1102,14 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRecord {
     requirement: String(r.requirement),
     requestedProfileId: String(r.requested_profile_id),
     resolvedProfileId: r.resolved_profile_id ? String(r.resolved_profile_id) : null,
+    stackPreferences: (() => {
+      if (!r.stack_preferences_json) return null;
+      try {
+        return normalizeStackPreferences(JSON.parse(String(r.stack_preferences_json)));
+      } catch {
+        return null;
+      }
+    })(),
     workspacePath: String(r.workspace_path),
     runnerId: String(r.runner_id),
     sandboxMode: (String(r.sandbox_mode || 'host') as SandboxMode),

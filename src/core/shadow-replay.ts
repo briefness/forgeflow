@@ -191,7 +191,7 @@ const MAX_PNG_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_PNG_DIMENSION = 4096;
 const MAX_PNG_INFLATED_BYTES = 64 * 1024 * 1024; // 64 MiB anti-zip-bomb ceiling
 
-function decodePngScanlines(filePath: string): {
+export function decodePngScanlines(filePath: string): {
   width: number;
   height: number;
   raw: Buffer;

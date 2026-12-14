@@ -12,6 +12,8 @@ import {
   buildMotionKitJs,
   buildWebglStageJs,
 } from './motion-kit-template.js';
+import { resolveFrameworkPlan } from './framework-catalog.js';
+import { buildUiKitCss, buildUiKitJs } from './ui-kit-template.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -931,10 +933,19 @@ export function createEmptyStateNode(text = '暂无记录，可在上方输入�
       )
     );
 
+    const fwPlan = resolveFrameworkPlan({
+      requirement: ctx.requirement,
+      targetType: 'web',
+      preferences: ctx.stackPreferences,
+    });
     written.push(writeFileEnsure(workspacePath, 'public/motion-kit.css', buildMotionKitCss()));
     written.push(writeFileEnsure(workspacePath, 'public/motion-kit.js', buildMotionKitJs()));
     written.push(writeFileEnsure(workspacePath, 'public/globe-3d.js', buildGlobe3dJs()));
     written.push(writeFileEnsure(workspacePath, 'public/webgl-stage.js', buildWebglStageJs()));
+    if (fwPlan.usesBuiltinUiKit) {
+      written.push(writeFileEnsure(workspacePath, 'public/ui-kit.css', buildUiKitCss()));
+      written.push(writeFileEnsure(workspacePath, 'public/ui-kit.js', buildUiKitJs()));
+    }
 
     written.push(
       writeFileEnsure(
@@ -1090,9 +1101,11 @@ const STATIC_ASSETS = Object.freeze({
   '/state.js': { file: 'state.js', type: 'text/javascript; charset=utf-8' },
   '/components.js': { file: 'components.js', type: 'text/javascript; charset=utf-8' },
   '/motion-kit.js': { file: 'motion-kit.js', type: 'text/javascript; charset=utf-8' },
+  '/ui-kit.js': { file: 'ui-kit.js', type: 'text/javascript; charset=utf-8' },
   '/globe-3d.js': { file: 'globe-3d.js', type: 'text/javascript; charset=utf-8' },
   '/webgl-stage.js': { file: 'webgl-stage.js', type: 'text/javascript; charset=utf-8' },
   '/motion-kit.css': { file: 'motion-kit.css', type: 'text/css; charset=utf-8' },
+  '/ui-kit.css': { file: 'ui-kit.css', type: 'text/css; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
 });
 

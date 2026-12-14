@@ -24,6 +24,7 @@
 
   --bg-canvas: var(--bg-canvas-light);
   --bg-surface: var(--bg-surface-light);
+  --surface: var(--bg-surface);
   --bg-elevated: var(--bg-elevated-light);
   --text-primary: var(--text-primary-light);
   --text-muted: var(--text-muted-light);
@@ -116,6 +117,18 @@ h3 {
   box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.14);
 }
 
+/* Pure neutral image outlines (pure black light / pure white dark — never tinted slate) */
+.ff-img-outline {
+  outline: 1px solid rgba(0, 0, 0, 0.1);
+  outline-offset: -1px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .ff-img-outline {
+    outline-color: rgba(255, 255, 255, 0.1);
+  }
+}
+
 /* Native <dialog> modal rules per modern-web-guidance */
 dialog.ff-modal {
   padding: 0;
@@ -130,11 +143,32 @@ dialog.ff-modal {
   box-shadow:
     0 0 0 1px rgba(148, 163, 184, 0.22),
     0 24px 64px -12px rgba(2, 6, 23, 0.48);
+  opacity: 0;
+  transform: translateY(6px) scale(0.985);
+  transition-property: opacity, transform;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+dialog.ff-modal.ff-modal-wide {
+  max-width: min(880px, calc(100vw - 2rem));
 }
 
 dialog.ff-modal[open] {
   display: flex;
   flex-direction: column;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+@starting-style {
+  dialog.ff-modal[open] {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  dialog.ff-modal[open]::backdrop {
+    opacity: 0;
+  }
 }
 
 dialog.ff-modal:modal {
@@ -146,6 +180,19 @@ dialog.ff-modal::backdrop {
   backdrop-filter: blur(4px);
   overflow: hidden;
   overscroll-behavior: contain;
+  opacity: 1;
+  transition-property: opacity;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.ff-modal,
+  dialog.ff-modal::backdrop,
+  .ff-input {
+    transition-duration: 0ms;
+    transform: none;
+  }
 }
 
 /* Post-interaction form validation per validate-input-after-interaction */

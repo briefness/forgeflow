@@ -79,10 +79,19 @@ const CANDIDATE_LOGIC_FILES = [
 ];
 
 const MUTATABLE_SOURCE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.tsx', '.jsx', '.py', '.go']);
+const READONLY_OR_PROTOTYPE_SKIP = new Set([
+  'public/motion-kit.js',
+  'public/ui-kit.js',
+  'public/webgl-stage.js',
+  'public/globe-3d.js',
+  'public/prototype-runtime.js',
+  'public/prototype-module.js',
+]);
 
 function isMutatableSourcePath(rel: string): boolean {
   const normalized = rel.replace(/\\/g, '/');
   if (
+    READONLY_OR_PROTOTYPE_SKIP.has(normalized) ||
     normalized.startsWith('.pipeline/') ||
     normalized.startsWith('tests/') ||
     normalized.startsWith('test/') ||
@@ -95,6 +104,64 @@ function isMutatableSourcePath(rel: string): boolean {
   return MUTATABLE_SOURCE_EXTS.has(path.extname(normalized).toLowerCase());
 }
 
+function collectFrontendDomainFiles(workspacePath: string): string[] {
+  const results: string[] = [];
+  for (const dirRel of ['public/domain', 'public/adapters', 'public/state']) {
+    const absDir = path.join(workspacePath, dirRel);
+    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) continue;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const rel = `${dirRel}/${entry.name}`;
+      if (isMutatableSourcePath(rel)) results.push(rel);
+    }
+  }
+  return results.sort();
+}
+
+function isStaticMockStack(workspacePath: string): boolean {
+  const staticMockRe =
+    /static[-_ ]?mock|纯前端|无后端|无需后端|不要后端|mock\s*适配器|no[-_ ]?backend|none[-_ ]?mock/i;
+  const stackPath = path.join(workspacePath, '.pipeline/stack.json');
+  if (fs.existsSync(stackPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stackPath, 'utf8')) as {
+        backendFramework?: string;
+        backend?: string;
+        databaseChoice?: string;
+        database?: string;
+      };
+      const combined = [
+        parsed.backendFramework,
+        parsed.backend,
+        parsed.databaseChoice,
+        parsed.database,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (staticMockRe.test(combined)) {
+        return true;
+      }
+    } catch {
+      // ignore malformed stack.json
+    }
+  }
+  const acceptPath = path.join(workspacePath, 'tests/acceptance.test.mjs');
+  if (fs.existsSync(acceptPath)) {
+    try {
+      const testSrc = fs.readFileSync(acceptPath, 'utf8');
+      if (
+        /domain\/[a-z0-9_-]+\.js|adapters\/[a-z0-9_-]+\.js|prototype-runtime\.js/i.test(testSrc) &&
+        !/\/api\/items|src\/domain\.mjs/i.test(testSrc)
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore unreadable test file
+    }
+  }
+  return false;
+}
+
 function selectTargetFiles(workspacePath: string, changedFiles?: string[] | null): string[] {
   const found: string[] = [];
   if (Array.isArray(changedFiles) && changedFiles.length > 0) {
@@ -105,12 +172,22 @@ function selectTargetFiles(workspacePath: string, changedFiles?: string[] | null
     }
     if (found.length > 0) return found.slice(0, 3);
   }
+  // On static-mock / frontend-domain projects, NEVER mutate the unused stock backend scaffold (`src/domain.mjs`).
+  const frontendLogic = collectFrontendDomainFiles(workspacePath);
+  if (isStaticMockStack(workspacePath)) {
+    return frontendLogic.slice(0, 3);
+  }
   for (const rel of CANDIDATE_LOGIC_FILES) {
     if (fs.existsSync(path.join(workspacePath, rel))) {
       found.push(rel);
     }
   }
-  return found.slice(0, 2);
+  if (frontendLogic.length > 0) {
+    for (const rel of frontendLogic) {
+      if (!found.includes(rel)) found.push(rel);
+    }
+  }
+  return found.slice(0, 3);
 }
 
 /**

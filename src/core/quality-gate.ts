@@ -485,6 +485,11 @@ export function evaluateWorkspaceQuality(
     }
 
     if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
+    const isBuiltinReadonlyKit =
+      rel === 'public/motion-kit.js' ||
+      rel === 'public/ui-kit.js' ||
+      rel === 'public/webgl-stage.js' ||
+      rel === 'public/globe-3d.js';
     const isTestOrScript =
       rel.startsWith('tests/') ||
       rel.startsWith('test/') ||
@@ -494,7 +499,7 @@ export function evaluateWorkspaceQuality(
     const content = fs.readFileSync(abs, 'utf8');
     const lineCount = content.split('\n').length;
 
-    if (!isTestOrScript && !isUntouchedLegacy) {
+    if (!isTestOrScript && !isUntouchedLegacy && !isBuiltinReadonlyKit) {
       if (lineCount > GOD_FILE_BLOCKER_LINES) {
         blockers.push({
           severity: 'blocker',

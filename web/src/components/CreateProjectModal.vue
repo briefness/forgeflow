@@ -8,13 +8,14 @@ import type {
 import type { ProfileMeta } from '../../../src/core/profiles/types.js';
 import type { RunnerInfo } from '../../../src/core/runners/types.js';
 import type { SandboxMode } from '../../../src/core/sandbox.js';
-import type { CreateProjectInput, DeployTarget, MobileTestTarget } from '../../../src/core/types.js';
+import type { CreateProjectInput, DeployTarget, MobileTestTarget, StackPreferences, TargetType } from '../../../src/core/types.js';
 import type { DeployTargetMeta, MobileTestTargetMeta } from '../lib/api.js';
 import {
   attachAccessibleFormValidation,
   attachDialogLightDismissFallback,
 } from '../lib/form-a11y.js';
 import AestheticCoachBar from './AestheticCoachBar.vue';
+import DynamicStackPicker from './DynamicStackPicker.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -74,6 +75,7 @@ const designNotesInputRef = ref<HTMLTextAreaElement | null>(null);
 const name = ref('');
 const requirement = ref('');
 const requestedProfileId = ref('auto');
+const stackPreferences = ref<StackPreferences | null>(null);
 const runnerId = ref('builtin-sandbox');
 const userManuallyPickedRunner = ref(false);
 const sandboxMode = ref<SandboxMode>('host');
@@ -118,6 +120,15 @@ const selectedDeployTargetMeta = computed(
 const showMobileSection = computed(
   () => requestedProfileId.value === 'mobile-expo' || requestedProfileId.value === 'auto'
 );
+const inferredTargetType = computed<TargetType>(() => {
+  if (requestedProfileId.value === 'mobile-expo') return 'mobile';
+  if (requestedProfileId.value === 'api-service') return 'api';
+  if (requestedProfileId.value === 'web-fullstack') return 'web';
+  const req = requirement.value.toLowerCase();
+  if (/mobile|ios|android|expo|react native|手机\s*app|移动端/i.test(req)) return 'mobile';
+  if (/纯后端|纯\s*api|无前端|headless|微服务/i.test(req)) return 'api';
+  return 'web';
+});
 
 function pickSmartDefaultRunnerId(): string {
   if (props.preferredRunnerId) {
@@ -278,6 +289,7 @@ function handleSubmit() {
     name: name.value.trim(),
     requirement: requirement.value.trim(),
     requestedProfileId: requestedProfileId.value,
+    stackPreferences: stackPreferences.value,
     runnerId: runnerId.value,
     sandboxMode: sandboxMode.value,
     sandboxImage: sandboxImage.value.trim() || null,
@@ -314,6 +326,7 @@ function handleSubmit() {
   });
   name.value = '';
   requirement.value = '';
+  stackPreferences.value = null;
   designMode.value = 'auto';
   designDetailsOpen.value = false;
   designNotes.value = '';
@@ -478,6 +491,13 @@ function handleSubmit() {
           </select>
         </div>
       </div>
+
+      <DynamicStackPicker
+        v-model="stackPreferences"
+        :requirement="requirement"
+        :target-type="inferredTargetType"
+        id-prefix="create-stack"
+      />
 
       <div
         v-if="selectedRunnerMeta?.kind === 'builtin'"

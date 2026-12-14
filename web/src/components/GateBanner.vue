@@ -29,6 +29,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   resolve: [gateId: string, action: GateAction, note: string];
   startPreview: [];
+  openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs'];
   updateDesign: [
     payload: {
       directionId?: string;
@@ -71,6 +72,7 @@ const isHighRiskGate = computed(
   () =>
     props.gate.gateKey === 'GATE_DESTRUCTIVE_SQL' ||
     props.gate.gateKey === 'GATE_CIRCUIT_BREAKER' ||
+    props.gate.gateKey === 'GATE_LOOP_GUARD' ||
     props.gate.gateKey === 'GATE_BUDGET_EXCEEDED' ||
     props.gate.gateKey === 'GATE_FREEZE_WINDOW'
 );
@@ -198,6 +200,9 @@ function pickTopology(topology: string) {
 }
 
 function designModeLabel(mode?: DesignSpec['mode']): string {
+  if (props.designSpec?.authoredBy === 'user-edited') {
+    return '已编辑 / 再导入设计稿';
+  }
   if (mode === 'generate') {
     return props.designSpec?.authoredBy === 'ai-art-director'
       ? 'AI 创意主创原创设计'
@@ -221,6 +226,9 @@ function notePlaceholder(gateKey: string): string {
   }
   if (gateKey === 'GATE_DESTRUCTIVE_SQL') {
     return '若拒绝删表，请填写：禁止 DROP TABLE，请改为新增归档状态字段的非破坏性兼容迁移。';
+  }
+  if (gateKey === 'GATE_LOOP_GUARD' || gateKey === 'GATE_CIRCUIT_BREAKER') {
+    return '例如：锁定测试误校验了只读内置文件，请回退 S3 修正 tests/acceptance.test.mjs 并重新加锁；或给出具体根因修复指引。';
   }
   if (gateKey === 'GATE_2_RELEASE') {
     return '例如：预发功能正常，但首页列表空状态文案需优化后再上线。';
@@ -396,20 +404,28 @@ function trigger(gateId: string, action: GateAction) {
         </div>
       </div>
 
-      <!-- Figma Handoff Bar: 1-Click Copy-Paste into Figma + Layered Vector SVG + Figma Variables JSON -->
+      <!-- Design Round-Trip Bar: Export Anytime + Edit & Re-Import -->
       <div
-        v-if="canExportFigma"
+        v-if="canExportFigma || prototypeDownloadUrl || (designRefs?.length ?? 0) > 0"
         class="rounded-xl px-3 py-2.5 surface-subtle flex flex-wrap items-center justify-between gap-2"
       >
         <div class="text-xs text-[var(--text-muted)]">
-          <span class="font-semibold text-[var(--text-primary)]">Figma 协同导出：</span>
-          含设计系统色板 + Desktop (1440×900) + Mobile (390×844) 可编辑矢量分层画板与 W3C Variables
+          <span class="font-semibold text-[var(--text-primary)]">设计稿导出与再导入：</span>
+          支持随时导出 HTML / Figma 分层 SVG / Variables，外部精修后直接重新导入并立即预览
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            class="h-7 px-2.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-500 active:scale-[0.96] transition-[transform,background-color] duration-150"
+            @click="emit('openDesignStudio', 'prototype')"
+          >
+            导入修改稿 / 在线调整
+          </button>
+          <button
+            v-if="canExportFigma"
+            type="button"
             :disabled="figmaCopyStatus === 'copying'"
-            class="h-7 px-2.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 active:scale-[0.97] transition"
+            class="h-7 px-2.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 active:scale-[0.96] transition-[transform,background-color] duration-150"
             @click="copySvgForFigma"
           >
             {{
@@ -426,7 +442,7 @@ function trigger(gateId: string, action: GateAction) {
             download
             class="h-7 px-2.5 rounded-lg text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center"
           >
-            导出 Figma 分层稿 (.svg)
+            导出 Figma (.svg)
           </a>
           <a
             v-if="figmaTokensDownloadUrl"
@@ -434,7 +450,7 @@ function trigger(gateId: string, action: GateAction) {
             download
             class="h-7 px-2.5 rounded-lg text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center"
           >
-            导出 Figma Variables (.json)
+            导出 Variables (.json)
           </a>
           <a
             v-if="prototypeDownloadUrl"
@@ -484,11 +500,13 @@ function trigger(gateId: string, action: GateAction) {
             :href="api.designRefUrl(runId, refImg.filename)"
             target="_blank"
             rel="noopener noreferrer"
-            class="block rounded-xl overflow-hidden ring-1 ring-slate-500/20 bg-slate-900/5 hover:ring-blue-500/50 transition"
+            class="block rounded-xl overflow-hidden ff-img-outline bg-slate-900/5 hover:ring-2 hover:ring-blue-500/50 transition-[box-shadow] duration-150"
           >
             <img
               :src="api.designRefUrl(runId, refImg.filename)"
               :alt="refImg.label"
+              loading="lazy"
+              decoding="async"
               class="w-full h-24 object-cover"
             />
             <div class="px-2 py-1 text-[11px] truncate text-[var(--text-muted)]">
@@ -503,7 +521,7 @@ function trigger(gateId: string, action: GateAction) {
           :src="prototypeUrl"
           title="S2 交互式前端设计原型预览"
           sandbox="allow-scripts"
-          class="rounded-lg border border-slate-500/20 bg-white transition-[width] duration-200"
+          class="rounded-lg bg-white ff-img-outline"
           :class="protoViewport === 'mobile' ? 'w-[390px] h-[440px]' : 'w-full h-[420px]'"
         ></iframe>
       </div>
@@ -550,7 +568,7 @@ function trigger(gateId: string, action: GateAction) {
               :key="cand.id"
               type="button"
               :disabled="busy"
-              class="text-left rounded-xl p-2.5 ring-1 transition active:scale-[0.98]"
+              class="text-left rounded-xl p-2.5 ring-1 transition-[transform,background-color,box-shadow] duration-150 active:scale-[0.96]"
               :class="
                 (activeDirectionId ?? designSpec.selectedDirectionId) === cand.id
                   ? 'ring-blue-500 bg-blue-500/10'
@@ -589,7 +607,7 @@ function trigger(gateId: string, action: GateAction) {
               type="button"
               :disabled="busy"
               :title="tp.description"
-              class="h-6 px-2.5 rounded-md text-[11px] font-medium transition"
+              class="h-6 px-2.5 rounded-md text-[11px] font-medium transition-[background-color,color] duration-150"
               :class="
                 designSpec?.topology === tp.id
                   ? 'bg-blue-600 text-white'
@@ -608,7 +626,7 @@ function trigger(gateId: string, action: GateAction) {
               :key="mp.id"
               type="button"
               :disabled="busy"
-              class="h-6 px-2 rounded-md text-[11px] font-medium transition"
+              class="h-6 px-2 rounded-md text-[11px] font-medium transition-[background-color,color] duration-150"
               :class="
                 designSpec?.motionProfile?.id === mp.id
                   ? 'bg-emerald-600 text-white'
@@ -627,7 +645,7 @@ function trigger(gateId: string, action: GateAction) {
               type="button"
               :disabled="busy"
               :title="`${el.description}（${el.usageRule}）`"
-              class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] ring-1 transition active:scale-[0.97]"
+              class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] ring-1 transition-[transform,background-color,opacity] duration-150 active:scale-[0.96]"
               :class="
                 activeElementIdSet.has(el.id)
                   ? 'bg-blue-500/15 ring-blue-500/50 text-[var(--text-primary)] font-medium'
@@ -795,6 +813,25 @@ function trigger(gateId: string, action: GateAction) {
             @click="prefillFeedbackPrefix('[调整数据库 Schema 与接口契约]')"
           >
             + 调整表结构/接口
+          </button>
+        </div>
+        <div
+          v-else-if="
+            (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER') &&
+            gate.stageId === 'S4_BUILD_HEAL'
+          "
+          class="flex flex-wrap items-center gap-1"
+        >
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md text-[11px] surface-subtle hover:bg-rose-500/15 hover:text-rose-800 dark:hover:text-rose-200 transition-[background-color,color] duration-150"
+            @click="
+              prefillFeedbackPrefix(
+                '[回退 S3 修正锁定测试] 请检查并修正 tests/acceptance.test.mjs 中针对只读内置文件（如 motion-kit.js）或矛盾契约的错误断言，然后重新生成测试锁；'
+              )
+            "
+          >
+            + 回退 S3 修正锁定测试
           </button>
         </div>
       </div>

@@ -370,7 +370,14 @@ class LiveStreamLogBuffer {
 
   private scanDeliverableStream(text: string): void {
     if (!text || !this.onLog) return;
-    this.scanWindow = (this.scanWindow + text).slice(-1400);
+    const combined = this.scanWindow + text;
+    if (combined.length > 1400) {
+      // Always trim at a newline boundary so sliding-window scans never chop file paths mid-line
+      const nlIdx = combined.indexOf('\n', combined.length - 1400);
+      this.scanWindow = nlIdx >= 0 ? combined.slice(nlIdx) : combined.slice(-1400);
+    } else {
+      this.scanWindow = combined;
+    }
 
     if (!this.loggedSummary) {
       const sumMatch = this.scanWindow.match(/(?:^|\n)\s*SUMMARY:\s*([^\r\n]+)\r?\n/i);
@@ -813,6 +820,12 @@ export class DirectApiAgentRunner implements AgentRunner {
     let firstParseError: Error | null = null;
     try {
       const candidate = filterLockedDeliverables(parseStructuredJson(rawText), false);
+      for (const f of candidate.files) {
+        const integrityErr = validateFileWriteIntegrity(ctx.workspacePath, f.path, f.content);
+        if (integrityErr) {
+          throw new Error(integrityErr);
+        }
+      }
       if (candidate.files.length > 0 || candidate.patches.length > 0) {
         parsed = filterLockedDeliverables(parseStructuredJson(rawText), true);
       }
@@ -872,12 +885,32 @@ export class DirectApiAgentRunner implements AgentRunner {
         .replace(/\\/g, '/')
         .replace(/^\.\//, '');
 
+    const READONLY_BUILTIN_KIT_FILES = new Set([
+      'public/motion-kit.css',
+      'public/motion-kit.js',
+      'public/ui-kit.css',
+      'public/ui-kit.js',
+      'public/webgl-stage.js',
+      'public/globe-3d.js',
+    ]);
+
     const written: string[] = [];
+    const skippedReadonlyFiles: string[] = [];
     const fullFileSet = new Set(parsed.files.map((f) => normalizeDeliverableRel(f.path)));
     // Full-file <<<FILE>>> blocks already contain the authoritative complete file and supersede any patch on the same path
-    const effectivePatches = parsed.patches.filter(
-      (p) => !fullFileSet.has(normalizeDeliverableRel(p.path))
-    );
+    const effectivePatches = parsed.patches.filter((p) => {
+      const rel = normalizeDeliverableRel(p.path);
+      if (fullFileSet.has(rel)) return false;
+      if (READONLY_BUILTIN_KIT_FILES.has(rel) && fs.existsSync(path.join(ctx.workspacePath, rel))) {
+        if (!skippedReadonlyFiles.includes(rel)) skippedReadonlyFiles.push(rel);
+        ctx.onLog?.(
+          `ⓘ 已跳过只读内置动效/3D 引擎补丁（防止破坏动效契约）：${rel}\n`,
+          'stdout'
+        );
+        return false;
+      }
+      return true;
+    });
 
     if (effectivePatches.length > 0) {
       const failedPatches: { patch: (typeof effectivePatches)[number]; errorMessage: string }[] = [];
@@ -1002,6 +1035,18 @@ export class DirectApiAgentRunner implements AgentRunner {
         file.path,
         lockedSet
       );
+      if (READONLY_BUILTIN_KIT_FILES.has(normalized) && fs.existsSync(absPath)) {
+        if (!skippedReadonlyFiles.includes(normalized)) skippedReadonlyFiles.push(normalized);
+        ctx.onLog?.(
+          `ⓘ 已跳过只读内置动效/3D 引擎文件（防止破坏动效契约）：${normalized}\n`,
+          'stdout'
+        );
+        continue;
+      }
+      const integrityErr = validateFileWriteIntegrity(ctx.workspacePath, normalized, file.content);
+      if (integrityErr) {
+        throw new Error(integrityErr);
+      }
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, file.content, 'utf8');
       const lineCount = file.content.split(/\r?\n/).length;
@@ -1020,6 +1065,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       summary: parsed.summary || `[${this.config.id}] 完成 ${ctx.stageId}`,
       rootCause: parsed.rootCause,
       filesWritten: written,
+      skippedReadonlyFiles: skippedReadonlyFiles.length > 0 ? skippedReadonlyFiles : undefined,
       rawOutput: redactSecrets(rawText).slice(0, 8000),
       usage,
     };
@@ -1801,10 +1847,54 @@ function extractSearchReplaceHunksFromBody(rawBody: string): { search: string; r
   return edits;
 }
 
+function extractXmlSearchReplaceHunks(rawBody: string): { search: string; replace: string }[] {
+  const edits: { search: string; replace: string }[] = [];
+  const xmlRe = /<search>[ \t]*\r?\n?([\s\S]*?)\r?\n?<\/search>\s*<replace>[ \t]*\r?\n?([\s\S]*?)\r?\n?<\/replace>/gi;
+  let m: RegExpExecArray | null = xmlRe.exec(rawBody);
+  while (m) {
+    edits.push({ search: m[1] ?? '', replace: m[2] ?? '' });
+    m = xmlRe.exec(rawBody);
+  }
+  return edits;
+}
+
 function hasOrphanedConflictMarkers(filePath: string, rawBody: string): boolean {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.md' || ext === '.txt' || ext === '.rst') return false;
-  return /^[ \t]*(?:<<<<<<<[ \t]*\S*|=======|>>>>>>>[ \t]*\S*)[ \t]*$/m.test(rawBody);
+  if (/^[ \t]*(?:<<<<<<<[ \t]*\S*|=======|>>>>>>>[ \t]*\S*)[ \t]*$/m.test(rawBody)) {
+    return true;
+  }
+  if (/^\s*<(?:search|replace)>\s*$/im.test(rawBody) || /^\s*<\/(?:search|replace)>\s*$/im.test(rawBody)) {
+    return true;
+  }
+  // Reject stray LLM meta-commentary / patch-protocol prose mistakenly wrapped in <<<FILE>>>
+  if (
+    rawBody.trim().length < 240 &&
+    /SEARCH\/REPLACE\s+block\s+outside|outside\s+of\s+<<<FILE>>>/i.test(rawBody)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function validateFileWriteIntegrity(
+  workspacePath: string,
+  relPath: string,
+  candidateContent: string
+): string | null {
+  const ext = path.extname(relPath).toLowerCase();
+  if (ext !== '.html' && ext !== '.htm') return null;
+  const absPath = path.resolve(workspacePath, relPath);
+  if (!fs.existsSync(absPath)) return null;
+  const existing = fs.readFileSync(absPath, 'utf8');
+  const existingIsFullDoc = /<!doctype\s+html|<html\b/i.test(existing) && /<body\b/i.test(existing);
+  if (!existingIsFullDoc) return null;
+  const candidateIsFullDoc =
+    /(?:<!doctype\s+html|<html\b)/i.test(candidateContent) && /<body\b/i.test(candidateContent);
+  if (!candidateIsFullDoc) {
+    return `CORRUPTED_HTML_OVERWRITE: Refused to overwrite full HTML document "${relPath}" (${existing.length} bytes) with a non-HTML fragment (${candidateContent.trim().length} bytes)`;
+  }
+  return null;
 }
 
 function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
@@ -1836,11 +1926,19 @@ function parseFencedFileBlocks(text: string): StructuredFileResponse | null {
           prev.push(...embeddedEdits);
           patchMap.set(filePath, prev);
         }
+      } else if (/<search>[\s\S]*?<\/search>\s*<replace>[\s\S]*?<\/replace>/i.test(body)) {
+        // Model wrapped XML <search>/<replace> tags inside <<<FILE>>>: convert to patches instead of wiping the file!
+        const xmlEdits = extractXmlSearchReplaceHunks(body);
+        if (xmlEdits.length > 0) {
+          const prev = patchMap.get(filePath) ?? [];
+          prev.push(...xmlEdits);
+          patchMap.set(filePath, prev);
+        }
       } else if (hasOrphanedConflictMarkers(filePath, body)) {
-        // Reject partial/corrupted merge markers (e.g. `=======` / `>>>>>>> REPLACE` without `<<<<<<< SEARCH`)
+        // Reject partial/corrupted merge markers or stray patch-protocol prose
         // so DirectApiAgentRunner triggers in-flight auto-correction instead of corrupting disk files!
         throw new Error(
-          `CORRUPTED_CONFLICT_MARKERS: File block for ${filePath} contains unresolved merge/diff markers (======= / >>>>>>>)`
+          `CORRUPTED_CONFLICT_MARKERS: File block for ${filePath} contains unresolved diff/patch markers`
         );
       } else {
         const existingIdx = files.findIndex((f) => f.path === filePath);
@@ -2050,6 +2148,18 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
         patches.push({ path: f.path.trim(), edits: embedded });
       }
       continue;
+    }
+    if (/<search>[\s\S]*?<\/search>\s*<replace>[\s\S]*?<\/replace>/i.test(f.content)) {
+      const xmlEdits = extractXmlSearchReplaceHunks(f.content);
+      if (xmlEdits.length > 0) {
+        patches.push({ path: f.path.trim(), edits: xmlEdits });
+      }
+      continue;
+    }
+    if (hasOrphanedConflictMarkers(f.path.trim(), f.content)) {
+      throw new Error(
+        `CORRUPTED_CONFLICT_MARKERS: File block for ${f.path.trim()} contains unresolved diff/patch markers`
+      );
     }
     safeFiles.push(f);
   }

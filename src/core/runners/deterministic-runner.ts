@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { deriveUxExpansionForRequirement } from './cli-runner.js';
+import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import type { AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import type { TaskSlice } from '../types.js';
 
@@ -38,6 +39,11 @@ export class DeterministicRunner implements AgentRunner {
 
     if (ctx.stageId === 'S1_PRD_STACK') {
       const uxPlan = deriveUxExpansionForRequirement(ctx.requirement, ctx.profile.targetType);
+      const fwPlan = resolveFrameworkPlan({
+        requirement: ctx.requirement,
+        targetType: ctx.profile.targetType,
+        preferences: ctx.stackPreferences,
+      });
       const prd = `# 产品需求文档 (PRD) — ${ctx.projectName} (v${ctx.iterationNo})
 
 ## 1. 原始需求
@@ -49,11 +55,14 @@ ${uxPlan.uxCompletions.map((item) => `- ${item}`).join('\n')}
 ## 首期克制边界 (Restrained Non-Goals)
 ${uxPlan.restrainedNonGoals.map((item) => `- ${item}`).join('\n')}
 
-## 2. 目标形态与技术栈决策
+## 2. 目标形态与动态技术栈决策
 - **目标类型**: ${ctx.profile.targetType}
 - **选定 Profile**: \`${ctx.profile.id}\` (${ctx.profile.name})
-- **技术栈组合**: ${ctx.profile.stack.join(' / ')}
-- **数据库方案**: ${ctx.profile.database}
+- **前端框架**: ${fwPlan.frontend.name}
+- **UI 组件与图标库**: ${fwPlan.uiLibrary.name}
+- **后端框架**: ${fwPlan.backend.name}
+- **数据库方案**: ${fwPlan.database.name}
+- **模块化拆分规范**: 前端 ${fwPlan.frontend.moduleLayout}；后端 ${fwPlan.backend.moduleLayout}
 - **自动化验证工具**: ${ctx.profile.e2eTool}
 - **发布目标**: ${ctx.profile.deployTarget}
 
@@ -71,8 +80,12 @@ ${feedbackSection}`;
           iterationNo: ctx.iterationNo,
           profileId: ctx.profile.id,
           targetType: ctx.profile.targetType,
+          frontendFramework: fwPlan.frontend.id,
+          uiLibrary: fwPlan.uiLibrary.id,
+          backendFramework: fwPlan.backend.id,
+          databaseChoice: fwPlan.database.id,
           stack: ctx.profile.stack,
-          database: ctx.profile.database,
+          database: fwPlan.database.name,
           commands: ctx.profile.commands,
           selectedAt: new Date().toISOString(),
         },

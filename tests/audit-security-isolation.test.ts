@@ -6,6 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runAcceptanceScenarios } from '../src/core/acceptance-runner.js';
+import { parseCookie } from '../src/core/auth.js';
 import { buildCodeReviewReport } from '../src/core/code-reviewer.js';
 import { ForgeFlowDB } from '../src/core/db.js';
 import { executeDeployAdapter, validateDeployEndpoint } from '../src/core/deploy-adapter.js';
@@ -906,5 +907,12 @@ describe('Repository Audit Security, Isolation & Concurrency Hardening Suite', (
     const diffRes = runVisualBaselineDiff(pngWs);
     expect(diffRes.report).not.toBeNull();
     expect(diffRes.report?.items[0]?.detail).toContain('已跳过像素对比');
+  });
+
+  it('gracefully returns null from parseCookie on malformed URI-encoded cookie values without throwing URIError', () => {
+    const fakeReq = { headers: { cookie: 'ff_session=%E0%A4%A; other=ok' } } as http.IncomingMessage;
+    expect(() => parseCookie(fakeReq, 'ff_session')).not.toThrow();
+    expect(parseCookie(fakeReq, 'ff_session')).toBeNull();
+    expect(parseCookie(fakeReq, 'other')).toBe('ok');
   });
 });

@@ -22,7 +22,7 @@ export function buildMotionKitCss(): string {
 }
 
 /* 1. Progressive-Enhancement Staggered Reveal (CLS = 0, fail-safe visible if JS not mounted) */
-html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
+html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible) {
   opacity: 0;
   transform: translate3d(0, 16px, 0);
 }
@@ -32,9 +32,11 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
     transform var(--ff-duration-slow, 340ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
   transition-delay: calc(var(--ff-stagger-idx, 0) * 45ms);
 }
-[data-ff-reveal].is-revealed {
-  opacity: 1;
-  transform: translate3d(0, 0, 0);
+html [data-ff-reveal].is-revealed,
+html [data-ff-reveal].in,
+html [data-ff-reveal].is-visible {
+  opacity: 1 !important;
+  transform: translate3d(0, 0, 0) !important;
 }
 
 /* 2. Zero-Paint Compositor Spotlight & Optional 3D Micro-Tilt Card */
@@ -150,9 +152,219 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   animation-play-state: paused;
 }
 
+/* 6. Composable Layout, Surface & Optical Craft Primitives (.ff-bento / .ff-glass / .ff-pressable) */
+.ff-bento {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: clamp(14px, 1.8vw, 22px);
+}
+.ff-bento > * {
+  grid-column: span 4;
+  min-width: 0;
+}
+.ff-bento-span-2,
+.ff-bento-span-7 {
+  grid-column: span 7;
+}
+.ff-bento-span-5 {
+  grid-column: span 5;
+}
+.ff-bento-span-6 {
+  grid-column: span 6;
+}
+.ff-bento-span-4 {
+  grid-column: span 4;
+}
+@media (max-width: 1024px) {
+  .ff-bento {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ff-bento > *,
+  .ff-bento-span-5,
+  .ff-bento-span-6,
+  .ff-bento-span-4 {
+    grid-column: span 1;
+  }
+  .ff-bento-span-2,
+  .ff-bento-span-7 {
+    grid-column: span 2;
+  }
+}
+@media (max-width: 640px) {
+  .ff-bento {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ff-bento > *,
+  .ff-bento-span-2,
+  .ff-bento-span-7,
+  .ff-bento-span-5,
+  .ff-bento-span-6,
+  .ff-bento-span-4 {
+    grid-column: span 1;
+  }
+}
+.ff-glass {
+  background: color-mix(in srgb, var(--ff-color-surface, #101824) 82%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--ff-color-border, rgba(255, 255, 255, 0.1)) 90%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 18px 40px -16px rgba(0, 0, 0, 0.45);
+}
+.ff-surface-hairline {
+  background: var(--ff-color-surface, #ffffff);
+  border: 1px solid var(--ff-color-border, #e2e8f0);
+}
+.ff-tabular {
+  font-variant-numeric: tabular-nums;
+}
+.ff-img-outline {
+  outline: 1px solid rgba(0, 0, 0, 0.1);
+  outline-offset: -1px;
+}
+@media (prefers-color-scheme: dark) {
+  .ff-img-outline {
+    outline-color: rgba(255, 255, 255, 0.1);
+  }
+}
+.ff-pressable {
+  transition:
+    transform var(--ff-duration-fast, 130ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color var(--ff-duration-fast, 130ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--ff-duration-fast, 130ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.ff-pressable:active {
+  transform: scale(var(--ff-press-scale, 0.96));
+}
+.ff-pressable:focus-visible {
+  outline: 2px solid var(--ff-color-primary, #2dd4bf);
+  outline-offset: 2px;
+}
+
+/* 7. Pure-CSS Masked Architectural Grid & Ambient Aurora Backdrops (0 JS / 0 Canvas cost) */
+[data-ff-grid-bg] {
+  position: relative;
+  isolation: isolate;
+}
+[data-ff-grid-bg]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--ff-color-text-muted, #94a3b8) 22%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 75% 65% at 50% 18%, #000 35%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 75% 65% at 50% 18%, #000 35%, transparent 100%);
+}
+[data-ff-aurora-bg] {
+  position: relative;
+  isolation: isolate;
+}
+[data-ff-aurora-bg]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0.42;
+  background:
+    radial-gradient(60% 45% at 22% 10%, color-mix(in srgb, var(--ff-color-primary, #0ea5e9) 24%, transparent), transparent 70%),
+    radial-gradient(50% 40% at 82% 14%, color-mix(in srgb, var(--ff-color-accent, #10b981) 20%, transparent), transparent 72%);
+}
+
+/* 8. Specular Eyebrow Shimmer & Crisp Headline Reveal */
+@keyframes ff-shimmer-sweep {
+  from {
+    background-position: 180% 50%;
+  }
+  to {
+    background-position: -80% 50%;
+  }
+}
+[data-ff-shimmer] {
+  background-image: linear-gradient(
+    110deg,
+    currentColor 35%,
+    color-mix(in srgb, var(--ff-color-primary, #38bdf8) 72%, #ffffff) 50%,
+    currentColor 65%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: ff-shimmer-sweep 5.5s linear infinite;
+}
+html.ff-motion-ready [data-ff-text-reveal]:not(.is-revealed):not(.in):not(.is-visible) {
+  opacity: 0;
+  transform: translate3d(0, 12px, 0);
+}
+[data-ff-text-reveal] {
+  transition:
+    opacity var(--ff-duration-slow, 360ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--ff-duration-slow, 360ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+html [data-ff-text-reveal].is-revealed,
+html [data-ff-text-reveal].in,
+html [data-ff-text-reveal].is-visible {
+  opacity: 1 !important;
+  transform: translate3d(0, 0, 0) !important;
+}
+
+/* 9. Sliding GPU Active Tab Indicator ([data-ff-tabs]) */
+[data-ff-tabs] {
+  position: relative;
+  isolation: isolate;
+}
+[data-ff-tabs] > .ff-tab-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 100%;
+  border-radius: var(--ff-radius-inner, 8px);
+  background: color-mix(in srgb, var(--ff-color-primary, #2dd4bf) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ff-color-primary, #2dd4bf) 38%, transparent);
+  pointer-events: none;
+  z-index: -1;
+  transform-origin: 0 0;
+  opacity: 0;
+  transition:
+    transform var(--ff-duration-base, 200ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--ff-duration-fast, 140ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+/* 10. Scroll Progress Hairline & Clamped GPU Parallax */
+[data-ff-scroll-progress] {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 90;
+  pointer-events: none;
+  transform-origin: 0 50%;
+  transform: scaleX(var(--ff-scroll-p, 0));
+  background: linear-gradient(
+    90deg,
+    var(--ff-color-primary, #2dd4bf),
+    var(--ff-color-accent, #38bdf8)
+  );
+}
+[data-ff-parallax] {
+  transform: translate3d(0, var(--ff-parallax-y, 0px), 0);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html.ff-motion-ready [data-ff-reveal]:not(.is-revealed),
-  [data-ff-reveal] {
+  [data-ff-reveal],
+  html.ff-motion-ready [data-ff-text-reveal]:not(.is-revealed),
+  [data-ff-text-reveal] {
     opacity: 1 !important;
     transform: none !important;
     transition: none !important;
@@ -161,10 +373,19 @@ html.ff-motion-ready [data-ff-reveal]:not(.is-revealed) {
   [data-ff-spotlight]::before,
   [data-ff-beam]::before,
   [data-ff-magnetic],
-  [data-ff-marquee-track] {
+  [data-ff-marquee-track],
+  [data-ff-shimmer],
+  [data-ff-parallax],
+  .ff-pressable,
+  [data-ff-tabs] > .ff-tab-indicator {
     transform: none !important;
     animation: none !important;
+    transition: none !important;
     will-change: auto !important;
+  }
+  [data-ff-shimmer] {
+    -webkit-text-fill-color: currentColor !important;
+    background: none !important;
   }
 }
 `;
@@ -454,10 +675,11 @@ export function mountNumberTickers(root = document) {
 }
 
 export function mountStaggerReveals(root = document) {
-  const nodes = Array.from(root.querySelectorAll('[data-ff-reveal]'));
+  const nodes = Array.from(root.querySelectorAll('[data-ff-reveal], [data-ff-text-reveal]'));
   if (nodes.length === 0) return;
+  const markRevealed = (node) => node.classList.add('is-revealed', 'in');
   if (prefersReducedMotion()) {
-    for (const n of nodes) n.classList.add('is-revealed');
+    for (const n of nodes) markRevealed(n);
     return;
   }
   document.documentElement.classList.add('ff-motion-ready');
@@ -466,7 +688,7 @@ export function mountStaggerReveals(root = document) {
   requestAnimationFrame(() => {
     const vh = window.innerHeight || 800;
     for (const n of nodes) {
-      if (n.getBoundingClientRect().top <= vh + 20) n.classList.add('is-revealed');
+      if (n.getBoundingClientRect().top <= vh + 20) markRevealed(n);
     }
   });
 
@@ -474,7 +696,7 @@ export function mountStaggerReveals(root = document) {
     (entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
-          entry.target.classList.add('is-revealed');
+          markRevealed(entry.target);
           io.unobserve(entry.target);
         }
       }
@@ -483,8 +705,97 @@ export function mountStaggerReveals(root = document) {
   );
   for (const n of nodes) io.observe(n);
   setTimeout(() => {
-    for (const n of nodes) n.classList.add('is-revealed');
+    for (const n of nodes) markRevealed(n);
   }, 1200);
+}
+
+export function mountSlidingTabs(root = document) {
+  for (const bar of root.querySelectorAll('[data-ff-tabs]')) {
+    if (bar.dataset.ffTabsBound === '1') continue;
+    bar.dataset.ffTabsBound = '1';
+    let indicator = bar.querySelector(':scope > .ff-tab-indicator');
+    if (!indicator) {
+      indicator = document.createElement('span');
+      indicator.className = 'ff-tab-indicator';
+      indicator.setAttribute('aria-hidden', 'true');
+      bar.prepend(indicator);
+    }
+
+    const findActive = () =>
+      bar.querySelector(
+        ':scope > [aria-selected="true"], :scope > [aria-pressed="true"], :scope > .active, :scope > .is-active, :scope > [data-active="true"]'
+      ) || bar.querySelector(':scope > button, :scope > a');
+
+    const sync = () => {
+      const target = findActive();
+      if (!target) {
+        indicator.style.opacity = '0';
+        return;
+      }
+      const barRect = bar.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (barRect.width <= 0 || barRect.height <= 0 || targetRect.width <= 0) return;
+      const dx = targetRect.left - barRect.left;
+      const dy = targetRect.top - barRect.top;
+      const sx = targetRect.width / barRect.width;
+      const sy = targetRect.height / barRect.height;
+      indicator.style.opacity = '1';
+      indicator.style.transform = \`translate3d(\${dx.toFixed(1)}px, \${dy.toFixed(1)}px, 0) scale(\${sx.toFixed(4)}, \${sy.toFixed(4)})\`;
+    };
+
+    requestAnimationFrame(sync);
+    bar.addEventListener('click', () => requestAnimationFrame(sync), { passive: true });
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => requestAnimationFrame(sync));
+      mo.observe(bar, { subtree: true, attributes: true, attributeFilter: ['aria-selected', 'aria-pressed', 'class', 'data-active'] });
+    }
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => requestAnimationFrame(sync));
+      ro.observe(bar);
+    }
+  }
+}
+
+let scrollEffectsBound = false;
+export function mountScrollEffects(root = document) {
+  const progressBars = Array.from(root.querySelectorAll('[data-ff-scroll-progress]'));
+  const parallaxNodes = Array.from(root.querySelectorAll('[data-ff-parallax]'));
+  if (progressBars.length === 0 && parallaxNodes.length === 0) return;
+  if (scrollEffectsBound) return;
+  scrollEffectsBound = true;
+
+  let rafPending = false;
+  const update = () => {
+    rafPending = false;
+    const doc = document.documentElement;
+    const maxScroll = Math.max(1, doc.scrollHeight - window.innerHeight);
+    const ratio = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+    for (const bar of progressBars) {
+      bar.style.setProperty('--ff-scroll-p', ratio.toFixed(4));
+    }
+    if (parallaxNodes.length > 0 && !prefersReducedMotion() && !isLowPowerDevice() && window.innerWidth >= 768) {
+      const vh = window.innerHeight || 800;
+      for (const el of parallaxNodes) {
+        const speed = Math.max(-0.22, Math.min(0.22, Number(el.dataset.ffParallax || 0.1)));
+        const rect = el.getBoundingClientRect();
+        const centerOffset = rect.top + rect.height / 2 - vh / 2;
+        const shift = Math.max(-24, Math.min(24, -centerOffset * speed));
+        el.style.setProperty('--ff-parallax-y', \`\${shift.toFixed(1)}px\`);
+      }
+    }
+  };
+
+  requestAnimationFrame(update);
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (!rafPending) {
+        rafPending = true;
+        requestAnimationFrame(update);
+      }
+    },
+    { passive: true }
+  );
 }
 
 import { mountInteractiveGlobe } from './globe-3d.js';
@@ -507,8 +818,48 @@ export function initMotionKit(root = document) {
   mountStaggerReveals(root);
   mountMagneticControls(root);
   mountNumberTickers(root);
+  mountSlidingTabs(root);
+  mountScrollEffects(root);
   mountDeclarativeStages(root);
   if (!motionKitMounted) { motionKitMounted = true; mountSpotlightCards(document); }
+}
+
+// Mirror the S2 prototype runtime: expose window.ForgeFlowMotion and idempotently self-boot
+// declarative [data-ff-*] / [data-ff-webgl] / [data-ff-globe] stages so S4/S5 production builds
+// preserve 1:1 parity with the approved design draft even if app.js is refactored.
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  if (!window.ForgeFlowMotion) {
+    window.ForgeFlowMotion = {
+      prefersReducedMotion,
+      isLowPowerDevice,
+      schedulePostPaint,
+      withViewTransition,
+      animateSpring,
+      animateFlipLayout,
+      mountSpotlightCards,
+      mountMagneticControls,
+      mountNumberTickers,
+      mountStaggerReveals,
+      mountSlidingTabs,
+      mountScrollEffects,
+      mountDeclarativeStages,
+      mountInteractiveGlobe,
+      mountWebglStage,
+      initMotionKit,
+    };
+  }
+  const autoBootMotionKit = () => {
+    try {
+      initMotionKit(document);
+    } catch (err) {
+      console.warn('[motion-kit]', err);
+    }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', autoBootMotionKit, { once: true });
+  } else {
+    autoBootMotionKit();
+  }
 }
 `;
 }
@@ -1008,6 +1359,8 @@ ${body}
     mountMagneticControls,
     mountNumberTickers,
     mountStaggerReveals,
+    mountSlidingTabs,
+    mountScrollEffects,
     mountDeclarativeStages,
     mountInteractiveGlobe,
     mountWebglStage,

@@ -12,6 +12,7 @@ import {
 } from '../aesthetic-intelligence.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
+import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import { buildRepoMap } from '../repo-map.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 
@@ -246,9 +247,38 @@ export class CliAgentRunner implements AgentRunner {
  * Builds a bounded, secret-redacted workspace snapshot (file tree + key pipeline artifacts & source files)
  * so stateless Direct API runners have full awareness of upstream specs and existing code.
  */
+const STATIC_MOCK_SHOWCASE_RE =
+  /不要后端|无后端|无需后端|纯web|纯页面|纯前端|数据可以mock|mock数据|静态页|只是看样式|只看样式|看效果|landing\s*page|ui\s*only|static\s*only|no\s*backend/i;
+
+/**
+ * Clips a large `.pipeline/design-prototype.html` without ever amputating `<body>` behind `<style>`:
+ * when `<style>` + `<body>` exceeds `maxChars`, trims `<style>` first so S4 coders ALWAYS see
+ * the complete HTML DOM hierarchy, nav links, hero KPIs, sections, and SVG icons.
+ */
+function clipDesignPrototypePreservingBody(html: string, maxChars: number): string {
+  if (html.length <= maxChars) return html;
+  const bodyIdx = html.search(/<body\b/i);
+  if (bodyIdx === -1) {
+    return `${html.slice(0, maxChars)}\n/* ...truncated... */`;
+  }
+  const headPart = html.slice(0, bodyIdx);
+  const bodyPart = html.slice(bodyIdx);
+  const bodyBudget = Math.min(bodyPart.length, Math.max(Math.floor(maxChars * 0.72), maxChars - 12_000));
+  const headBudget = Math.max(2000, maxChars - bodyBudget - 80);
+  const clippedHead =
+    headPart.length > headBudget
+      ? `${headPart.slice(0, headBudget)}\n/* ...<head>/<style> truncated to preserve full <body>... */\n</head>\n`
+      : headPart;
+  const clippedBody =
+    bodyPart.length > bodyBudget
+      ? `${bodyPart.slice(0, bodyBudget)}\n<!-- ...tail of <body> truncated... -->`
+      : bodyPart;
+  return `${clippedHead}${clippedBody}`;
+}
+
 export function buildWorkspaceContextSnapshot(
   workspacePath: string,
-  maxChars = 160_000,
+  maxChars = 180_000,
   options?: { stageId?: StageId; role?: AgentRole; focusHint?: string }
 ): string {
   if (!fs.existsSync(workspacePath)) return '';
@@ -322,6 +352,8 @@ export function buildWorkspaceContextSnapshot(
   const BUILTIN_READONLY_KIT_FILES = new Set([
     'public/motion-kit.js',
     'public/motion-kit.css',
+    'public/ui-kit.js',
+    'public/ui-kit.css',
     'public/webgl-stage.js',
     'public/globe-3d.js',
   ]);
@@ -410,11 +442,11 @@ export function buildWorkspaceContextSnapshot(
     }
     const abs = path.join(workspacePath, rel);
     const stat = fs.statSync(abs);
-    if (stat.size > 96 * 1024) continue;
+    if (stat.size > 160 * 1024) continue;
     const content = redactSecrets(fs.readFileSync(abs, 'utf8'));
     let maxClip = 10_000;
     if (rel === '.pipeline/design-prototype.html') {
-      maxClip = options?.role === 'repair-engineer' ? 10_000 : 20_000;
+      maxClip = options?.role === 'repair-engineer' ? 32_000 : 64_000;
     } else if (rel === '.pipeline/acceptance-scenarios.json' || rel === '.pipeline/03-tasks.json') {
       maxClip = 32_000;
     } else if (!rel.startsWith('.pipeline/')) {
@@ -422,7 +454,11 @@ export function buildWorkspaceContextSnapshot(
       maxClip = 48_000;
     }
     const clipped =
-      content.length > maxClip ? `${content.slice(0, maxClip)}\n/* ...truncated... */` : content;
+      rel === '.pipeline/design-prototype.html'
+        ? clipDesignPrototypePreservingBody(content, maxClip)
+        : content.length > maxClip
+          ? `${content.slice(0, maxClip)}\n/* ...truncated... */`
+          : content;
     const block = `\n--- FILE: ${rel} ---\n${clipped}\n--- END FILE ---`;
     if (block.length > budget) {
       if (!rel.startsWith('.pipeline/')) omittedSourceFiles.push(rel);
@@ -445,10 +481,15 @@ export function buildStagePrompt(
   ctx: AgentTaskContext,
   options?: { includeWorkspaceSnapshot?: boolean; cliDirectWriteHint?: boolean }
 ): string {
+  const fwPlan = resolveFrameworkPlan({
+    requirement: ctx.requirement,
+    targetType: ctx.profile.targetType,
+    preferences: ctx.stackPreferences,
+  });
   const lines = [
     `You are acting as role "${ctx.role}" inside ForgeFlow SDLC Pipeline stage "${ctx.stageId}" (Iteration v${ctx.iterationNo}).`,
     `Project: ${ctx.projectName} (slug: ${ctx.slug})`,
-    `Target Profile: ${ctx.profile.id} (${ctx.profile.name}) — Stack: ${ctx.profile.stack.join(', ')} — DB: ${ctx.profile.database}`,
+    `Target Profile: ${ctx.profile.id} (${ctx.profile.name}) — Dynamic Stack: ${fwPlan.frontend.shortName} + ${fwPlan.uiLibrary.shortName} + ${fwPlan.backend.shortName} + ${fwPlan.database.shortName}`,
     `Base Requirement:\n${ctx.requirement}`,
   ];
 
@@ -480,7 +521,8 @@ export function buildStagePrompt(
       '   - Include a section titled `## 体验自动补全 (UX Experience Completions)` with 3–5 concise `- ` bullet points listing the UX details you proactively completed for the user.',
       '   - Include a section titled `## 首期克制边界 (Restrained Non-Goals)` with 2–4 concise `- ` bullet points listing heavy features intentionally left out so the user can opt-in with 1 click if desired.',
       `   - Baseline domain UX baseline for reference: Completions=[${uxDefaults.uxCompletions.join('；')}] | Non-Goals=[${uxDefaults.restrainedNonGoals.join('；')}].`,
-      '\nKeep `.pipeline/01-prd.md` crisp, high-signal, and concise (80–150 lines max; focus on user experience, core modules, UX completions, and non-goals — leave detailed SQL DDL and low-level API schemas to S2!). Write `.pipeline/01-prd.md` and `.pipeline/stack.json`.'
+      `\n${fwPlan.promptBlock}`,
+      '\nKeep `.pipeline/01-prd.md` crisp, high-signal, and concise (80–150 lines max; focus on user experience, core modules, dynamic framework/module split, UX completions, and non-goals — leave detailed SQL DDL and low-level API schemas to S2!). Write `.pipeline/01-prd.md` and `.pipeline/stack.json` (including `frontendFramework`, `backendFramework`, `databaseChoice`).'
     );
   } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
     const existingDesign = loadDesignSpec(ctx.workspacePath);
@@ -520,7 +562,10 @@ export function buildStagePrompt(
       `     * ${motionBudget.directive}`,
       '     * Pre-Inlined Motion & 3D Engine (LIVE in BOTH S2 `.pipeline/design-prototype.html` preview AND S4 production app!): ForgeFlow automatically bundles `motion-kit.css` + `motion-kit.js` + `webgl-stage.js` + `globe-3d.js` into your prototype whenever you use `data-ff-*` attributes — NEVER hand-code crude 2D stick-figure shapes/pentagrams on `<canvas>`! Use declarative HTML attributes directly:',
       '       - 3D WebGL Hero/Showcase Stage (max 1 per page, `height: 300px–420px`): `<canvas data-ff-webgl="prism" data-ff-primary="#00F0FF" data-ff-accent="#10B981" style="width:100%;height:360px;display:block"></canvas>` (`"prism"` for crypto/fintech/AI spatial crystal, `"aurora"` for fluid silk GLSL shader, `"cosmos"` for 3D particle galaxy) OR `<canvas data-ff-globe data-ff-primary="#00F0FF" style="width:100%;height:360px;display:block"></canvas>` (Cobe-style 3D interactive globe). All auto-mount with DPR<=2, off-screen 0% GPU pause, and Canvas2D fallback.',
-      '       - Micro-Interactions (use exact `data-ff-*` attributes, NEVER bare mismatched classes!): `[data-ff-spotlight]` (cursor radial spotlight on Bento cards), `[data-ff-tilt]` (subtle 3D card tilt), `[data-ff-beam]` (conic border sweep on flagship card), `[data-ff-magnetic]` (CTA magnetic pull), `[data-ff-ticker="84290.5" data-ff-prefix="$" data-ff-decimals="1"]` (spring KPI counter), `[data-ff-reveal]` (scroll reveal with automatic safe fallback), `[data-ff-marquee]` (GPU infinite ticker tape). You can also call `window.ForgeFlowMotion.animateSpring / animateFlipLayout / withViewTransition` inside your inline `<script>`.',
+      '       - Layout, Surface & Micro-Interaction Primitives (use exact `data-ff-*` attributes & `.ff-*` classes, NEVER bare mismatched classes!): `.ff-bento` / `.ff-bento-span-7` / `.ff-bento-span-5` (12-col responsive Bento grid), `.ff-glass` / `.ff-surface-hairline` / `.ff-pressable` / `.ff-tabular` / `.ff-img-outline`, `[data-ff-grid-bg]` / `[data-ff-aurora-bg]` (zero-JS masked architectural dot/aurora backdrops), `[data-ff-tabs]` (GPU sliding active tab pill indicator), `[data-ff-shimmer]` / `[data-ff-text-reveal]` (eyebrow specular sweep & fail-safe headline reveal), `[data-ff-scroll-progress]` / `[data-ff-parallax]` (top scroll hairline & clamped ±24px GPU depth), `[data-ff-spotlight]`, `[data-ff-tilt]`, `[data-ff-beam]`, `[data-ff-magnetic]`, `[data-ff-ticker="84290.5" data-ff-prefix="$" data-ff-decimals="1"]`, `[data-ff-reveal]`, `[data-ff-marquee]`. Also call `window.ForgeFlowMotion.animateSpring / animateFlipLayout / withViewTransition` inside your inline `<script>`.',
+      fwPlan.usesBuiltinUiKit
+        ? `       - Pre-Inlined UI Component & Lucide-Style Icon Kit (${fwPlan.uiLibrary.name} — LIVE in BOTH S2 preview AND S4 production!): Use \`.ff-btn\` / \`.ff-btn-primary\` / \`.ff-btn-ghost\` / \`.ff-card\` / \`.ff-badge\` / \`.ff-input\` / \`.ff-table-wrap\`+\`.ff-table\` / \`.ff-kpi\` / \`.ff-empty\` / \`.ff-kbd\`, declarative crisp vector icons \`<i data-ff-icon="shield-check"></i>\` (available: search, star, check, x, plus, trash, refresh, chevron-down, arrow-right, arrow-up-right, arrow-left-right, trending-up, trending-down, shield-check, wallet, sparkles, globe, lock, zap, layers, chart, sliders, bell, user, menu, external-link, copy, undo, info, alert, sun), \`[data-ff-accordion]\`, \`[data-ff-modal-open="id"]\`/\`[data-ff-drawer-open="id"]\`/\`[data-ff-close]\`, and \`window.ForgeFlowUI.toast(msg, { type, actionLabel, onAction })\` + \`window.ForgeFlowUI.el(...)\` (NEVER hand-roll fragile SVG icons or \`innerHTML\`!).`
+        : `       - UI Component Library Mode (${fwPlan.uiLibrary.name}): Built-in UI kit is opted-out; craft 100% bespoke token-driven CSS components without referencing \`/ui-kit.css\`.`,
       '     * In `.pipeline/design-prototype.html`, NEVER set `.card` or `.reveal` to static `opacity: 0` unless scoped under `html.js-anim .reveal` or `html.ff-motion-ready [data-ff-reveal]` with an automatic fallback timer.',
       '\n2. Output three cohesive files:',
       '   - DESIGN.md (document the bespoke metaphor, color story, typography scale, per-module aesthetic elements, signature motion choreography, and banned clichés)',
@@ -530,7 +575,7 @@ export function buildStagePrompt(
       '   - Padding & Spacing Integrity: Define EVERY CSS variable you reference in `:root` (including `--ff-space-card: 24px` and `--ff-space-section: clamp(56px, 7vw, 88px)` with fallbacks `var(--ff-space-card, 24px)`). Every bordered card MUST have `>= 20px` inner padding (NEVER let text touch card borders!), and adjacent `<section>` blocks MUST have `>= 48px` vertical breathing room.',
       '   - Zero Text/SVG Overflow & Zero Broken Tags: Inside circular `<svg>` ring gauges (`r < 55`), keep centered labels ultra-short (`<= 6` chars like `12k` + `TPS` or `8.8%` + `APY` — NEVER put long strings like `transactions / sec` inside a small ring where they bleed across the stroke!). Always leave whitespace before HTML/SVG attributes (`<svg width="19">`, NEVER `<svgwidth="19">`). Give fixed/sticky top navbars a permanent translucent frosted surface (`background: rgba(..., 0.78); backdrop-filter: blur(16px); z-index: 50`) so scrolled cards NEVER bleed through!',
       '   - Zero Prompt Meta-Copy Leakage: NEVER paste internal PRD/engineering meta-terms (such as "骨架屏、异常重试和空态", "不是三张空泛概念卡", "支持 Tab 聚焦、Enter 展开") into customer-facing headings or subtitles — write authentic domain product copy!',
-      '   - 100% Operable Mock Demo Events: Even with mock data, EVERY visible interactive control MUST work when clicked — FAQ/accordions MUST expand/collapse (`aria-expanded`), search & segmented filters MUST filter rows live, primary CTA buttons MUST open modals/drawers, and mock forms/swaps MUST validate, transition progress, update holdings, and trigger undoable toasts with ZERO JS syntax errors and `try/catch`-safe storage!',
+      '   - 100% Operable Mock Demo Events & Production-Ready JS Hygiene: Even with mock data, EVERY visible interactive control MUST work when clicked — FAQ/accordions MUST expand/collapse (`aria-expanded`), search & segmented filters MUST filter rows live, primary CTA buttons MUST open modals/drawers, and mock forms/swaps MUST validate, transition progress, update holdings, and trigger undoable toasts with ZERO JS syntax errors, ZERO inline `onclick=` attributes (use `addEventListener` so S4 CSP `script-src \'self\'` passes 1:1), and explicit error handling in `catch (err) { console.warn(err); }` (NEVER empty `catch {}`).',
       '4. Four Hard Laws & 120fps Performance Budget: NO indigo/purple AI-slop gradients, NO blur-3xl floating glow blobs, NO emoji-as-icons or Lorem ipsum/hollow slogans, NO non-composited animations (NEVER animate width/height/top/left/margin/filter or per-frame background gradients — animate GPU transform/opacity ONLY; cap Canvas/WebGL DPR <= 2, pause off-screen canvases to 0% GPU via IntersectionObserver, and apply will-change ONLY on :hover/:focus-visible).'
     );
     if (ctx.visualCritique) {
@@ -550,13 +595,12 @@ export function buildStagePrompt(
       designHint =
         ' This is a BROWNFIELD legacy repository: preserve the existing project visual style, UI libraries, and CSS conventions. Do NOT create a new visual redesign or prototype.';
     }
-    const isVisualShowcaseOnly = /纯页面|纯前端|静态页|只是看样式|只看样式|看效果|landing\s*page|ui\s*only/i.test(
-      ctx.requirement
-    );
+    const isVisualShowcaseOnly = fwPlan.isStaticMockOnly || STATIC_MOCK_SHOWCASE_RE.test(ctx.requirement);
     const showcaseHint = isVisualShowcaseOnly
-      ? ' Note: The user explicitly requested a lightweight visual/UI showcase ("纯页面/看样式效果") — keep backend endpoints and SQLite DDL ultra-minimal (1–2 simple tables max) instead of over-engineering complex backend matching engines!'
+      ? ' Note: The user explicitly requested a pure frontend / mock-data visual showcase ("纯前端/不要后端/数据可以mock") — keep backend endpoints and SQLite DDL ultra-minimal (or static-only mock mode) instead of over-engineering SQLite/Outbox/Idempotency backend pipelines!'
       : '';
     lines.push(
+      `\n${fwPlan.promptBlock}`,
       `\nWrite .pipeline/02-spec.md (keep it crisp and focused at 110–190 lines max) and .pipeline/schema.sql (clean DDL WITH explicit CREATE INDEX IF NOT EXISTS on filter/sort/foreign-key columns).${showcaseHint}${designHint}`,
       'Architecture, Middleware & Evolvability Requirements in .pipeline/02-spec.md:',
       '1. Modular Ports & Adapters Extensibility (NO God Files): Separate pure domain services/invariants from infrastructure adapters (HTTP routes, DB repository, L1/L2 CachePort, Outbox/MQ EventBusPort, frontend api-client, FSM state store, and reusable UI components; target <= 300 lines/file, >550 lines is hard-blocked).',
@@ -565,23 +609,56 @@ export function buildStagePrompt(
       '4. Production Backend Guarantees & Observability: Specify High Concurrency (non-blocking I/O, rate-limiting, connection/request coalescing), Data Consistency (`runInTransaction` ACID + `Idempotency-Key` mutation safety), Fault Tolerance (`createCircuitBreaker` + timeouts + `SIGTERM` graceful shutdown), Security (parameterized SQL, anti-IDOR, CSP), and Observability (`X-Request-Id` tracing, secret-redacted structured logs, `/api/health` readiness checks), alongside measurable acceptance criteria AC-1..AC-8.'
     );
   } else if (ctx.stageId === 'S3_TASKS_TESTS') {
+    const isVisualShowcaseOnly = fwPlan.isStaticMockOnly || STATIC_MOCK_SHOWCASE_RE.test(ctx.requirement);
+    const hasSeededProto = fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-prototype.html'));
+    const protoAnchorHint = hasSeededProto
+      ? ' CRITICAL DOM ALIGNMENT: `public/index.html` and `public/styles.css` have ALREADY been seeded 1:1 from the approved `.pipeline/design-prototype.html`. Anchor EVERY browser selector (`#id`, `[data-testid]`, links, buttons, sections) in `.pipeline/acceptance-scenarios.json` directly to the EXISTING elements in `public/index.html` — do NOT invent conflicting IDs or layouts that would force S4 to rewrite the approved design!'
+      : '';
+    const staticMockS3Hint = isVisualShowcaseOnly
+      ? ' Static/Mock Frontend Scope: The user explicitly asked for a pure frontend / mock-data webpage without backend services — keep `tests/acceptance.test.mjs` focused on frontend domain/mock logic and HTTP static/health serving instead of demanding heavy SQLite/Outbox/Idempotency backend migrations.'
+      : '';
+    const readonlyKitS3Hint =
+      ' IMMUTABLE BUILT-IN KIT FILES & TEST HYGIENE: `public/motion-kit.css`, `public/motion-kit.js`, `public/ui-kit.css`, `public/ui-kit.js`, `public/webgl-stage.js`, and `public/globe-3d.js` are read-only pre-installed engine files that S4 CANNOT edit (`public/motion-kit.js` is DOM-only and does NOT use Canvas/`devicePixelRatio`). NEVER write source-regex assertions against read-only files unless verified verbatim in the snapshot above. NEVER assert raw HTML source strings against CSS bracket syntax like `indexHtml.includes("[data-scroll-swap]")` (raw HTML contains `data-scroll-swap`, not square brackets!). For HTTP path-traversal security checks in `.pipeline/acceptance-scenarios.json`, test encoded `/%2e%2e/src/server.mjs` (not raw `/../` which Fetch normalizes before sending) and accept status 400 or 404.';
     lines.push(
-      '\nThe workspace already has the modular profile scaffold (including AGENTS.md, bounded Singleflight cache, resilience/outbox/observability module, HTTP utilities, domain module, and modular frontend api-client/state/components). Write .pipeline/03-tasks.json (JSON `{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices), create executable tests/acceptance.test.mjs covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`, testing domain invariants, ACID transactions, idempotency, validation edge cases, and cache-consistent persistence cleanly), and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios whose DOM selectors (`#id` / `[data-testid]`) strictly match .pipeline/02-spec.md & DESIGN.md.'
+      `\nThe workspace already has the modular profile scaffold (including AGENTS.md, bounded Singleflight cache, resilience/outbox/observability module, HTTP utilities, domain module, and modular frontend api-client/state/components).${protoAnchorHint}${staticMockS3Hint}${readonlyKitS3Hint} Write .pipeline/03-tasks.json (JSON \`{ "tasks": [{ "id", "title", "scope", "description", "acceptanceCriteria", "testFiles": ["tests/acceptance.test.mjs"] }] }\` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices), create executable tests/acceptance.test.mjs covering all AC items (explicitly include each \`AC-*\` ID in test titles/comments, e.g. \`test("AC-2: ...", ...)\`), and update .pipeline/acceptance-scenarios.json with end-to-end browser (goto/fill/click/assert_url/assert_text/reload/screenshot) and business-rule api_assert scenarios whose DOM selectors (\`#id\` / \`[data-testid]\`) strictly match \`public/index.html\`, \`.pipeline/02-spec.md\` & \`DESIGN.md\`.`
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     const designSpec = loadDesignSpec(ctx.workspacePath);
+    const isVisualShowcaseOnly = fwPlan.isStaticMockOnly || STATIC_MOCK_SHOWCASE_RE.test(ctx.requirement);
+    const hasApprovedProto = Boolean(
+      designSpec?.prototypeFile &&
+        fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-prototype.html'))
+    );
+    const fidelityMandate = hasApprovedProto
+      ? ' MANDATORY 1:1 DESIGN PROTOTYPE FIDELITY (PIXEL-DIFF AUDITED IN S5!): `public/index.html` and `public/styles.css` were promoted 1:1 from the user-approved `.pipeline/design-prototype.html` (with `/motion-kit.js` and `/ui-kit.js` auto-booted). DO NOT rewrite `public/styles.css` or alter the visual layout/colors/typography/sections of `public/index.html` — keep the exact navbar links, brand logo, hero headline & KPI strip, `<canvas data-ff-webgl>`/`[data-ff-globe]` stage, Bento cards, section sequence, copy, and stylesheets verbatim, and NEVER overwrite read-only `public/motion-kit.*` / `public/ui-kit.*` / `public/webgl-stage.js` / `public/globe-3d.js`. Only wire clean modular JS (`public/domain/`, `public/adapters/`, `public/state/`, `public/ui/`, `public/app.js`) onto the existing DOM structure!'
+      : '';
     let designRule = '';
     if (designSpec?.mode === 'preserve-existing') {
       designRule =
         ' UI Rule (Brownfield): STRICTLY preserve the existing repository visual style, CSS variables, DESIGN.md (if any), and component libraries documented in .pipeline/design-spec.json. Do NOT redesign existing pages or add conflicting UI frameworks.';
     } else if (designSpec?.mode === 'imported') {
+      const importedSources = [
+        '.pipeline/DESIGN.md',
+        designSpec.tokensCssFile ? '.pipeline/design-tokens.css' : null,
+        designSpec.prototypeFile ? '.pipeline/design-prototype.html' : null,
+        designSpec.customFigmaSvgImported ? '.pipeline/design-figma.svg' : null,
+        designSpec.references.length > 0 ? '.pipeline/design-refs/' : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
       designRule =
-        designSpec.referenceKind === 'style-moodboard'
-          ? ' UI Rule (Style Moodboard): Extract the visual mood, palette, typography, and spacing craft from .pipeline/DESIGN.md & .pipeline/design-refs/, while designing a domain-authentic layout for the requirement. Anti-Slop: NO generic purple/blue gradients, NO emoji icons, NO Lorem ipsum/cliché copy.'
-          : ' UI Rule (Imported Exact Mockup): Closely match the imported mockup layout, hierarchy, and design tokens in .pipeline/DESIGN.md & .pipeline/design-refs/. Anti-Slop: NO placeholder copy or generic purple gradients.';
+        (designSpec.referenceKind === 'style-moodboard'
+          ? ` UI Rule (Style Moodboard): Extract the visual mood, palette, typography, and spacing craft from ${importedSources}, while designing a domain-authentic layout for the requirement. Anti-Slop: NO generic purple/blue gradients, NO emoji icons, NO Lorem ipsum/cliché copy.`
+          : ` UI Rule (Imported Exact Mockup): Closely match the imported mockup layout, hierarchy, interactive states, and design tokens in ${importedSources}. Anti-Slop: NO placeholder copy or generic purple gradients.`) +
+        fidelityMandate;
     } else if (designSpec?.mode === 'generate') {
       designRule =
-        ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.';
+        ' UI Rule (Greenfield Anti-Slop Design): STRICTLY follow DESIGN.md, .pipeline/design-tokens.css (use CSS variables rather than arbitrary hex), and .pipeline/design-prototype.html (ready/empty/loading/error states). Apply each modular aesthetic element ONLY to its designated zone (e.g. tabular hairline grid for metrics/tables, editorial rhythm for detail/content) and follow the motion tokens (GPU transform/opacity only, NO transition-all, include prefers-reduced-motion). Anti-Slop: NO generic indigo/purple gradients, NO emoji-as-icons, NO cliché marketing copy or Lorem ipsum, ALWAYS use tabular-nums for metrics/tables.' +
+        fidelityMandate;
+    }
+    if (isVisualShowcaseOnly) {
+      designRule +=
+        ' Static/Mock Showcase Priority: Because the user explicitly requested a pure frontend / mock-data showcase page, prioritize 100% 1:1 visual & animation fidelity to `.pipeline/design-prototype.html` and rich client-side mock interactions rather than inventing heavy SQLite/Outbox backend tables.';
     }
     const motionBudget = deriveMotionBudgetGuide(ctx.requirement);
     let s4RefReplicaBlock = '';
@@ -600,6 +677,7 @@ export function buildStagePrompt(
         : '';
     lines.push(
       `\nImplement slice ${ctx.slice?.id ?? 'SLICE-1'}: ${ctx.slice?.title ?? ''}. Satisfy .pipeline/01-prd.md, .pipeline/02-spec.md, and AGENTS.md while keeping profile scripts, locked acceptance tests, and every locked DOM selector (\`#id\` / \`[data-testid]\` / \`aria-label\`) declared in \`.pipeline/acceptance-scenarios.json\` passing. Do NOT modify locked acceptance test files.${designRule}${aestheticBp}`,
+      `\n${fwPlan.promptBlock}`,
       '\nPrincipal Software Engineering, Security, Performance & Extensibility Standards (MANDATORY):',
       '1. Modular Ports & Adapters & Zero God Files: Keep files <= 300 lines (>550 lines is HARD-BLOCKED by `GOD_FILE_MONOLITH`) and functions <= 60 lines. Decouple pure domain logic from HTTP/UI, DB, Redis/CachePort, and Outbox/MQ adapters so both frontend and backend scale and refactor cleanly.',
       '2. Optimal Algorithms & Pragmatic Vetted Libraries: Use O(1) `Map`/`Set` lookups (never O(N^2) `.find()` inside `.map()`/`.filter()`), indexed SQL + cursor pagination (avoid deep OFFSET and N+1 SQL in loops). Leverage mature, secure, tree-shakeable third-party libraries via clean adapter wrappers when appropriate instead of reinventing complex wheels, while banning deprecated/bloated/wildcard-pinned packages.',
@@ -624,7 +702,7 @@ export function buildStagePrompt(
       '1. Separate Upstream Origin from Downstream Symptom: Trace where the bad state, missing export, schema mismatch, or invariant violation ORIGINATES. Never slap `|| {}`, optional-chaining masks, or hardcoded test strings onto a downstream consumer when an upstream repository/domain/route contract is wrong.',
       '2. Align Cross-Module Contracts at the Source: Verify SQL DDL (`migrations/`) <-> Repository/Domain (`src/`) <-> HTTP Routes (`src/server.*`) <-> Frontend API Client (`public/`). Fix export names, parameter shapes, and transaction/cache invalidation invariants consistently across module boundaries.',
       '3. Strictly Forbidden Band-Aids (Auto-Reverted by Anti-Loop Guard!): NEVER add `@ts-ignore` / `@ts-nocheck` / `eslint-disable`, NEVER add empty `catch {}` / `.catch(() => {})` that swallow errors, NEVER add backend `setTimeout` sleep hacks to mask race conditions, and NEVER leave `// TODO` or merge markers (`<<<<<<<` / `=======` / `>>>>>>>`).',
-      '4. Minimal Blast Radius & Traceable Summary: Modify only the modules required to cure the root cause cleanly (unless splitting a `GOD_FILE_MONOLITH` >550 lines into focused modules), and include `ROOT_CAUSE: <exact upstream cause & contract fix in one line>`.'
+      '4. Minimal Blast Radius & Traceable Summary: Modify only the modules required to cure the root cause cleanly (unless splitting a `GOD_FILE_MONOLITH` >550 lines into focused modules), NEVER overwrite built-in read-only `public/motion-kit.css` / `public/motion-kit.js` / `public/webgl-stage.js` / `public/globe-3d.js`, preserve 1:1 visual parity with `.pipeline/design-prototype.html` when fixing UI issues, and include `ROOT_CAUSE: <exact upstream cause & contract fix in one line>`.'
     );
   } else if (ctx.role === 'code-reviewer') {
     return buildAdversarialReviewPrompt(ctx.workspacePath);
@@ -651,7 +729,7 @@ export function buildStagePrompt(
       .join('\n');
     const snapshot = buildWorkspaceContextSnapshot(
       ctx.workspacePath,
-      isCodeStageSnapshot ? 160_000 : 72_000,
+      isCodeStageSnapshot ? 180_000 : 72_000,
       {
         stageId: ctx.stageId,
         role: ctx.role,

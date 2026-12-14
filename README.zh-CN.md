@@ -7,7 +7,7 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(后端零第三方运行时依赖)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/全链路与安全测试-63%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/全链路与安全测试-93%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/部署-单条%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **[English](./README.md)** · **简体中文**
@@ -29,7 +29,8 @@
 | 真实研发痛点 | 普通 Vibe Coding / 常规 Agent | ForgeFlow 解决方案 |
 | :--- | :--- | :--- |
 | **AI 写不过测试就偷偷删断言** | 假绿灯带病上线，业务逻辑悄悄损坏 | **SHA-256 测试文件防篡改哈希锁**（违规自动从 Git 还原并熔断）+ **Stryker 式增量变异测试**直接揪出“水测试” |
-| **界面一股蓝紫渐变 AI 味，设计师改不了** | 只能看死网页，进不了正规设计流程 | **独立 `creative-director` 艺术主创 + Anti-Slop 审美门禁** + **一键 `⌘V` 粘贴进 Figma** 成可编辑多画板矢量图层（`.svg`）与 **W3C Figma Variables**（`.json`） |
+| **界面一股蓝紫渐变 AI 味，设计师改不了且成品跑偏** | 只能看死网页，进不了设计流程，成品与设计稿两张皮 | **独立 `creative-director` 艺术主创 + 内置 Shadcn/Lucide 风格 UI 图标库与 120fps 动效引擎** + **随时双向导入导出设计工坊**（HTML / Figma SVG / W3C Variables）+ **S5 像素级设计稿还原度门禁** |
+| **技术栈与 UI 组件库写死、代码堆成巨型单文件** | 千篇一律模板，难维护难扩展 | **四维动态技术栈选择器**（前端 `原生 ESM/Vue 3/React/Next/Astro/SvelteKit/Expo`、UI 库 `内置 UI Kit/shadcn/ui/shadcn-vue/Magic/Element Plus/Naive UI/Ant Design/DaisyUI/无`、后端 `纯前端 Mock/Node Native/Hono/Fastify/Express/NestJS/FastAPI/Go`、数据库）+ **Ports & Adapters 模块拆分治理** |
 | **存量旧项目（Brownfield）被乱改风格** | 强塞新组件库、全仓扫描被历史债卡死 | **自动识别 `preserve-existing` 保持原风格**、**Diff-Only 增量门禁**、自动探测 `Node/Python/Go/Rust/Java` 原生命令并支持**隔离分支自动提 GitHub PR** |
 | **报错死循环烧光预算，甚至误写 `DROP TABLE`** | 同错反复横跳烧钱，或自动迁移直接删线上表 | **6 层防死循环引擎**（错误指纹去重 / Git 状态振荡 / 爆炸半径拦截）+ **执行迁移前 `GATE_DESTRUCTIVE_SQL` 高危人工审批** + 美元预算硬熔断 |
 | **Mock 测试全绿，真浏览器/弱网一跑就白屏** | 缺少真浏览器渲染、动态安全与并发实测 | **零依赖直连无头 Chrome CDP**（桌面+移动双端截图）、**多模态 VLM 视觉 QA**、**DAST 动态注入扫描**、**TCP 闪断混沌测试**与 **30 并发 P95 基线** |
@@ -100,7 +101,7 @@ flowchart LR
 
 - **独立艺术主创 + 无头渲染 VLM 自审闭环**：接入生成式大模型时，S2 将系统架构与 `creative-director` 艺术主创解耦——从产品本质推导视觉隐喻与招牌交互载体，从零原创 `DESIGN.md`、物理同源 `.pipeline/design-tokens.css` 与可交互原型 `.pipeline/design-prototype.html`，并自动拉起无头 Chrome 真机渲染截图交由多模态 VLM 自审打磨；内置 Anti-Slop 门禁（拦截紫蓝渐变、悬浮光球、裸 `outline-none`、`transition: all` 与假大空文案）。
 - **一键复制粘贴进 Figma 成可编辑矢量图层**：自动同步产出纯矢量多画板 **`.pipeline/design-figma.svg`（01 设计系统色板与 WCAG 对比度画板 + 02 Desktop `1440×900` + 03 Mobile `390×844`，零 `<foreignObject>`）** 与 **W3C DTCG 标准 `.pipeline/design-tokens.figma.json`**。在控制台点击 **`复制至 Figma (⌘V)`**，切换到 Figma 画布按 `⌘V` / `Ctrl+V` 即可粘贴为可双击改字、改色的原生分层画板。
-- **设计稿/情绪板导入与旧项目零打扰**：支持上传最多 4 张参考图（区分「精确设计稿还原」与「风格情绪板」）或导入 Figma Tokens JSON；克隆既有 `repoUrl` 时自动切换 `preserve-existing` 严格沿用原仓库组件库与样式，绝不乱出新稿。
+- **设计稿工作台（随时导出 → 编辑 → 再导入）与 1:1 像素级同源还原**：支持在任意阶段通过「设计稿工作台」随时导出并重新导入修改后的交互原型（`.html`）、Figma 分层矢量稿（`.svg` / `Copy as SVG`）、Variables（`.json` / `.css`）及最多 4 张参考图（区分「精确设计稿还原」与「风格情绪板」）；S3 自动将确认后的设计稿 1:1 注入前端骨架，S5 视觉 QA 自动比对设计稿与成品截图/DOM 结构一致性；克隆既有 `repoUrl` 时自动切换 `preserve-existing` 严格沿用原仓库组件库与样式，绝不乱出新稿。
 
 ![ForgeFlow 自动生成的三画板 Figma 可编辑矢量分层设计稿预览](./docs/assets/figma-artboards-preview.svg)
 

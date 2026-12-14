@@ -13,6 +13,9 @@ import type { QualityScorecard } from './quality-gate.js';
 import type { FeatureFlagRecord } from './release-policy.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
 import type { SandboxMode } from './sandbox.js';
+import type { StackPreferences } from './profiles/framework-catalog.js';
+
+export type { StackPreferences };
 
 export type GitDeliveryMode = 'direct-push' | 'pull-request';
 
@@ -236,6 +239,7 @@ export interface ProjectRecord {
   requirement: string;
   requestedProfileId: string;
   resolvedProfileId: string | null;
+  stackPreferences?: StackPreferences | null;
   workspacePath: string;
   runnerId: string;
   sandboxMode: SandboxMode;
@@ -405,6 +409,7 @@ export interface CreateProjectInput {
   name: string;
   requirement: string;
   requestedProfileId: string;
+  stackPreferences?: StackPreferences | null;
   runnerId: string;
   sandboxMode?: SandboxMode;
   sandboxImage?: string | null;
@@ -438,6 +443,7 @@ export interface CreateProjectInput {
 export interface UpdateProjectInput {
   name?: string;
   requirement?: string;
+  stackPreferences?: StackPreferences | null;
   runnerId?: string;
   sandboxMode?: SandboxMode;
   sandboxImage?: string | null;

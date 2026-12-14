@@ -31,6 +31,29 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go']);
 
 /**
+ * Returns promoted S2 prototype scripts (`public/prototype-runtime.js`, `public/prototype-module.js`)
+ * that are NO LONGER referenced by `public/index.html` (superseded by S4 modular `public/app.js`)
+ * so static security audits never fail on dead unreferenced prototype leftovers.
+ */
+function getUnreferencedPrototypeScripts(workspacePath: string): Set<string> {
+  const skipped = new Set<string>();
+  const indexPath = path.join(workspacePath, 'public/index.html');
+  if (!fs.existsSync(indexPath)) return skipped;
+  try {
+    const html = fs.readFileSync(indexPath, 'utf8');
+    for (const name of ['prototype-runtime.js', 'prototype-module.js']) {
+      const rel = `public/${name}`;
+      if (fs.existsSync(path.join(workspacePath, rel)) && !html.includes(name)) {
+        skipped.add(rel);
+      }
+    }
+  } catch {
+    // ignore unreadable index.html
+  }
+  return skipped;
+}
+
+/**
  * Deterministic adversarial static audit targeting deep production logic & security bugs
  * that conventional smoke/unit tests frequently miss (SQL interpolation, shell injection,
  * DOM XSS sinks, unbounded deletes).
@@ -41,6 +64,7 @@ export function runDeterministicAdversarialAudit(
 ): CodeReviewFinding[] {
   const findings: CodeReviewFinding[] = [];
   if (!fs.existsSync(workspacePath)) return findings;
+  const unreferencedProtoScripts = getUnreferencedPrototypeScripts(workspacePath);
   const changedSet =
     options?.changedFilesOnly !== undefined && options?.changedFilesOnly !== null
       ? new Set(options.changedFilesOnly)
@@ -68,7 +92,8 @@ export function runDeterministicAdversarialAudit(
         continue;
       }
       if (!entry.isFile() || !CODE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
-      const rel = path.relative(workspacePath, abs);
+      const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+      if (unreferencedProtoScripts.has(rel)) continue;
       const content = fs.readFileSync(abs, 'utf8');
 
       // 1. SQL template interpolation inside db.exec / db.prepare / query
@@ -295,6 +320,8 @@ export function runDeterministicAdversarialAudit(
 const BUILTIN_KIT_REVIEW_SKIP = new Set([
   'public/motion-kit.js',
   'public/motion-kit.css',
+  'public/ui-kit.js',
+  'public/ui-kit.css',
   'public/webgl-stage.js',
   'public/globe-3d.js',
 ]);
@@ -315,6 +342,7 @@ function buildCommittedImplementationSnapshot(workspacePath: string, maxChars = 
   };
   walk(workspacePath);
 
+  const unreferencedProtoScripts = getUnreferencedPrototypeScripts(workspacePath);
   const allFiles = discovered
     .map((abs) => ({
       abs,
@@ -325,7 +353,8 @@ function buildCommittedImplementationSnapshot(workspacePath: string, maxChars = 
         !rel.startsWith('tests/') &&
         !rel.includes('.test.') &&
         !rel.includes('.spec.') &&
-        !BUILTIN_KIT_REVIEW_SKIP.has(rel)
+        !BUILTIN_KIT_REVIEW_SKIP.has(rel) &&
+        !unreferencedProtoScripts.has(rel)
     )
     .sort((a, b) => {
       const rank = (r: string) =>
@@ -396,10 +425,38 @@ function buildCommittedImplementationSnapshot(workspacePath: string, maxChars = 
  * (zero shared reasoning bias with the coder).
  */
 export function buildAdversarialReviewPrompt(workspacePath: string): string {
+  const prdPath = path.join(workspacePath, '.pipeline/01-prd.md');
+  const prdText = fs.existsSync(prdPath)
+    ? redactSecrets(fs.readFileSync(prdPath, 'utf8')).slice(0, 2500)
+    : '';
   const specPath = path.join(workspacePath, '.pipeline/02-spec.md');
   const spec = fs.existsSync(specPath)
     ? redactSecrets(fs.readFileSync(specPath, 'utf8')).slice(0, 6000)
     : '(no spec file)';
+  const stackPath = path.join(workspacePath, '.pipeline/stack.json');
+  let stackStaticMock = false;
+  if (fs.existsSync(stackPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stackPath, 'utf8')) as {
+        backendFramework?: string;
+        backend?: string;
+        databaseChoice?: string;
+      };
+      const stackHint = [parsed.backendFramework, parsed.backend, parsed.databaseChoice]
+        .filter(Boolean)
+        .join(' ');
+      stackStaticMock = /static[-_ ]?mock|纯前端|无后端|无需后端|不要后端|mock\s*适配器|no[-_ ]?backend/i.test(
+        stackHint
+      );
+    } catch {
+      // ignore malformed stack.json
+    }
+  }
+  const isStaticMockShowcase =
+    stackStaticMock ||
+    /不要后端|无后端|无需后端|纯web|纯页面|纯前端|数据可以mock|mock数据|静态页|static\s*only|no\s*backend|ui\s*only/i.test(
+      `${prdText}\n${spec}`
+    );
   const workingDiff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 18_000);
   const committedSnapshot = workingDiff
     ? ''
@@ -407,6 +464,22 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const codePayload = workingDiff
     ? `\n--- WORKING DIFF ---\n${workingDiff}`
     : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${committedSnapshot || '(no implementation files found)'}`;
+
+  if (isStaticMockShowcase) {
+    return [
+      'You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (no backend DB/MQ required by user PRD).',
+      'Audit the implementation across these relevant dimensions (do NOT fail or demand SQLite tables, Outbox/MQ, or backend Idempotency-Key pipelines when the PRD specifies a static/mock frontend):',
+      '1. Frontend Security & CSP Safety: DOM XSS (unsafe innerHTML with unescaped input), eval/new Function, hardcoded secrets, and CSP compliance.',
+      '2. Design Prototype Fidelity & UI Completeness: verify the page preserves the approved design layout/sections/controls cleanly and has no broken reveal rules (`[data-ff-reveal]` permanently stuck at `opacity: 0`).',
+      '3. Interactive State & Mock Data Integrity: verify timers/intervals, drawers, filters, forms, and mock mutations actually update visible UI state without uncaught exceptions or memory leaks.',
+      '4. 120fps Performance & Modularity: flag O(N^2) hot loops, layout thrashing inside RAF/pointermove, or monolithic >550-line God files.',
+      'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.',
+      'Mark approved=false ONLY if there is at least one concrete critical issue in the frontend/static app.',
+      `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prdText || '(none)'}`,
+      `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`,
+      codePayload,
+    ].join('\n');
+  }
 
   return [
     'You are an independent, adversarial Senior Principal Architecture, Distributed Systems, Security & Performance Code Reviewer.',
