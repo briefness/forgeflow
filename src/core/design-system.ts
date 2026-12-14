@@ -399,11 +399,19 @@ export interface MotionBudgetGuide {
  */
 export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide {
   const lower = requirement.toLowerCase();
+  const isExplicitNoAnim = /不要动画|无动画|静态|极速|no\s*animation/.test(lower);
+  const hasExplicitMotionAsk =
+    !isExplicitNoAnim &&
+    /动画|动效|特效|炫酷|惊艳|粒子|流体|沉浸|3d|webgl|微交互|视差|流光|animation|motion\s*effects|interactive\s*3d|particles|shaders/.test(
+      lower
+    );
   if (
-    /后台|管理系统|erp|财务|账单|报表|审批|医疗|挂号|库存|表单|录入|运维|日志|pos|admin|backoffice|billing|accounting|medical/.test(
+    isExplicitNoAnim ||
+    (/后台|管理系统|erp|财务|账单|报表|审批|医疗|挂号|库存|表单|录入|运维|日志|pos|admin|backoffice|billing|accounting|medical/.test(
       lower
     ) &&
-    !/官网|落地页|landing|showcase|3d|展厅/.test(lower)
+      !hasExplicitMotionAsk &&
+      !/官网|落地页|landing|showcase|展厅/.test(lower))
   ) {
     return {
       tier: 'precision-minimal',
@@ -413,22 +421,28 @@ export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide 
     };
   }
   if (
-    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|3d|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|炫酷|惊艳|动效|动画效果|landing|hero|showcase|portfolio|studio/.test(
+    hasExplicitMotionAsk ||
+    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|landing|hero|showcase|portfolio|studio/.test(
       lower
     )
   ) {
+    const escalationNote = hasExplicitMotionAsk
+      ? ' USER EXPLICITLY REQUESTED ANIMATIONS/EFFECTS — proactively enrich the draft with cohesive multi-zone 120fps choreography: Hero 3D/Shader centerpiece + [data-ff-blur-in] headline + [data-ff-shimmer] eyebrow + [data-ff-glow-border]/[data-ff-spotlight]/[data-ff-tilt]/[data-ff-stagger-group] Bento cards + [data-ff-tabs] sliding pill + [data-ff-scroll-progress] reading bar + SPRING_PRESETS.snappy micro-feedback!'
+      : '';
     return {
       tier: 'showcase-3d',
-      label: 'Tier A · 品牌首屏 3D 旗舰舞台档 (Showcase 3D)',
+      label: hasExplicitMotionAsk
+        ? 'Tier A+ · 丰富动效与 3D 旗舰舞台档 (Rich Showcase FX)'
+        : 'Tier A · 品牌首屏 3D 旗舰舞台档 (Showcase 3D)',
       directive:
-        'Motion & Visual Richness Directive [showcase-3d — FLAGSHIP SHOWCASE]: The user expects a visually breathtaking flagship brand/product showcase (Linear/Stripe/OKX/Raycast caliber — NEVER deliver sparse empty boxes or faint 0.03-opacity background dust!): (1) Mount ONE bold, clearly visible Hero 3D centerpiece (`mountInteractiveGlobe(canvas)` with live flight arcs OR `mountWebglStage(canvas, { preset: "prism" | "aurora" | "cosmos" })` inside a dedicated >=300px Hero visual stage — DO NOT hide it behind `z-index:-1; opacity:0.03`!); (2) Include a live seamless `[data-ff-marquee]` ticker strip, `<= 2` razor-sharp `[data-ff-beam]` 1.5px laser-border hero/console panels, `[data-ff-spotlight]` + `[data-ff-tilt]` on Bento/market cards, `[data-ff-magnetic]` on the single primary Hero CTA, `animateFlipLayout` on every filter/sort grid update, and `[data-ff-ticker="NUMERIC_VALUE"]` (always pass explicit numeric target!) on KPI counters; (3) High Visual & Content Density: build an Asymmetric Bento Grid (`grid-column: span 2` flagship card + `span 1` cards) where EVERY feature card embeds a bespoke inline SVG mini-chart/diagram/depth-meter (NEVER empty tall cards with just 1 sentence!), pair the Hero card with a gradient-filled `<svg>` area chart + live bid/ask depth bars + 3-4 inline Hero KPIs, seed 6-8 rich items, and place disclaimers ONLY once in the footer (NEVER put [data-ff-tilt]/[data-ff-magnetic] on `<form>`, `<input>`, `<table>`, or destructive buttons).',
+        `Motion & Visual Richness Directive [showcase-3d — FLAGSHIP SHOWCASE]: The user expects a visually breathtaking flagship brand/product showcase (Linear/Stripe/OKX/Raycast caliber — NEVER deliver sparse empty boxes or faint 0.03-opacity background dust!): (1) Mount ONE bold, clearly visible Hero 3D centerpiece (\`mountInteractiveGlobe(canvas)\` with live flight arcs OR \`mountWebglStage(canvas, { preset: "prism" | "aurora" | "mesh" | "cosmos" | "ribbon" | "rings" })\` inside a dedicated >=300px Hero visual stage — DO NOT hide it behind \`z-index:-1; opacity:0.03\`!); (2) Include a live seamless \`[data-ff-marquee]\` ticker strip, \`<= 2\` razor-sharp \`[data-ff-beam]\` 1.5px laser-border hero/console panels, \`[data-ff-glow-border]\` + \`[data-ff-spotlight]\` + \`[data-ff-tilt]\` on Bento/market cards, \`[data-ff-blur-in]\` + \`[data-ff-stagger-group]\` reveals, \`[data-ff-magnetic]\` on the single primary Hero CTA, \`animateFlipLayout\` on every filter/sort grid update, and \`[data-ff-ticker="NUMERIC_VALUE"]\` (always pass explicit numeric target!) on KPI counters; (3) High Visual & Content Density: build an Asymmetric Bento Grid (\`grid-column: span 2\` flagship card + \`span 1\` cards) where EVERY feature card embeds a bespoke inline SVG mini-chart/diagram/depth-meter (NEVER empty tall cards with just 1 sentence!), pair the Hero card with a gradient-filled \`<svg>\` area chart + live bid/ask depth bars + 3-4 inline Hero KPIs, seed 6-8 rich items, and place disclaimers ONLY once in the footer (NEVER put [data-ff-tilt]/[data-ff-magnetic] on \`<form>\`, \`<input>\`, \`<table>\`, or destructive buttons).${escalationNote}`,
     };
   }
   return {
     tier: 'functional-product',
     label: 'Tier B · 功能优先体验档 (Functional Product)',
     directive:
-      'Motion Restraint Budget [functional-product]: Interactive product workspace — prioritize functional clarity (animateFlipLayout for list filter/sort/insert, withViewTransition for tab/view switches, [data-ff-ticker] for KPIs, subtle [data-ff-spotlight] hover feedback). Do NOT inject unrequested 3D globes/WebGL shaders unless directly visualizing real spatial/network data; <= 1 [data-ff-beam] max, and NEVER put [data-ff-tilt]/[data-ff-magnetic] on <form>, <input>, <table>, or destructive buttons.',
+      'Motion Restraint Budget [functional-product]: Interactive product workspace — prioritize functional clarity (animateFlipLayout for list filter/sort/insert, withViewTransition for tab/view switches, [data-ff-ticker] for KPIs, subtle [data-ff-spotlight] / [data-ff-glow-border] hover feedback). Do NOT inject unrequested 3D globes/WebGL shaders unless directly visualizing real spatial/network data; <= 1 [data-ff-beam] max, and NEVER put [data-ff-tilt]/[data-ff-magnetic] on <form>, <input>, <table>, or destructive buttons.',
   };
 }
 
@@ -754,6 +768,23 @@ export function readDesignMarkdown(workspacePath: string): string | null {
  * so S3 tests and S4 production implementation start from a 1:1 visual replica of the approved design
  * draft instead of a generic placeholder template. Output is 100% compliant with `script-src 'self'` CSP.
  */
+/**
+ * Canonicalizes legacy shorthand canvas stage attributes (`data-webgl` -> `data-ff-webgl`,
+ * `data-globe` -> `data-ff-globe`, plus `data-primary`/`data-accent` on those stages) so S2
+ * sandboxed previews and S4/S5 production builds ALWAYS resolve the exact same 3D renderer.
+ */
+function normalizeDeclarativeCanvasAttrs(html: string): string {
+  return html.replace(/<canvas\b([^>]*)>/gi, (full, attrs: string) => {
+    if (!/\bdata-(?:ff-)?(?:webgl|globe)\b/i.test(attrs)) return full;
+    const normalized = attrs
+      .replace(/\bdata-webgl(?=\s*=|\s|$)/gi, 'data-ff-webgl')
+      .replace(/\bdata-globe(?=\s*=|\s|$)/gi, 'data-ff-globe')
+      .replace(/\bdata-primary(?=\s*=)/gi, 'data-ff-primary')
+      .replace(/\bdata-accent(?=\s*=)/gi, 'data-ff-accent');
+    return `<canvas${normalized}>`;
+  });
+}
+
 export function promoteDesignPrototypeToPublic(workspacePath: string): {
   promoted: boolean;
   filesWritten: string[];
@@ -763,7 +794,9 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): {
     return { promoted: false, filesWritten: [] };
   }
 
-  let html = stripSandboxedPrototypeInjections(rawProto);
+  let html = surgicallyHealAgentPrototype(
+    normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawProto))
+  ).html;
   const styleBlocks: string[] = [];
   html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>\s*/gi, (_m, cssBody: string) => {
     const trimmed = cssBody.trim();
@@ -804,14 +837,15 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): {
       html
     );
   const headLinks: string[] = [];
-  if (!/href=["']\/styles\.css["']/i.test(html)) {
-    headLinks.push('  <link rel="stylesheet" href="/styles.css">');
+  // Kit base layers MUST load BEFORE author /styles.css so bespoke author overrides win the cascade!
+  if (hasUiKitFiles && !/href=["']\/ui-kit\.css["']/i.test(html)) {
+    headLinks.push('  <link rel="stylesheet" href="/ui-kit.css">');
   }
   if (!/href=["']\/motion-kit\.css["']/i.test(html)) {
     headLinks.push('  <link rel="stylesheet" href="/motion-kit.css">');
   }
-  if (hasUiKitFiles && !/href=["']\/ui-kit\.css["']/i.test(html)) {
-    headLinks.push('  <link rel="stylesheet" href="/ui-kit.css">');
+  if (!/href=["']\/styles\.css["']/i.test(html)) {
+    headLinks.push('  <link rel="stylesheet" href="/styles.css">');
   }
   if (headLinks.length > 0) {
     const linkBlock = `${headLinks.join('\n')}\n`;
@@ -1084,18 +1118,20 @@ export function prepareSandboxedPrototypeHtml(
   rawHtml: string,
   options?: { includeStorageShim?: boolean }
 ): string {
-  const baseHtml = stripSandboxedPrototypeInjections(rawHtml);
+  const baseHtml = surgicallyHealAgentPrototype(
+    normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))
+  ).html;
   const tokensAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
   const tokensCss =
     fs.existsSync(tokensAbs) && fs.statSync(tokensAbs).isFile()
       ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
       : '';
   const usesMotionKit =
-    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|tabs|shimmer|text-reveal|scroll-progress|parallax|grid-bg|aurora-bg)\b|\bff-(?:bento|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
+    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
       baseHtml
     );
   const usesUiKit =
-    /\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/.test(
+    /\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/.test(
       baseHtml
     );
   const motionKitCssBlock = usesMotionKit
@@ -1112,6 +1148,10 @@ export function prepareSandboxedPrototypeHtml(
   const tokensBlock = tokensCss
     ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>${uiKitCssBlock}${motionKitCssBlock}`
     : `${uiKitCssBlock}${motionKitCssBlock}`;
+  // CRITICAL CASCADE ORDER: Inject base tokens + ui-kit + motion-kit AT THE START OF <head> (BEFORE
+  // the author's <style>) so bespoke author styles (.ff-nav-frosted fixed header, custom button gradients,
+  // container widths) naturally win the CSS cascade instead of being clobbered by base kit defaults!
+  const fullHeadStartBlock = tokensBlock ? `${headStartInject}\n${tokensBlock}` : headStartInject;
 
   const cleanedHtml = baseHtml.replace(
     /<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi,
@@ -1120,43 +1160,40 @@ export function prepareSandboxedPrototypeHtml(
 
   let outputHtml: string;
   if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
-    outputHtml = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${headStartInject}`);
-    if (tokensBlock) {
-      if (/<\/head>/i.test(outputHtml)) {
-        outputHtml = outputHtml.replace(/<\/head>/i, `${tokensBlock}\n</head>`);
-      } else {
-        outputHtml = outputHtml.replace(
-          /<head(?:\s[^>]*)?>/i,
-          (m) => `${m}\n${tokensBlock}`
-        );
-      }
-    }
+    outputHtml = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${fullHeadStartBlock}`);
   } else if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
     outputHtml = cleanedHtml.replace(
       /<html(?:\s[^>]*)?>/i,
-      (m) => `${m}\n<head>${headStartInject}\n${tokensBlock}</head>`
+      (m) => `${m}\n<head>${fullHeadStartBlock}</head>`
     );
   } else {
-    outputHtml = `${headStartInject}\n${tokensBlock}\n${cleanedHtml}`;
+    outputHtml = `${fullHeadStartBlock}\n${cleanedHtml}`;
   }
 
+  const runtimeInjections: string[] = [];
   if (usesUiKit) {
     const safeUiBundle = buildInlineUiKitBundleJs().replace(/<\/script/gi, '<\\/script');
-    const uiRuntimeTag = `<script id="ff-ui-kit-runtime">\n${safeUiBundle}\n</script>`;
-    if (/<\/body>/i.test(outputHtml)) {
-      outputHtml = outputHtml.replace(/<\/body>/i, `${uiRuntimeTag}\n</body>`);
-    } else {
-      outputHtml = `${outputHtml}\n${uiRuntimeTag}`;
-    }
+    runtimeInjections.push(`<script id="ff-ui-kit-runtime">\n${safeUiBundle}\n</script>`);
   }
-
   if (usesMotionKit) {
     const safeMotionBundle = buildInlineMotionKitBundleJs().replace(/<\/script/gi, '<\\/script');
-    const motionRuntimeTag = `<script id="ff-motion-kit-runtime">\n${safeMotionBundle}\n</script>`;
-    if (/<\/body>/i.test(outputHtml)) {
-      outputHtml = outputHtml.replace(/<\/body>/i, `${motionRuntimeTag}\n</body>`);
+    runtimeInjections.push(`<script id="ff-motion-kit-runtime">\n${safeMotionBundle}\n</script>`);
+  }
+  if (runtimeInjections.length > 0) {
+    const runtimeBlock = runtimeInjections.join('\n');
+    // Inject built-in runtimes BEFORE the first inline <script> inside <body> so window.ForgeFlowMotion,
+    // window.ForgeFlowUI, and declarative <canvas data-ff-webgl|globe> mount in the EXACT same order as S4 production!
+    const bodyMatch = outputHtml.match(/<body\b[^>]*>/i);
+    const bodyStartIdx = bodyMatch && bodyMatch.index !== undefined ? bodyMatch.index + bodyMatch[0].length : -1;
+    const firstBodyScriptRelIdx =
+      bodyStartIdx >= 0 ? outputHtml.slice(bodyStartIdx).search(/<script\b/i) : -1;
+    if (bodyStartIdx >= 0 && firstBodyScriptRelIdx >= 0) {
+      const insertAt = bodyStartIdx + firstBodyScriptRelIdx;
+      outputHtml = `${outputHtml.slice(0, insertAt)}${runtimeBlock}\n${outputHtml.slice(insertAt)}`;
+    } else if (/<\/body>/i.test(outputHtml)) {
+      outputHtml = outputHtml.replace(/<\/body>/i, `${runtimeBlock}\n</body>`);
     } else {
-      outputHtml = `${outputHtml}\n${motionRuntimeTag}`;
+      outputHtml = `${outputHtml}\n${runtimeBlock}`;
     }
   }
 
@@ -1187,6 +1224,30 @@ export function inspectPrototypeStaticIntegrity(
 ): PrototypeStaticIntegrityReport {
   const violations: string[] = [];
   let hasFatalSyntaxOrTagError = false;
+
+  // 0. Truncated HTML / unclosed <script> or <style> detection (catches LLM max_tokens mid-file cutoff!)
+  const openScriptCount = (html.match(/<script\b[^>]*>/gi) ?? []).length;
+  const closeScriptCount = (html.match(/<\/script\s*>/gi) ?? []).length;
+  if (openScriptCount > closeScriptCount) {
+    hasFatalSyntaxOrTagError = true;
+    violations.push(
+      `HTML 内联 <script> 标签未闭合（共 ${openScriptCount} 个起始标签但仅 ${closeScriptCount} 个闭合标签，疑似模型输出被 max_tokens 截断，会导致整页动态列表与交互全部空白失效）`
+    );
+  }
+  const openStyleCount = (html.match(/<style\b[^>]*>/gi) ?? []).length;
+  const closeStyleCount = (html.match(/<\/style\s*>/gi) ?? []).length;
+  if (openStyleCount > closeStyleCount) {
+    hasFatalSyntaxOrTagError = true;
+    violations.push(
+      `HTML 内联 <style> 标签未闭合（${openStyleCount} 开 / ${closeStyleCount} 闭，疑似输出被截断）`
+    );
+  }
+  if (/(?:<!doctype\s+html|<html\b|<body\b)/i.test(html) && !/<\/(?:body|html)\s*>/i.test(html)) {
+    hasFatalSyntaxOrTagError = true;
+    violations.push(
+      'HTML 文档尾部缺少 </body> 或 </html> 闭合标签（疑似输出被截断，无法安全渲染）'
+    );
+  }
 
   // 1. Fused HTML tag attribute check (e.g. <svgwidth="19")
   FUSED_HTML_TAG_RE.lastIndex = 0;
@@ -1229,6 +1290,18 @@ export function inspectPrototypeStaticIntegrity(
     );
   }
 
+  // 1c. Empty icon / broken empty <img> placeholder check (Zero-Empty-Icon Law)
+  if (/<[a-z0-9-]+\b[^>]*\bdata-ff-icon\s*=\s*(?:""|''|\s*>)/i.test(markupWithoutScriptsAndStyles)) {
+    violations.push(
+      '存在空的 data-ff-icon="" 图标占位，必须填写有效内置矢量图标名（如 shield-check / sparkles / coins / chart / zap 等 78+ 图标）'
+    );
+  }
+  if (/<img\b[^>]*\bsrc\s*=\s*(?:""|''|"#"|'#')/i.test(markupWithoutScriptsAndStyles)) {
+    violations.push(
+      '存在空 src 的 <img> 破损图片占位，请改用内置 <i data-ff-icon="..."> 矢量图标或合法 data:image/svg+xml 图形'
+    );
+  }
+
   // 2. Inline <script> JS syntax compilation & DOM-ID function shadowing check via node:vm
   const htmlIds = new Set<string>();
   const idAttrRe = /\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/gi;
@@ -1267,7 +1340,24 @@ export function inspectPrototypeStaticIntegrity(
           `内联 <script> 存在 JavaScript 语法错误，导致页面全部点击/弹窗/折叠交互失效 (${stackFirst.slice(0, 220)})`
         );
       }
-      // Catch `function foo()` shadowing HTML `id="foo"` followed by `foo.addEventListener(...)` TypeError crash
+      // Catch dual-renderer canvas collision: a <canvas id="X" data-(ff-)webgl|globe> ALSO grabbing getContext('2d') in inline script
+      const stageCanvasRe = /<canvas\b([^>]*\bdata-(?:ff-)?(?:webgl|globe)\b[^>]*)>/gi;
+      let scm: RegExpExecArray | null = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
+      while (scm) {
+        const idMatch = scm[1]?.match(/\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/i);
+        const canvasId = idMatch?.[1];
+        if (
+          canvasId &&
+          new RegExp(`['"#]${canvasId}['"]`).test(code) &&
+          /\.getContext\s*\(\s*['"]2d['"]/.test(code)
+        ) {
+          hasFatalSyntaxOrTagError = true;
+          violations.push(
+            `画布 #${canvasId} 同时声明了内置 3D 属性 (data-ff-webgl/globe) 又在手写脚本中调用 getContext('2d')，会导致 S2 设计稿与 S4 成品渲染两套不同的特效；请二选一（使用内置 data-ff-webgl="prism|aurora|cosmos" 时删除手写 2D 绘制函数，或保留手写 2D 特效并移除 data-webgl/data-ff-webgl 属性）`
+          );
+        }
+        scm = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
+      }
       const fnDeclRe = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
       let fnm: RegExpExecArray | null = fnDeclRe.exec(code);
       while (fnm) {
@@ -1827,11 +1917,18 @@ export function mergeCustomTokens(base: DesignTokens, rawInput?: string | null):
 
   const overrides: Partial<DesignTokens> = {};
 
-  // Case A: CSS Custom Properties block (`--primary: #...;`)
+  // Case A: CSS Custom Properties block (`--primary: #...;`) — supports multiline font-family/box-shadow values cleanly
   if (!raw.startsWith('{') && /--[a-zA-Z0-9_-]+\s*:/.test(raw)) {
     const cssMap: Record<string, string> = {};
-    for (const m of raw.matchAll(/--([a-zA-Z0-9_-]+)\s*:\s*([^;\n}]+)/g)) {
-      cssMap[m[1]!.toLowerCase()] = m[2]!.trim();
+    const strippedComments = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const m of strippedComments.matchAll(/--([a-zA-Z0-9_-]+)\s*:\s*([^;}]+)/g)) {
+      const cleanedVal = m[2]!
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/,\s*$/, '');
+      if (cleanedVal) {
+        cssMap[m[1]!.toLowerCase()] = cleanedVal;
+      }
     }
     const pickCss = (...keys: string[]) => {
       for (const k of keys) {
@@ -1985,6 +2082,14 @@ function buildDefaultPages(projectName: string, targetType: TargetType): DesignP
 
 function buildDomainSampleRecords(requirement: string): { title: string; tag: string; meta: string }[] {
   const lower = requirement.toLowerCase();
+  if (/虚拟币|加密|行情|链上|钱包|代币|交易所|web3|crypto|defi|nft|swap|dex|btc/.test(lower)) {
+    return [
+      { title: 'BTC / USDT · 比特币现货与链上流动性池', tag: '+2.84%', meta: '$68,420.15 · 市值 $1.35T' },
+      { title: 'ETH / USDT · 以太坊主网与 L2 跨链结算', tag: '+1.92%', meta: '$3,720.66 · 市值 $447B' },
+      { title: 'SOL / USDT · 高吞吐并行执行公链生态', tag: '+5.31%', meta: '$168.42 · 65k TPS' },
+      { title: 'LINK / USDT · 去中心化预言机与 CCIP 网络', tag: '+3.15%', meta: '$17.09 · 市值 $10B' },
+    ];
+  }
   if (/金融|财务|支付|结算|账单|finance|billing/.test(lower)) {
     return [
       { title: '华东区 Q4 渠道分润对账单 #INV-2026-041', tag: '待核销', meta: '¥48,200.00' },
@@ -2185,6 +2290,29 @@ export function buildDesignMarkdown(spec: DesignSpec, projectName: string): stri
   return `${lines.join('\n')}\n`;
 }
 
+function deriveCleanHeroSubtitle(projectName: string, requirement: string): string {
+  const cleaned = requirement
+    .replace(
+      /(?:就一个页面即可|不要后端服务|无需后端|无后端|纯\s*web\s*页面即可|纯前端|数据可以\s*mock|主要是官网的风格|但注意性能问题)[，,。；;\s]*/gi,
+      ''
+    )
+    .trim();
+  if (cleaned.length >= 14 && cleaned.length <= 96 && !/mock|后端|单页/i.test(cleaned)) {
+    return escapeHtml(cleaned);
+  }
+  const lower = `${projectName}\n${requirement}`.toLowerCase();
+  if (/虚拟币|加密|行情|链上|web3|crypto|defi|swap/.test(lower)) {
+    return escapeHtml(`${projectName} · 毫秒级链上流动性聚合、透明储备证明与低滑点多链资产交互终端`);
+  }
+  if (/支付|跨境|金融|结算|fintech|payment/.test(lower)) {
+    return escapeHtml(`${projectName} · 面向全球企业的实时多币种清结算、透明费率演算与合规风控引擎`);
+  }
+  if (/ai|智能体|开发者|云|agent|devtools/.test(lower)) {
+    return escapeHtml(`${projectName} · 低延迟智能编排、全链路可观测遥测与开箱即用的生产级工程底座`);
+  }
+  return escapeHtml(`${projectName} · 首屏即达核心业务价值，支持实时检索、状态流转与平滑交互反馈`);
+}
+
 export function buildInteractivePrototypeHtml(params: {
   projectName: string;
   requirement: string;
@@ -2205,12 +2333,16 @@ export function buildInteractivePrototypeHtml(params: {
   const topoMeta = INTERACTION_TOPOLOGIES[topology];
 
   const safeName = escapeHtml(projectName);
-  const safeReq = escapeHtml(requirement.slice(0, 260));
+  const safeReq = deriveCleanHeroSubtitle(projectName, requirement);
   const safeDirName = escapeHtml(activeDir?.name ?? '定制设计方向');
   const safeTopoName = escapeHtml(topoMeta.name);
   const safeTone = escapeHtml(tokens.styleTone);
   const safeHex = (val: string | undefined, fallback: string) =>
     val && /^#[0-9a-fA-F]{3,8}$/.test(val) ? val : fallback;
+  const safeCssColor = (val: string | undefined, fallback: string) =>
+    val && /^(?:#[0-9a-fA-F]{3,8}|rgba?\([^;{}<>]+\)|hsla?\([^;{}<>]+\)|color-mix\([^;{}<>]+\))$/.test(val.trim())
+      ? val.trim()
+      : fallback;
 
   const primary = safeHex(tokens.primaryColor, '#1e3a5f');
   const onPrimary = safeHex(
@@ -2219,17 +2351,23 @@ export function buildInteractivePrototypeHtml(params: {
   );
   const accent = safeHex(tokens.accentColor, '#0d9488');
   const bg = safeHex(tokens.backgroundColor, '#f6f6f4');
-  const surface = safeHex(tokens.surfaceColor, '#ffffff');
-  const border = safeHex(tokens.borderColor, '#e2e2dd');
-  const text = safeHex(tokens.textColor, '#18181b');
-  const muted = safeHex(tokens.mutedTextColor, '#52525b');
-  const radius = /^\d{1,2}px$/.test(tokens.borderRadius) ? tokens.borderRadius : '10px';
+  const isDark =
+    archetypeId === 'technical-noir' ||
+    archetypeId === 'obsidian-spatial' ||
+    (hexToRgb(bg) ? relativeLuminance(bg) < 0.25 : false);
+  const surface = safeCssColor(tokens.surfaceColor, isDark ? '#0f141e' : '#ffffff');
+  const border = safeCssColor(
+    tokens.borderColor,
+    isDark ? 'rgba(255, 255, 255, 0.1)' : '#e2e2dd'
+  );
+  const text = safeHex(tokens.textColor, isDark ? '#f4f8ff' : '#18181b');
+  const muted = safeHex(tokens.mutedTextColor, isDark ? '#9aa7bd' : '#52525b');
+  const radius = /^\d{1,2}px$/.test(tokens.borderRadius) ? tokens.borderRadius : '12px';
   const innerRadius =
     tokens.innerBorderRadius && /^\d{1,2}px$/.test(tokens.innerBorderRadius)
       ? tokens.innerBorderRadius
       : computeConcentricInnerRadius(radius);
   const borderWidth = archetypeId === 'neo-brutalist-studio' ? '2px' : '1px';
-  const isDark = archetypeId === 'technical-noir';
   const activeElementSet = new Set((spec.aestheticElements ?? []).map((e) => e.id));
   const useHairlineGrid =
     archetypeId === 'swiss-precision' || activeElementSet.has('tabular-hairline-grid');
@@ -2251,7 +2389,8 @@ export function buildInteractivePrototypeHtml(params: {
         : '';
   const cardRimCss = isDark ? 'box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), var(--ff-shadow);' : 'box-shadow: var(--ff-shadow);';
 
-  const sampleRecords = buildDomainSampleRecords(requirement).map((r, i) => ({
+  const combinedDomainText = `${projectName}\n${requirement}`;
+  const sampleRecords = buildDomainSampleRecords(combinedDomainText).map((r, i) => ({
     ...r,
     lane: i === 0 ? 'todo' : i === 1 ? 'doing' : 'done',
     slot: i === 0 ? '09:30' : i === 1 ? '14:00' : '16:30',
@@ -2289,27 +2428,36 @@ export function buildInteractivePrototypeHtml(params: {
       </form>
     </section>`;
 
-  const showcaseStageHtml = `<section class="showcase-hero">
-      <div class="showcase-eyebrow">${safeDirName} · 叙事焦点</div>
-      <h1 class="showcase-headline">${safeName}</h1>
-      <p class="showcase-sub">${safeReq}</p>
-      <div class="lens-switcher" role="tablist" aria-label="交互视角切换">
-        <button type="button" class="pill active" data-lens="0">核心理念</button>
-        <button type="button" class="pill" data-lens="1">精密工艺</button>
-        <button type="button" class="pill" data-lens="2">交互体验</button>
+  const isCryptoOrGlobal = /虚拟币|加密|行情|链上|全球|跨境|web3|crypto|defi|globe/i.test(combinedDomainText);
+  const stageCanvasTag = isCryptoOrGlobal
+    ? `<canvas data-ff-globe data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:300px;display:block"></canvas>`
+    : `<canvas data-ff-webgl="prism" data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:300px;display:block"></canvas>`;
+
+  const showcaseStageHtml = `<section class="ff-hero-split">
+      <div class="ff-stack" style="--ff-gap:16px">
+        <div class="showcase-eyebrow"><i data-ff-icon="sparkles"></i> ${safeDirName}</div>
+        <h1 class="showcase-headline" style="margin:0;text-align:left">${safeName}</h1>
+        <p class="showcase-sub" style="margin:0;text-align:left">${safeReq}</p>
+        <div class="lens-switcher" data-ff-tabs role="tablist" aria-label="交互视角切换" style="width:max-content;margin:4px 0">
+          <button type="button" class="pill active" data-lens="0">核心资产</button>
+          <button type="button" class="pill" data-lens="1">安全架构</button>
+          <button type="button" class="pill" data-lens="2">实时遥测</button>
+        </div>
+        <div id="lens-caption" class="meta-note">移动光标交互体验实时 3D 视差舞台 · 点击下方条目打开详情抽屉</div>
       </div>
-      <div id="kinetic-stage" class="kinetic-stage">
-        <svg id="kinetic-svg" viewBox="0 0 560 200" width="100%" height="190" aria-label="动态几何焦点舞台">
-          <circle id="k-ring-outer" cx="280" cy="100" r="76" fill="none" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.5" />
-          <circle id="k-ring-mid" cx="280" cy="100" r="48" fill="none" stroke="var(--ff-color-primary)" stroke-width="2" stroke-dasharray="180 40" />
-          <circle id="k-core" cx="280" cy="100" r="16" fill="var(--ff-color-primary)" />
-          <line id="k-axis" x1="110" y1="100" x2="450" y2="100" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="4 4" />
-        </svg>
-        <div id="lens-caption" class="meta-note" style="text-align:center;margin-top:8px;">移动鼠标体验微光视差 · 点击上方胶囊切换产品叙事分镜</div>
+      <div id="kinetic-stage" class="ff-3d-stage" data-ff-beam data-ff-glow-border>
+        ${stageCanvasTag}
+        <div class="ff-3d-hud ff-between">
+          <span class="ff-row"><span class="ff-status-dot"></span><strong class="ff-tabular">99.98% 实时在线</strong></span>
+          <svg width="104" height="26" viewBox="0 0 104 26" aria-hidden="true"><path d="M2 21 L18 17 L36 19 L54 10 L72 12 L88 5 L102 7" fill="none" stroke="var(--ff-color-primary)" stroke-width="1.8"/></svg>
+        </div>
       </div>
     </section>
-    <section class="card" style="margin-top:18px;">
-      <h3 class="section-title">核心亮点章节（滚动渐进揭示 · 点击卡片查看细节）</h3>
+    <section class="card" style="margin-top:18px;" data-ff-spotlight data-ff-glow-border>
+      <div class="ff-between" style="margin-bottom:10px">
+        <h3 class="section-title" style="margin:0"><i data-ff-icon="chart"></i> 核心动态列表（点击任意条目滑出详情抽屉）</h3>
+        ${filterBarHtml}
+      </div>
       <div id="state-container"></div>
     </section>
     <form id="proto-form" style="display:none"><input id="title-input" /></form>`;
@@ -2409,9 +2557,9 @@ export function buildInteractivePrototypeHtml(params: {
       --ff-space-card: 20px;
       --ff-shadow: ${tokens.shadowStyle.replace(/[<>]/g, '')};
       --ff-shadow-card: ${tokens.shadowStyle.replace(/[<>]/g, '')};
-      --ff-font-body: ${tokens.fontFamily.replace(/[<>]/g, '')};
-      --ff-font-sans: ${tokens.fontFamily.replace(/[<>]/g, '')};
-      --ff-font-heading: ${tokens.headingFontFamily.replace(/[<>]/g, '')};
+      --ff-font-body: ${tokens.fontFamily.replace(/[<>]/g, '').replace(/,\s*$/, '') || 'Inter, system-ui, sans-serif'};
+      --ff-font-sans: ${tokens.fontFamily.replace(/[<>]/g, '').replace(/,\s*$/, '') || 'Inter, system-ui, sans-serif'};
+      --ff-font-heading: ${tokens.headingFontFamily.replace(/[<>]/g, '').replace(/,\s*$/, '') || 'Inter, system-ui, sans-serif'};
       --ff-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --ff-duration-fast: ${spec.motionProfile?.durationFast ?? '120ms'};
       --ff-duration-base: ${spec.motionProfile?.durationBase ?? '180ms'};
@@ -4052,18 +4200,35 @@ export function ensureDesignArtifactsForS2(params: {
     const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
     let existingProtoHasSlop = false;
     if (!preserveUserPrototype && prototypeFile && fs.existsSync(protoAbs)) {
-      const existingHtml = fs.readFileSync(protoAbs, 'utf8');
+      let existingHtml = fs.readFileSync(protoAbs, 'utf8');
       const existingTokensCss = fs.existsSync(agentCssAbs)
         ? fs.readFileSync(agentCssAbs, 'utf8')
         : BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS;
       const staticCheck = inspectPrototypeStaticIntegrity(existingHtml, existingTokensCss);
-      existingProtoHasSlop =
-        staticCheck.hasFatalSyntaxOrTagError ||
-        ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
-      if (existingProtoHasSlop) {
-        healedSlopPrototype = true;
-      } else if (preserveAgentAuthored) {
+      const isSubstantialAiDraft =
+        Boolean(preserveAgentAuthored) &&
+        !staticCheck.hasFatalSyntaxOrTagError &&
+        existingHtml.trim().length >= 900;
+
+      if (isSubstantialAiDraft) {
+        // Surgically heal minor CSS/copy slips IN PLACE — NEVER wipe out the AI Art Director's bespoke design!
+        const surgical = surgicallyHealAgentPrototype(existingHtml);
+        if (surgical.healedRules.length > 0) {
+          existingHtml = surgical.html;
+          fs.writeFileSync(protoAbs, existingHtml, 'utf8');
+          healedSlopPrototype = true;
+          filesWritten.push(DESIGN_PROTOTYPE_REL);
+        }
         agentAuthoredCleanProto = true;
+      } else {
+        existingProtoHasSlop =
+          staticCheck.hasFatalSyntaxOrTagError ||
+          ANTI_SLOP_RULES.some((r) => r.regex.test(existingHtml));
+        if (existingProtoHasSlop) {
+          healedSlopPrototype = true;
+        } else if (preserveAgentAuthored) {
+          agentAuthoredCleanProto = true;
+        }
       }
     }
 
@@ -4114,6 +4279,141 @@ export function ensureDesignArtifactsForS2(params: {
   return { spec, filesWritten: [...new Set(filesWritten)], healedSlopPrototype };
 }
 
+/**
+ * Surgically heals non-fatal CSS/copy Anti-Slop violations IN PLACE inside an AI Art Director's
+ * bespoke HTML prototype (e.g. rewriting `transition: all` to GPU `transform, opacity`, stripping
+ * leaked meta-prompt phrases, fixing trailing font commas) so a rich 30KB bespoke design is NEVER
+ * wiped out and replaced by a generic fallback wireframe over a minor CSS slip.
+ */
+export function surgicallyHealAgentPrototype(rawHtml: string): {
+  html: string;
+  healedRules: string[];
+} {
+  let html = rawHtml;
+  const healedRules: string[] = [];
+
+  const applyHeal = (rule: string, next: string) => {
+    if (next !== html) {
+      html = next;
+      if (!healedRules.includes(rule)) healedRules.push(rule);
+    }
+  };
+
+  // 1. Fix trailing font-family / CSS value comma before semicolon (`,;` -> `;`)
+  applyHeal('CSS_TRAILING_COMMA', html.replace(/,\s*;/g, ';'));
+
+  // 2. Rewrite `transition: all` / `transition-all` to 120fps GPU compositor properties
+  applyHeal(
+    'SLOP_TRANSITION_ALL',
+    html
+      .replace(
+        /\btransition\s*:\s*all\b[^;}\n]*/gi,
+        'transition: transform var(--ff-duration-base, 200ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)), opacity var(--ff-duration-base, 200ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1))'
+      )
+      .replace(/\btransition-all\b/g, 'transition-transform')
+  );
+
+  // 3. Rewrite `will-change: all` to `will-change: transform, opacity`
+  applyHeal(
+    'PERF_WILL_CHANGE_ABUSE',
+    html
+      .replace(/\bwill-change\s*:\s*all\b/gi, 'will-change: transform, opacity')
+      .replace(/(\*\s*\{[^}]*?)\bwill-change\s*:[^;}\n]+;?/gi, '$1')
+  );
+
+  // 4. Rewrite non-composited CSS `transition:` properties (width/height/top/left/margin/padding/filter) to GPU transform/opacity
+  applyHeal(
+    'PERF_NON_COMPOSITED_ANIMATION',
+    html.replace(/\btransition\s*:\s*([^;}\n]+)/gi, (full, list: string) => {
+      if (!/\b(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d/i.test(list)) {
+        return full;
+      }
+      const cleanedParts = list
+        .split(',')
+        .map((part) =>
+          part.replace(
+            /\b(?:width|height|top|left|right|bottom|margin|padding|filter)(?=\s+\d)/gi,
+            'transform'
+          )
+        );
+      return `transition: ${cleanedParts.join(',')}`;
+    })
+  );
+
+  // 5. Clamp oversized >=70px / >=5rem / >=7vw billboard font-size declarations
+  applyHeal(
+    'SLOP_OVERSIZED_BILLBOARD_FONT',
+    html.replace(
+      /font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi,
+      'font-size: clamp(2rem, 3.6vw, 3.25rem)'
+    )
+  );
+
+  // 6. Strip leaked internal PRD / prompt-engineering meta-phrases from user-facing copy
+  applyHeal(
+    'SLOP_PROMPT_META_LEAKAGE',
+    html
+      .replace(/不是三张空泛概念卡[，,。；;\s]*/g, '')
+      .replace(/骨架屏、异常重试和空态(?:全部可直接体验)?/g, '全状态实时反馈')
+      .replace(/异常重试和空态全部可直接体验/g, '全状态实时交互')
+      .replace(/领域真实币种/g, '主流核心资产')
+      .replace(/支持\s*Tab\s*聚焦、?\s*Enter\s*展开/g, '支持快捷键盘交互')
+  );
+
+  // 7. Replace generic AI placeholder phrases if slipped in
+  applyHeal(
+    'SLOP_GENERIC_AI_COPY',
+    html
+      .replace(/\bLorem ipsum(?:\s+dolor\s+sit\s+amet[^<"]*)?/gi, '高并发低延迟架构与全链路可验证数据闭环')
+      .replace(/一站式智能赋能|颠覆传统工作流/g, '毫秒级响应与可验证安全底座')
+  );
+
+  // 8. Prevent container-level mask-image blackout & ungated i[data-ff-icon]::after hollow boxes
+  applyHeal(
+    'LAYOUT_CONTAINER_MASK_BLACKOUT',
+    html.replace(/([^{}]+)\{([^{}]*?(?:-webkit-)?mask-image\s*:[^;{}]+;[^{}]*)\}/gi, (full, rawSel: string, body: string) => {
+      const sel = rawSel.trim();
+      // Keep mask-image ONLY on ::before / ::after pseudo-elements, shimmer/icon/glow utility rules
+      if (/::(?:before|after)|shimmer|glow-border|beam/i.test(sel)) {
+        return full;
+      }
+      return `${rawSel}{${body.replace(/(?:-webkit-)?mask-image\s*:[^;{}]+;?/gi, '')}}`;
+    })
+  );
+  applyHeal(
+    'ICON_PSEUDO_FALLBACK_BOX',
+    html.replace(
+      /([^{}]*data-(?:ff-)?icon[^{}]*?)::(before|after)\s*\{([^{}]*)\}/gi,
+      (_full, selPrefix: string, pseudo: string, body: string) => {
+        if (/:empty/i.test(selPrefix)) return _full;
+        return `${selPrefix.trim()}:empty::${pseudo} {${body}}`;
+      }
+    )
+  );
+
+  // 9. Fix destructive IntersectionObserver `classList.toggle('in', e.isIntersecting)` that re-hides scrolled sections
+  //    back to opacity:0 when tall Bento grids leave the threshold (expression-safe for arrow functions `e => ...`),
+  //    and auto-bind orphan `.stagger` containers.
+  applyHeal(
+    'REVEAL_TOGGLE_REHIDE_BUG',
+    html.replace(
+      /([A-Za-z_$][\w$.]*)\.classList\.toggle\(\s*(['"])(in|is-revealed|is-visible|visible|revealed)\2\s*,\s*([A-Za-z_$][\w$.]*\.isIntersecting)\s*\)/g,
+      '($4 && $1.classList.add($2$3$2))'
+    )
+  );
+  applyHeal(
+    'ORPHAN_STAGGER_CONTAINER',
+    html.replace(
+      /<([a-z][a-z0-9-]*)(\b[^>]*\bclass\s*=\s*["'][^"']*\bstagger\b[^"']*["'][^>]*)>/gi,
+      (full, tag: string, attrs: string) => {
+        if (/\bdata-ff-stagger-group\b/i.test(attrs)) return full;
+        return `<${tag}${attrs} data-ff-stagger-group>`;
+      }
+    )
+  );
+
+  return { html, healedRules };
+}
 /**
  * Renders the interactive HTML prototype for a specific candidate direction (live preview in Gate 1)
  * without mutating workspace files, or falls back to the saved `.pipeline/design-prototype.html`.

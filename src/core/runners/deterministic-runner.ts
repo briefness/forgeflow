@@ -59,6 +59,7 @@ ${uxPlan.restrainedNonGoals.map((item) => `- ${item}`).join('\n')}
 - **目标类型**: ${ctx.profile.targetType}
 - **选定 Profile**: \`${ctx.profile.id}\` (${ctx.profile.name})
 - **前端框架**: ${fwPlan.frontend.name}
+- **CSS 样式库**: ${fwPlan.cssLibrary.name}
 - **UI 组件与图标库**: ${fwPlan.uiLibrary.name}
 - **后端框架**: ${fwPlan.backend.name}
 - **数据库方案**: ${fwPlan.database.name}
@@ -81,6 +82,7 @@ ${feedbackSection}`;
           profileId: ctx.profile.id,
           targetType: ctx.profile.targetType,
           frontendFramework: fwPlan.frontend.id,
+          cssLibrary: fwPlan.cssLibrary.id,
           uiLibrary: fwPlan.uiLibrary.id,
           backendFramework: fwPlan.backend.id,
           databaseChoice: fwPlan.database.id,

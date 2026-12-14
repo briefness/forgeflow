@@ -238,12 +238,6 @@ function notePlaceholder(gateKey: string): string {
 
 function trigger(gateId: string, action: GateAction) {
   const trimmed = note.value.trim();
-  if (action === 'changes_requested' && !trimmed) {
-    noteValidationMsg.value =
-      '请先填写希望调整的具体细节（或点击上方快捷标签），以便 AI 精准重塑当前阶段';
-    noteInputRef.value?.focus();
-    return;
-  }
   noteValidationMsg.value = null;
   emit('resolve', gateId, action, trimmed);
   note.value = '';
@@ -783,7 +777,7 @@ function trigger(gateId: string, action: GateAction) {
     <div class="space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <label :for="`gate-note-${gate.id}`" class="block text-xs font-medium text-[var(--text-muted)]">
-          审阅批注（放行可选；打回修订时填写的意见将写入 <code>.pipeline/human-feedback.md</code> 并驱动当前阶段精准重塑）
+          审阅批注（可选；不填也可直接打回重跑本阶段，填写意见将写入 <code>.pipeline/human-feedback.md</code> 驱动精准重塑）
         </label>
         <div v-if="gate.gateKey === 'GATE_1_SPEC'" class="flex flex-wrap items-center gap-1">
           <button
@@ -878,11 +872,11 @@ function trigger(gateId: string, action: GateAction) {
       <button
         type="button"
         :disabled="busy"
-        title="快捷键：在批注框内按 ⌘+Enter 或 Ctrl+Enter"
+        title="快捷键：在批注框内按 ⌘+Enter 或 Ctrl+Enter（不填批注也可直接打回重跑）"
         class="h-10 px-4 rounded-xl text-sm font-semibold text-amber-900 dark:text-amber-200 bg-amber-500/25 hover:bg-amber-500/35 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
         @click="trigger(gate.id, 'changes_requested')"
       >
-        带批注打回重跑
+        {{ note.trim() ? '带批注打回重跑' : '打回重跑本阶段' }}
         <span class="hidden sm:inline text-[11px] font-normal opacity-75 ml-0.5">⌘↵</span>
       </button>
       <button

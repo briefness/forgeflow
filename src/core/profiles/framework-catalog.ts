@@ -42,11 +42,21 @@ export type UiLibraryId =
   | 'daisyui'
   | 'none';
 
+export type CssLibraryId =
+  | 'auto'
+  | 'tailwindcss'
+  | 'unocss'
+  | 'daisyui-tailwind'
+  | 'open-props-tokens'
+  | 'css-modules'
+  | 'pico-classless';
+
 export interface StackPreferences {
   frontendFramework?: FrontendFrameworkId;
   backendFramework?: BackendFrameworkId;
   database?: DatabaseChoiceId;
   uiLibrary?: UiLibraryId;
+  cssLibrary?: CssLibraryId;
 }
 
 export interface FrameworkOptionMeta<TId extends string> {
@@ -390,11 +400,99 @@ export const UI_LIBRARIES: readonly UiLibraryOptionMeta[] = [
   },
 ];
 
+export interface CssLibraryOptionMeta {
+  id: Exclude<CssLibraryId, 'auto'>;
+  name: string;
+  shortName: string;
+  githubRepo: string;
+  tagline: string;
+  bestFor: string;
+  requiresBuild: boolean;
+  keywords: RegExp | null;
+  stylingGuideline: string;
+}
+
+export const CSS_LIBRARIES: readonly CssLibraryOptionMeta[] = [
+  {
+    id: 'tailwindcss',
+    name: 'Tailwind CSS v4（原子化实用类 + CSS-first @theme）',
+    shortName: 'Tailwind v4',
+    githubRepo: 'tailwindlabs/tailwindcss',
+    tagline: '现代前端事实标准，零运行时开销、与 shadcn/ui & Vite/Next/Astro 深度契合',
+    bestFor: 'React / Vue 3 / Next.js / Astro / Svelte 现代工程项目',
+    requiresBuild: true,
+    keywords: /tailwind|\btw\b|tailwindcss/i,
+    stylingGuideline:
+      '使用 Tailwind CSS v4（`@import "tailwindcss";` + `@theme` 映射到 `--ff-color-*` Design Tokens）编写布局与状态样式，零构建沙盒/原型层以同源 Token + `/ui-kit.css` 实用类保底（严禁依赖外链 CDN `<script>`）',
+  },
+  {
+    id: 'unocss',
+    name: 'UnoCSS（按需极速原子化 CSS 引擎）',
+    shortName: 'UnoCSS',
+    githubRepo: 'unocss/unocss',
+    tagline: '毫秒级按需编译、兼容 Tailwind 预设且支持 Attributify 与纯 CSS Icons',
+    bestFor: 'Vue 3 / Vite / Svelte 追求极致构建速度与高自由度的项目',
+    requiresBuild: true,
+    keywords: /\bunocss\b|uno\s*css|attributify/i,
+    stylingGuideline:
+      '使用 UnoCSS `presetWind3` + 主题 tokens 对齐 `--ff-*` 变量，组件高频组合抽为 `shortcuts` 避免模板类串冗长',
+  },
+  {
+    id: 'daisyui-tailwind',
+    name: 'Tailwind CSS + DaisyUI（语义组件类 + 多主题引擎）',
+    shortName: 'Tailwind + DaisyUI',
+    githubRepo: 'saadeghi/daisyui',
+    tagline: '在 Tailwind 原子类之上叠加语义化 `btn/card/modal/drawer` 类与一键换肤主题',
+    bestFor: '快速高颜值 SaaS、中后台、营销站与多主题切换应用',
+    requiresBuild: true,
+    keywords: /daisy\s*ui|daisyui/i,
+    stylingGuideline:
+      '以 DaisyUI 语义组件类与主题变量承载结构，辅以 Tailwind 间距/栅格微调；在离线无构建预览中自动对齐 `/ui-kit.css` 语义类',
+  },
+  {
+    id: 'open-props-tokens',
+    name: 'Open Props + 内置语义实用 CSS 层（零构建即跑）',
+    shortName: 'Open Props Tokens',
+    githubRepo: 'argyleink/open-props',
+    tagline: '现代原生 CSS `@layer` + Open Props 比例尺变量 + 内置 `.ff-*` 栅格/卡片/间距实用类，无需打包器即可 100% 运行',
+    bestFor: '原生 ESM 零构建应用、离线沙箱极速交付与高保真原型直出',
+    requiresBuild: false,
+    keywords: /open\s*props|css\s*tokens|原生\s*css|零构建\s*css/i,
+    stylingGuideline:
+      '按 `@layer tokens, base, utilities, components` 组织样式，复用 `/ui-kit.css` 内置语义实用类（`.ff-stack` / `.ff-row` / `.ff-grid-2` / `.ff-grid-3` / `.ff-card` / `.ff-btn`）与 `.pipeline/design-tokens.css` 变量，告别散乱手写重复样式',
+  },
+  {
+    id: 'css-modules',
+    name: 'CSS Modules / Scoped CSS（强局部作用域隔离）',
+    shortName: 'CSS Modules',
+    githubRepo: 'css-modules/css-modules',
+    tagline: '编译期局部哈希类名，100% 杜绝全局样式冲突与级联污染',
+    bestFor: '大型企业中台、独立组件库与多人并行维护的前端工程',
+    requiresBuild: true,
+    keywords: /css\s*modules|scoped\s*css|module\.css/i,
+    stylingGuideline:
+      '每个业务模块配独立 `*.module.css`（或 Vue `<style scoped>`），仅引用全局 Design Token 变量，严禁跨模块覆盖全局选择器',
+  },
+  {
+    id: 'pico-classless',
+    name: 'Pico CSS（极简语义化 HTML 轻量样式库）',
+    shortName: 'Pico CSS',
+    githubRepo: 'picocss/pico',
+    tagline: '超轻量（~10KB）语义 HTML 即美，天然支持明暗双色与优雅表单/排版',
+    bestFor: '文档站、极客工具、技术博客与简洁内容型产品',
+    requiresBuild: false,
+    keywords: /\bpico\s*css\b|picocss|classless\s*css/i,
+    stylingGuideline:
+      '优先使用语义化 HTML 标签（`<header>/<main>/<article>/<dialog>/<details>`）与精简 Token 覆写，保持极低 CSS 体积与高可读性',
+  },
+];
+
 export interface ResolvedFrameworkPlan {
   frontend: FrameworkOptionMeta<Exclude<FrontendFrameworkId, 'auto'>>;
   backend: FrameworkOptionMeta<Exclude<BackendFrameworkId, 'auto'>>;
   database: (typeof DATABASE_CHOICES)[number];
   uiLibrary: UiLibraryOptionMeta;
+  cssLibrary: CssLibraryOptionMeta;
   usesBuiltinUiKit: boolean;
   isStaticMockOnly: boolean;
   inferred: {
@@ -402,6 +500,7 @@ export interface ResolvedFrameworkPlan {
     backend: boolean;
     database: boolean;
     uiLibrary: boolean;
+    cssLibrary: boolean;
   };
   promptBlock: string;
   charterBlock: string;
@@ -411,6 +510,7 @@ const VALID_FRONTEND_IDS = new Set<string>(['auto', ...FRONTEND_FRAMEWORKS.map((
 const VALID_BACKEND_IDS = new Set<string>(['auto', ...BACKEND_FRAMEWORKS.map((b) => b.id)]);
 const VALID_DB_IDS = new Set<string>(['auto', ...DATABASE_CHOICES.map((d) => d.id)]);
 const VALID_UI_IDS = new Set<string>(['auto', ...UI_LIBRARIES.map((u) => u.id)]);
+const VALID_CSS_IDS = new Set<string>(['auto', ...CSS_LIBRARIES.map((c) => c.id)]);
 
 export function normalizeStackPreferences(raw?: StackPreferences | null): StackPreferences | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -430,11 +530,16 @@ export function normalizeStackPreferences(raw?: StackPreferences | null): StackP
     typeof raw.uiLibrary === 'string' && VALID_UI_IDS.has(raw.uiLibrary)
       ? (raw.uiLibrary as UiLibraryId)
       : undefined;
+  const css =
+    typeof raw.cssLibrary === 'string' && VALID_CSS_IDS.has(raw.cssLibrary)
+      ? (raw.cssLibrary as CssLibraryId)
+      : undefined;
   if (
     (!fe || fe === 'auto') &&
     (!be || be === 'auto') &&
     (!db || db === 'auto') &&
-    (!ui || ui === 'auto')
+    (!ui || ui === 'auto') &&
+    (!css || css === 'auto')
   ) {
     return null;
   }
@@ -443,6 +548,7 @@ export function normalizeStackPreferences(raw?: StackPreferences | null): StackP
     backendFramework: be ?? 'auto',
     database: db ?? 'auto',
     uiLibrary: ui ?? 'auto',
+    ...(css && css !== 'auto' ? { cssLibrary: css } : {}),
   };
 }
 
@@ -466,6 +572,8 @@ export function resolveFrameworkPlan(params: {
     DATABASE_CHOICES.find((d) => d.id === id) ?? DATABASE_CHOICES[1]!;
   const findUi = (id: Exclude<UiLibraryId, 'auto'>) =>
     UI_LIBRARIES.find((u) => u.id === id) ?? UI_LIBRARIES[0]!;
+  const findCss = (id: Exclude<CssLibraryId, 'auto'>) =>
+    CSS_LIBRARIES.find((c) => c.id === id) ?? CSS_LIBRARIES[0]!;
 
   // 1. Frontend framework
   let feId: Exclude<FrontendFrameworkId, 'auto'>;
@@ -532,10 +640,38 @@ export function resolveFrameworkPlan(params: {
     }
   }
 
+  // 5. CSS Styling Library (dynamically matched to framework & build model)
+  let cssId: Exclude<CssLibraryId, 'auto'>;
+  let cssInferred = true;
+  if (preferences?.cssLibrary && preferences.cssLibrary !== 'auto') {
+    cssId = preferences.cssLibrary;
+    cssInferred = false;
+  } else {
+    const matchedCss = CSS_LIBRARIES.find((c) => c.keywords?.test(lower));
+    if (matchedCss) {
+      cssId = matchedCss.id;
+    } else if (uiId === 'daisyui') {
+      cssId = 'daisyui-tailwind';
+    } else if (
+      feId === 'react-vite' ||
+      feId === 'nextjs-app' ||
+      feId === 'vue3-vite' ||
+      feId === 'astro-islands' ||
+      feId === 'svelte-kit'
+    ) {
+      cssId = 'tailwindcss';
+    } else if (/文档站|技术博客|极客工具|markdown\s*阅读/i.test(lower)) {
+      cssId = 'pico-classless';
+    } else {
+      cssId = 'open-props-tokens';
+    }
+  }
+
   const frontend = findFe(feId);
   const backend = findBe(beId);
   const database = findDb(dbId);
   const uiLibrary = findUi(uiId);
+  const cssLibrary = findCss(cssId);
   const usesBuiltinUiKit = feId !== 'none' && feId !== 'expo-rn' && uiLibrary.usesBuiltinUiKit;
   const isStaticMockOnly = backend.id === 'static-mock';
 
@@ -545,8 +681,10 @@ export function resolveFrameworkPlan(params: {
       : 'Align architecture & module layout to the selected stack while keeping `package.json` verification scripts (`typecheck`, `test`, `build`, `e2e`, `healthcheck`) executable and green inside the workspace sandbox (if external package installation is unavailable in an offline sandbox, keep adapters clean and runnable with local/Node 22 primitives rather than failing on missing registry access).';
 
   const promptBlock = [
-    `Dynamic Framework, UI Library & Modular Architecture Plan:`,
+    `Dynamic Framework, CSS Library, UI Library & Modular Architecture Plan:`,
     `- Frontend: ${frontend.name} (${feInferred ? 'auto-matched' : 'user-selected'})`,
+    `- CSS Styling Library: ${cssLibrary.name} [${cssLibrary.githubRepo}] (${cssInferred ? 'auto-matched' : 'user-selected'})`,
+    `- CSS Library Guideline: ${cssLibrary.stylingGuideline}`,
     `- UI Component & Icon Library: ${uiLibrary.name} (${uiInferred ? 'auto-matched' : 'user-selected'})`,
     `- UI Library Guideline: ${uiLibrary.componentGuideline}`,
     `- Backend: ${backend.name} (${beInferred ? 'auto-matched' : 'user-selected'})`,
@@ -559,8 +697,9 @@ export function resolveFrameworkPlan(params: {
   ].join('\n');
 
   const charterBlock = [
-    `### Selected Stack Blueprint (Dynamic Framework & UI Library Contract)`,
+    `### Selected Stack Blueprint (Dynamic Framework, CSS & UI Library Contract)`,
     `- **Frontend**: ${frontend.name} — ${frontend.moduleLayout}`,
+    `- **CSS Styling Library**: ${cssLibrary.name} — ${cssLibrary.stylingGuideline}`,
     `- **UI Library & Icons**: ${uiLibrary.name} — ${uiLibrary.componentGuideline}`,
     `- **Frontend Abstraction**: ${frontend.abstractionRule}`,
     `- **Backend**: ${backend.name} — ${backend.moduleLayout}`,
@@ -573,6 +712,7 @@ export function resolveFrameworkPlan(params: {
     backend,
     database,
     uiLibrary,
+    cssLibrary,
     usesBuiltinUiKit,
     isStaticMockOnly,
     inferred: {
@@ -580,6 +720,7 @@ export function resolveFrameworkPlan(params: {
       backend: beInferred,
       database: dbInferred,
       uiLibrary: uiInferred,
+      cssLibrary: cssInferred,
     },
     promptBlock,
     charterBlock,

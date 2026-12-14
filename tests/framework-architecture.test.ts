@@ -2,36 +2,76 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runAcceptanceScenarios } from '../src/core/acceptance-runner.js';
+import {
+  ICON_AESTHETIC_LIBRARY,
+  INTERACTION_DESIGN_LIBRARY,
+  MOTION_3D_LIBRARY,
+  WEBGL_STAGE_PRESETS,
+  resolveDynamicAestheticBlueprint,
+} from '../src/core/aesthetic-taxonomy.js';
 import { buildAdversarialReviewPrompt, runDeterministicAdversarialAudit } from '../src/core/code-reviewer.js';
 import { LivePreviewManager } from '../src/core/preview-manager.js';
 import {
+  DESIGN_PROTOTYPE_REL,
+  DESIGN_TOKENS_CSS_REL,
+  deriveMotionBudgetGuide,
+  ensureDesignArtifactsForS2,
   inspectPrototypeStaticIntegrity,
+  mergeCustomTokens,
   prepareSandboxedPrototypeHtml,
   promoteDesignPrototypeToPublic,
   stripSandboxedPrototypeInjections,
+  surgicallyHealAgentPrototype,
 } from '../src/core/design-system.js';
+import {
+  collectRecentDesignFingerprints,
+  compileBespokeDesignBrief,
+} from '../src/core/design-brief.js';
+import {
+  CURATED_EDITORIAL_PALETTES,
+  DESIGN_INSPIRATION_BENCHMARKS,
+  buildCreativeExemplarPromptBlock,
+  selectEditorialPalette,
+} from '../src/core/design-exemplars.js';
 import { runIncrementalMutationTesting } from '../src/core/mutation-tester.js';
 import { buildProjectAgentsCharter } from '../src/core/profiles/engineering-charter.js';
 import {
   BACKEND_FRAMEWORKS,
+  CSS_LIBRARIES,
   DATABASE_CHOICES,
   FRONTEND_FRAMEWORKS,
   UI_LIBRARIES,
   normalizeStackPreferences,
   resolveFrameworkPlan,
 } from '../src/core/profiles/framework-catalog.js';
-import { buildMotionKitCss, buildMotionKitJs } from '../src/core/profiles/motion-kit-template.js';
-import { buildUiKitCss, buildUiKitJs } from '../src/core/profiles/ui-kit-template.js';
+import {
+  buildGlobe3dJs,
+  buildInlineMotionKitBundleJs,
+  buildMotionKitCss,
+  buildMotionKitJs,
+  buildWebglStageJs,
+} from '../src/core/profiles/motion-kit-template.js';
+import {
+  buildInlineUiKitBundleJs,
+  buildUiKitCss,
+  buildUiKitJs,
+} from '../src/core/profiles/ui-kit-template.js';
 import { webFullstackProfile } from '../src/core/profiles/web-fullstack.js';
-import { parseStructuredJson } from '../src/core/runners/api-runner.js';
+import {
+  hasUnclosedFencedFileBlock,
+  parseStructuredJson,
+  validateFileWriteIntegrity,
+} from '../src/core/runners/api-runner.js';
 import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
 import { DeterministicRunner } from '../src/core/runners/deterministic-runner.js';
 import {
   auditPrototypeToProductionParity,
   comparePrototypeToProductionPixels,
 } from '../src/core/visual-qa.js';
+import { scanWorkspaceSecurity, stripCommentsStringsAndRegex } from '../src/core/security.js';
 import { createForgeFlowServer } from '../src/server/index.js';
 
 const tempDirs: string[] = [];
@@ -65,7 +105,9 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       backend: true,
       database: true,
       uiLibrary: true,
+      cssLibrary: true,
     });
+    expect(vueFastapi.cssLibrary.id).toBe('tailwindcss');
 
     const reactHono = resolveFrameworkPlan({
       requirement: 'Build a modern SaaS with React, shadcn, and Hono edge API',
@@ -138,6 +180,7 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       backend: false,
       database: false,
       uiLibrary: false,
+      cssLibrary: true,
     });
   });
 
@@ -175,8 +218,10 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       stackPreferences: prefs,
       workspacePath: ws,
     });
-    expect(s1Prompt).toContain('Dynamic Stack: Vue 3 + shadcn-vue + Hono + PostgreSQL');
-    expect(s1Prompt).toContain('Dynamic Framework, UI Library & Modular Architecture Plan');
+    expect(s1Prompt).toContain('P0 FIRST-PRIORITY LAW');
+    expect(s1Prompt).toContain('Dynamic Stack: Vue 3 + Tailwind v4 + shadcn-vue + Hono + PostgreSQL');
+    expect(s1Prompt).toContain('Dynamic Framework, CSS Library, UI Library & Modular Architecture Plan');
+    expect(charter).toContain('P0 FIRST-PRIORITY LAW: Performance & Security Above All Else');
 
     const s4StaticPrompt = buildStagePrompt({
       role: 'fullstack-coder',
@@ -609,6 +654,26 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(drifted?.fidelityPercent).toBe(0);
     const driftFindings = auditPrototypeToProductionParity(parityWs, { forceCheck: true });
     expect(driftFindings.some((f) => f.severity === 'critical' && f.title.includes('像素差异过大'))).toBe(true);
+
+    // 5. Shorthand data-webgl normalization, pre-script runtime mount order, and dual-renderer canvas conflict guard
+    const canvasWs = createTempDir('ff-canvas-parity-');
+    fs.mkdirSync(path.join(canvasWs, '.pipeline'), { recursive: true });
+    const rawShorthand = `<!doctype html><html><head><title>Nova</title></head><body>
+      <canvas id="heroCanvas" data-webgl="prism" data-primary="#22d3ee" data-accent="#34d399"></canvas>
+      <script>const c = document.getElementById('heroCanvas'); const ctx = c.getContext('2d');</script>
+    </body></html>`;
+    const conflictReport = inspectPrototypeStaticIntegrity(rawShorthand);
+    expect(conflictReport.hasFatalSyntaxOrTagError).toBe(true);
+    expect(conflictReport.violations.some((v) => v.includes('#heroCanvas') && v.includes('getContext'))).toBe(true);
+
+    const sandboxedCanvas = prepareSandboxedPrototypeHtml(canvasWs, rawShorthand);
+    expect(sandboxedCanvas).toContain('data-ff-webgl="prism"');
+    expect(sandboxedCanvas).toContain('data-ff-primary="#22d3ee"');
+    expect(sandboxedCanvas).toContain('id="ff-motion-kit-runtime"');
+    // Built-in motion-kit runtime MUST execute BEFORE the prototype's own inline script (1:1 with S4 load order)
+    expect(sandboxedCanvas.indexOf('id="ff-motion-kit-runtime"')).toBeLessThan(
+      sandboxedCanvas.indexOf("getElementById('heroCanvas')")
+    );
   });
 
   it('prevents HTTP 304 body corruption and injects sandbox localStorage shim in LivePreviewManager', async () => {
@@ -663,5 +728,563 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
+  });
+
+  it('curates GitHub motion/3D aesthetic library, 6 WebGL shader presets, spring presets, and exposes them in /api/meta', async () => {
+    // 1. Taxonomy curates 8 GitHub-grounded motion/3D libraries & 7 stage presets (6 WebGL + globe)
+    expect(MOTION_3D_LIBRARY.length).toBeGreaterThanOrEqual(8);
+    expect(WEBGL_STAGE_PRESETS.map((p) => p.id)).toEqual([
+      'prism',
+      'aurora',
+      'mesh',
+      'cosmos',
+      'ribbon',
+      'rings',
+      'liquid',
+      'vortex',
+      'silk',
+      'globe',
+    ]);
+
+    // 2. Domain-calibrated 3D preset & library routing with strict restraint
+    const cryptoBp = resolveDynamicAestheticBlueprint('做一个虚拟币交易所官网');
+    expect(cryptoBp.recommendedWebglPreset).toBe('globe');
+    expect(cryptoBp.matchedMotionLibraries.some((l) => l.id === 'cobe-orthographic-globe')).toBe(true);
+    expect(cryptoBp.promptBlock).toContain('Curated Open-Source Motion & 3D Aesthetic References');
+
+    const fintechBp = resolveDynamicAestheticBlueprint('做一个跨境支付官网与费率测算平台');
+    expect(fintechBp.recommendedWebglPreset).toBe('mesh');
+    expect(fintechBp.matchedMotionLibraries.some((l) => l.id === 'ogl-stripe-shaders')).toBe(true);
+
+    const devtoolsBp = resolveDynamicAestheticBlueprint('做一个 AI 智能体开发者云平台官网');
+    expect(devtoolsBp.recommendedWebglPreset).toBe('ribbon');
+
+    const hardwareBp = resolveDynamicAestheticBlueprint('做一个旗舰智能穿戴硬件发布官网');
+    expect(hardwareBp.recommendedWebglPreset).toBe('rings');
+
+    const cosmosOverride = resolveDynamicAestheticBlueprint('做一个 AI 开发者平台，主视觉要散景星云');
+    expect(cosmosOverride.recommendedWebglPreset).toBe('cosmos');
+
+    const adminBp = resolveDynamicAestheticBlueprint('做一个高密度财务报销 ERP 后台管理系统');
+    expect(adminBp.recommendedWebglPreset).toBe('none');
+    expect(adminBp.matchedMotionLibraries.every((l) => l.category !== 'shader-3d')).toBe(true);
+
+    const noAnimBp = resolveDynamicAestheticBlueprint('做一个虚拟币官网，不要动画');
+    expect(noAnimBp.recommendedWebglPreset).toBe('none');
+
+    // 3. Built-in Motion & WebGL runtime ships all 6 GPU presets, SPRING_PRESETS, and micro-FX primitives with valid JS syntax
+    const css = buildMotionKitCss();
+    expect(css).toContain('[data-ff-blur-in]');
+    expect(css).toContain('[data-ff-glow-border]');
+    expect(css).toContain('filter: none !important');
+
+    const js = buildMotionKitJs();
+    expect(js).toContain('export const SPRING_PRESETS');
+    expect(js).toContain('[data-ff-stagger-group]');
+    expect(js).toContain('[data-ff-glow-border]');
+
+    const webgl = buildWebglStageJs();
+    for (const preset of ['prism', 'aurora', 'mesh', 'cosmos', 'ribbon', 'rings', 'liquid', 'vortex', 'silk']) {
+      expect(webgl).toContain(`'${preset}'`);
+    }
+    expect(webgl).toContain('gl_PointCoord');
+    expect(webgl).toContain('float smin(');
+
+    const inlineBundle = buildInlineMotionKitBundleJs();
+    expect(inlineBundle).toContain('SPRING_PRESETS');
+    // Must parse cleanly as standard browser IIFE script (zero leftover ESM export/import syntax)
+    expect(() => new vm.Script(inlineBundle)).not.toThrow();
+
+    // 4. Sandbox prototype helper auto-inlines motion kit when new micro-FX hooks are present
+    const ws = createTempDir('ff-motion-sandbox-');
+    const sandboxed = prepareSandboxedPrototypeHtml(
+      ws,
+      '<!doctype html><html><head></head><body><h1 data-ff-blur-in>Hello</h1><div data-ff-glow-border>Card</div></body></html>'
+    );
+    expect(sandboxed).toContain('id="ff-motion-kit-css"');
+    expect(sandboxed).toContain('id="ff-motion-kit-runtime"');
+
+    // 5. GET /api/meta exposes motion3dLibrary and webglPresets in designCatalog
+    const dataDir = createTempDir('ff-meta-motion-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'meta-motion.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = app.server.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/meta`);
+      expect(res.status).toBe(200);
+      const meta = (await res.json()) as {
+        designCatalog?: {
+          motion3dLibrary?: { id: string }[];
+          webglPresets?: { id: string }[];
+        };
+      };
+      expect(meta.designCatalog?.motion3dLibrary?.length).toBeGreaterThanOrEqual(8);
+      expect(meta.designCatalog?.webglPresets?.map((p) => p.id)).toEqual([
+        'prism',
+        'aurora',
+        'mesh',
+        'cosmos',
+        'ribbon',
+        'rings',
+        'liquid',
+        'vortex',
+        'silk',
+        'globe',
+      ]);
+    } finally {
+      await app.gracefulShutdown('test');
+    }
+  });
+
+  it('curates Icon, Interaction & CSS libraries, ships 75+ zero-empty SVG icons + CMDK/copy primitives, and escalates rich animations when requested', async () => {
+    // 1. Icon, Interaction & CSS catalogs are curated and non-empty
+    expect(ICON_AESTHETIC_LIBRARY.length).toBeGreaterThanOrEqual(5);
+    expect(INTERACTION_DESIGN_LIBRARY.length).toBeGreaterThanOrEqual(5);
+    expect(CSS_LIBRARIES.length).toBeGreaterThanOrEqual(6);
+
+    // 2. Expanded built-in UI/Icon runtime parses cleanly, ships >=75 icons, resolves aliases without blank fallback, and wires CMDK + Copy
+    const uiCss = buildUiKitCss();
+    expect(uiCss).toContain('.ff-cmdk-panel');
+    expect(uiCss).toContain('.ff-stack');
+    expect(uiCss).toContain('.ff-grid-3');
+
+    const uiJs = buildUiKitJs();
+    expect(uiJs).toContain('export function resolveIconName');
+    expect(uiJs).toContain('mountCommandPalettes');
+    expect(uiJs).toContain('mountCopyControls');
+
+    const inlineUi = buildInlineUiKitBundleJs();
+    const sandboxWindow: Record<string, unknown> = {};
+    const fakeDoc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      querySelectorAll: () => [],
+    };
+    const ctx = vm.createContext({
+      window: sandboxWindow,
+      document: fakeDoc,
+      console,
+    });
+    new vm.Script(inlineUi).runInContext(ctx);
+    const ffUi = sandboxWindow.ForgeFlowUI as {
+      FF_ICONS: Record<string, string[]>;
+      resolveIconName: (name: string) => string;
+    };
+    expect(Object.keys(ffUi.FF_ICONS).length).toBeGreaterThanOrEqual(75);
+    expect(ffUi.resolveIconName('crypto')).toBe('coins');
+    expect(ffUi.resolveIconName('shieldCheck')).toBe('shield-check');
+    expect(ffUi.resolveIconName('totallyUnknownIconName')).toBe('layers');
+
+    // 3. Static integrity gate rejects empty data-ff-icon="" and empty <img src="">
+    const badIconCheck = inspectPrototypeStaticIntegrity(
+      '<!doctype html><html><body><i data-ff-icon=""></i><img src="" alt="x"></body></html>'
+    );
+    expect(badIconCheck.violations.length).toBeGreaterThanOrEqual(2);
+    expect(badIconCheck.violations.some((v) => v.includes('data-ff-icon'))).toBe(true);
+    expect(badIconCheck.violations.some((v) => v.includes('<img>'))).toBe(true);
+
+    // 4. Explicit animation/effects request escalates motion & 3D richness in both taxonomy and budget guide
+    const richAnimBp = resolveDynamicAestheticBlueprint('做一个知识库工作台，要求丰富的动画特效和微交互');
+    expect(richAnimBp.explicitMotionRequest).toBe(true);
+    expect(richAnimBp.dials.motion).toBeGreaterThanOrEqual(9);
+    expect(richAnimBp.recommendedWebglPreset).not.toBe('none');
+    expect(richAnimBp.recommendedIconStyle.id).toBeTruthy();
+    expect(richAnimBp.matchedInteractionPatterns.length).toBeGreaterThanOrEqual(3);
+    expect(richAnimBp.promptBlock).toContain('EXPLICIT RICH ANIMATION & FX ESCALATION');
+    expect(richAnimBp.promptBlock).toContain('ZERO-EMPTY-ICON LAW');
+    expect(richAnimBp.promptBlock).toContain('Flagship Interaction Design Architecture');
+
+    const richBudget = deriveMotionBudgetGuide('做一个数据工作台，需要炫酷动画特效');
+    expect(richBudget.tier).toBe('showcase-3d');
+    expect(richBudget.directive).toContain('USER EXPLICITLY REQUESTED ANIMATIONS/EFFECTS');
+
+    // 5. CSS library dynamic inference + explicit user override
+    const unoPlan = resolveFrameworkPlan({
+      requirement: '用 Vue 3 和 UnoCSS 构建高效开发者平台',
+      targetType: 'web',
+    });
+    expect(unoPlan.cssLibrary.id).toBe('unocss');
+
+    const vanillaPlan = resolveFrameworkPlan({
+      requirement: '做一个极简产品官网',
+      targetType: 'web',
+    });
+    expect(vanillaPlan.cssLibrary.id).toBe('open-props-tokens');
+
+    const overrideCssPlan = resolveFrameworkPlan({
+      requirement: '做一个产品官网',
+      targetType: 'web',
+      preferences: { cssLibrary: 'css-modules' },
+    });
+    expect(overrideCssPlan.cssLibrary.id).toBe('css-modules');
+    expect(overrideCssPlan.inferred.cssLibrary).toBe(false);
+    expect(overrideCssPlan.promptBlock).toContain('CSS Styling Library: CSS Modules');
+
+    // 6. GET /api/meta exposes iconLibraries, interactionPatterns & cssLibraries
+    const dataDir = createTempDir('ff-meta-icon-ux-css-');
+    const app = createForgeFlowServer({
+      dbPath: path.join(dataDir, 'meta-ux.sqlite'),
+      workspacesRoot: path.join(dataDir, 'workspaces'),
+      enforceTeamAuth: false,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = app.server.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/meta`);
+      expect(res.status).toBe(200);
+      const meta = (await res.json()) as {
+        designCatalog?: {
+          iconLibraries?: { id: string }[];
+          interactionPatterns?: { id: string }[];
+        };
+        frameworkCatalog?: {
+          cssLibraries?: { id: string }[];
+        };
+      };
+      expect(meta.designCatalog?.iconLibraries?.length).toBe(ICON_AESTHETIC_LIBRARY.length);
+      expect(meta.designCatalog?.interactionPatterns?.length).toBe(INTERACTION_DESIGN_LIBRARY.length);
+      expect(meta.frameworkCatalog?.cssLibraries?.length).toBe(CSS_LIBRARIES.length);
+    } finally {
+      await app.gracefulShutdown('test');
+    }
+  });
+
+  it('prevents S2 prototype nuke via surgical in-place healing, fixes multiline/rgba token bugs, rescues Chinese aria-label icons, and injects 21st.dev/Godly code exemplars', () => {
+    // 1. Surgical in-place healer preserves substantial AI Art Director designs instead of wiping them into wireframes
+    const ws = createTempDir('ff-surgical-heal-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, DESIGN_TOKENS_CSS_REL),
+      `:root {\n  --ff-color-primary: #22d3ee;\n  --ff-color-bg: #07090e;\n  --ff-color-surface: #0d111a;\n  --ff-color-border: rgba(255, 255, 255, 0.08);\n  --ff-font-sans: Inter, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC",\n    system-ui, sans-serif;\n}\n`,
+      'utf8'
+    );
+    const bespokeNebulaHtml = [
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>Nebula Vault</title>',
+      '<style>',
+      ':root { --ff-font-sans: Inter, "Noto Sans SC",; }',
+      '.hero-card { padding: 24px; transition: all 0.25s ease; will-change: all; }',
+      '.expand-panel { transition: width 220ms ease, filter 260ms ease; }',
+      '.headline { font-size: 76px; }',
+      '</style></head><body>',
+      '<main class="ff-ambient-stage"><section class="ff-container ff-hero-split">',
+      '<div><h1>Nebula Vault 链上流动性引擎</h1><p>不是三张空泛概念卡，支持实时深度聚合与低滑点结算。</p></div>',
+      '<div class="ff-3d-stage"><canvas data-ff-globe data-ff-primary="#22d3ee" style="width:100%;height:320px"></canvas></div>',
+      '</section>',
+      '<section class="ff-container">' + '<!-- bespoke content padding -->'.repeat(30) + '</section>',
+      '</main></body></html>',
+    ].join('\n');
+    fs.writeFileSync(path.join(ws, DESIGN_PROTOTYPE_REL), bespokeNebulaHtml, 'utf8');
+
+    const directHeal = surgicallyHealAgentPrototype(bespokeNebulaHtml);
+    expect(directHeal.healedRules).toEqual(
+      expect.arrayContaining([
+        'CSS_TRAILING_COMMA',
+        'SLOP_TRANSITION_ALL',
+        'PERF_WILL_CHANGE_ABUSE',
+        'PERF_NON_COMPOSITED_ANIMATION',
+        'SLOP_OVERSIZED_BILLBOARD_FONT',
+        'SLOP_PROMPT_META_LEAKAGE',
+      ])
+    );
+
+    const ensured = ensureDesignArtifactsForS2({
+      workspacePath: ws,
+      projectName: 'Nebula Vault',
+      requirement: '做一个炫酷 3D 动效的虚拟币官网，纯前端不要后端',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+      preserveAgentAuthored: true,
+    });
+    expect(ensured.spec.authoredBy).toBe('ai-art-director');
+    expect(ensured.healedSlopPrototype).toBe(true);
+    const preservedHtml = fs.readFileSync(path.join(ws, DESIGN_PROTOTYPE_REL), 'utf8');
+    expect(preservedHtml).toContain('Nebula Vault 链上流动性引擎');
+    expect(preservedHtml).not.toContain('transition: all');
+    expect(preservedHtml).not.toContain('不是三张空泛概念卡');
+    expect(preservedHtml).not.toContain(',;');
+
+    // 2. Multiline CSS token merge & deterministic fallback dark border / crypto domain hygiene
+    const baseTokens = ensured.spec.tokens;
+    const merged = mergeCustomTokens(
+      baseTokens,
+      ':root {\n  --ff-color-border: rgba(255, 255, 255, 0.09);\n  --ff-font-body: Inter, "PingFang SC",\n    sans-serif;\n}'
+    );
+    expect(merged.borderColor).toBe('rgba(255, 255, 255, 0.09)');
+    expect(merged.fontFamily).toBe('Inter, "PingFang SC", sans-serif');
+    expect(merged.fontFamily.endsWith(',')).toBe(false);
+
+    const fallbackWs = createTempDir('ff-crypto-fallback-');
+    const fallbackOut = ensureDesignArtifactsForS2({
+      workspacePath: fallbackWs,
+      projectName: '虚拟币官网',
+      requirement: '就一个页面即可，不要后端服务，纯web页面即可，数据可以mock，主要是官网的风格，炫酷的动画效果',
+      requestedMode: 'auto',
+      isBrownfield: false,
+      targetType: 'web',
+    });
+    const fallbackHtml = fs.readFileSync(path.join(fallbackWs, DESIGN_PROTOTYPE_REL), 'utf8');
+    expect(fallbackOut.spec.selectedDirectionId).toBe('obsidian-spatial');
+    expect(fallbackHtml).not.toContain('--ff-color-border: #e2e2dd');
+    expect(fallbackHtml).not.toContain('就一个页面即可，不要后端服务');
+    expect(fallbackHtml).not.toContain('客户工单 #TK-1042');
+    expect(fallbackHtml).toContain('BTC / USDT');
+    expect(fallbackHtml).toContain('data-ff-globe');
+
+    // 3. Chinese aria-label icon mapping rescues empty .icon-btn slots cleanly
+    const inlineUi = buildInlineUiKitBundleJs();
+    const sandboxWindow: Record<string, unknown> = {};
+    vm.runInNewContext(inlineUi, {
+      window: sandboxWindow,
+      document: { readyState: 'loading', addEventListener: () => {}, querySelectorAll: () => [] },
+      console,
+    });
+    const ffUi = sandboxWindow.ForgeFlowUI as { resolveIconName: (s: string) => string };
+    expect(ffUi.resolveIconName('搜索')).toBe('search');
+    expect(ffUi.resolveIconName('钱包')).toBe('wallet');
+    expect(ffUi.resolveIconName('安全')).toBe('shield-check');
+
+    // 4. Concrete 21st.dev / Godly code exemplar & non-masking law are injected into S2 creative-director prompt
+    expect(DESIGN_INSPIRATION_BENCHMARKS.length).toBeGreaterThanOrEqual(4);
+    const exBlock = buildCreativeExemplarPromptBlock('做一个炫酷 3D 虚拟币官网');
+    expect(exBlock).toContain('.ff-3d-stage');
+    expect(exBlock).toContain('21st.dev');
+    expect(exBlock).toContain('Godly.website');
+
+    const s2CreativePrompt = buildStagePrompt({
+      role: 'creative-director',
+      stageId: 'S2_ARCH_DB',
+      projectName: 'Nebula Vault',
+      slug: 'nebula-vault',
+      requirement: '做一个炫酷 3D 虚拟币官网',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      workspacePath: ws,
+    });
+    expect(s2CreativePrompt).toContain('NON-MASKING VISUAL EFFECTS LAW');
+    expect(s2CreativePrompt).toContain('ZERO-BOILERPLATE & FOUR VISUAL-INTEGRITY RED LINES');
+    expect(s2CreativePrompt).toContain('BESPOKE FIRST-PRINCIPLES ART DIRECTION');
+    expect(s2CreativePrompt.length).toBeLessThan(9500);
+  });
+
+  it('cures NebulaX visual regressions: kit-before-author CSS cascade, container mask-image blackout, icon ::after double-box + dynamic MutationObserver, and 3D globe graticule', () => {
+    const ws = createTempDir('ff-nebulax-regressions-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    const nebulaxRaw = [
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>NebulaX</title>',
+      '<style>',
+      '.ff-nav-frosted { position: fixed; height: 64px; }',
+      '.ff-btn-primary { background: linear-gradient(180deg, #7dd3fc, #22b8e6); }',
+      '.grid-bg { background-image: radial-gradient(rgba(255,255,255,0.08) 1px, transparent 1px); mask-image: linear-gradient(to bottom, black, transparent 72%); }',
+      '.grid-bg::after { content: ""; mask-image: radial-gradient(#000, transparent); }',
+      'i[data-ff-icon] { display: inline-grid; }',
+      'i[data-ff-icon]::after { content: ""; width: 18px; height: 18px; border: 1.7px solid currentColor; }',
+      '</style></head><body>',
+      '<header class="ff-nav-frosted"><i data-ff-icon="rocket"></i></header>',
+      '<main id="top" class="grid-bg"><canvas data-ff-globe></canvas></main>',
+      '</body></html>',
+    ].join('\n');
+    fs.writeFileSync(path.join(ws, DESIGN_PROTOTYPE_REL), nebulaxRaw, 'utf8');
+
+    // 1. S2 sandboxed HTML places #ff-ui-kit-css & #ff-motion-kit-css BEFORE author <style> and strips container mask-image
+    const sandboxed = prepareSandboxedPrototypeHtml(ws, nebulaxRaw);
+    const uiKitIdx = sandboxed.indexOf('id="ff-ui-kit-css"');
+    const motionKitIdx = sandboxed.indexOf('id="ff-motion-kit-css"');
+    const authorStyleIdx = sandboxed.indexOf('.ff-btn-primary { background: linear-gradient');
+    expect(uiKitIdx).toBeGreaterThan(0);
+    expect(motionKitIdx).toBeGreaterThan(uiKitIdx);
+    expect(authorStyleIdx).toBeGreaterThan(motionKitIdx);
+
+    // Container .grid-bg mask-image is stripped while ::after mask-image is preserved!
+    expect(sandboxed).not.toContain('mask-image: linear-gradient(to bottom, black, transparent 72%)');
+    expect(sandboxed).toContain('.grid-bg::after { content: ""; mask-image: radial-gradient(#000, transparent); }');
+    expect(sandboxed).toContain('i[data-ff-icon]:empty::after');
+    expect(buildUiKitCss()).toContain('[data-ff-icon]::after');
+    expect(buildUiKitCss()).toContain('content: none !important');
+    expect(buildUiKitJs()).toContain('new MutationObserver');
+
+    // 2. S4 promoted public/index.html links /ui-kit.css and /motion-kit.css BEFORE /styles.css
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.promoted).toBe(true);
+    const indexHtml = fs.readFileSync(path.join(ws, 'public/index.html'), 'utf8');
+    expect(indexHtml.indexOf('/ui-kit.css')).toBeLessThan(indexHtml.indexOf('/styles.css'));
+    expect(indexHtml.indexOf('/motion-kit.css')).toBeLessThan(indexHtml.indexOf('/styles.css'));
+
+    // 3. Upgraded 3D Globe includes tilted graticule, illuminated sphere & elevated comet arcs and compiles cleanly
+    const globeJs = buildGlobe3dJs();
+    expect(globeJs).toContain('drawGlobeGraticule');
+    expect(globeJs).toContain('sampleElevatedArcPoint');
+    expect(() => new vm.Script(buildInlineMotionKitBundleJs())).not.toThrow();
+
+    // 4. Designer-Mindset Editorial Palettes (zero generic #38bdf8 sky-cyan cliché), Awwwards layouts, kinetic text & aligned toolbar/search primitives
+    expect(CURATED_EDITORIAL_PALETTES.length).toBeGreaterThanOrEqual(8);
+    expect(CURATED_EDITORIAL_PALETTES.every((p) => p.primary.toLowerCase() !== '#38bdf8')).toBe(true);
+    expect(selectEditorialPalette('黑金私行级加密协议官网').id).toBe('emerald-champagne');
+    expect(selectEditorialPalette('酸性荧光绿赛博创意官网').id).toBe('carbon-acid-volt');
+    expect(selectEditorialPalette('高奢建筑暖纸赤陶画册官网').id).toBe('raw-linen-terracotta');
+
+    const motionCss = buildMotionKitCss();
+    expect(motionCss).toContain('.ff-blueprint-grid');
+    expect(motionCss).toContain('.ff-crosshair::before');
+    expect(motionCss).toContain('.ff-grain-overlay');
+    expect(motionCss).toContain('[data-ff-glare-card]');
+    expect(motionCss).toContain('.ff-scroll-story');
+    expect(motionCss).toContain('.ff-k-mask');
+
+    const uiCss = buildUiKitCss();
+    expect(uiCss).toContain('--ff-z-bg: -1');
+    expect(uiCss).toContain('.ff-search-field');
+    expect(uiCss).toContain('.ff-toolbar');
+    expect(uiCss).toContain('.ff-select-compact');
+
+    const designerBlock = buildCreativeExemplarPromptBlock('做一个有创意动画特效的虚拟币官网');
+    expect(designerBlock).toContain('Bespoke Editorial Color Story');
+    expect(designerBlock).toContain('ff-blueprint-grid');
+    expect(designerBlock).toContain('data-ff-kinetic-text');
+    expect(designerBlock).toContain('data-ff-scroll-story');
+    expect(designerBlock).toContain('ff-search-field');
+    expect(designerBlock).toContain('ff-toolbar');
+  });
+
+  it('compiles a unified bespoke S2 brief with cross-project anti-repetition memory and modular kit facades', () => {
+    // 1. Create sibling workspaces with prior visual fingerprints to verify anti-repetition rotation
+    const root = createTempDir('ff-anti-repeat-root-');
+    const prevWs = path.join(root, 'prev-exchange');
+    const currWs = path.join(root, 'new-exchange');
+    fs.mkdirSync(path.join(prevWs, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(currWs, '.pipeline'), { recursive: true });
+
+    const baselineSeed = selectEditorialPalette('做一个炫酷动效的虚拟币交易官网');
+    fs.writeFileSync(
+      path.join(prevWs, '.pipeline/design-spec.json'),
+      JSON.stringify({
+        tokens: {
+          primaryColor: baselineSeed.primary,
+          bgColor: baselineSeed.bg,
+          accentColor: baselineSeed.accent,
+        },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(prevWs, '.pipeline/design-prototype.html'),
+      `<main class="ff-blueprint-grid"><canvas data-ff-webgl="${baselineSeed.recommendedShader}"></canvas><section class="ff-scroll-story"></section></main>`,
+      'utf8'
+    );
+
+    const fps = collectRecentDesignFingerprints(currWs);
+    expect(fps).toHaveLength(1);
+    expect(fps[0]?.workspaceName).toBe('prev-exchange');
+    expect(fps[0]?.primaryHex).toBe(baselineSeed.primary.toLowerCase());
+    expect(fps[0]?.shaderPreset).toBe(baselineSeed.recommendedShader);
+    expect(fps[0]?.layoutMotifs).toEqual(expect.arrayContaining(['blueprint-grid', 'sticky-scroll-story']));
+
+    const compiled = compileBespokeDesignBrief({
+      projectName: 'Solstice Protocol',
+      requirement: '做一个炫酷动效的虚拟币交易官网',
+      workspacePath: currWs,
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI Kit',
+      cssLibraryName: 'Open Props Tokens',
+      cssLibraryShortName: 'Open Props',
+    });
+
+    // Automatically rotates BOTH inspiration seed palette AND 3D shader away from sibling project
+    expect(compiled.inspirationSeed.primary.toLowerCase()).not.toBe(baselineSeed.primary.toLowerCase());
+    expect(compiled.recommendedShader).not.toBe(baselineSeed.recommendedShader);
+    expect(compiled.promptBlock).toContain('CROSS-PROJECT ANTI-REPETITION MEMORY');
+    expect(compiled.promptBlock).toContain('prev-exchange');
+    expect(compiled.promptBlock).toContain('composable primitives');
+    expect(compiled.promptBlock.length).toBeLessThan(8500);
+
+    // 2. Modularized kit facades stay thin while preserving full valid runtime output
+    const motionFacadeLines = fs
+      .readFileSync(path.resolve('src/core/profiles/motion-kit-template.ts'), 'utf8')
+      .split('\n').length;
+    const uiFacadeLines = fs
+      .readFileSync(path.resolve('src/core/profiles/ui-kit-template.ts'), 'utf8')
+      .split('\n').length;
+    expect(motionFacadeLines).toBeLessThan(90);
+    expect(uiFacadeLines).toBeLessThan(65);
+    expect(() => new vm.Script(buildInlineMotionKitBundleJs())).not.toThrow();
+    expect(() => new vm.Script(buildInlineUiKitBundleJs())).not.toThrow();
+
+    // 3. Cures mid-page blank-void bug: orphan `.stagger` containers + destructive IntersectionObserver toggle('in', e.isIntersecting)
+    const blankVoidProto = [
+      '<!doctype html><html lang="zh-CN"><head><style>',
+      '.stagger > * { opacity: 0; transform: translate3d(0,16px,0); }',
+      'html.ff-motion-ready .stagger.in > * { opacity: 1; transform: translate3d(0,0,0); }',
+      '</style></head><body>',
+      '<main><section><div class="bento-grid stagger"><article class="bento-card"><h3>冷托管与多签隔离</h3></article></div></section></main>',
+      '<script>',
+      "const io = new IntersectionObserver(entries => entries.forEach(e => e.target.classList.toggle('in', e.isIntersecting)), { threshold: 0.15 });",
+      "document.querySelectorAll('[data-ff-stagger-group]').forEach(el => io.observe(el));",
+      '</script></body></html>',
+    ].join('\n');
+    const healedVoid = surgicallyHealAgentPrototype(blankVoidProto);
+    expect(healedVoid.healedRules).toEqual(
+      expect.arrayContaining(['REVEAL_TOGGLE_REHIDE_BUG', 'ORPHAN_STAGGER_CONTAINER'])
+    );
+    expect(healedVoid.html).toContain('class="bento-grid stagger" data-ff-stagger-group');
+    expect(healedVoid.html).toContain("(e.isIntersecting && e.target.classList.add('in'))");
+    // Healed expression inside arrow function MUST remain 100% syntactically valid JS
+    const integrity = inspectPrototypeStaticIntegrity(healedVoid.html);
+    expect(integrity.hasFatalSyntaxOrTagError).toBe(false);
+    // Motion kit runtime includes universal `.stagger` observation & stranded opacity:0 rescue
+    const motionRuntime = buildMotionKitJs();
+    expect(motionRuntime).toContain("querySelectorAll('[data-ff-stagger-group], .stagger')");
+    expect(motionRuntime).toContain('rescueStrandedOpacityZero');
+
+    // 4. Rejects LLM max_tokens truncated HTML mid-<script> BEFORE disk overwrite and flags fatal static integrity error
+    const truncatedProto = [
+      '<!doctype html><html lang="zh-CN"><head><title>Nebula</title></head><body>',
+      '<main><section><h2>NEB 代币与网络实时指标</h2><div id="kpiGrid"></div></section></main>',
+      '<script type="module">',
+      "const metrics = [{ label: '流通量', value: 1",
+    ].join('\n');
+    const truncIntegrity = inspectPrototypeStaticIntegrity(truncatedProto);
+    expect(truncIntegrity.hasFatalSyntaxOrTagError).toBe(true);
+    expect(truncIntegrity.violations.some((v) => v.includes('<script>'))).toBe(true);
+    expect(truncIntegrity.violations.some((v) => v.includes('</body>'))).toBe(true);
+
+    const truncWriteErr = validateFileWriteIntegrity(currWs, '.pipeline/design-prototype.html', truncatedProto);
+    expect(truncWriteErr).toMatch(/TRUNCATED_HTML_FILE/);
+    expect(
+      hasUnclosedFencedFileBlock('SUMMARY: test\n<<<FILE: .pipeline/design-prototype.html>>>\n<!doctype html><script>const x = 1')
+    ).toBe(true);
+    expect(
+      hasUnclosedFencedFileBlock(
+        'SUMMARY: test\n<<<FILE: .pipeline/design-prototype.html>>>\n<!doctype html><html><body></body></html>\n<<<END_FILE>>>'
+      )
+    ).toBe(false);
+
+    // 5. L1_SECURITY UNSAFE_EVAL ignores strings/comments/regex literals in acceptance tests while still catching real eval/new Function
+    const secWs = createTempDir('ff-sec-eval-');
+    fs.mkdirSync(path.join(secWs, 'tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(secWs, 'tests/acceptance.test.mjs'),
+      [
+        "import assert from 'node:assert/strict';",
+        "// 禁止 eval() 和 new Function()",
+        "assert.ok(!/\\beval\\s*\\(/.test('ok'), '禁止 eval()');",
+        "assert.ok(!/new\\s+Function\\s*\\(/.test('ok'), '禁止 new Function()');",
+      ].join('\n'),
+      'utf8'
+    );
+    const cleanSec = scanWorkspaceSecurity(secWs);
+    expect(cleanSec.passed).toBe(true);
+    expect(cleanSec.findings).toHaveLength(0);
+
+    // Real executable eval() or template-interpolated `${eval(...)}` MUST still be blocked!
+    fs.writeFileSync(path.join(secWs, 'evil.js'), 'const out = `${eval("1+1")}`;\n', 'utf8');
+    const evilSec = scanWorkspaceSecurity(secWs);
+    expect(evilSec.passed).toBe(false);
+    expect(evilSec.findings.some((f) => f.rule === 'UNSAFE_EVAL' && f.file === 'evil.js')).toBe(true);
+    expect(stripCommentsStringsAndRegex("const s = 'eval(1)'; eval(2);")).toContain('eval(2)');
+    expect(stripCommentsStringsAndRegex("const s = 'eval(1)';")).not.toContain('eval(');
   });
 });

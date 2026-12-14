@@ -29,6 +29,59 @@ export type SurfaceMaterialId =
   | 'ink-brutalist'
   | 'swiss-hairline';
 
+export type WebglStagePresetId =
+  | 'prism'
+  | 'aurora'
+  | 'mesh'
+  | 'cosmos'
+  | 'ribbon'
+  | 'rings'
+  | 'liquid'
+  | 'vortex'
+  | 'silk'
+  | 'globe'
+  | 'none';
+
+export interface WebglStagePresetSpec {
+  id: Exclude<WebglStagePresetId, 'none'>;
+  name: string;
+  inspiration: string;
+  visualSignature: string;
+  bestDomains: string;
+}
+
+export interface Motion3dLibraryEntry {
+  id: string;
+  name: string;
+  githubRepo: string;
+  category: 'micro-physics' | 'surface-fx' | 'shader-3d' | 'scroll-choreography';
+  aestheticPrinciple: string;
+  forgeflowPrimitives: readonly string[];
+  physicsSpec: string;
+  restraintRule: string;
+}
+
+export type IconLibraryId = 'lucide' | 'phosphor' | 'tabler' | 'heroicons' | 'simple-icons-iconify';
+
+export interface IconAestheticEntry {
+  id: IconLibraryId;
+  name: string;
+  githubRepo: string;
+  strokeGeometry: string;
+  bestDomains: string;
+  fallbackRule: string;
+}
+
+export interface InteractionDesignEntry {
+  id: string;
+  name: string;
+  githubRepo: string;
+  category: 'command-nav' | 'feedback-recovery' | 'progressive-disclosure' | 'direct-manipulation' | 'accessibility';
+  uxPrinciple: string;
+  forgeflowPrimitives: readonly string[];
+  antiPattern: string;
+}
+
 export interface LayoutPatternSpec {
   id: LayoutPatternId;
   name: string;
@@ -185,12 +238,292 @@ export const EFFECT_PRIMITIVES: readonly EffectPrimitiveSpec[] = [
     restraintRule: '全页 beam <= 2 处、marquee <= 1 处；严禁施加在表单、表格或删除按钮上',
   },
   {
+    hook: '[data-ff-blur-in] / [data-ff-glow-border] / [data-ff-stagger-group]',
+    category: 'motion',
+    purpose: 'React Bits / Linear 级焦外渐清入场（静态落位 filter:none）、1px 光标追随镜面描边光晕与自动 45ms 级联容器',
+    restraintRule: 'blur-in 仅用于首屏标题/亮点卡片一次性入场；glow-border 全页 <= 6 张核心卡片；stagger-group 子项 <= 8 个',
+  },
+  {
     hook: 'canvas[data-ff-webgl] / canvas[data-ff-globe]',
     category: '3d',
-    purpose: '内置 120fps WebGL 流体晶体/极光/星云舞台与 3D 飞线地球仪（自动 DPR<=2 与离屏暂停）',
-    restraintRule: '仅高动效展示页首屏使用 1 处；后台/表格/画册页严禁强行挂载 3D',
+    purpose: '内置 6 大 120fps WebGL 舞台预设（prism 双晶 | aurora 极光丝绸 | mesh 4极流体渐变 | cosmos 景深星云 | ribbon 3D波浪拓扑 | rings 陀螺仪光环）与 Cobe 级 3D 飞线地球仪',
+    restraintRule: '仅高动效展示页首屏使用 1 处（遵守单渲染器法则，禁止同 canvas 混用 2D）；后台/表格/画册页严禁强行挂载 3D',
   },
 ];
+
+export const WEBGL_STAGE_PRESETS: readonly WebglStagePresetSpec[] = [
+  {
+    id: 'prism',
+    name: '双晶多面体与轨道环 (Dual-Crystal Prism)',
+    inspiration: 'Three.js / Linear / OKX 3D Core',
+    visualSignature: '线框二十面体外壳 + 悬浮八面体内核 + 双倾角自旋轨道环，带深度透视衰减与光标阻尼跟随',
+    bestDomains: 'Web3 金融协议、安全引擎、AI 基础架构、旗舰硬核科技',
+  },
+  {
+    id: 'aurora',
+    name: '域扭曲极光丝绸 (Domain-Warped Aurora)',
+    inspiration: 'OGL / Stripe / Apple Atmospheric Backdrop',
+    visualSignature: '双倍频 fBM 域扭曲流体极光 + 防 8-bit 色带微颗粒抖动 + 光标柔光牵引',
+    bestDomains: '消费级品牌发布、灵动健康/创意应用、沉浸式专题背景',
+  },
+  {
+    id: 'mesh',
+    name: '四极有机流体渐变 (Stripe 4-Pole Mesh)',
+    inspiration: 'Stripe WebGL Gradient / Apple Sequoia Mesh',
+    visualSignature: '4 极动态色球有机融合 + 高光丝绸光泽 + 低对比呼吸韵律，文字叠放清晰可读',
+    bestDomains: '金融科技、企业支付、跨境结算、现代高信誉 B2B 官网',
+  },
+  {
+    id: 'cosmos',
+    name: '圆形景深散景星云 (Bokeh 3D Cosmos)',
+    inspiration: 'Three.js Points Shader / Space Telemetry',
+    visualSignature: '黄金螺线分布的 3D 球面星云，片元着色器 smoothstep 圆形柔和散景光斑，零锯齿方块点',
+    bestDomains: 'AI 智能体网络、分布式算力、空间计算、航天/科研产品',
+  },
+  {
+    id: 'ribbon',
+    name: '3D 参数化波浪拓扑网 (Parametric Wave Ribbon)',
+    inspiration: 'Vercel / Linear / OGL Topographic Mesh',
+    visualSignature: '顶点着色器实时驱动的 3D 谐波起伏拓扑网格，带远景雾化衰减与克制科技质感',
+    bestDomains: '开发者工具、云基础设施、编译器/工作流引擎、实时流处理平台',
+  },
+  {
+    id: 'rings',
+    name: '精密陀螺仪雷达光环 (Gyroscopic Telemetry Rings)',
+    inspiration: 'Apple Hardware / Teenage Engineering / Instrument Radar',
+    visualSignature: '多轴反旋精密同心光环 + 刻度标线 + 呼吸中心核，极强机械与工业仪表秩序感',
+    bestDomains: '旗舰硬件/智能穿戴/新能源、声学/机器人、实时遥测大屏',
+  },
+  {
+    id: 'liquid',
+    name: '光线步进液态金属雕塑 (Raymarched Liquid Metal)',
+    inspiration: 'Lusion · Codrops · Awwwards SOTD GLSL',
+    visualSignature: '真实 GLSL 3D 光线步进平滑融合液态金属球 + 菲涅尔虹彩边光 + 光标实时光源反射',
+    bestDomains: '创意科技、AI 旗舰发布、Web3 协议、高端数字品牌与视觉展厅',
+  },
+  {
+    id: 'vortex',
+    name: '3D 环面结发光粒子漩涡 (Torus-Knot Particle Vortex)',
+    inspiration: 'Active Theory · Three.js Creative Demos',
+    visualSignature: '3D 参数化 (3,5) 环面结散景发光粒子流 + 旋涡自转景深 + 光标透视倾斜',
+    bestDomains: '高动效品牌官网、流动性网络、分布式算力、先锋互动产品',
+  },
+  {
+    id: 'silk',
+    name: '流光焦散丝绸波纹 (Caustic Fluid Silk)',
+    inspiration: 'PavelDoGreat · OGL Fluid Shaders',
+    visualSignature: '高对比焦散金属丝绸波脊 + 流体域扭曲 + 防色带颗粒与光标牵引',
+    bestDomains: '黑金私行金融、时尚科技、沉浸式品牌叙事与多媒体产品',
+  },
+  {
+    id: 'globe',
+    name: '3D 正交点阵飞线地球仪 (Cobe Orthographic Globe)',
+    inspiration: 'shuding/cobe + Stripe Global Network',
+    visualSignature: 'Fibonacci 球面点阵 + 菲涅尔大气辉光边缘 + 脉冲跨洲弧线 + 鼠标拖拽惯性阻尼',
+    bestDomains: '全球交易所、跨境支付、CDN 边缘节点、全球物流与多区域云服务',
+  },
+];
+
+export const MOTION_3D_LIBRARY: readonly Motion3dLibraryEntry[] = [
+  {
+    id: 'emil-motion-primitives',
+    name: 'Motion Primitives & Emil Kowalski Tactile Physics',
+    githubRepo: 'ibelick/motion-primitives · emilkowalski/sonner · emilkowalski/vaul',
+    category: 'micro-physics',
+    aestheticPrinciple: '克制而清脆的物理阻尼（Snappy 140–240ms，零橡胶弹跳），让交互拥有真实机械触感与可打断连续性',
+    forgeflowPrimitives: ['SPRING_PRESETS.snappy', 'animateSpring()', '.ff-pressable', 'withViewTransition()'],
+    physicsSpec: 'stiffness=380, damping=32, mass=1（快启缓停，无多余过冲）；按钮按压 scale(0.96)',
+    restraintRule: '全站基础交互通用底座；严禁在数据表格或高频表单上使用 bouncy 弹性过冲',
+  },
+  {
+    id: 'magic-ui-spotlight',
+    name: 'Magic UI — Spotlight, Beam & Kinetic Bento',
+    githubRepo: 'magicuidesign/magicui',
+    category: 'surface-fx',
+    aestheticPrinciple: '以高对比微光层次建立视觉焦点：1.5px 激光扫边、光标聚光灯与无缝行情/生态跑马灯',
+    forgeflowPrimitives: ['[data-ff-beam]', '[data-ff-spotlight]', '[data-ff-marquee]', '[data-ff-shimmer]', '.ff-bento'],
+    physicsSpec: 'pointermove 经单次 RAF 节流更新 CSS 变量，零 getBoundingClientRect 抖动',
+    restraintRule: '全页 beam <= 2 处、marquee <= 1 处、shimmer <= 1 处；后台管理系统禁用',
+  },
+  {
+    id: 'react-bits-text-bg',
+    name: 'React Bits — Blur-In Typography & Specular Border Glow',
+    githubRepo: 'DavidHDev/react-bits',
+    category: 'surface-fx',
+    aestheticPrinciple: '轻量零依赖的排版入场与镜面边缘响应：焦外渐清（静态零 filter）+ 1px 光标追随边缘微光 + 级联节奏',
+    forgeflowPrimitives: ['[data-ff-blur-in]', '[data-ff-glow-border]', '[data-ff-stagger-group]', '[data-ff-text-reveal]'],
+    physicsSpec: '380ms cubic-bezier(0.22,1,0.36,1) 一次性入场，落位后 filter:none 零常驻合成开销',
+    restraintRule: 'blur-in 仅用于首屏主视觉/标题；stagger-group 单组最多级联 8 个子元素',
+  },
+  {
+    id: 'aceternity-spatial-cards',
+    name: 'Aceternity UI — Spatial Depth Cards & Sliding Docks',
+    githubRepo: 'aceternity/ui',
+    category: 'surface-fx',
+    aestheticPrinciple: '克制的 ±4.5° 空间景深微倾与 GPU 滑动胶囊切换坞，营造实体陈列台层次',
+    forgeflowPrimitives: ['[data-ff-tilt]', '[data-ff-tabs]', '[data-ff-magnetic]', '.ff-glass'],
+    physicsSpec: 'translate3d + rotateX/Y（<=4.5deg）+ scaleX 胶囊滑块，输入聚焦时自动锁平防眩晕',
+    restraintRule: '严禁对含表单输入或长表格的卡片施加 tilt；magnetic 仅限主 CTA（全页 <= 2 处）',
+  },
+  {
+    id: 'ogl-stripe-shaders',
+    name: 'OGL & Stripe WebGL Atmospheric Shaders',
+    githubRepo: 'oframe/ogl · stripe.com/mesh-gradient',
+    category: 'shader-3d',
+    aestheticPrinciple: '纯片元着色器驱动的丝绸极光与四极有机渐变，以低饱和流动氛围衬托清晰排版而非抢夺正文焦点',
+    forgeflowPrimitives: ['canvas[data-ff-webgl="mesh"]', 'canvas[data-ff-webgl="aurora"]', '[data-ff-aurora-bg]'],
+    physicsSpec: 'GLSL ES 1.00 双倍频 fBM + 4极混合 + 抗色带微噪点，DPR <= 2，离屏 IntersectionObserver 0% GPU 休眠',
+    restraintRule: '仅作 Hero 主舞台或高对比卡片衬底，确保叠加文字对比度 >= 4.5:1',
+  },
+  {
+    id: 'cobe-orthographic-globe',
+    name: 'Cobe — 5KB Orthographic Interactive 3D Globe',
+    githubRepo: 'shuding/cobe',
+    category: 'shader-3d',
+    aestheticPrinciple: '轻量级 Fibonacci 点阵地球仪配菲涅尔大气边与跨洲飞线脉冲，直观表达全球网络与实时流动性',
+    forgeflowPrimitives: ['canvas[data-ff-globe]', 'mountInteractiveGlobe()'],
+    physicsSpec: '正交投影 + 惯性拖拽阻尼 + ResizeObserver 尺寸缓存 + 低功耗设备自动降点密度',
+    restraintRule: '仅限全球交易、跨境支付、边缘云等具备地理/网络叙事的产品，单页最多 1 个',
+  },
+  {
+    id: 'three-procedural-geometry',
+    name: 'Three.js / R3F — Procedural Wireframe & Bokeh Geometry',
+    githubRepo: 'mrdoob/three.js · pmndrs/react-three-fiber',
+    category: 'shader-3d',
+    aestheticPrinciple: '零外部重模型包依赖的程序化 3D 几何体：双晶多面体、波浪拓扑网格、陀螺仪光环与散景星云',
+    forgeflowPrimitives: ['canvas[data-ff-webgl="prism"]', 'canvas[data-ff-webgl="ribbon"]', 'canvas[data-ff-webgl="rings"]', 'canvas[data-ff-webgl="cosmos"]'],
+    physicsSpec: 'WebGL 1.0 顶点透视投影 + 深度雾化着色 + 光标视差阻尼，内置 Canvas2D 无缝降级',
+    restraintRule: '严格遵守单渲染器法则（一个 canvas 绝不混用 WebGL 与自定义 2D 循环），单页最多 1 个 3D 舞台',
+  },
+  {
+    id: 'gsap-lenis-choreography',
+    name: 'GSAP ScrollTrigger & Lenis — Scroll & FLIP Choreography',
+    githubRepo: 'greensock/GSAP · darkroomengineering/lenis',
+    category: 'scroll-choreography',
+    aestheticPrinciple: '叙事节奏与空间连续性：顶部阅读进度细线、±24px 限幅视差与列表筛选零跳变 FLIP 变形',
+    forgeflowPrimitives: ['[data-ff-scroll-progress]', '[data-ff-parallax]', 'animateFlipLayout()', '[data-ff-ticker]'],
+    physicsSpec: 'scroll 监听 passive:true + 单帧 RAF 合批，FLIP 限制 <= 48 项防主线程卡顿，reduced-motion 自动直达终态',
+    restraintRule: '视差仅用于品牌叙事装饰层；列表筛选优先使用 FLIP 保证视觉锚点连续',
+  },
+];
+
+const MOTION_3D_LIBRARY_MAP = new Map<string, Motion3dLibraryEntry>(
+  MOTION_3D_LIBRARY.map((item) => [item.id, item])
+);
+
+export const ICON_AESTHETIC_LIBRARY: readonly IconAestheticEntry[] = [
+  {
+    id: 'lucide',
+    name: 'Lucide Icons（24×24 精密均一线性图标）',
+    githubRepo: 'lucide-icons/lucide',
+    strokeGeometry: '24×24 网格、1.75–2px 统一线宽、round 端点/拐角，与 shadcn/ui & Linear 视觉零割裂',
+    bestDomains: '现代 SaaS、Web3 金融终端、AI 产品官网、开发者控制台',
+    fallbackRule: '优先使用内置 `<i data-ff-icon="<name>"></i>`（内置 78+ Lucide 比例矢量图标 + 语义别名自动兜底，绝不留空框或 Emoji）',
+  },
+  {
+    id: 'phosphor',
+    name: 'Phosphor Icons（6 档字重人文/双色图标）',
+    githubRepo: 'phosphor-icons/core',
+    strokeGeometry: 'Thin / Light / Regular / Bold / Fill / Duotone 六级视觉字重，精准匹配衬线/高奢或消费级温暖排版',
+    bestDomains: '高奢人文画册、消费级学习/健康应用、创意品牌与内容出版',
+    fallbackRule: '高奢/画册页使用细线 `stroke-width: 1.4` 精致图标；消费级应用配合微圆润色底胶囊承载图标',
+  },
+  {
+    id: 'tabler',
+    name: 'Tabler Icons（6,500+ 全业务覆盖仪表盘图标）',
+    githubRepo: 'tabler/tabler-icons',
+    strokeGeometry: '24×24 网格、2px 精密几何轮廓，覆盖财务/运维/物流/医疗等长尾专业语义',
+    bestDomains: '高密度 ERP / FinOps / 运维监控 / 医疗与企业级中后台',
+    fallbackRule: '禁止在密集表格操作列塞入过大图标（统一 15–16px），并配 `aria-label` 或 tooltip 清晰可读',
+  },
+  {
+    id: 'heroicons',
+    name: 'Heroicons（Tailwind Labs 商业信任图标）',
+    githubRepo: 'tailwindlabs/heroicons',
+    strokeGeometry: '24px Outline（主导航/卡片）+ 20px Solid（按钮/状态徽章）双尺寸光学补偿',
+    bestDomains: 'Stripe / Mercury 风格金融科技、企业支付与 B2B 官网',
+    fallbackRule: '状态提示与主 CTA 使用清晰对比图标，绝不与正文混用杂乱的多色贴纸图',
+  },
+  {
+    id: 'simple-icons-iconify',
+    name: 'Simple Icons + Iconify（品牌徽标与 20 万+ 聚合引擎）',
+    githubRepo: 'simple-icons/simple-icons · iconify/iconify',
+    strokeGeometry: '精准品牌单色矢量徽标（GitHub / Wallet / Payment / Cloud）+ 按需 Tree-Shake',
+    bestDomains: '生态集成墙、登录/支付渠道徽标、跨框架多图标体系项目',
+    fallbackRule: '品牌或资产徽标若无外部图片资源，必须用高精致 SVG 几何徽标或带首字母的语义色彩徽章（严禁破损 `<img>` 或空白占位框）',
+  },
+];
+
+export const INTERACTION_DESIGN_LIBRARY: readonly InteractionDesignEntry[] = [
+  {
+    id: 'linear-cmdk-keyboard',
+    name: 'Linear CMDK 快捷命令面板与键盘优先交互',
+    githubRepo: 'pacocoursey/cmdk',
+    category: 'command-nav',
+    uxPrinciple: '高频用户通过 `⌘K` / `Ctrl+K`、`/` 搜索聚焦、`↑/↓/Enter/Esc` 零鼠标完成检索与跳转，成倍提升操作效率',
+    forgeflowPrimitives: ['[data-ff-cmdk]', '.ff-kbd', 'ForgeFlowUI.openOverlay()'],
+    antiPattern: '禁止把核心高频动作藏在 3 层折叠菜单里，禁止弹窗不支持 Esc 关闭或丢失焦点归位',
+  },
+  {
+    id: 'sonner-optimistic-undo',
+    name: 'Sonner 乐观更新与可撤销微反馈',
+    githubRepo: 'emilkowalski/sonner',
+    category: 'feedback-recovery',
+    uxPrinciple: '非破坏性变更先立即反馈（<50ms 乐观更新）再由底部堆叠 Toast 提供 5s「撤销」后悔药，取代生硬的 `window.confirm` 弹窗',
+    forgeflowPrimitives: ['ForgeFlowUI.toast(msg, { type, actionLabel, onAction })', '[data-ff-copy]'],
+    antiPattern: '禁止点击操作后无任何反馈，禁止用原生 `alert()`/`confirm()` 打断用户心流',
+  },
+  {
+    id: 'vaul-progressive-disclosure',
+    name: 'Vaul 渐进式披露抽屉与手风琴',
+    githubRepo: 'emilkowalski/vaul · radix-ui/primitives',
+    category: 'progressive-disclosure',
+    uxPrinciple: '首屏只暴露 20% 最高频核心决策，次级详情/配置/审计日志通过右侧滑出抽屉或平滑手风琴按需展开，保持画布呼吸感',
+    forgeflowPrimitives: ['[data-ff-drawer-open]', '[data-ff-modal-open]', '[data-ff-accordion]', '[data-ff-close]'],
+    antiPattern: '禁止把 20 个表单字段与长说明一次性堆满首屏，禁止手风琴点击无状态切换',
+  },
+  {
+    id: 'stripe-direct-manipulation',
+    name: 'Stripe / OKX 实时直觉操纵与即时反馈',
+    githubRepo: 'stripe.com · raycast.com',
+    category: 'direct-manipulation',
+    uxPrinciple: '提供 25%/50%/MAX 快捷胶囊、滑动条与实时费率/收益联动演算，输入即出结果，一键复制伴随图标 `copy -> check` 形态确认',
+    forgeflowPrimitives: ['[data-ff-tabs]', '[data-ff-copy]', '[data-ff-ticker]', 'animateSpring()'],
+    antiPattern: '禁止让用户手填一长串数字再点提交才看到计算结果，禁止假按钮点了没反应',
+  },
+  {
+    id: 'radix-accessible-continuity',
+    name: 'Radix / Reka UI 无障碍状态机与连续性',
+    githubRepo: 'radix-ui/primitives · unovue/reka-ui',
+    category: 'accessibility',
+    uxPrinciple: '完整的 `idle / loading / ready / empty / error` 视觉状态闭环：空态带引导行动按钮、错误态带一键重试、焦点环 `:focus-visible` 清晰且筛选切换用 FLIP 保持视觉锚点',
+    forgeflowPrimitives: ['.ff-empty', 'animateFlipLayout()', 'withViewTransition()', 'aria-expanded/aria-selected'],
+    antiPattern: '禁止筛选无结果时渲染一片死白，禁止列表重排时生硬闪跳丢失阅读位置',
+  },
+];
+
+const ICON_AESTHETIC_MAP = new Map<IconLibraryId, IconAestheticEntry>(
+  ICON_AESTHETIC_LIBRARY.map((item) => [item.id, item])
+);
+const INTERACTION_DESIGN_MAP = new Map<string, InteractionDesignEntry>(
+  INTERACTION_DESIGN_LIBRARY.map((item) => [item.id, item])
+);
+
+export function listMotion3dLibrary(): readonly Motion3dLibraryEntry[] {
+  return MOTION_3D_LIBRARY;
+}
+
+export function listWebglStagePresets(): readonly WebglStagePresetSpec[] {
+  return WEBGL_STAGE_PRESETS;
+}
+
+export function listIconAestheticLibrary(): readonly IconAestheticEntry[] {
+  return ICON_AESTHETIC_LIBRARY;
+}
+
+export function listInteractionDesignLibrary(): readonly InteractionDesignEntry[] {
+  return INTERACTION_DESIGN_LIBRARY;
+}
 
 export interface WebsiteStyleFamily {
   id: string;
@@ -201,6 +534,10 @@ export interface WebsiteStyleFamily {
   defaultDials: DesignDials;
   layoutPatternId: LayoutPatternId;
   surfaceMaterialId: SurfaceMaterialId;
+  recommendedWebglPreset: WebglStagePresetId;
+  recommendedIconStyleId: IconLibraryId;
+  interactionPatternIds: readonly string[];
+  motionLibraryIds: readonly string[];
   recommendedEffects: readonly string[];
   surfacePhysics: string;
   sectionFlowBlueprint: string;
@@ -218,9 +555,13 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 9, motion: 9, density: 6 },
     layoutPatternId: 'asymmetric-split-stage',
     surfaceMaterialId: 'obsidian-glass',
-    recommendedEffects: ['[data-ff-grid-bg]', '[data-ff-marquee]', '[data-ff-tabs]', '[data-ff-beam]', '[data-ff-spotlight]', 'canvas[data-ff-globe]', '.ff-bento', '.ff-pressable'],
+    recommendedWebglPreset: 'globe',
+    recommendedIconStyleId: 'lucide',
+    interactionPatternIds: ['stripe-direct-manipulation', 'sonner-optimistic-undo', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
+    motionLibraryIds: ['cobe-orthographic-globe', 'three-procedural-geometry', 'magic-ui-spotlight', 'react-bits-text-bg', 'emil-motion-primitives'],
+    recommendedEffects: ['[data-ff-grid-bg]', '[data-ff-marquee]', '[data-ff-tabs]', '[data-ff-beam]', '[data-ff-glow-border]', '[data-ff-spotlight]', '[data-ff-blur-in]', 'canvas[data-ff-globe]', '.ff-bento', '.ff-pressable'],
     surfacePhysics:
-      'Deep obsidian canvas (#070b10 -> #0f1722 -> #162131), 1px top-edge specular glass highlight (box-shadow: inset 0 1px 0 rgba(255,255,255,0.09), 0 20px 40px -14px rgba(0,0,0,0.6)), concentric radii (outer 18px / inner 10px), crisp cyan-emerald (#2dd4bf) & sky (#38bdf8) accents, semantic up (#22c55e) / down (#ef4444) tabular-nums.',
+      'Deep obsidian layered surfaces with 1px top-edge specular glass highlight (box-shadow: inset 0 1px 0 rgba(255,255,255,0.09), 0 20px 40px -14px rgba(0,0,0,0.6)), concentric radii (outer 18px / inner 10px), high-contrast bespoke primary/accent hue invented for the brand (avoid repetitive default sky-cyan!), and semantic up/down tabular-nums.',
     sectionFlowBlueprint:
       'Top Live Quote Marquee ([data-ff-marquee]) -> Asymmetric 1.1fr/0.9fr Split Hero (Left: Eyebrow + Balanced H1 + Dual CTAs + 3 Inline Trust KPIs; Right: Visible 3D Globe/Prism Stage + Multi-Layer Instrument Card with Gradient SVG Area Chart & Bid/Ask Depth Bars) -> Searchable Market Matrix (6-8 Rich Asset Cards with Area Sparklines & 24h Range Bars) -> Dual-Card Pay ⇄ Receive Swap Console (25%/50%/MAX pills + live rate & fee breakdown) -> Asymmetric Bento Architecture Advantage Grid (span-2 vault/latency SVG schematic + span-1 cards) -> 4-Column Tabular KPI Archive ([data-ff-ticker]) -> Single Clean Disclaimer Footer.',
     cardVisualDensityRecipe:
@@ -237,9 +578,13 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 8, motion: 8, density: 6 },
     layoutPatternId: 'bento-feature-matrix',
     surfaceMaterialId: 'obsidian-glass',
-    recommendedEffects: ['[data-ff-grid-bg]', '[data-ff-shimmer]', '[data-ff-tabs]', '[data-ff-beam]', '[data-ff-spotlight]', 'canvas[data-ff-webgl="prism"]', '.ff-bento', '.ff-glass'],
+    recommendedWebglPreset: 'ribbon',
+    recommendedIconStyleId: 'lucide',
+    interactionPatternIds: ['linear-cmdk-keyboard', 'stripe-direct-manipulation', 'sonner-optimistic-undo', 'radix-accessible-continuity'],
+    motionLibraryIds: ['three-procedural-geometry', 'react-bits-text-bg', 'magic-ui-spotlight', 'emil-motion-primitives'],
+    recommendedEffects: ['[data-ff-grid-bg]', '[data-ff-shimmer]', '[data-ff-blur-in]', '[data-ff-glow-border]', '[data-ff-tabs]', '[data-ff-beam]', '[data-ff-spotlight]', 'canvas[data-ff-webgl="ribbon"]', '.ff-bento', '.ff-glass'],
     surfacePhysics:
-      'Graphite-charcoal elevation (#090b10 -> #11151e -> #181e2a), 1px hairline border rgba(255,255,255,0.08) + top inner sheen inset 0 1px 0 rgba(255,255,255,0.08), concentric radii (outer 16px / inner 10px), ice-white headlines with muted slate-400 body and emerald/cyan precision accents.',
+      'Architectural dark graphite surface elevation with 1px translucent hairline borders (rgba(255,255,255,0.08)) + top inner sheen (inset 0 1px 0 rgba(255,255,255,0.08)), concentric radii (outer 16px / inner 10px), crisp high-contrast headlines, muted secondary typography, and a bespoke brand-specific accent hue.',
     sectionFlowBlueprint:
       'Sticky Minimal Glass Nav -> Split or Centered Stage Hero (Headline + Command/Action Bar + Visible 3D WebGL Prism/Cosmos Stage or Interactive Product Preview Frame with [data-ff-beam]) -> Ecosystem/Telemetry Marquee -> Asymmetric 3-Column Bento Grid (span-2 Interactive Workflow Diagram + span-1 Latency/Security Cards) -> Live Interactive Sandbox Section -> Tabular Benchmark Metrics -> Crisp Technical Footer.',
     cardVisualDensityRecipe:
@@ -256,7 +601,11 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 8, motion: 7, density: 6 },
     layoutPatternId: 'asymmetric-split-stage',
     surfaceMaterialId: 'alabaster-optical',
-    recommendedEffects: ['[data-ff-aurora-bg]', '[data-ff-scroll-progress]', '[data-ff-tabs]', '[data-ff-spotlight]', '[data-ff-ticker]', 'canvas[data-ff-webgl="aurora"]', '.ff-bento'],
+    recommendedWebglPreset: 'mesh',
+    recommendedIconStyleId: 'heroicons',
+    interactionPatternIds: ['stripe-direct-manipulation', 'vaul-progressive-disclosure', 'sonner-optimistic-undo', 'radix-accessible-continuity'],
+    motionLibraryIds: ['ogl-stripe-shaders', 'magic-ui-spotlight', 'emil-motion-primitives', 'gsap-lenis-choreography'],
+    recommendedEffects: ['[data-ff-aurora-bg]', '[data-ff-scroll-progress]', '[data-ff-tabs]', '[data-ff-spotlight]', '[data-ff-glow-border]', '[data-ff-ticker]', 'canvas[data-ff-webgl="mesh"]', '.ff-bento'],
     surfacePhysics:
       'Crisp daylight alabaster (#f8fafc) paired with high-contrast deep slate-navy (#0f172a) showcase island, multi-layer optical shadows (0 1px 2px rgba(15,23,42,0.04), 0 12px 28px -8px rgba(15,23,42,0.08)), concentric radii (16px outer / 10px inner), authoritative cobalt-teal (#0284c7) & emerald (#0d9488).',
     sectionFlowBlueprint:
@@ -275,7 +624,11 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 9, motion: 8, density: 4 },
     layoutPatternId: 'dock-showcase-stage',
     surfaceMaterialId: 'obsidian-glass',
-    recommendedEffects: ['[data-ff-scroll-progress]', '[data-ff-parallax]', '[data-ff-text-reveal]', '[data-ff-tabs]', '[data-ff-ticker]', 'canvas[data-ff-webgl="prism"]', '.ff-bento'],
+    recommendedWebglPreset: 'rings',
+    recommendedIconStyleId: 'lucide',
+    interactionPatternIds: ['stripe-direct-manipulation', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
+    motionLibraryIds: ['three-procedural-geometry', 'gsap-lenis-choreography', 'react-bits-text-bg', 'emil-motion-primitives'],
+    recommendedEffects: ['[data-ff-scroll-progress]', '[data-ff-parallax]', '[data-ff-blur-in]', '[data-ff-tabs]', '[data-ff-ticker]', 'canvas[data-ff-webgl="rings"]', '.ff-bento'],
     surfacePhysics:
       'Machined anodized aluminum (#f5f5f7) or studio OLED (#0a0a0c), wide-tracked mono spec labels, 24px outer Bento cards with 14px inner modules, zero clutter, razor-sharp typographic contrast.',
     sectionFlowBlueprint:
@@ -294,7 +647,11 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 7, motion: 5, density: 3 },
     layoutPatternId: 'editorial-spread',
     surfaceMaterialId: 'archival-paper',
-    recommendedEffects: ['[data-ff-scroll-progress]', '[data-ff-text-reveal]', '[data-ff-reveal]', '[data-ff-tabs]', '.ff-surface-hairline', '.ff-pressable'],
+    recommendedWebglPreset: 'none',
+    recommendedIconStyleId: 'phosphor',
+    interactionPatternIds: ['vaul-progressive-disclosure', 'radix-accessible-continuity', 'sonner-optimistic-undo'],
+    motionLibraryIds: ['emil-motion-primitives', 'gsap-lenis-choreography', 'react-bits-text-bg'],
+    recommendedEffects: ['[data-ff-scroll-progress]', '[data-ff-text-reveal]', '[data-ff-reveal]', '[data-ff-stagger-group]', '[data-ff-tabs]', '.ff-surface-hairline', '.ff-pressable'],
     surfacePhysics:
       'Warm archival paper (#faf7f2) & soft stone (#f1ece3), warm ink (#1c1917), champagne bronze (#8c6d46) & deep forest (#1f4d3a), subtle 1px warm hairlines (#e3dcd0), restrained 6px-8px radii, generous 88-112px vertical rhythm.',
     sectionFlowBlueprint:
@@ -313,7 +670,11 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 7, motion: 7, density: 5 },
     layoutPatternId: 'dock-showcase-stage',
     surfaceMaterialId: 'tactile-clay',
-    recommendedEffects: ['[data-ff-tabs]', '[data-ff-ticker]', '[data-ff-reveal]', '.ff-bento', '.ff-pressable'],
+    recommendedWebglPreset: 'aurora',
+    recommendedIconStyleId: 'phosphor',
+    interactionPatternIds: ['sonner-optimistic-undo', 'stripe-direct-manipulation', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
+    motionLibraryIds: ['emil-motion-primitives', 'aceternity-spatial-cards', 'ogl-stripe-shaders', 'react-bits-text-bg'],
+    recommendedEffects: ['[data-ff-tabs]', '[data-ff-ticker]', '[data-ff-stagger-group]', '[data-ff-reveal]', 'canvas[data-ff-webgl="aurora"]', '.ff-bento', '.ff-pressable'],
     surfacePhysics:
       'Warm cream canvas (#fffcf7), crisp white cards (#ffffff) with tactile dual shadows (inset 0 -2px 0 rgba(0,0,0,0.04), 0 6px 18px rgba(24,24,27,0.06)), concentric 20px outer / 12px inner radii, energetic coral/emerald/amber accents with >=4.5:1 text contrast.',
     sectionFlowBlueprint:
@@ -332,6 +693,10 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 9, motion: 7, density: 5 },
     layoutPatternId: 'bento-feature-matrix',
     surfaceMaterialId: 'ink-brutalist',
+    recommendedWebglPreset: 'none',
+    recommendedIconStyleId: 'simple-icons-iconify',
+    interactionPatternIds: ['sonner-optimistic-undo', 'stripe-direct-manipulation', 'radix-accessible-continuity'],
+    motionLibraryIds: ['magic-ui-spotlight', 'emil-motion-primitives'],
     recommendedEffects: ['[data-ff-marquee]', '[data-ff-tabs]', '[data-ff-magnetic]', '.ff-bento', '.ff-pressable'],
     surfacePhysics:
       'Warm off-white (#fffdf5), bold 2px ink borders (#18181b), hard offset shadows (4px 4px 0 #18181b), crisp 6px radii, high-impact crimson (#be123c) / cobalt (#1d4ed8) / acid-lime accents.',
@@ -351,6 +716,10 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 5, motion: 5, density: 7 },
     layoutPatternId: 'command-workbench',
     surfaceMaterialId: 'alabaster-optical',
+    recommendedWebglPreset: 'none',
+    recommendedIconStyleId: 'lucide',
+    interactionPatternIds: ['linear-cmdk-keyboard', 'sonner-optimistic-undo', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
+    motionLibraryIds: ['emil-motion-primitives', 'aceternity-spatial-cards'],
     recommendedEffects: ['[data-ff-tabs]', '[data-ff-ticker]', '.ff-surface-hairline', '.ff-pressable', '.ff-tabular'],
     surfacePhysics:
       'Low-fatigue warm neutral canvas (#f6f6f4), pure white surface (#ffffff), crisp 1px border (#e4e4df), concentric 12px outer / 8px inner radii, deep slate-blue (#1e3a5f) & teal (#0d9488) semantic accents.',
@@ -370,6 +739,10 @@ export const STYLE_FAMILIES: readonly WebsiteStyleFamily[] = [
     defaultDials: { variance: 2, motion: 2, density: 9 },
     layoutPatternId: 'command-workbench',
     surfaceMaterialId: 'swiss-hairline',
+    recommendedWebglPreset: 'none',
+    recommendedIconStyleId: 'tabler',
+    interactionPatternIds: ['linear-cmdk-keyboard', 'sonner-optimistic-undo', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
+    motionLibraryIds: ['emil-motion-primitives'],
     recommendedEffects: ['[data-ff-tabs]', '.ff-surface-hairline', '.ff-tabular', '.ff-pressable'],
     surfacePhysics:
       'High-contrast neutral surface (#f4f4f2 / #ffffff or #0b0e13 / #12161c for DevOps), razor-sharp 1px grid hairlines, compact 6px outer / 4px inner radii, zero decorative shadows, 100% tabular-nums numeric alignment.',
@@ -386,6 +759,25 @@ function clampDial(n: number): number {
   return Math.max(1, Math.min(10, Math.round(n)));
 }
 
+function resolveRecommendedWebglPreset(
+  lower: string,
+  familyPreset: WebglStagePresetId,
+  motionDial: number
+): WebglStagePresetId {
+  if (motionDial <= 3) return 'none';
+  if (/液态|金属|水银|流体球|liquid|metaball|chrome/i.test(lower)) return 'liquid';
+  if (/漩涡|涡流|粒子流|环面|vortex|torus/i.test(lower)) return 'vortex';
+  if (/焦散|绸缎|丝绸波|silk|caustic/i.test(lower)) return 'silk';
+  if (/地球|全球网络|跨境节点|航线|globe/i.test(lower)) return 'globe';
+  if (/四极|流体渐变|mesh\s*gradient|stripe\s*gradient/i.test(lower)) return 'mesh';
+  if (/极光|丝绸|aurora/i.test(lower)) return 'aurora';
+  if (/星云|星空|散景|银河|cosmos|galaxy/i.test(lower)) return 'cosmos';
+  if (/波浪|拓扑|地形|丝带|ribbon|wave\s*grid|topograph/i.test(lower)) return 'ribbon';
+  if (/陀螺|雷达|光环|仪表环|rings|radar|gyro/i.test(lower)) return 'rings';
+  if (/晶体|棱镜|多面体|prism|crystal/i.test(lower)) return 'prism';
+  return familyPreset;
+}
+
 /**
  * Dynamically matches the requirement to the closest curated Website Style Family
  * and computes fine-grained `variance`, `motion`, and `density` Design Dials (1–10).
@@ -396,16 +788,29 @@ export function resolveDynamicAestheticBlueprint(
 ): {
   family: WebsiteStyleFamily;
   dials: DesignDials;
+  explicitMotionRequest: boolean;
   layoutPattern: LayoutPatternSpec;
   surfaceMaterial: SurfaceMaterialSpec;
+  recommendedWebglPreset: WebglStagePresetId;
+  recommendedIconStyle: IconAestheticEntry;
+  matchedInteractionPatterns: readonly InteractionDesignEntry[];
+  matchedMotionLibraries: readonly Motion3dLibraryEntry[];
   recommendedEffects: readonly string[];
   promptBlock: string;
 } {
   const combined = `${requirement}\n${designNotes ?? ''}`;
   const lower = combined.toLowerCase();
 
+  const isExplicitNoAnim = /不要动画|无动画|静态|极速|no\s*animation/i.test(lower);
+  const explicitMotionRequest =
+    !isExplicitNoAnim &&
+    /动画|动效|特效|炫酷|惊艳|粒子|流体|沉浸|3d|webgl|微交互|视差|流光|animation|motion\s*effects|interactive\s*3d|particles|shaders/i.test(
+      lower
+    );
+
   const isExplicitShowcase =
-    /官网|落地页|发布页|品牌页|展示站|纯前端|纯web|炫酷|惊艳|动画效果|动效|3d|landing|showcase|hero/i.test(lower);
+    explicitMotionRequest ||
+    /官网|落地页|发布页|品牌页|展示站|纯前端|纯web|landing|showcase|hero/i.test(lower);
   const isExplicitAdmin =
     /后台|管理系统|erp|报销|对账|审批流|门诊|挂号|运维台|admin|backoffice/i.test(lower) && !isExplicitShowcase;
 
@@ -425,18 +830,20 @@ export function resolveDynamicAestheticBlueprint(
   }
 
   let { variance, motion, density } = matched.defaultDials;
-  if (/炫酷|惊艳|3d|粒子|流体|沉浸|动效|动画|interactive|immersive|webgl/i.test(lower)) {
+  if (explicitMotionRequest) {
     motion = Math.max(motion, 9);
     variance = Math.max(variance, 8);
   }
   if (/极简|留白|克制|安静|呼吸感|minimal|calm|clean|editorial/i.test(lower)) {
     density = Math.min(density, 4);
-    motion = Math.min(motion, 6);
+    if (!explicitMotionRequest) {
+      motion = Math.min(motion, 6);
+    }
   }
   if (/高密度|紧凑|专业终端|大屏|数据密集|dense|compact|terminal/i.test(lower)) {
     density = Math.max(density, 8);
   }
-  if (/不要动画|无动画|静态|极速|no\s*animation/i.test(lower)) {
+  if (isExplicitNoAnim) {
     motion = 2;
   }
 
@@ -455,31 +862,90 @@ export function resolveDynamicAestheticBlueprint(
 
   const layoutPattern = LAYOUT_PATTERNS[matched.layoutPatternId];
   const surfaceMaterial = SURFACE_MATERIALS[matched.surfaceMaterialId];
-  const recommendedEffects =
+  const basePreset: WebglStagePresetId =
+    explicitMotionRequest && matched.recommendedWebglPreset === 'none'
+      ? 'prism'
+      : matched.recommendedWebglPreset;
+  const recommendedWebglPreset = resolveRecommendedWebglPreset(lower, basePreset, dials.motion);
+  const recommendedIconStyle = ICON_AESTHETIC_MAP.get(matched.recommendedIconStyleId) ?? ICON_AESTHETIC_LIBRARY[0]!;
+  const matchedInteractionPatterns = matched.interactionPatternIds
+    .map((id) => INTERACTION_DESIGN_MAP.get(id))
+    .filter((entry): entry is InteractionDesignEntry => Boolean(entry));
+  const matchedMotionLibraries = matched.motionLibraryIds
+    .map((id) => MOTION_3D_LIBRARY_MAP.get(id))
+    .filter((entry): entry is Motion3dLibraryEntry => Boolean(entry))
+    .filter((entry) => (dials.motion <= 3 ? entry.category !== 'shader-3d' : true));
+
+  const baseEffects =
     dials.motion <= 3
       ? matched.recommendedEffects.filter(
-          (e) => !/webgl|globe|parallax|beam|marquee|shimmer|magnetic|tilt/.test(e)
+          (e) => !/webgl|globe|parallax|beam|marquee|shimmer|magnetic|tilt|blur-in|glow-border/.test(e)
         )
       : matched.recommendedEffects;
+  const richEffectsBoost = explicitMotionRequest
+    ? [
+        '[data-ff-blur-in]',
+        '[data-ff-shimmer]',
+        '[data-ff-glow-border]',
+        '[data-ff-spotlight]',
+        '[data-ff-tilt]',
+        '[data-ff-stagger-group]',
+        '[data-ff-beam]',
+        '[data-ff-magnetic]',
+        '[data-ff-tabs]',
+        '[data-ff-ticker]',
+        '[data-ff-scroll-progress]',
+      ]
+    : [];
+  const recommendedEffects = Array.from(new Set([...baseEffects, ...richEffectsBoost]));
 
-  const promptBlock = [
-    `Dynamic Aesthetic & Motion Intelligence Profile (Matched Family: ${matched.name} | Exemplars: ${matched.exemplars}):`,
+  const webglStageGuide =
+    recommendedWebglPreset === 'none'
+      ? 'NONE (Calm/Precision Domain — keep 0 WebGL/3D canvases; rely on crisp typography, 1px hairlines, and 140ms micro-transitions).'
+      : recommendedWebglPreset === 'globe'
+        ? '`canvas[data-ff-globe]` (Cobe-style 3D orthographic lattice globe with flight arcs; single-renderer law)'
+        : `\`canvas[data-ff-webgl="${recommendedWebglPreset}"]\` (Built-in 120fps WebGL preset "${recommendedWebglPreset}"; available presets: prism | aurora | mesh | cosmos | ribbon | rings; single-renderer law)`;
+
+  const motionLibrarySummary = matchedMotionLibraries
+    .map((lib) => `${lib.name} (${lib.githubRepo} -> ${lib.forgeflowPrimitives.slice(0, 3).join(', ')})`)
+    .join(' | ');
+  const interactionSummary = matchedInteractionPatterns
+    .map((p) => `${p.name} (${p.githubRepo}: ${p.uxPrinciple})`)
+    .join(' | ');
+
+  const promptLines = [
+    `Dynamic Aesthetic, Interaction & Motion Intelligence Profile (Matched Family: ${matched.name} | Exemplars: ${matched.exemplars}):`,
     `- Computed Design Dials: Variance=${dials.variance}/10 | Motion=${dials.motion}/10 | Density=${dials.density}/10 -> ${spacingRule}`,
     `- Layout Architecture [${layoutPattern.name}]: ${layoutPattern.gridFormula} | Above-the-Fold: ${layoutPattern.aboveTheFoldRule} | Responsive: ${layoutPattern.responsiveCollapse}`,
     `- Optical Surface Material [${surfaceMaterial.name}]: ${surfaceMaterial.lightingPhysics} | Radii: ${surfaceMaterial.radiusMath} | Image Outlines: ${surfaceMaterial.imageOutlineRule}`,
     `- Surface & Optical Craft Physics: ${matched.surfacePhysics} STRICTLY obey Concentric Border Radius math (R_outer = R_inner + padding), apply -webkit-font-smoothing: antialiased, text-wrap: balance on headings, tabular-nums on all metrics, and tactile active:scale(0.96) on buttons.`,
+    `- Icon Aesthetic System [${recommendedIconStyle.name} · ${recommendedIconStyle.githubRepo}]: ${recommendedIconStyle.strokeGeometry}. ZERO-EMPTY-ICON LAW: ${recommendedIconStyle.fallbackRule} — NEVER render empty icon boxes, broken <img> placeholders, jagged hand-drawn SVG scribbles, or raw Emoji as UI icons.`,
+    `- Flagship Interaction Design Architecture (UX Multiplier): ${interactionSummary}`,
+    `- Curated Open-Source Motion & 3D Aesthetic References: ${motionLibrarySummary || 'Emil Kowalski Snappy Physics (140ms ease-out, zero overshoot)'}`,
+    `- Recommended Hero 3D / Shader Stage: ${webglStageGuide}`,
     `- Pre-Built Motion & Layout Primitives to Compose: ${recommendedEffects.join(', ')} (all GPU-composited in /motion-kit.css & /motion-kit.js with automatic prefers-reduced-motion fallback).`,
     `- Page Section Narrative Flow: ${matched.sectionFlowBlueprint}`,
     `- Anti-Empty-Card Visual Richness Recipe: ${matched.cardVisualDensityRecipe}`,
     `- Calibrated Motion & 3D Choreography: ${matched.motionChoreographyRecipe}`,
-  ].join('\n');
+  ];
+
+  if (explicitMotionRequest) {
+    promptLines.push(
+      `- EXPLICIT RICH ANIMATION & FX ESCALATION (User explicitly asked for animations/effects!): Proactively enrich the design prototype AND production app with a cohesive multi-layer 120fps choreography: (1) prominent Hero 3D/Shader centerpiece (${webglStageGuide}, >=320px tall), (2) [data-ff-blur-in] headline + [data-ff-shimmer] eyebrow badge, (3) Bento & feature cards combining [data-ff-glow-border] + [data-ff-spotlight] + [data-ff-tilt] + [data-ff-stagger-group] cascade reveals, (4) <=2 [data-ff-beam] laser-rim hero/console panels + [data-ff-magnetic] primary CTA, (5) [data-ff-tabs] GPU sliding pill + [data-ff-ticker] KPI counters + [data-ff-scroll-progress] reading bar + animateFlipLayout() & SPRING_PRESETS.snappy micro-feedback — rich, cinematic, and cohesive while keeping 120fps GPU budget and full text readability.`
+    );
+  }
 
   return {
     family: matched,
     dials,
+    explicitMotionRequest,
     layoutPattern,
     surfaceMaterial,
+    recommendedWebglPreset,
+    recommendedIconStyle,
+    matchedInteractionPatterns,
+    matchedMotionLibraries,
     recommendedEffects,
-    promptBlock,
+    promptBlock: promptLines.join('\n'),
   };
 }

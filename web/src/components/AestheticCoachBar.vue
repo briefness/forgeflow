@@ -55,7 +55,9 @@ const signals = computed(() => {
         txt
       ),
     hasMotionCue:
-      /3d|地球仪|晶体|极光|webgl|跑马灯|流光|弹簧|聚光灯|动效|动画|视差|flip|marquee/i.test(txt),
+      /3d|地球仪|晶体|极光|webgl|跑马灯|流光|弹簧|聚光灯|动效|动画|视差|波浪|星云|陀螺|四极|flip|marquee|mesh|ribbon|rings|cosmos|blur-in|glow-border/i.test(
+        txt
+      ),
   };
 });
 
@@ -160,6 +162,44 @@ const litSignalCount = computed(
         <span aria-hidden="true">{{ signals.hasMotionCue ? '●' : '○' }}</span>
         <span class="truncate">签名 3D / 动效主菜</span>
       </div>
+    </div>
+
+    <!-- Matched Motion, Icon & Interaction Aesthetic DNA Strip -->
+    <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+      <span class="font-medium text-[var(--text-primary)]">底层交互/图标/3D 基因：</span>
+      <span
+        class="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-800 dark:text-sky-300 font-mono"
+      >
+        3D={{ liveBlueprint.recommendedWebglPreset }}
+      </span>
+      <span
+        v-if="liveBlueprint.explicitMotionRequest"
+        class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 font-medium"
+      >
+        丰富动效增强
+      </span>
+      <span
+        class="px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-800 dark:text-amber-300"
+        :title="`${liveBlueprint.recommendedIconStyle.name} (${liveBlueprint.recommendedIconStyle.githubRepo})`"
+      >
+        Icon={{ liveBlueprint.recommendedIconStyle.id }}
+      </span>
+      <span
+        v-for="ux in liveBlueprint.matchedInteractionPatterns.slice(0, 2)"
+        :key="ux.id"
+        class="px-1.5 py-0.5 rounded bg-slate-500/10 truncate max-w-[190px]"
+        :title="`${ux.name} (${ux.githubRepo})`"
+      >
+        {{ ux.name.split(' ')[0] }}
+      </span>
+      <span
+        v-for="lib in liveBlueprint.matchedMotionLibraries.slice(0, 2)"
+        :key="lib.id"
+        class="px-1.5 py-0.5 rounded bg-slate-500/10 truncate max-w-[180px]"
+        :title="`${lib.name} (${lib.githubRepo})`"
+      >
+        {{ lib.name.split('—')[0]?.trim() }}
+      </span>
     </div>
 
     <!-- 1-Click Style & Motion Recipe Chips -->

@@ -43,6 +43,11 @@ export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: Targ
 
   return `# AGENTS.md — Principal Engineering Architecture, Security & Performance Charter (${ctx.projectName})
 
+## 0. P0 FIRST-PRIORITY LAW: Performance & Security Above All Else (性能与安全第一要素 · 最高优先级铁律)
+- **Performance and Security are the #1 non-negotiable priority** of this generated project. Whenever any visual effect, animation, third-party library, or feature convenience conflicts with performance or security, **performance and security ALWAYS win**.
+- **Security Zero-Tolerance**: Zero XSS (\`innerHTML\`/\`v-html\`/inline \`onclick=\`), zero \`eval\`/\`new Function\`, 100% parameterized SQL, strict CSP & security headers, anti-SSRF / anti-path-traversal / anti-IDOR / rate limiting / body caps, zero hardcoded secrets, and loopback-only middleware binding.
+- **Performance Zero-Compromise**: 120fps GPU-only animations (\`transform\`/\`opacity\`), zero layout thrashing in \`pointermove\`/\`scroll\`/\`RAF\`, \`DPR <= 2\` + off-screen 0% GPU pause on Canvas/WebGL, $O(1)$ \`Map\`/\`Set\` lookups (zero $O(n^2)$ hot loops or N+1 SQL), indexed/cursor queries, bounded caching + ETag/Gzip, and strict timeouts/backpressure.
+
 All AI agents and contributors MUST uphold these eight production engineering standards to ensure optimal performance, defense-in-depth security, high concurrency, data consistency, fault tolerance, observability, and long-term extensibility:
 
 ## 1. Modular Ports & Adapters Extensibility & Zero God Files (模块化可扩展架构与拒绝大单文件)

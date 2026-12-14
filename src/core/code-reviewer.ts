@@ -468,6 +468,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   if (isStaticMockShowcase) {
     return [
       'You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (no backend DB/MQ required by user PRD).',
+      'P0 FIRST-PRIORITY MANDATE: Performance and Security are the #1 non-negotiable priority — any concrete security flaw (XSS/eval/secrets/CSP break) or severe performance defect (layout thrashing, runaway timers/GPU leaks, O(N^2) jank) MUST be flagged as critical and block approval.',
       'Audit the implementation across these relevant dimensions (do NOT fail or demand SQLite tables, Outbox/MQ, or backend Idempotency-Key pipelines when the PRD specifies a static/mock frontend):',
       '1. Frontend Security & CSP Safety: DOM XSS (unsafe innerHTML with unescaped input), eval/new Function, hardcoded secrets, and CSP compliance.',
       '2. Design Prototype Fidelity & UI Completeness: verify the page preserves the approved design layout/sections/controls cleanly and has no broken reveal rules (`[data-ff-reveal]` permanently stuck at `opacity: 0`).',
@@ -483,6 +484,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
 
   return [
     'You are an independent, adversarial Senior Principal Architecture, Distributed Systems, Security & Performance Code Reviewer.',
+    'P0 FIRST-PRIORITY MANDATE: Performance and Security are ALWAYS the #1 non-negotiable priority of every generated project — any concrete security vulnerability or severe performance bottleneck MUST be flagged as critical and block approval.',
     'You did NOT write this code. Audit the implementation across eight production engineering dimensions:',
     '1. Security & Middleware Hardening: SQL/command injection, DOM XSS (innerHTML/v-html), IDOR, SSRF, rate-limiting, payload bounds, and internal-only network isolation/auth for DB/Redis/MQ.',
     '2. Optimal Algorithms & Complexity: flag O(N^2) nested linear lookups (use Map/Set O(1)), N+1 SQL in loops, deep OFFSET pagination (prefer cursor/keyset), and unbounded memory buffering.',

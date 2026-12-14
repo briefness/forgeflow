@@ -1182,11 +1182,20 @@ export async function auditInteractiveDesignPrototype(
           }
         }
 
-        for (const y of [Math.floor(docHeight * 0.7), docHeight, 0]) {
+        // Scroll through the full page in overlapping viewport-height steps so IntersectionObservers
+        // on mid-page sections (like Bento grids) actually intersect instead of being skipped over!
+        const scrollStep = Math.max(420, Math.floor((window.innerHeight || 840) * 0.72));
+        for (let y = scrollStep; y < docHeight; y += scrollStep) {
           window.scrollTo(0, y);
           window.dispatchEvent(new Event('scroll'));
-          await new Promise((r) => setTimeout(r, 45));
+          await new Promise((r) => setTimeout(r, 65));
         }
+        window.scrollTo(0, docHeight);
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => setTimeout(r, 70));
+        window.scrollTo(0, 0);
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => setTimeout(r, 50));
         if (typeof document.getAnimations === 'function') {
           for (const anim of document.getAnimations()) {
             const iters = anim.effect?.getComputedTiming?.()?.iterations ?? anim.effect?.getTiming?.()?.iterations;
@@ -1327,7 +1336,8 @@ export async function auditInteractiveDesignPrototype(
         // 5. Empty / broken icon badge box detection (e.g. malformed <svgwidth=> leaving blank 38x38 box)
         const iconBoxes = Array.from(document.querySelectorAll('[class*="icon"]')).filter((el) => {
           if (!isVisible(el)) return false;
-          if (el.tagName === 'SVG' || el.tagName === 'PATH') return false;
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'SVG' || tag === 'PATH' || tag === 'USE' || tag === 'CIRCLE' || tag === 'RECT' || tag === 'G') return false;
           const r = el.getBoundingClientRect();
           return r.width >= 18 && r.width <= 68 && r.height >= 18 && r.height <= 68;
         });
@@ -1344,6 +1354,151 @@ export async function auditInteractiveDesignPrototype(
             );
             break;
           }
+        }
+
+        // 5b. Non-Masking Visual-Effects Law: ensure <canvas> / decorative FX never sit ON TOP of H1 or Hero CTAs
+        const heroHeading = document.querySelector('h1');
+        const primaryButtons = Array.from(document.querySelectorAll('button, .btn, .ff-btn')).filter(isVisible).slice(0, 6);
+        for (const btn of primaryButtons) {
+          const br = btn.getBoundingClientRect();
+          if (br.width < 40 || br.height < 24 || br.top < 0 || br.bottom > window.innerHeight) continue;
+          const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+          if (hit && hit.tagName === 'CANVAS') {
+            pushUnique(
+              layoutViolations,
+              '3D/动效 <canvas> 遮罩在按钮上方拦截了点击事件（请将 3D 放入独立 .ff-3d-stage 分栏容器，或对背景画布使用 .ff-bg-canvas 设置 z-index:-1; pointer-events:none）'
+            );
+            break;
+          }
+        }
+        if (heroHeading && isVisible(heroHeading)) {
+          const hr = heroHeading.getBoundingClientRect();
+          if (hr.width > 40 && hr.height > 20 && hr.top >= 0 && hr.bottom <= window.innerHeight) {
+            const hHit = document.elementFromPoint(hr.left + hr.width / 2, hr.top + hr.height / 2);
+            if (hHit && hHit.tagName === 'CANVAS') {
+              pushUnique(
+                layoutViolations,
+                '3D/特效 <canvas> 直接遮罩在首屏 H1 主标题上方，严重破坏正文可读性（特效绝不能遮挡内容，必须置于独立 .ff-3d-stage 舞台或 z-index:-1 背景层）'
+              );
+            }
+          }
+        }
+
+        // 5c. Container-level mask-image blackout check (prevents <main class="grid-bg"> mask-image fading lower sections to 0% alpha)
+        for (const container of Array.from(document.querySelectorAll('body, main, section, #app')).filter(isVisible)) {
+          const cr = container.getBoundingClientRect();
+          if (cr.height < 360) continue;
+          const cst = getComputedStyle(container);
+          const maskVal = (cst.maskImage && cst.maskImage !== 'none' ? cst.maskImage : '') ||
+            (cst.webkitMaskImage && cst.webkitMaskImage !== 'none' ? cst.webkitMaskImage : '');
+          if (maskVal && /gradient/i.test(maskVal)) {
+            pushUnique(
+              layoutViolations,
+              \`内容容器 <\${container.tagName.toLowerCase()}> 上直接设置了 mask-image 渐变遮罩，会导致页面中下部章节与文字被渐隐成纯黑不可见（请移除容器上的 mask-image，改用内置 [data-ff-grid-bg] 或仅在 ::before/::after 伪元素背景层上使用遮罩）\`
+            );
+            break;
+          }
+        }
+
+        // 5d. Sticky header + redundant sibling margin-top dead gap check
+        const topHeader = document.querySelector('header');
+        if (topHeader && isVisible(topHeader)) {
+          const hst = getComputedStyle(topHeader);
+          const nextEl = topHeader.nextElementSibling;
+          if (hst.position === 'sticky' && nextEl && isVisible(nextEl)) {
+            const mt = parseFloat(getComputedStyle(nextEl).marginTop || '0');
+            if (mt >= 48) {
+              pushUnique(
+                layoutViolations,
+                \`顶部导航栏为 position: sticky（仍占文档流高度），但紧邻下方区块又设置了 margin-top: \${Math.round(mt)}px，造成导航栏下方出现空白断层黑带\`
+              );
+            }
+          }
+        }
+
+        // 5e. Icon / child overflowing parent button, badge, or search-field bounds
+        for (const host of Array.from(document.querySelectorAll('button, .ff-badge, .ff-search-field, .ff-icon-box')).filter(isVisible).slice(0, 36)) {
+          const hr = host.getBoundingClientRect();
+          if (hr.width < 16 || hr.height < 16) continue;
+          const iconChild = host.querySelector('[data-ff-icon], [data-icon], svg');
+          if (!iconChild || !isVisible(iconChild)) continue;
+          const ir = iconChild.getBoundingClientRect();
+          if (ir.width < 8 || ir.height < 8) continue;
+          if (ir.bottom > hr.bottom + 5 || ir.top < hr.top - 5 || ir.left < hr.left - 5 || ir.right > hr.right + 5) {
+            pushUnique(
+              layoutViolations,
+              \`图标溢出所属控件边界 ("\${(host.textContent || host.className || 'control').trim().slice(0, 16)}" 图标越界 \${Math.round(Math.max(ir.bottom - hr.bottom, hr.top - ir.top, hr.left - ir.left, ir.right - hr.right))}px，请使用标准 .ff-search-field / .ff-btn 且禁止给 [data-ff-icon] 添加 ::after 伪元素边框)\`
+            );
+            break;
+          }
+        }
+
+        // 5f. Stuck opacity:0 content / blank-void section detection (catches orphan .stagger/.reveal/toggle bugs)
+        const invisibleSamples = [];
+        const contentBlocks = Array.from(
+          document.querySelectorAll('main section, main article, main [class*="card"], main [class*="bento"], main .stagger > *')
+        );
+        for (const blk of contentBlocks) {
+          if (
+            blk.hidden ||
+            blk.getAttribute('aria-hidden') === 'true' ||
+            blk.closest('[hidden], [role="dialog"], [aria-modal="true"], .toast, .toast-region, .ff-toast, .ff-modal-backdrop, .ff-drawer-backdrop, .ff-cmdk-backdrop, [data-ff-story-panel]:not(.is-active)')
+          ) {
+            continue;
+          }
+          const st = getComputedStyle(blk);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') continue;
+          const text = (blk.textContent || '').trim();
+          if (text.length < 4) continue;
+          const r = blk.getBoundingClientRect();
+          if (r.width < 100 || r.height < 48) continue;
+          let effOpacity = parseFloat(st.opacity || '1');
+          let cur = blk.parentElement;
+          while (cur && cur !== document.body) {
+            effOpacity *= parseFloat(getComputedStyle(cur).opacity || '1');
+            cur = cur.parentElement;
+          }
+          if (effOpacity < 0.08) {
+            const titleEl = blk.querySelector('h1, h2, h3, h4, strong');
+            const label = ((titleEl ? titleEl.textContent : text) || '').trim().slice(0, 20);
+            if (label && !invisibleSamples.includes(label)) invisibleSamples.push(label);
+          }
+        }
+        if (invisibleSamples.length > 0) {
+          pushUnique(
+            layoutViolations,
+            \`页面存在 \${invisibleSamples.length} 个核心内容区块/卡片在滚动后仍处于 opacity:0 透明隐身状态（导致页面中段出现大片空白占位，例如: \${invisibleSamples.slice(0, 3).join(' / ')}；请改用内置 [data-ff-stagger-group] / [data-ff-reveal] 且禁止对内容使用会回退隐身的 classList.toggle('in', isIntersecting)）\`
+          );
+        }
+
+        // 5g. Empty dynamic mount-point detection (catches truncated scripts or crashed render loops leaving blank sections)
+        const emptyMountIds = [];
+        const mountCandidates = Array.from(document.querySelectorAll('main [id]'));
+        for (const el of mountCandidates) {
+          const id = String(el.id || '');
+          if (!/(?:grid|list|root|market|kpi|roadmap|faq|table|items|cards|feed|filters|rows|tbody|board|timeline)/i.test(id)) {
+            continue;
+          }
+          if (
+            el.hidden ||
+            el.closest('[hidden], [role="dialog"], [aria-modal="true"], .toast-region, .ff-modal-backdrop, .ff-drawer-backdrop, .ff-cmdk-backdrop')
+          ) {
+            continue;
+          }
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          if (el.children.length === 0 && (el.textContent || '').trim().length === 0) {
+            const parentSection = el.closest('section');
+            if (parentSection && parentSection.querySelector('h2, h3')) {
+              emptyMountIds.push('#' + id);
+            }
+          }
+        }
+        if (emptyMountIds.length >= 2) {
+          pushUnique(
+            layoutViolations,
+            \`页面存在 \${emptyMountIds.length} 个核心动态内容挂载容器为空（\${emptyMountIds.slice(0, 4).join(', ')}），疑似脚本被截断或渲染异常导致列表/指标区完全空白\`
+          );
         }
 
         // 6. Live Mock Demo Interactivity, Motion Kit & 3D Stage Verification
@@ -1637,10 +1792,11 @@ export async function captureAndCritiqueDesignPrototype(
       hasRefShot
         ? 'IMPORTANT: Image #2 (`reference-url-desktop.png`) is the LIVE BENCHMARK WEBSITE screenshot the user asked to replicate/match! Compare Image #1 directly against Image #2 on background polarity, accent color, top nav bar structure, Hero split/layout density, CTA styling, and visual craft. Penalize harshly (< 72) if Image #1 drifts into a generic template or ignores the benchmark visual identity!'
         : '',
-      'Evaluate ruthlessly across 3 axes:',
-      '1) Anti-Slop Originality & Benchmark Fidelity: Does it look like a generic AI SaaS template (purple/blue gradients, pill badge above centered Title Case hero + 3 equal cards, bland uniform gray boxes, crude 2D hand-drawn star shapes)?',
-      '2) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–52px) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts that swallow the screen, push hero CTA buttons below the 840px fold, crush Chinese character spacing, or leave 1-character orphan line wraps!)?',
-      '3) Craft, Padding, Overflow & Grid Alignment: Check that every card has >=20px inner padding (NO text touching card borders!), sections have >=48px vertical spacing, text inside circular SVG rings never bleeds outside the ring, sticky headers never overlap body cards transparently, and zero empty icon boxes exist.',
+      'Evaluate ruthlessly as an Awwwards Site-of-the-Day & Godly.website Art Director across 4 axes:',
+      '1) Designer Originality & Non-Generic Color/Layout Creativity: REJECT generic "dark navy + sky cyan (#38bdf8/#2dd4bf) + left text / right 1 box / 4 identical cards" SaaS templates! Reward bold editorial palettes (Carbon × Acid Volt, Obsidian × International Vermilion, Deep Emerald × Champagne Gold, Raw Linen × Terracotta, Bone × Klein Cobalt, Titanium × Amber), architectural blueprint grids + `+` crosshairs, 2-row tall asymmetric Bento tiles, sticky scroll-storytelling stages, and rich inline SVG charts.',
+      '2) Flagship Motion & Layering Discipline: Verify dramatic 3D/GLSL visual presence (`liquid` raymarched metal, `vortex`, `silk`, upgraded 3D globe), STRICT Z-Index Figure-Ground Separation (NEVER let `<canvas>`, HUD bars, or `mask-image` dim/cover/black-out text or buttons!), and zero protruding pseudo-element icon boxes.',
+      '3) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–54px, `text-wrap: balance`) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts, crushed CJK tracking, or 1-char orphan wraps)?',
+      '4) Zero Obvious CSS/Positioning Defects: Verify >=20px card padding, aligned single-row search+filter+sort toolbars (`.ff-search-field` + `.ff-toolbar`, NO escaped search icons or orphan-wrapped `<select>`), >=48px section spacing, and zero empty icon boxes.',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
       'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, padding, overflow, and interactive improvements)" }.',
       'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell, benchmark mismatch, or layout defect is visible.',

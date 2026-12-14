@@ -21,9 +21,11 @@ import {
 import { buildCodeReviewReport, type CodeReviewReport } from './code-reviewer.js';
 import { normalizeStackPreferences } from './profiles/framework-catalog.js';
 import {
+  DESIGN_PROTOTYPE_REL,
   attachVisualDnaToDesignSpec,
   ensureDesignArtifactsForS2,
   hasDesignPrototype,
+  inspectPrototypeStaticIntegrity,
   listDesignReferences,
   loadDesignSpec,
   normalizeDesignMode,
@@ -1344,13 +1346,20 @@ export class PipelineOrchestrator extends EventEmitter {
         }
       }
 
+      const gateMentionsLockedTest = Boolean(
+        gate.description &&
+          /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(
+            gate.description
+          )
+      );
       const wantsS3TestLockRewind =
         gate.stageId === 'S4_BUILD_HEAL' &&
         (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER') &&
-        Boolean(
-          cleanNote &&
-            /回退\s*s3|修正.*测试|重写.*测试|测试锁|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)
-        );
+        (gateMentionsLockedTest ||
+          Boolean(
+            cleanNote &&
+              /回退\s*s3|修正.*测试|重写.*测试|测试锁|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)
+          ));
       const rewindStage: StageId =
         gate.gateKey === 'GATE_2_RELEASE'
           ? 'S4_BUILD_HEAL'
@@ -2525,6 +2534,20 @@ export class PipelineOrchestrator extends EventEmitter {
           }
         }
 
+        const protoAbs = path.join(project.workspacePath, DESIGN_PROTOTYPE_REL);
+        let bestValidProtoHtml: string | null = null;
+        let bestValidProtoScore = -1;
+        const snapshotValidProto = (scoreHint: number) => {
+          if (!fs.existsSync(protoAbs)) return;
+          const candidate = fs.readFileSync(protoAbs, 'utf8');
+          if (candidate.trim().length < 900) return;
+          const check = inspectPrototypeStaticIntegrity(candidate);
+          if (!check.hasFatalSyntaxOrTagError && scoreHint >= bestValidProtoScore) {
+            bestValidProtoHtml = candidate;
+            bestValidProtoScore = scoreHint;
+          }
+        };
+
         const cdRes = await this.invokeRunner(project, run, {
           role: 'creative-director',
           stageId,
@@ -2537,14 +2560,18 @@ export class PipelineOrchestrator extends EventEmitter {
           signal,
         });
         creativeFiles.push(...cdRes.filesWritten);
+        snapshotValidProto(0);
 
         const maxPrototypeVerifyPasses = 2;
+        let ranUnverifiedPolish = false;
         for (let protoPass = 1; protoPass <= maxPrototypeVerifyPasses; protoPass += 1) {
           const critique = await captureAndCritiqueDesignPrototype(
             project.workspacePath,
             project.requirement
           );
           if (!critique) break;
+          ranUnverifiedPolish = false;
+          snapshotValidProto(critique.aestheticScore);
 
           const hasDetBugs = (critique.deterministicViolations?.length ?? 0) > 0;
           const shouldPolish =
@@ -2570,6 +2597,10 @@ export class PipelineOrchestrator extends EventEmitter {
 
           if (!shouldPolish) break;
 
+          const patchPreferenceNote =
+            hasDetBugs && (critique.deterministicViolations?.length ?? 0) <= 3
+              ? '\nIMPORTANT: Prefer minimal standalone Aider SEARCH/REPLACE patch blocks on `.pipeline/design-prototype.html` to fix ONLY these specific issues instead of re-emitting the entire 30KB HTML file (prevents max_tokens truncation!).'
+              : '';
           const polishRes = await this.invokeRunner(project, run, {
             role: 'creative-director',
             stageId,
@@ -2579,10 +2610,55 @@ export class PipelineOrchestrator extends EventEmitter {
             profile,
             workspacePath: project.workspacePath,
             humanFeedback,
-            visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}`,
+            visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}${patchPreferenceNote}`,
             signal,
           });
           creativeFiles.push(...polishRes.filesWritten);
+          ranUnverifiedPolish = true;
+        }
+
+        // Verify the final polish pass if one ran on the last loop iteration; roll back to bestValidProtoHtml
+        // if it got truncated, introduced fatal syntax/tag errors, or regressed below the best verified draft!
+        if (ranUnverifiedPolish && fs.existsSync(protoAbs)) {
+          const finalHtml = fs.readFileSync(protoAbs, 'utf8');
+          const finalIntegrity = inspectPrototypeStaticIntegrity(finalHtml);
+          if (finalIntegrity.hasFatalSyntaxOrTagError && bestValidProtoHtml) {
+            fs.writeFileSync(protoAbs, bestValidProtoHtml, 'utf8');
+            this.recordAudit(
+              run,
+              'design_prototype_rollback',
+              stageId,
+              'design-system',
+              `最终打磨轮次产出了截断或语法异常的 HTML，已自动回滚至先前通过校验的最佳版本（评分 ${bestValidProtoScore}/100）`,
+              { reason: finalIntegrity.violations.slice(0, 3) }
+            );
+          } else if (!finalIntegrity.hasFatalSyntaxOrTagError && !signal.aborted) {
+            const finalCritique = await captureAndCritiqueDesignPrototype(
+              project.workspacePath,
+              project.requirement
+            );
+            if (
+              finalCritique &&
+              bestValidProtoHtml &&
+              finalCritique.aestheticScore < bestValidProtoScore &&
+              (finalCritique.deterministicViolations?.length ?? 0) > 0
+            ) {
+              fs.writeFileSync(protoAbs, bestValidProtoHtml, 'utf8');
+              this.recordAudit(
+                run,
+                'design_prototype_rollback',
+                stageId,
+                'design-system',
+                `最终打磨轮次无头实测退化（${finalCritique.aestheticScore} < ${bestValidProtoScore}），已自动回滚至最佳已验证版本`,
+                { finalScore: finalCritique.aestheticScore, restoredScore: bestValidProtoScore }
+              );
+            }
+          }
+        } else if (bestValidProtoHtml && fs.existsSync(protoAbs)) {
+          const finalHtml = fs.readFileSync(protoAbs, 'utf8');
+          if (inspectPrototypeStaticIntegrity(finalHtml).hasFatalSyntaxOrTagError) {
+            fs.writeFileSync(protoAbs, bestValidProtoHtml, 'utf8');
+          }
         }
       }
 
@@ -2721,6 +2797,15 @@ export class PipelineOrchestrator extends EventEmitter {
                   : '';
               errors.push(`${rel}: JS 语法校验失败 (${(stderr || String(e)).slice(0, 260)})`);
             }
+          }
+        }
+        // Pre-lock L1_SECURITY check: never SHA-256 lock a test file that would fail L1_SECURITY in S4 (prevents Catch-22 deadlock!)
+        const preLockSec = scanWorkspaceSecurity(project.workspacePath, {
+          changedFilesOnly: lockedFiles,
+        });
+        if (!preLockSec.passed) {
+          for (const f of preLockSec.findings) {
+            errors.push(`[L1_SECURITY ${f.rule}] ${f.file}: ${f.detail}`);
           }
         }
         return errors;
@@ -3683,6 +3768,31 @@ export class PipelineOrchestrator extends EventEmitter {
             desc
           );
           return { summary: desc, artifacts: allArtifacts, pausedForGate: true };
+        }
+
+        if (gateFailure.layer === 'L1_SECURITY' && lockedTestFiles.length > 0) {
+          const secLines = gateFailure.output
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const allInLockedTests =
+            secLines.length > 0 &&
+            secLines.every((line) => lockedTestFiles.some((lf) => line.includes(lf)));
+          if (allInLockedTests) {
+            const msg = `检测到 S3 已锁定测试文件触发 L1_SECURITY（S4 无权修改锁定测试，强行重试会陷入死循环）。请直接点击「打回重跑本阶段」自动回退 S3 修正并重新加锁：${gateFailure.output.slice(0, 320)}`;
+            this.recordAudit(run, 'locked_test_deadlock_guard', 'S4_BUILD_HEAL', 'orchestrator', msg, {
+              sliceId: slice.id,
+              lockedTestFiles,
+            });
+            this.pauseAtGate(
+              run,
+              'S4_BUILD_HEAL',
+              'GATE_LOOP_GUARD',
+              '锁定测试冲突拦截（需回退 S3 修正）',
+              msg
+            );
+            return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
+          }
         }
 
         const failureFp = !seededCurrentLoopFailure

@@ -19,8 +19,8 @@
   --success-dark: #4ade80;
   --scrollbar-track-light: #e2e8f0;
   --scrollbar-track-dark: #1e293b;
-  --scrollbar-thumb-light: #94a3b8;
-  --scrollbar-thumb-dark: #475569;
+  --scrollbar-thumb-light: #64748b;
+  --scrollbar-thumb-dark: #64748b;
 
   --bg-canvas: var(--bg-canvas-light);
   --bg-surface: var(--bg-surface-light);
@@ -65,20 +65,45 @@
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
+.scroller {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.scroller-dark {
+  --scrollbar-thumb: #64748b;
+  --scrollbar-track: #0f172a;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.scroller-x {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+  overscroll-behavior-x: contain;
+}
+
 @supports not (scrollbar-color: auto) {
-  .scroller {
+  .scroller,
+  .scroller-x {
     scrollbar-width: auto;
   }
-  .scroller::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+  .scroller::-webkit-scrollbar,
+  .scroller-x::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
   }
-  .scroller::-webkit-scrollbar-thumb {
+  .scroller::-webkit-scrollbar-thumb,
+  .scroller-x::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
     border-radius: 999px;
   }
   .scroller::-webkit-scrollbar-track {
     background: var(--scrollbar-track);
+  }
+  .scroller-x::-webkit-scrollbar-track {
+    background: transparent;
   }
 }
 

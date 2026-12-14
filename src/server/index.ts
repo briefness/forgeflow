@@ -12,6 +12,12 @@ import {
 } from '../core/auth.js';
 import { handleChatOpsWebhook } from '../core/chatops.js';
 import {
+  listIconAestheticLibrary,
+  listInteractionDesignLibrary,
+  listMotion3dLibrary,
+  listWebglStagePresets,
+} from '../core/aesthetic-taxonomy.js';
+import {
   listAllAestheticElements,
   listAllInteractionTopologies,
   listAllMotionPresets,
@@ -39,6 +45,7 @@ import { ProductionWatchdog } from '../core/watchdog.js';
 import { getProfileById, listProfiles, recommendProfile } from '../core/profiles/registry.js';
 import {
   BACKEND_FRAMEWORKS,
+  CSS_LIBRARIES,
   DATABASE_CHOICES,
   FRONTEND_FRAMEWORKS,
   UI_LIBRARIES,
@@ -590,6 +597,10 @@ export function createForgeFlowServer(options?: {
               aestheticElements: listAllAestheticElements(),
               motionPresets: listAllMotionPresets(),
               topologies: listAllInteractionTopologies(),
+              motion3dLibrary: listMotion3dLibrary(),
+              webglPresets: listWebglStagePresets(),
+              iconLibraries: listIconAestheticLibrary(),
+              interactionPatterns: listInteractionDesignLibrary(),
             },
             frameworkCatalog: {
               frontend: FRONTEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout }) => ({
@@ -621,6 +632,15 @@ export function createForgeFlowServer(options?: {
                 tagline,
                 bestFor,
                 usesBuiltinUiKit,
+              })),
+              cssLibraries: CSS_LIBRARIES.map(({ id, name, shortName, githubRepo, tagline, bestFor, requiresBuild }) => ({
+                id,
+                name,
+                shortName,
+                githubRepo,
+                tagline,
+                bestFor,
+                requiresBuild,
               })),
             },
             queue: orchestrator.getQueueStatus(),

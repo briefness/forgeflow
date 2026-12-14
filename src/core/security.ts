@@ -78,28 +78,238 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline
 const CODE_SECURITY_RULES: {
   rule: string;
   severity: 'high' | 'medium';
+  scanMode: 'raw' | 'code_only';
   regex: RegExp;
   detail: string;
 }[] = [
   {
     rule: 'HARDCODED_SECRET_KEY',
     severity: 'high',
+    scanMode: 'raw',
     regex: /\b(sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z\-_]{30,}|ghp_[A-Za-z0-9]{30,})\b/,
     detail: '检测到疑似硬编码的第三方 API 密钥，请改用环境变量注入',
   },
   {
     rule: 'HARDCODED_PRIVATE_KEY',
     severity: 'high',
+    scanMode: 'raw',
     regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
     detail: '检测到私钥 PEM 内容直接写入源码仓库',
   },
   {
     rule: 'UNSAFE_EVAL',
     severity: 'high',
+    scanMode: 'code_only',
     regex: /\b(?:eval|new\s+Function)\s*\(/,
     detail: '检测到动态代码执行 (eval / new Function)，存在代码注入风险',
   },
 ];
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'yield',
+  'await',
+  'new',
+]);
+
+/**
+ * Strips comments, string literals, template text, and JS/TS regex literals from source code
+ * so code-execution security checks (like `UNSAFE_EVAL`) NEVER false-positive on test assertions
+ * such as `assert.ok(!/\beval\s*\(/.test(src), '禁止 eval()')` or comments.
+ */
+export function stripCommentsStringsAndRegex(source: string, ext = '.js'): string {
+  const isHashCommentLang = ext === '.py' || ext === '.rb' || ext === '.yaml' || ext === '.yml';
+  const out: string[] = [];
+  const n = source.length;
+  let i = 0;
+  let lastSigChar = '';
+  let lastWord = '';
+
+  const canStartRegex = (): boolean => {
+    if (isHashCommentLang) return false;
+    if (!lastSigChar) return true;
+    if ('([{:;,=!?&|+-*~%^<>'.includes(lastSigChar)) return true;
+    return REGEX_PRECEDING_KEYWORDS.has(lastWord);
+  };
+
+  while (i < n) {
+    const ch = source[i]!;
+    const next = i + 1 < n ? source[i + 1]! : '';
+
+    // Hash line comment for Python / Ruby / YAML
+    if (isHashCommentLang && ch === '#') {
+      while (i < n && source[i] !== '\n') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    // Single-line // comment
+    if (!isHashCommentLang && ch === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    // Multi-line /* ... */ comment
+    if (!isHashCommentLang && ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          out.push(' ', ' ');
+          i += 2;
+          break;
+        }
+        out.push(source[i] === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    // Single / double quoted string literals ('...', "...")
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out.push(' ');
+      i += 1;
+      while (i < n) {
+        const c = source[i]!;
+        if (c === '\\') {
+          out.push(' ');
+          i += 1;
+          if (i < n) {
+            out.push(source[i] === '\n' ? '\n' : ' ');
+            i += 1;
+          }
+          continue;
+        }
+        if (c === quote) {
+          out.push(' ');
+          i += 1;
+          break;
+        }
+        out.push(c === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      lastSigChar = '"';
+      lastWord = '';
+      continue;
+    }
+
+    // Template literals (`...`) — strip static text but preserve `${ ... }` executable expressions!
+    if (ch === '`') {
+      out.push(' ');
+      i += 1;
+      while (i < n) {
+        const c = source[i]!;
+        if (c === '\\') {
+          out.push(' ');
+          i += 1;
+          if (i < n) {
+            out.push(source[i] === '\n' ? '\n' : ' ');
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '`') {
+          out.push(' ');
+          i += 1;
+          break;
+        }
+        if (c === '$' && source[i + 1] === '{') {
+          out.push(' ', ' ');
+          i += 2;
+          let depth = 1;
+          const exprStart = i;
+          while (i < n && depth > 0) {
+            const ec = source[i]!;
+            if (ec === '{') depth += 1;
+            else if (ec === '}') depth -= 1;
+            if (depth > 0) i += 1;
+          }
+          const inner = source.slice(exprStart, i);
+          out.push(stripCommentsStringsAndRegex(inner, ext));
+          if (i < n && source[i] === '}') {
+            out.push(' ');
+            i += 1;
+          }
+          continue;
+        }
+        out.push(c === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      lastSigChar = '`';
+      lastWord = '';
+      continue;
+    }
+
+    // JS/TS regex literal (/pattern/flags)
+    if (ch === '/' && next !== '/' && next !== '*' && canStartRegex()) {
+      out.push(' ');
+      i += 1;
+      let inCharClass = false;
+      while (i < n) {
+        const c = source[i]!;
+        if (c === '\n') {
+          out.push('\n');
+          i += 1;
+          break;
+        }
+        if (c === '\\') {
+          out.push(' ');
+          i += 1;
+          if (i < n) {
+            out.push(source[i] === '\n' ? '\n' : ' ');
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '[') inCharClass = true;
+        else if (c === ']') inCharClass = false;
+        else if (c === '/' && !inCharClass) {
+          out.push(' ');
+          i += 1;
+          while (i < n && /[a-z]/i.test(source[i]!)) {
+            out.push(' ');
+            i += 1;
+          }
+          break;
+        }
+        out.push(' ');
+        i += 1;
+      }
+      lastSigChar = '/';
+      lastWord = '';
+      continue;
+    }
+
+    out.push(ch);
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (i > 0 && /[A-Za-z0-9_$]/.test(source[i - 1]!)) {
+        lastWord += ch;
+      } else {
+        lastWord = ch;
+      }
+      lastSigChar = ch;
+    } else if (!/\s/.test(ch)) {
+      lastSigChar = ch;
+      lastWord = '';
+    }
+    i += 1;
+  }
+
+  return out.join('');
+}
 
 export function scanWorkspaceSecurity(
   workspacePath: string,
@@ -175,8 +385,13 @@ export function scanWorkspaceSecurity(
       if (stat.size > 512 * 1024) continue;
 
       const content = fs.readFileSync(abs, 'utf8');
+      let codeOnlyContent: string | null = null;
       for (const rule of CODE_SECURITY_RULES) {
-        if (rule.regex.test(content)) {
+        const targetText =
+          rule.scanMode === 'code_only'
+            ? (codeOnlyContent ?? (codeOnlyContent = stripCommentsStringsAndRegex(content, ext)))
+            : content;
+        if (rule.regex.test(targetText)) {
           findings.push({
             file: rel,
             rule: rule.rule,

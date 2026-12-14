@@ -22,6 +22,12 @@ import type {
   UserRole,
 } from '../../../src/core/auth.js';
 import type {
+  IconAestheticEntry,
+  InteractionDesignEntry,
+  Motion3dLibraryEntry,
+  WebglStagePresetSpec,
+} from '../../../src/core/aesthetic-taxonomy.js';
+import type {
   AestheticElement,
   DesignMode,
   DesignReferenceAsset,
@@ -73,6 +79,10 @@ export interface MetaPayload {
     aestheticElements: AestheticElement[];
     motionPresets: MotionProfile[];
     topologies?: InteractionTopologyMeta[];
+    motion3dLibrary?: readonly Motion3dLibraryEntry[];
+    webglPresets?: readonly WebglStagePresetSpec[];
+    iconLibraries?: readonly IconAestheticEntry[];
+    interactionPatterns?: readonly InteractionDesignEntry[];
   };
   frameworkCatalog?: {
     frontend: {
@@ -104,6 +114,15 @@ export interface MetaPayload {
       tagline: string;
       bestFor: string;
       usesBuiltinUiKit: boolean;
+    }[];
+    cssLibraries?: {
+      id: string;
+      name: string;
+      shortName: string;
+      githubRepo: string;
+      tagline: string;
+      bestFor: string;
+      requiresBuild: boolean;
     }[];
   };
   queue: QueueStatus;

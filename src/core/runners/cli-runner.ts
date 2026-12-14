@@ -11,6 +11,7 @@ import {
   type ExtractedUrlStyleDna,
 } from '../aesthetic-intelligence.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
+import { compileBespokeDesignBrief } from '../design-brief.js';
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
 import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import { buildRepoMap } from '../repo-map.js';
@@ -488,8 +489,9 @@ export function buildStagePrompt(
   });
   const lines = [
     `You are acting as role "${ctx.role}" inside ForgeFlow SDLC Pipeline stage "${ctx.stageId}" (Iteration v${ctx.iterationNo}).`,
+    `P0 FIRST-PRIORITY LAW (性能与安全第一要素): Performance and Security are ALWAYS the #1 priority of every generated project. NEVER sacrifice security (strict CSP, zero XSS/innerHTML/inline-onclick, 100% parameterized SQL, anti-IDOR/path-traversal/SSRF, zero hardcoded secrets) or performance (120fps GPU-only transform/opacity, zero RAF/pointermove layout thrashing, DPR<=2 & off-screen 0% GPU sleep, O(1) lookups, zero N+1 SQL, bounded memory/cache, fast LCP/INP) for any visual gimmick or shortcut.`,
     `Project: ${ctx.projectName} (slug: ${ctx.slug})`,
-    `Target Profile: ${ctx.profile.id} (${ctx.profile.name}) — Dynamic Stack: ${fwPlan.frontend.shortName} + ${fwPlan.uiLibrary.shortName} + ${fwPlan.backend.shortName} + ${fwPlan.database.shortName}`,
+    `Target Profile: ${ctx.profile.id} (${ctx.profile.name}) — Dynamic Stack: ${fwPlan.frontend.shortName} + ${fwPlan.cssLibrary.shortName} + ${fwPlan.uiLibrary.shortName} + ${fwPlan.backend.shortName} + ${fwPlan.database.shortName}`,
     `Base Requirement:\n${ctx.requirement}`,
   ];
 
@@ -526,10 +528,8 @@ export function buildStagePrompt(
     );
   } else if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'creative-director') {
     const existingDesign = loadDesignSpec(ctx.workspacePath);
-    const motionBudget = deriveMotionBudgetGuide(ctx.requirement);
-    const aestheticBp = resolveDynamicAestheticBlueprint(ctx.requirement, existingDesign?.designNotes);
     const refUrlDnaPath = path.join(ctx.workspacePath, '.pipeline/reference-url-dna.json');
-    let liveUrlDnaLine = '';
+    let referenceUrlBlock = '';
     if (fs.existsSync(refUrlDnaPath)) {
       try {
         const dna = JSON.parse(fs.readFileSync(refUrlDnaPath, 'utf8')) as ExtractedUrlStyleDna;
@@ -538,51 +538,24 @@ export function buildStagePrompt(
           /复刻|高仿|仿照|参照|参考|replica|clone|copy/i.test(
             `${ctx.requirement}\n${existingDesign?.designNotes ?? ''}`
           );
-        liveUrlDnaLine = `\n${formatReferenceReplicaPromptBlock(dna, isReplica)}`;
+        referenceUrlBlock = formatReferenceReplicaPromptBlock(dna, isReplica);
       } catch {
         // ignore malformed cache
       }
     }
-    lines.push(
-      '\nYou are the Lead Creative Art Director & Motion Choreographer (inspired by Apple Design, Linear, Pentagram, Anthropic frontend-design & Impeccable).',
-      'Your SOLE focus in this pass is creating an unforgettable, bespoke, non-generic visual identity and interactive prototype for this specific product.',
-      'First-Second Usability Rule: Read `.pipeline/01-prd.md` first — let the user immediately interact with the core product flow and realistic domain items on first paint (NEVER block the prototype behind an unrequested login wall!).',
-      liveUrlDnaLine
-        ? `\n0. ${liveUrlDnaLine}\n\n   Dynamic Aesthetic & Motion Dials Supplement:\n   ${aestheticBp.promptBlock}`
-        : `\n0. ${aestheticBp.promptBlock}`,
-      '\n1. Design Thinking Blueprint (commit BEFORE coding):',
-      '   - Sensory/Physical Metaphor: Anchor the design in a vivid real-world material or spatial world tailored to this product (e.g., machined aluminum & acoustic silence, tactile analog instrument, warm archival monograph, architectural blueprint, botanical apothecary). NEVER settle for a safe middle-ground SaaS look.',
-      '   - Modular Aesthetic Composition: You do NOT need one uniform look across every section — combine complementary aesthetic primitives per zone (e.g., restrained typographic hierarchy for headers + crisp 1px tabular hairline grid for data/metrics + asymmetric Bento focus for highlights).',
-      '   - Ergonomic Web UI & CJK Typography Proportions (MANDATORY — NO giant billboard fonts!):',
-      '     * H1: `clamp(2rem, 3.6vw, 3.25rem)` (32px–52px MAX — NEVER exceed 4rem / 64px or 5vw!), `line-height: 1.16–1.24`, `letter-spacing: -0.02em` (`>= -0.02em` for Chinese so CJK strokes NEVER collide, with `text-wrap: balance` to prevent 1-character orphan lines). Prefer crisp modern grotesque/sans-serif + `"PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif` (do NOT pair clunky `Songti SC` / `SimSun` serif on large Chinese UI headlines unless explicitly requested).',
-      '     * H2: `clamp(1.4rem, 2.4vw, 2.1rem)` (22px–34px MAX — NEVER 5rem/80px!), H3: `1.125rem–1.3rem`, Body: `15px–16px` (`line-height: 1.65`, max reading width `65ch`), Caption/Tag: `12px–13px`.',
-      '     * Above-the-Fold Hero Composition: On a `1280x800` desktop screen, the Hero H1 + subtitle + primary CTA buttons + key metric/data strip MUST all fit comfortably above the fold without vertical scrolling or awkward half-empty columns.',
-      '   - Anti-Cliché & Anti-Sparse-Empty-Box Law: DO NOT build the telltale AI template ("centered headline + 3/4 equal-width sparse cards with 01 + 1 sentence and 60% empty dark space") and DO NOT build bare single-row admin forms on brand websites! Use Asymmetric Bento Grids (`span 2` flagship visual card + `span 1` precision cards), embed inline `<svg>` gradient area charts / order-depth bars / schematic diagrams inside Hero & Bento cards, and craft domain-authentic consoles (e.g., dual-card Pay ⇄ Receive Swap console with `25% / 50% / MAX` quick pills for fintech/Web3).',
-      '   - Spatial 3D / WebGL & Motion Choreography WITH Domain Restraint (合理克制使用 3D 与动效 — NO Christmas-Tree Overload!):',
-      `     * ${motionBudget.directive}`,
-      '     * Pre-Inlined Motion & 3D Engine (LIVE in BOTH S2 `.pipeline/design-prototype.html` preview AND S4 production app!): ForgeFlow automatically bundles `motion-kit.css` + `motion-kit.js` + `webgl-stage.js` + `globe-3d.js` into your prototype whenever you use `data-ff-*` attributes — NEVER hand-code crude 2D stick-figure shapes/pentagrams on `<canvas>`! Use declarative HTML attributes directly:',
-      '       - 3D WebGL Hero/Showcase Stage (max 1 per page, `height: 300px–420px`): `<canvas data-ff-webgl="prism" data-ff-primary="#00F0FF" data-ff-accent="#10B981" style="width:100%;height:360px;display:block"></canvas>` (`"prism"` for crypto/fintech/AI spatial crystal, `"aurora"` for fluid silk GLSL shader, `"cosmos"` for 3D particle galaxy) OR `<canvas data-ff-globe data-ff-primary="#00F0FF" style="width:100%;height:360px;display:block"></canvas>` (Cobe-style 3D interactive globe). All auto-mount with DPR<=2, off-screen 0% GPU pause, and Canvas2D fallback.',
-      '       - Layout, Surface & Micro-Interaction Primitives (use exact `data-ff-*` attributes & `.ff-*` classes, NEVER bare mismatched classes!): `.ff-bento` / `.ff-bento-span-7` / `.ff-bento-span-5` (12-col responsive Bento grid), `.ff-glass` / `.ff-surface-hairline` / `.ff-pressable` / `.ff-tabular` / `.ff-img-outline`, `[data-ff-grid-bg]` / `[data-ff-aurora-bg]` (zero-JS masked architectural dot/aurora backdrops), `[data-ff-tabs]` (GPU sliding active tab pill indicator), `[data-ff-shimmer]` / `[data-ff-text-reveal]` (eyebrow specular sweep & fail-safe headline reveal), `[data-ff-scroll-progress]` / `[data-ff-parallax]` (top scroll hairline & clamped ±24px GPU depth), `[data-ff-spotlight]`, `[data-ff-tilt]`, `[data-ff-beam]`, `[data-ff-magnetic]`, `[data-ff-ticker="84290.5" data-ff-prefix="$" data-ff-decimals="1"]`, `[data-ff-reveal]`, `[data-ff-marquee]`. Also call `window.ForgeFlowMotion.animateSpring / animateFlipLayout / withViewTransition` inside your inline `<script>`.',
-      fwPlan.usesBuiltinUiKit
-        ? `       - Pre-Inlined UI Component & Lucide-Style Icon Kit (${fwPlan.uiLibrary.name} — LIVE in BOTH S2 preview AND S4 production!): Use \`.ff-btn\` / \`.ff-btn-primary\` / \`.ff-btn-ghost\` / \`.ff-card\` / \`.ff-badge\` / \`.ff-input\` / \`.ff-table-wrap\`+\`.ff-table\` / \`.ff-kpi\` / \`.ff-empty\` / \`.ff-kbd\`, declarative crisp vector icons \`<i data-ff-icon="shield-check"></i>\` (available: search, star, check, x, plus, trash, refresh, chevron-down, arrow-right, arrow-up-right, arrow-left-right, trending-up, trending-down, shield-check, wallet, sparkles, globe, lock, zap, layers, chart, sliders, bell, user, menu, external-link, copy, undo, info, alert, sun), \`[data-ff-accordion]\`, \`[data-ff-modal-open="id"]\`/\`[data-ff-drawer-open="id"]\`/\`[data-ff-close]\`, and \`window.ForgeFlowUI.toast(msg, { type, actionLabel, onAction })\` + \`window.ForgeFlowUI.el(...)\` (NEVER hand-roll fragile SVG icons or \`innerHTML\`!).`
-        : `       - UI Component Library Mode (${fwPlan.uiLibrary.name}): Built-in UI kit is opted-out; craft 100% bespoke token-driven CSS components without referencing \`/ui-kit.css\`.`,
-      '     * In `.pipeline/design-prototype.html`, NEVER set `.card` or `.reveal` to static `opacity: 0` unless scoped under `html.js-anim .reveal` or `html.ff-motion-ready [data-ff-reveal]` with an automatic fallback timer.',
-      '\n2. Output three cohesive files:',
-      '   - DESIGN.md (document the bespoke metaphor, color story, typography scale, per-module aesthetic elements, signature motion choreography, and banned clichés)',
-      '   - .pipeline/design-tokens.css (:root CSS variables --ff-color-primary, --ff-color-on-primary, --ff-color-accent, --ff-color-bg, --ff-color-surface, --ff-color-border, --ff-color-text, --ff-color-text-muted, --ff-radius, --ff-radius-inner, --ff-space-section, --ff-space-card, --ff-duration-fast, --ff-duration-base, --ff-duration-slow, --ff-ease with WCAG AA >= 4.5 contrast)',
-      '   - .pipeline/design-prototype.html (self-contained OPERABLE interactive HTML+CSS+JS demo covering ready/empty/loading/error states; NO external CDN links because it runs inside `<iframe sandbox="allow-scripts">` with CSP `default-src \'none\'; style-src/script-src \'unsafe-inline\'; img-src data:`).',
-      '3. Geometry, Overflow & Operable Mock-Demo Hard Gate (Headless Chrome CDP auto-tests every item and rejects violations!):',
-      '   - Padding & Spacing Integrity: Define EVERY CSS variable you reference in `:root` (including `--ff-space-card: 24px` and `--ff-space-section: clamp(56px, 7vw, 88px)` with fallbacks `var(--ff-space-card, 24px)`). Every bordered card MUST have `>= 20px` inner padding (NEVER let text touch card borders!), and adjacent `<section>` blocks MUST have `>= 48px` vertical breathing room.',
-      '   - Zero Text/SVG Overflow & Zero Broken Tags: Inside circular `<svg>` ring gauges (`r < 55`), keep centered labels ultra-short (`<= 6` chars like `12k` + `TPS` or `8.8%` + `APY` — NEVER put long strings like `transactions / sec` inside a small ring where they bleed across the stroke!). Always leave whitespace before HTML/SVG attributes (`<svg width="19">`, NEVER `<svgwidth="19">`). Give fixed/sticky top navbars a permanent translucent frosted surface (`background: rgba(..., 0.78); backdrop-filter: blur(16px); z-index: 50`) so scrolled cards NEVER bleed through!',
-      '   - Zero Prompt Meta-Copy Leakage: NEVER paste internal PRD/engineering meta-terms (such as "骨架屏、异常重试和空态", "不是三张空泛概念卡", "支持 Tab 聚焦、Enter 展开") into customer-facing headings or subtitles — write authentic domain product copy!',
-      '   - 100% Operable Mock Demo Events & Production-Ready JS Hygiene: Even with mock data, EVERY visible interactive control MUST work when clicked — FAQ/accordions MUST expand/collapse (`aria-expanded`), search & segmented filters MUST filter rows live, primary CTA buttons MUST open modals/drawers, and mock forms/swaps MUST validate, transition progress, update holdings, and trigger undoable toasts with ZERO JS syntax errors, ZERO inline `onclick=` attributes (use `addEventListener` so S4 CSP `script-src \'self\'` passes 1:1), and explicit error handling in `catch (err) { console.warn(err); }` (NEVER empty `catch {}`).',
-      '4. Four Hard Laws & 120fps Performance Budget: NO indigo/purple AI-slop gradients, NO blur-3xl floating glow blobs, NO emoji-as-icons or Lorem ipsum/hollow slogans, NO non-composited animations (NEVER animate width/height/top/left/margin/filter or per-frame background gradients — animate GPU transform/opacity ONLY; cap Canvas/WebGL DPR <= 2, pause off-screen canvases to 0% GPU via IntersectionObserver, and apply will-change ONLY on :hover/:focus-visible).'
-    );
-    if (ctx.visualCritique) {
-      lines.push(
-        `\n4. VLM Art-Director Screenshot Critique on Your Previous Draft (MUST fix & elevate):\n${ctx.visualCritique}`
-      );
-    }
+    const brief = compileBespokeDesignBrief({
+      projectName: ctx.projectName,
+      requirement: ctx.requirement,
+      workspacePath: ctx.workspacePath,
+      designNotes: existingDesign?.designNotes,
+      usesBuiltinUiKit: fwPlan.usesBuiltinUiKit,
+      uiLibraryName: fwPlan.uiLibrary.name,
+      cssLibraryName: fwPlan.cssLibrary.name,
+      cssLibraryShortName: fwPlan.cssLibrary.shortName,
+      referenceUrlBlock: referenceUrlBlock || undefined,
+      visualCritique: ctx.visualCritique,
+    });
+    lines.push(brief.promptBlock);
   } else if (ctx.stageId === 'S2_ARCH_DB') {
     const existingDesign = loadDesignSpec(ctx.workspacePath);
     const bf = loadBrownfieldBaseline(ctx.workspacePath);
@@ -630,7 +603,7 @@ export function buildStagePrompt(
         fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-prototype.html'))
     );
     const fidelityMandate = hasApprovedProto
-      ? ' MANDATORY 1:1 DESIGN PROTOTYPE FIDELITY (PIXEL-DIFF AUDITED IN S5!): `public/index.html` and `public/styles.css` were promoted 1:1 from the user-approved `.pipeline/design-prototype.html` (with `/motion-kit.js` and `/ui-kit.js` auto-booted). DO NOT rewrite `public/styles.css` or alter the visual layout/colors/typography/sections of `public/index.html` — keep the exact navbar links, brand logo, hero headline & KPI strip, `<canvas data-ff-webgl>`/`[data-ff-globe]` stage, Bento cards, section sequence, copy, and stylesheets verbatim, and NEVER overwrite read-only `public/motion-kit.*` / `public/ui-kit.*` / `public/webgl-stage.js` / `public/globe-3d.js`. Only wire clean modular JS (`public/domain/`, `public/adapters/`, `public/state/`, `public/ui/`, `public/app.js`) onto the existing DOM structure!'
+      ? ' MANDATORY 1:1 DESIGN PROTOTYPE FIDELITY (PIXEL-DIFF AUDITED IN S5!): `public/index.html` and `public/styles.css` were promoted 1:1 from the user-approved `.pipeline/design-prototype.html` (with `/motion-kit.js` and `/ui-kit.js` auto-booted). DO NOT rewrite `public/styles.css` or alter the visual layout/colors/typography/sections of `public/index.html` — keep the exact navbar links, brand logo, hero headline & KPI strip, `<canvas>` effect renderer (NEVER replace a prototype bespoke Canvas 2D particle/chart effect with `mountWebglStage`, and NEVER switch `data-ff-webgl` preset between `prism`/`aurora`/`mesh`/`cosmos`/`ribbon`/`rings`!), Bento cards, section sequence, copy, and stylesheets verbatim, and NEVER overwrite read-only `public/motion-kit.*` / `public/ui-kit.*` / `public/webgl-stage.js` / `public/globe-3d.js`. Only wire clean modular JS (`public/domain/`, `public/adapters/`, `public/state/`, `public/ui/`, `public/app.js`) onto the existing DOM structure!'
       : '';
     let designRule = '';
     if (designSpec?.mode === 'preserve-existing') {
@@ -683,7 +656,7 @@ export function buildStagePrompt(
       '2. Optimal Algorithms & Pragmatic Vetted Libraries: Use O(1) `Map`/`Set` lookups (never O(N^2) `.find()` inside `.map()`/`.filter()`), indexed SQL + cursor pagination (avoid deep OFFSET and N+1 SQL in loops). Leverage mature, secure, tree-shakeable third-party libraries via clean adapter wrappers when appropriate instead of reinventing complex wheels, while banning deprecated/bloated/wildcard-pinned packages.',
       '3. High Concurrency, Consistency & Middleware Safety (DB / Redis / MQ): Wrap multi-step writes in `runInTransaction(db, ...)` (`resilience.mjs`), honor `Idempotency-Key` via `createIdempotencyGuard` on mutations, use `createBoundedCache` (`cache.mjs` Singleflight + TTL jitter + negative cache + mandatory `invalidateByPrefix` on writes) + HTTP `ETag` (`304`), and decouple async events via `createOutboxBus` (retry + DLQ). Never expose DB/Redis/MQ ports to `0.0.0.0`.',
       '4. Fault Tolerance, Security & Observability: Guard external/middleware calls with `createCircuitBreaker` + `AbortSignal.timeout`, support `SIGTERM` graceful shutdown, propagate `X-Request-Id` with secret-redacted structured JSON logs, enforce CSP/rate-limiting/parameterized SQL/anti-IDOR, and keep `/api/health` readiness accurate.',
-      `5. Frontend FSM, 120fps GPU Performance Budget, Built-in Motion & WebGL 3D Kit (\`public/motion-kit.js\` + \`/motion-kit.css\` + \`/webgl-stage.js\`), Domain Motion Restraint, Layout Geometry & Operable Mock UX: Drive UI lifecycles (\`idle | loading | ready | empty | submitting | error\`) via a dedicated FSM store + decoupled \`api-client\`, build XSS-safe reusable components (never \`innerHTML\`), ensure EVERY visible interactive control (accordions, tabs/filters, search, modals/drawers, mock/live transactions + undo toast) is genuinely wired and operable, NEVER leak internal PRD/engineering meta-phrases ("骨架屏/空态/异常重试/不是三张空泛概念卡") into user-facing UI copy, ensure every CSS \`var(--*)\` is defined with \`>= 20px\` card padding, compact \`<= 6\`-char inner labels inside circular \`<svg>\` rings (no ring text overflow!), opaque/frosted sticky navbar backdrop (\`z-index >= 50\`), and space-separated HTML/SVG attributes (\`<svg width=...>\`), compose pre-installed \`/motion-kit.css\` and \`./motion-kit.js\` primitives (\`initMotionKit()\`, \`animateSpring\`, \`animateFlipLayout\`, \`withViewTransition\`, \`mountWebglStage(canvas, { preset: "prism" | "aurora" | "cosmos" })\`, \`mountInteractiveGlobe(canvas)\`, \`schedulePostPaint\`, \`isLowPowerDevice\`, plus \`[data-ff-spotlight]\`, \`[data-ff-tilt]\`, \`[data-ff-beam]\`, \`[data-ff-magnetic]\`, \`[data-ff-ticker]\`, \`[data-ff-reveal]\`, \`[data-ff-marquee]\`), STRICTLY obey ${motionBudget.directive}, enforce 120fps Core Web Vitals performance (animate GPU \`transform\`/\`opacity\` ONLY — NEVER animate \`width\`/\`height\`/\`top\`/\`left\`/\`margin\`/\`filter\`; NEVER call \`getBoundingClientRect\` inside \`pointermove\`/\`requestAnimationFrame\`; NEVER use \`setInterval(<50ms)\` timers; always use \`{ passive: true }\` on scroll/pointer listeners; cap WebGL/Canvas \`devicePixelRatio <= 2\` & pause off-screen RAF loops via \`IntersectionObserver\`; keep total DOM \`<= 2500\` nodes & serve static assets via \`sendCachedFile\` RAM+Gzip cache), enforce balanced Web UI typography (\`H1 <= 3.25rem/52px\`, \`H2 <= 2.1rem/34px\`, body \`15–16px\`, CJK \`line-height >= 1.18\` & \`letter-spacing >= -0.02em\`, primary Hero CTAs visible above 800px desktop fold), and write concise JSDoc comments (zero \`// TODO\`).`
+      `5. Frontend FSM, 120fps GPU Performance Budget, Built-in Motion & WebGL 3D Kit (\`public/motion-kit.js\` + \`/motion-kit.css\` + \`/webgl-stage.js\`), Domain Motion Restraint, Layout Geometry & Operable Mock UX: Drive UI lifecycles (\`idle | loading | ready | empty | submitting | error\`) via a dedicated FSM store + decoupled \`api-client\`, build XSS-safe reusable components (never \`innerHTML\`), ensure EVERY visible interactive control (accordions, tabs/filters, search, modals/drawers, mock/live transactions + undo toast) is genuinely wired and operable, NEVER leak internal PRD/engineering meta-phrases ("骨架屏/空态/异常重试/不是三张空泛概念卡") into user-facing UI copy, ensure every CSS \`var(--*)\` is defined with \`>= 20px\` card padding, compact \`<= 6\`-char inner labels inside circular \`<svg>\` rings (no ring text overflow!), opaque/frosted sticky navbar backdrop (\`z-index >= 50\`), and space-separated HTML/SVG attributes (\`<svg width=...>\`), compose pre-installed \`/motion-kit.css\` and \`./motion-kit.js\` primitives (\`initMotionKit()\`, \`SPRING_PRESETS\`, \`animateSpring\`, \`animateFlipLayout\`, \`withViewTransition\`, \`mountWebglStage(canvas, { preset: "prism" | "aurora" | "mesh" | "cosmos" | "ribbon" | "rings" })\`, \`mountInteractiveGlobe(canvas)\`, \`schedulePostPaint\`, \`isLowPowerDevice\`, plus \`[data-ff-spotlight]\`, \`[data-ff-glow-border]\`, \`[data-ff-blur-in]\`, \`[data-ff-stagger-group]\`, \`[data-ff-tilt]\`, \`[data-ff-beam]\`, \`[data-ff-magnetic]\`, \`[data-ff-ticker]\`, \`[data-ff-reveal]\`, \`[data-ff-marquee]\`), STRICTLY obey ${motionBudget.directive}, enforce 120fps Core Web Vitals performance (animate GPU \`transform\`/\`opacity\` ONLY — NEVER animate \`width\`/\`height\`/\`top\`/\`left\`/\`margin\` or steady-state \`filter\`; NEVER call \`getBoundingClientRect\` inside \`pointermove\`/\`requestAnimationFrame\`; NEVER use \`setInterval(<50ms)\` timers; always use \`{ passive: true }\` on scroll/pointer listeners; cap WebGL/Canvas \`devicePixelRatio <= 2\` & pause off-screen RAF loops via \`IntersectionObserver\`; keep total DOM \`<= 2500\` nodes & serve static assets via \`sendCachedFile\` RAM+Gzip cache), enforce balanced Web UI typography (\`H1 <= 3.25rem/52px\`, \`H2 <= 2.1rem/34px\`, body \`15–16px\`, CJK \`line-height >= 1.18\` & \`letter-spacing >= -0.02em\`, primary Hero CTAs visible above 800px desktop fold), and write concise JSDoc comments (zero \`// TODO\`).`
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
     const causalTrace = diagnoseCausalFaultContext(

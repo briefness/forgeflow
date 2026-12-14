@@ -1367,7 +1367,8 @@ export class DirectApiAgentRunner implements AgentRunner {
       const hitLengthCeiling =
         turnRes.finishReason === 'length' ||
         turnRes.finishReason === 'max_tokens' ||
-        turnRes.finishReason === 'MAX_TOKENS';
+        turnRes.finishReason === 'MAX_TOKENS' ||
+        hasUnclosedFencedFileBlock(combinedText);
       if (!hitLengthCeiling || !turnRes.text.trim() || turn === maxContinuations) {
         break;
       }
@@ -1877,13 +1878,38 @@ function hasOrphanedConflictMarkers(filePath: string, rawBody: string): boolean 
   return false;
 }
 
-function validateFileWriteIntegrity(
+export function hasUnclosedFencedFileBlock(text: string): boolean {
+  const openCount = (text.match(/<<<\s*FILE\b[:\s]*[^\r\n>]+>>>/gi) ?? []).length;
+  if (openCount === 0) return false;
+  const closeCount = (text.match(/<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>/gi) ?? []).length;
+  return openCount > closeCount;
+}
+
+export function validateFileWriteIntegrity(
   workspacePath: string,
   relPath: string,
   candidateContent: string
 ): string | null {
   const ext = path.extname(relPath).toLowerCase();
   if (ext !== '.html' && ext !== '.htm') return null;
+
+  // Reject any truncated HTML document (unclosed <script>/<style> or missing closing </body>/</html>)
+  // BEFORE writing to disk — prevents LLM max_tokens cutoffs from destroying dynamic JS & existing files!
+  const openScripts = (candidateContent.match(/<script\b[^>]*>/gi) ?? []).length;
+  const closeScripts = (candidateContent.match(/<\/script\s*>/gi) ?? []).length;
+  if (openScripts > closeScripts) {
+    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" with unclosed <script> tag (${openScripts} opened vs ${closeScripts} closed — likely max_tokens truncation mid-script)`;
+  }
+  const openStyles = (candidateContent.match(/<style\b[^>]*>/gi) ?? []).length;
+  const closeStyles = (candidateContent.match(/<\/style\s*>/gi) ?? []).length;
+  if (openStyles > closeStyles) {
+    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" with unclosed <style> tag (${openStyles} opened vs ${closeStyles} closed — likely max_tokens truncation)`;
+  }
+  const startsAsDoc = /(?:<!doctype\s+html|<html\b|<body\b)/i.test(candidateContent);
+  if (startsAsDoc && !/<\/(?:html|body)\s*>/i.test(candidateContent)) {
+    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" missing closing </body>/</html> tag (likely max_tokens truncation)`;
+  }
+
   const absPath = path.resolve(workspacePath, relPath);
   if (!fs.existsSync(absPath)) return null;
   const existing = fs.readFileSync(absPath, 'utf8');
