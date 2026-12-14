@@ -1198,7 +1198,7 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(compiled.recommendedShader).not.toBe(baselineSeed.recommendedShader);
     expect(compiled.promptBlock).toContain('CROSS-PROJECT ANTI-REPETITION MEMORY');
     expect(compiled.promptBlock).toContain('prev-exchange');
-    expect(compiled.promptBlock).toContain('composable primitives');
+    expect(compiled.promptBlock).toContain('Mandatory Engine Delegation');
     expect(compiled.promptBlock.length).toBeLessThan(8500);
 
     // 2. Modularized kit facades stay thin while preserving full valid runtime output
@@ -1286,5 +1286,105 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(evilSec.findings.some((f) => f.rule === 'UNSAFE_EVAL' && f.file === 'evil.js')).toBe(true);
     expect(stripCommentsStringsAndRegex("const s = 'eval(1)'; eval(2);")).toContain('eval(2)');
     expect(stripCommentsStringsAndRegex("const s = 'eval(1)';")).not.toContain('eval(');
+
+    // 6. Prevents S2 vs S4 3D WebGL shader hijacking, lifts inline styles for strict CSP parity, and polishes native <select>
+    const dualWebglHtml = [
+      '<!doctype html><html><body>',
+      '<canvas id="liquidCanvas" data-ff-webgl="rings"></canvas>',
+      '<article class="glass" style="padding:28px"><h2>Trade</h2></article>',
+      '<script>const c = document.getElementById("liquidCanvas"); const gl = c.getContext("webgl");</script>',
+      '</body></html>',
+    ].join('\n');
+    const dualCheck = inspectPrototypeStaticIntegrity(dualWebglHtml);
+    expect(dualCheck.hasFatalSyntaxOrTagError).toBe(true);
+    expect(dualCheck.violations.some((v) => v.includes('liquidCanvas'))).toBe(true);
+    expect(buildWebglStageJs()).toContain("Object.defineProperty(canvas, 'getContext'");
+    expect(buildGlobe3dJs()).toContain("Object.defineProperty(canvas, 'getContext'");
+    expect(buildUiKitCss()).toContain('select:not([multiple]):not([size])');
+    expect(buildUiKitCss()).toContain('padding-right: 38px !important');
+
+    const liftWs = createTempDir('ff-lift-inline-style-');
+    fs.mkdirSync(path.join(liftWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(liftWs, DESIGN_PROTOTYPE_REL),
+      '<!doctype html><html><head><style>.glass{border:1px solid #333}</style></head><body><article class="glass" style="padding:28px"><button style="width:100%">Buy</button></article></body></html>',
+      'utf8'
+    );
+    const liftOut = promoteDesignPrototypeToPublic(liftWs);
+    expect(liftOut.promoted).toBe(true);
+    const liftedHtml = fs.readFileSync(path.join(liftWs, 'public/index.html'), 'utf8');
+    const liftedCss = fs.readFileSync(path.join(liftWs, 'public/styles.css'), 'utf8');
+    expect(liftedHtml).not.toContain('style="padding:28px"');
+    expect(liftedHtml).toContain('class="glass ff-p-s1"');
+    expect(liftedHtml).toContain('class="ff-p-s2"');
+    expect(liftedCss).toContain('.ff-p-s1 { padding:28px; }');
+    expect(liftedCss).toContain('.ff-p-s2 { width:100%; }');
+
+    // Author <meta http-equiv="Content-Security-Policy" content="... 'nonce-prototype-script'"> MUST be stripped
+    // so sandboxed S2 preview kits & S4 production stylesheets/scripts are never silently killed by bogus static nonces!
+    const nonceMetaHtml =
+      '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="style-src \'nonce-prototype-style\'; script-src \'nonce-prototype-script\'" /></head><body><canvas data-ff-webgl="rings"></canvas></body></html>';
+    const sandboxedNonce = prepareSandboxedPrototypeHtml(liftWs, nonceMetaHtml);
+    expect(sandboxedNonce).not.toContain('nonce-prototype-script');
+    expect(sandboxedNonce).toContain('id="ff-motion-kit-runtime"');
+
+    // 7. Systemic architecture invariants:
+    //    (a) S4 with an approved S2 prototype freezes the visual shell and NEVER injects conflicting S2 aesthetic/motion redesign directives
+    const s4FrozenWs = createTempDir('ff-s4-frozen-shell-');
+    fs.mkdirSync(path.join(s4FrozenWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(s4FrozenWs, '.pipeline/design-spec.json'),
+      JSON.stringify({
+        mode: 'generate',
+        authoredBy: 'ai-art-director',
+        prototypeFile: '.pipeline/design-prototype.html',
+        references: [],
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(s4FrozenWs, DESIGN_PROTOTYPE_REL),
+      '<!doctype html><html><body><canvas data-ff-webgl="rings"></canvas></body></html>',
+      'utf8'
+    );
+    const s4FrozenPrompt = buildStagePrompt({
+      role: 'fullstack-coder',
+      stageId: 'S4_BUILD_HEAL',
+      projectName: 'Voltex',
+      slug: 'voltex',
+      requirement: '做一个炫酷 3D 动效的虚拟币官网',
+      iterationNo: 1,
+      profile: webFullstackProfile,
+      workspacePath: s4FrozenWs,
+    });
+    expect(s4FrozenPrompt).toContain('Approved Visual Shell Freeze');
+    expect(s4FrozenPrompt).not.toContain('Dynamic Aesthetic, Interaction & Motion Intelligence Profile');
+    expect(s4FrozenPrompt).not.toContain('Motion & Visual Richness Directive [showcase-3d');
+
+    //    (b) S2 sandbox preview lifts inline styles via the exact same `.ff-p-sN` pipeline as S4 promotion
+    const sandboxedInline = prepareSandboxedPrototypeHtml(
+      liftWs,
+      '<!doctype html><html><head></head><body><article class="glass" style="padding:28px">Hi</article></body></html>'
+    );
+    expect(sandboxedInline).toContain('id="ff-lifted-inline-styles"');
+    expect(sandboxedInline).toContain('.ff-p-s1 { padding:28px; }');
+
+    //    (c) S5 parity audit flags exact data-ff-webgl preset drift between S2 and S4
+    fs.mkdirSync(path.join(s4FrozenWs, 'public'), { recursive: true });
+    fs.writeFileSync(
+      path.join(s4FrozenWs, 'public/index.html'),
+      '<!doctype html><html><body><canvas data-ff-webgl="prism"></canvas></body></html>',
+      'utf8'
+    );
+    const presetDrift = auditPrototypeToProductionParity(s4FrozenWs, { forceCheck: true });
+    expect(presetDrift.some((f) => f.title.includes('着色器预设漂移'))).toBe(true);
+
+    //    (d) Hard-blocks blind hand-coded raw GLSL WebGL shaders & innerHTML XSS in S2 prototypes
+    const blindGlslProto =
+      '<!doctype html><html><body><canvas id="c"></canvas><script>const gl=c.getContext("webgl");gl.createShader(gl.FRAGMENT_SHADER);document.body.innerHTML="<b>x</b>";</script></body></html>';
+    const glslCheck = inspectPrototypeStaticIntegrity(blindGlslProto);
+    expect(glslCheck.hasFatalSyntaxOrTagError).toBe(true);
+    expect(glslCheck.violations.some((v) => v.includes('createShader'))).toBe(true);
+    expect(glslCheck.violations.some((v) => v.includes('.innerHTML'))).toBe(true);
   });
 });

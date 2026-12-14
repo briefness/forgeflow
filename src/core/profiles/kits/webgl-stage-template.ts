@@ -384,6 +384,17 @@ export function mountWebglStage(canvas, options = {}) {
   const prog = createStageProgram(gl, preset);
   if (!prog) return mountCanvas2dFallback(canvas, primaryHex, accentHex);
 
+  // Single-owner canvas seal: prevent duplicate inline/module scripts from calling canvas.getContext('webgl')
+  // on a [data-ff-webgl] canvas and hijacking the shader program between S2 prototype and S4 production.
+  try {
+    Object.defineProperty(canvas, 'getContext', {
+      value: () => null,
+      configurable: true,
+    });
+  } catch (_sealErr) {
+    // non-configurable canvas mock
+  }
+
   const c1 = parseHexRgb(primaryHex, [0.06, 0.65, 0.91]);
   const c2 = parseHexRgb(accentHex, [0.18, 0.83, 0.75]);
   const geom = buildStageGeometry(preset, lowPower);

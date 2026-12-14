@@ -150,6 +150,15 @@ export function mountInteractiveGlobe(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') return () => {};
   const ctx = canvas.getContext('2d', { alpha: true });
   if (!ctx) return () => {};
+  // Single-owner canvas seal: prevent duplicate scripts from hijacking [data-ff-globe]
+  try {
+    Object.defineProperty(canvas, 'getContext', {
+      value: () => null,
+      configurable: true,
+    });
+  } catch (_sealErr) {
+    // non-configurable canvas mock
+  }
   canvas.dataset.ffRenderer = 'canvas2d-fallback';
   const lowPower = isLowPowerDevice();
   const maxDpr = lowPower ? 1 : 2;

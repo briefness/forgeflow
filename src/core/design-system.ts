@@ -785,6 +785,44 @@ function normalizeDeclarativeCanvasAttrs(html: string): string {
   });
 }
 
+/**
+ * Lifts static inline `style="..."` attributes on HTML elements into deterministic `.ff-p-sN`
+ * CSS classes so BOTH S2 sandboxed previews and S4 strict-CSP (`style-src 'self'`) production
+ * apps render 100% identical padding, widths, and colors with zero Dev/Prod CSP drift.
+ */
+function liftInlineStylesToClasses(html: string): { html: string; liftedCss: string } {
+  const liftedStyleMap = new Map<string, string>();
+  const liftedStyleRules: string[] = [];
+  const nextHtml = html.replace(
+    /<([a-z][a-z0-9-]*)(\b[^>]*?)\s+style=(["'])([^"']+)\3([^>]*)>/gi,
+    (full, tag: string, before: string, _q: string, rawCss: string, after: string) => {
+      if (/^(?:svg|path|circle|rect|line|polygon|linearGradient|stop)$/i.test(tag)) return full;
+      const decl = rawCss.trim().replace(/;+\s*$/, '');
+      if (!decl) return `<${tag}${before}${after}>`;
+      let cls = liftedStyleMap.get(decl);
+      if (!cls) {
+        cls = `ff-p-s${liftedStyleMap.size + 1}`;
+        liftedStyleMap.set(decl, cls);
+        liftedStyleRules.push(`.${cls} { ${decl}; }`);
+      }
+      const combinedAttrs = `${before}${after}`;
+      if (/\bclass\s*=\s*(["'])([^"']*)\1/i.test(combinedAttrs)) {
+        const patched = combinedAttrs.replace(
+          /\bclass\s*=\s*(["'])([^"']*)\1/i,
+          (_cm, cq: string, existing: string) => `class=${cq}${existing} ${cls}${cq}`
+        );
+        return `<${tag}${patched}>`;
+      }
+      return `<${tag}${combinedAttrs} class="${cls}">`;
+    }
+  );
+  const liftedCss =
+    liftedStyleRules.length > 0
+      ? `/* Auto-lifted inline styles for S2/S4 strict-CSP style-src 'self' parity */\n${liftedStyleRules.join('\n')}`
+      : '';
+  return { html: nextHtml, liftedCss };
+}
+
 export function promoteDesignPrototypeToPublic(workspacePath: string): {
   promoted: boolean;
   filesWritten: string[];
@@ -828,8 +866,19 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): {
     return '';
   });
 
-  // Neutralize any <base> tag to prevent relative asset path hijacking under strict CSP
-  html = html.replace(/<base\b[^>]*>\s*/gi, '');
+  // Lift static inline `style="..."` attributes via shared S2/S4 parity helper
+  const lifted = liftInlineStylesToClasses(html);
+  html = lifted.html;
+  if (lifted.liftedCss) {
+    styleBlocks.push(lifted.liftedCss);
+  }
+
+  // Neutralize any <base> tag or author-written <meta http-equiv="Content-Security-Policy"> tag
+  // (HTTP response headers are the authoritative CSP boundary; hardcoded static nonces like
+  // `'nonce-prototype-script'` silently block /ui-kit.css, /motion-kit.js, and S2 inline styles!)
+  html = html
+    .replace(/<base\b[^>]*>\s*/gi, '')
+    .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>\s*/gi, '');
 
   const hasUiKitFiles =
     fs.existsSync(path.join(workspacePath, 'public/ui-kit.css')) ||
@@ -1153,10 +1202,26 @@ export function prepareSandboxedPrototypeHtml(
   // container widths) naturally win the CSS cascade instead of being clobbered by base kit defaults!
   const fullHeadStartBlock = tokensBlock ? `${headStartInject}\n${tokensBlock}` : headStartInject;
 
-  const cleanedHtml = baseHtml.replace(
-    /<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi,
-    '<!-- external stylesheet link omitted under sandbox CSP -->'
+  const liftedForSandbox = liftInlineStylesToClasses(
+    baseHtml
+      .replace(
+        /<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi,
+        '<!-- external stylesheet link omitted under sandbox CSP -->'
+      )
+      .replace(
+        /<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>\s*/gi,
+        '<!-- prototype meta CSP omitted; sandbox HTTP header is authoritative -->'
+      )
   );
+  const liftedSandboxStyleTag = liftedForSandbox.liftedCss
+    ? `\n<style id="ff-lifted-inline-styles">\n${liftedForSandbox.liftedCss.replace(/<\/style/gi, '<\\/style')}\n</style>`
+    : '';
+  let cleanedHtml = liftedForSandbox.html;
+  if (liftedSandboxStyleTag) {
+    cleanedHtml = /<\/head>/i.test(cleanedHtml)
+      ? cleanedHtml.replace(/<\/head>/i, `${liftedSandboxStyleTag}\n</head>`)
+      : `${cleanedHtml}${liftedSandboxStyleTag}`;
+  }
 
   let outputHtml: string;
   if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
@@ -1340,7 +1405,8 @@ export function inspectPrototypeStaticIntegrity(
           `内联 <script> 存在 JavaScript 语法错误，导致页面全部点击/弹窗/折叠交互失效 (${stackFirst.slice(0, 220)})`
         );
       }
-      // Catch dual-renderer canvas collision: a <canvas id="X" data-(ff-)webgl|globe> ALSO grabbing getContext('2d') in inline script
+      // Catch dual-renderer canvas collision: a <canvas id="X" data-(ff-)webgl|globe> ALSO grabbing
+      // getContext('2d'|'webgl'|'webgl2') in inline script (causes S2 vs S4 shader hijacking & drift!)
       const stageCanvasRe = /<canvas\b([^>]*\bdata-(?:ff-)?(?:webgl|globe)\b[^>]*)>/gi;
       let scm: RegExpExecArray | null = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
       while (scm) {
@@ -1349,14 +1415,28 @@ export function inspectPrototypeStaticIntegrity(
         if (
           canvasId &&
           new RegExp(`['"#]${canvasId}['"]`).test(code) &&
-          /\.getContext\s*\(\s*['"]2d['"]/.test(code)
+          /\.getContext\s*\(\s*['"](?:2d|webgl|webgl2|experimental-webgl)['"]/.test(code)
         ) {
           hasFatalSyntaxOrTagError = true;
           violations.push(
-            `画布 #${canvasId} 同时声明了内置 3D 属性 (data-ff-webgl/globe) 又在手写脚本中调用 getContext('2d')，会导致 S2 设计稿与 S4 成品渲染两套不同的特效；请二选一（使用内置 data-ff-webgl="prism|aurora|cosmos" 时删除手写 2D 绘制函数，或保留手写 2D 特效并移除 data-webgl/data-ff-webgl 属性）`
+            `3D 画布 #${canvasId} 同时声明了 data-ff-webgl/data-ff-globe 且内联脚本又调用了 getContext()，双渲染器争抢同一画布会导致 S2 与 S4 动效完全不一致（请只使用内置 data-ff-webgl，或移除 data-ff-webgl 仅保留自研画布）`
           );
         }
         scm = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
+      }
+      // Ban blind hand-coded raw GLSL WebGL shaders in prototypes (models writing raw GLSL blind produce
+      // broken flat artifacts like solid yellow donuts; MUST use ForgeFlow's verified data-ff-webgl presets!)
+      if (/\b(?:createShader|shaderSource)\s*\(/.test(code)) {
+        hasFatalSyntaxOrTagError = true;
+        violations.push(
+          '禁止在内联脚本中盲写原生 GLSL/WebGL 着色器 (gl.createShader/shaderSource)，极易出现渲染瑕疵与性能失控；请直接使用已验证的内置 GPU 舞台 `<canvas data-ff-webgl="liquid|vortex|silk|mesh|aurora|ribbon|rings|prism|cosmos" data-ff-primary="..." data-ff-accent="...">` 或 `<canvas data-ff-globe>`'
+        );
+      }
+      // Enforce P0 XSS hygiene in S2 prototype scripts too (prevents innerHTML XSS & S2->S4 rewrite drift)
+      if (/\.innerHTML\s*[+]?=/.test(code)) {
+        violations.push(
+          '设计稿内联脚本中使用了 `.innerHTML =` 拼接 HTML/SVG（违反 P0 安全底线且导致 S4 重写漂移）；请改用 `document.createElement` / `ForgeFlowUI.el()` 与内置 `<i data-ff-icon="..."></i>`'
+        );
       }
       const fnDeclRe = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
       let fnm: RegExpExecArray | null = fnDeclRe.exec(code);

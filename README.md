@@ -5,7 +5,7 @@
 **Self-Hosted Autonomous SDLC Platform — From Requirement & Anti-Slop Figma Design to Tamper-Proof Verification & Day-2 Auto-Rollback**
 
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(Zero%20Backend%20NPM%20Deps)-339933)](./package.json)
 [![Tests](https://img.shields.io/badge/E2E%20%26%20Security%20Tests-93%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/Deploy-Single%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
@@ -156,6 +156,11 @@ pnpm build       # Production Vite bundle + server compile + typecheck
 
 We welcome contributions! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and our [Code of Conduct](./CODE_OF_CONDUCT.md). For security vulnerabilities, see [SECURITY.md](./SECURITY.md).
 
-## License
+## License & Commercial Licensing
 
-Released under the [MIT License](./LICENSE).
+ForgeFlow is dual-licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** and a separate **Commercial License** (Copyright © 2026 `briefness`):
+
+- **Open Source & Personal Learning (`AGPL-3.0`)**: Free to use, study, and modify under the terms of [AGPL-3.0](./LICENSE). As a strong copyleft license, any modification, derivative work, or network/SaaS deployment of modified code **must** retain original copyright notices and disclose its full source code under AGPL-3.0.
+- **Commercial License (Closed-Source / Enterprise / SaaS)**: If your company or organization wishes to embed ForgeFlow into a proprietary product, deploy customized versions commercially without AGPL-3.0 source-disclosure obligations, or remove/customize branding, please contact the author for a separate written **Commercial License**:
+  - GitHub: [@briefness](https://github.com/briefness)
+  - Inquiries: Open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues) or contact the author directly.

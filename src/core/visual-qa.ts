@@ -487,7 +487,7 @@ export function auditPrototypeToProductionParity(
     });
   }
 
-  // 4. Verify declarative 3D WebGL / Globe stage preservation
+  // 4. Verify declarative 3D WebGL / Globe stage preservation AND exact preset parity (prevents S2 vs S4 shader swap!)
   const protoHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(protoHtml);
   const prodHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(prodHtml);
   if (protoHas3dStage && !prodHas3dStage) {
@@ -499,6 +499,19 @@ export function auditPrototypeToProductionParity(
       detail:
         'S2 设计稿包含声明式 3D 舞台，但 `public/index.html` 将其删改或移除了 `data-ff-webgl` / `data-ff-globe` 属性，请完整保留原 `<canvas>` 标签。',
     });
+  } else if (protoHas3dStage && prodHas3dStage) {
+    const protoPreset = protoHtml.match(/\bdata-ff-webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
+    const prodPreset = prodHtml.match(/\bdata-ff-webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
+    if (protoPreset && prodPreset && protoPreset !== prodPreset) {
+      findings.push({
+        screenshot: 'web-desktop-screenshot.png',
+        severity: 'critical',
+        category: 'design_mismatch',
+        title: `3D WebGL 着色器预设漂移（设计稿为 "${protoPreset}"，成品被改成了 "${prodPreset}"）`,
+        detail:
+          'S4 成品必须 1:1 保持 S2 设计稿批准的 3D 动效预设，请恢复 `public/index.html` 中一致的 `data-ff-webgl` 属性。',
+      });
+    }
   }
 
   // 5. Real zero-dependency pixel-level fidelity comparison (design-prototype-preview.png vs web-desktop-screenshot.png)
@@ -1499,6 +1512,142 @@ export async function auditInteractiveDesignPrototype(
             layoutViolations,
             \`页面存在 \${emptyMountIds.length} 个核心动态内容挂载容器为空（\${emptyMountIds.slice(0, 4).join(', ')}），疑似脚本被截断或渲染异常导致列表/指标区完全空白\`
           );
+        }
+
+        // 5h. Positioned action button overlapping sibling text/tags inside a card (e.g. absolute .watch star over LAYER1)
+        const cardHosts = Array.from(document.querySelectorAll('article, .coin-card, .bento-card, .ff-card, [class*="card"]')).filter(isVisible).slice(0, 32);
+        for (const card of cardHosts) {
+          const absControls = Array.from(card.querySelectorAll('button, a')).filter((btn) => {
+            if (!isVisible(btn)) return false;
+            const bst = getComputedStyle(btn);
+            return bst.position === 'absolute';
+          });
+          if (absControls.length === 0) continue;
+          const textPeers = Array.from(card.querySelectorAll('span, p, h3, h4, strong, .micro-label, [class*="badge"], [class*="chip"]')).filter((el) => {
+            if (!isVisible(el)) return false;
+            if (el.closest('button')) return false;
+            return (el.textContent || '').trim().length >= 2;
+          });
+          let overlapFound = false;
+          for (const btn of absControls) {
+            const br = btn.getBoundingClientRect();
+            for (const peer of textPeers) {
+              const pr = peer.getBoundingClientRect();
+              const ox = Math.min(br.right, pr.right) - Math.max(br.left, pr.left);
+              const oy = Math.min(br.bottom, pr.bottom) - Math.max(br.top, pr.top);
+              if (ox >= 6 && oy >= 6) {
+                pushUnique(
+                  layoutViolations,
+                  \`卡片内绝对定位按钮与标签/文字发生重叠穿模 ("\${(peer.textContent || '').trim().slice(0, 14)}" 被按钮遮压 \${Math.round(ox)}x\${Math.round(oy)}px，请改用 Flex 同行对齐或给右侧标签预留 padding-right)\`
+                );
+                overlapFound = true;
+                break;
+              }
+            }
+            if (overlapFound) break;
+          }
+          if (overlapFound) break;
+        }
+
+        // 5i. Universal Sibling-Clearance Invariant: ANY short bordered/tinted pill/tag directly preceding a heading must have >= 4px vertical clearance
+        for (const card of cardHosts) {
+          const headingNodes = Array.from(card.querySelectorAll('h2, h3, h4, h5')).filter(isVisible);
+          for (const hNode of headingNodes) {
+            const prev = hNode.previousElementSibling;
+            if (!prev || !isVisible(prev)) continue;
+            if (/^H[1-6]$/.test(prev.tagName)) continue;
+            const pText = (prev.textContent || '').trim();
+            if (pText.length === 0 || pText.length > 28) continue;
+            const pst = getComputedStyle(prev);
+            const pBg = parseRgba(pst.backgroundColor);
+            const hasBox = (parseFloat(pst.borderTopWidth) || 0) >= 0.5 || (pBg && pBg[3] >= 0.03);
+            if (!hasBox) continue;
+            const pr = prev.getBoundingClientRect();
+            const hr = hNode.getBoundingClientRect();
+            const gap = Math.round(hr.top - pr.bottom);
+            if (gap < 4) {
+              pushUnique(
+                layoutViolations,
+                \`卡片内徽章/标签 ("\${pText.slice(0, 12)}") 与下方标题 ("\${(hNode.textContent || '').trim().slice(0, 12)}") 纵向间距仅 \${gap}px 发生粘连重叠（请将标签设为 display: inline-flex; margin-bottom: 10px）\`
+              );
+              break;
+            }
+          }
+        }
+
+        // 5j. Universal Low-Contrast Badge/Avatar Invariant (catches dark-on-dark OR light-on-light regardless of class name!)
+        const lumOf = (rgba) => {
+          if (!rgba) return null;
+          const lin = [rgba[0], rgba[1], rgba[2]].map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        };
+        const effectiveBgRgba = (el) => {
+          let cur = el;
+          while (cur && cur !== document.documentElement) {
+            const c = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (c && c[3] >= 0.15) return c;
+            cur = cur.parentElement;
+          }
+          return parseRgba(getComputedStyle(document.body).backgroundColor) || [10, 12, 16, 1];
+        };
+        const shortVisualTokens = Array.from(
+          document.querySelectorAll('main span, main button, main [class*="dot"], main [class*="avatar"], main [class*="badge"], main [class*="chip"]')
+        ).filter((el) => {
+          if (!isVisible(el)) return false;
+          if (el.children.length > 0) return false;
+          const txt = (el.textContent || '').trim();
+          if (txt.length === 0 || txt.length > 10) return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 18 && r.width <= 140 && r.height >= 18 && r.height <= 48;
+        }).slice(0, 48);
+        for (const tok of shortVisualTokens) {
+          const fg = parseRgba(getComputedStyle(tok).color);
+          const bg = effectiveBgRgba(tok);
+          const l1 = lumOf(fg);
+          const l2 = lumOf(bg);
+          if (l1 === null || l2 === null) continue;
+          const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          if (ratio < 2.2) {
+            pushUnique(
+              layoutViolations,
+              \`元素 ("\${(tok.textContent || '').trim()}") 文字与背景对比度过低 (\${ratio.toFixed(2)}:1 < 2.2:1) 导致几乎不可见（请用 CSS 类明确定义高对比前景色与背景色）\`
+            );
+            break;
+          }
+        }
+
+        // 5k. Universal Horizontal Overflow & Sibling Text-Collision Invariant (catches crushed nested marquees/tickers/navbars where text double-prints on top of itself!)
+        const flexRows = Array.from(document.querySelectorAll('main div, main ul, main nav, main section, body > div')).filter((box) => {
+          if (!isVisible(box)) return false;
+          const bst = getComputedStyle(box);
+          return (bst.display === 'flex' || bst.display === 'inline-flex') && !bst.flexDirection.startsWith('column') && box.children.length >= 2;
+        }).slice(0, 60);
+        let textCollisionReported = false;
+        for (const row of flexRows) {
+          const kids = Array.from(row.children).filter(isVisible);
+          for (let i = 0; i + 1 < kids.length; i += 1) {
+            const a = kids[i];
+            const b = kids[i + 1];
+            const ar = a.getBoundingClientRect();
+            const br = b.getBoundingClientRect();
+            const ast = getComputedStyle(a);
+            const overflowVisible = ast.overflowX === 'visible' && ast.overflow === 'visible';
+            const aVisualRight = overflowVisible ? Math.max(ar.right, ar.left + a.scrollWidth) : ar.right;
+            const overlapX = Math.min(aVisualRight, br.right) - Math.max(ar.left, br.left);
+            const overlapY = Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.top);
+            if (overlapX >= 10 && overlapY >= 10 && (a.textContent || '').trim().length >= 2 && (b.textContent || '').trim().length >= 2) {
+              pushUnique(
+                layoutViolations,
+                \`横向排布容器内相邻内容发生严重溢出重叠/重影（"\${(a.textContent || '').trim().slice(0, 14)}" 溢出覆盖相邻项 \${Math.round(overlapX)}px，常见于手写跑马灯嵌套固定宽度容器；请改用内置 [data-ff-marquee] + [data-ff-marquee-track] 或检查子项宽度与 flex-shrink）\`
+              );
+              textCollisionReported = true;
+              break;
+            }
+          }
+          if (textCollisionReported) break;
         }
 
         // 6. Live Mock Demo Interactivity, Motion Kit & 3D Stage Verification

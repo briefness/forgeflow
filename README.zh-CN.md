@@ -5,7 +5,7 @@
 **本地 & 云端自托管全生命周期（S1–S6 + Day-2 运维）自主研发平台 — 从反 AI 味创意设计（一键进 Figma）到防篡改真实验收与线上秒级止损**
 
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3%20%2B%20商业授权-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(后端零第三方运行时依赖)-339933)](./package.json)
 [![Tests](https://img.shields.io/badge/全链路与安全测试-93%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/部署-单条%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
@@ -149,6 +149,11 @@ pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 
 欢迎提交 Issue 与 PR！请参阅 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [行为准则 (CODE_OF_CONDUCT.md)](./CODE_OF_CONDUCT.md)。若发现安全漏洞，请按 [SECURITY.md](./SECURITY.md) 私密上报。
 
-## 开源许可
+## 开源协议与商业授权（双许可）
 
-基于 [MIT License](./LICENSE) 开源发布。
+本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 与 **商业授权（Commercial License）** 双许可模式（Copyright © 2026 `briefness`）：
+
+- **个人学习与开源使用（遵循 AGPL-3.0）**：你可以免费下载、学习、研究与修改本项目代码。请注意 `AGPL-3.0` 具有**强传染性（Copyleft）**：如果你基于本项目进行二次开发、分发或对外提供网络/SaaS 服务，**必须保留原作者版权声明，并将修改及衍生代码的全部源码以 AGPL-3.0 协议同等开源**。
+- **商业闭源授权（企业/SaaS/免开源义务）**：如企业、团队或个人希望将本项目用于闭源商业产品、商业化 SaaS 运营、企业内部定制集成且不希望受 AGPL-3.0 源码公开条款约束，或需要去除/定制品牌标识，**必须提前联系作者获取正式商业授权**：
+  - GitHub 主页：[@briefness](https://github.com/briefness)
+  - 授权咨询：可通过 [GitHub Issues](https://github.com/briefness/forgeflow/issues) 留言或直接联系作者。
