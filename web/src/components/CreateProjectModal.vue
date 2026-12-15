@@ -64,6 +64,12 @@ const QUICK_STARTERS: readonly {
     profileId: 'mobile-expo',
     requirement: '做一个 iOS/Android 双端每日习惯打卡与连续天数追踪移动 App，支持弱网离线记录同步。',
   },
+  {
+    label: '茶饮扫码点单微信小程序',
+    name: '青岚茶饮小程序',
+    profileId: 'auto',
+    requirement: '做一个茶饮扫码点单微信小程序，支持菜单分类筛选、加料定制、购物车结算与取餐号详情。',
+  },
 ];
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
@@ -101,7 +107,7 @@ const deployTarget = ref<DeployTarget>('local-sandbox');
 const deployEndpoint = ref('');
 const appStartCommand = ref('');
 const appHealthPath = ref('');
-const maxRepairAttempts = ref(3);
+const maxRepairAttempts = ref(5);
 const maxBudgetUsd = ref(5);
 const requirePrdGate = ref(false);
 const requireGate1 = ref(true);
@@ -125,7 +131,13 @@ const inferredTargetType = computed<TargetType>(() => {
   if (requestedProfileId.value === 'api-service') return 'api';
   if (requestedProfileId.value === 'web-fullstack') return 'web';
   const req = requirement.value.toLowerCase();
-  if (/mobile|ios|android|expo|react native|手机\s*app|移动端/i.test(req)) return 'mobile';
+  if (
+    /mobile|ios|android|expo|react\s*native|flutter|swiftui|jetpack\s*compose|手机\s*app|移动端|小程序|taro|uni-?app/i.test(
+      req
+    )
+  ) {
+    return 'mobile';
+  }
   if (/纯后端|纯\s*api|无前端|headless|微服务/i.test(req)) return 'api';
   return 'web';
 });
@@ -351,7 +363,7 @@ function handleSubmit() {
     aria-labelledby="create-project-title"
     @close="handleDialogClose"
   >
-    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 ff-hairline-b">
       <div>
         <h1 id="create-project-title" class="text-lg font-semibold tracking-tight">
           新建全自动研发项目
@@ -382,7 +394,7 @@ function handleSubmit() {
           v-for="tpl in QUICK_STARTERS"
           :key="tpl.label"
           type="button"
-          class="h-7 px-2.5 rounded-lg text-[11px] font-medium surface-subtle hover:bg-blue-500/15 hover:text-blue-700 dark:hover:text-blue-300 transition"
+          class="h-7 px-2.5 rounded-lg text-[11px] font-medium surface-subtle hover:bg-blue-500/15 hover:text-blue-700 dark:hover:text-blue-300 ff-press"
           @click="applyStarter(tpl)"
         >
           {{ tpl.label }}
@@ -508,7 +520,7 @@ function handleSubmit() {
         </span>
         <button
           type="button"
-          class="h-7 px-2.5 rounded-lg font-semibold bg-blue-600 text-white hover:bg-blue-500 shrink-0"
+          class="h-7 px-2.5 rounded-lg font-medium ff-btn-primary shrink-0"
           @click="emit('openRunnerSettings')"
         >
           去配置 AI 模型 / 本地 Ollama
@@ -521,7 +533,7 @@ function handleSubmit() {
           <span class="text-xs font-semibold">人工审核卡点（默认仅在设计拍板与上线前确认，不频繁打扰）</span>
           <button
             type="button"
-            class="h-7 px-2.5 rounded-lg text-xs font-medium bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/25 active:scale-[0.96] transition"
+            class="h-7 px-2.5 rounded-lg text-xs font-medium bg-blue-500/15 text-blue-700 dark:text-blue-300 hover:bg-blue-500/25 ff-press"
             @click="applyUnattendedPreset"
           >
             一键切换云端无人值守
@@ -545,7 +557,7 @@ function handleSubmit() {
           </label>
         </div>
 
-        <details class="text-xs pt-1 border-t border-slate-500/15">
+        <details class="text-xs pt-1 ff-hairline-t">
           <summary class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)] select-none">
             更多精细卡点与自愈预算护栏（卡点 0 需求确认 / 卡点 1.5 测试锁确认 / 预算上限 ${{ maxBudgetUsd }}）
           </summary>
@@ -567,7 +579,7 @@ function handleSubmit() {
               </label>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-500/10">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 ff-hairline-t">
               <div class="flex items-center justify-between gap-2">
                 <span>自动修复轮次上限</span>
                 <div class="flex items-center gap-1.5">
@@ -651,13 +663,13 @@ function handleSubmit() {
                 <div
                   v-for="(img, idx) in designImages"
                   :key="`${img.name}-${idx}`"
-                  class="relative group rounded-lg overflow-hidden ring-1 ring-slate-500/20 w-20 h-14 bg-slate-900/10"
+                  class="relative group rounded-lg overflow-hidden ff-img-outline w-20 h-14 bg-black/5 dark:bg-white/5"
                 >
                   <img :src="img.dataUrl" :alt="img.label || img.name" class="w-full h-full object-cover" />
                   <button
                     type="button"
                     aria-label="移除设计稿"
-                    class="absolute top-0.5 right-0.5 h-5 w-5 rounded-full bg-slate-900/80 text-white text-[10px] leading-none flex items-center justify-center"
+                    class="absolute top-0.5 right-0.5 h-5 w-5 rounded-full bg-slate-900/80 text-white text-[10px] leading-none flex items-center justify-center ff-hit-40 ff-press"
                     @click="removeDesignImage(idx)"
                   >
                     ✕
@@ -880,7 +892,7 @@ function handleSubmit() {
         <button
           type="submit"
           :disabled="submitting"
-          class="h-10 px-5 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
+          class="h-10 px-5 rounded-xl text-sm font-medium ff-btn-primary disabled:opacity-50"
         >
           {{ submitting ? '入队启动中...' : '立即创建并开始构建' }}
         </button>

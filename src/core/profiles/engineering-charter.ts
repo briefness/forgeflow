@@ -1,6 +1,7 @@
 import type { ScaffoldContext } from './types.js';
 import type { TargetType } from '../types.js';
 import { resolveFrameworkPlan } from './framework-catalog.js';
+import { buildPerLayerStandardsCharterBlock } from './terminal-standards.js';
 
 export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: TargetType): string {
   const frameworkPlan = resolveFrameworkPlan({
@@ -89,6 +90,13 @@ ${layoutGuide}
   - **100% GPU Compositor Animations**: Animate ONLY \`transform\` (\`translate3d\` / \`scale\` / \`rotate\`) and \`opacity\`. NEVER animate layout/paint properties (\`width\`, \`height\`, \`top\`, \`left\`, \`margin\`, \`padding\`, \`filter\`, or per-frame \`radial-gradient\`/\`conic-gradient\` background positions).
   - **Zero Layout Thrashing & Zero Timer Jank**: NEVER call \`getBoundingClientRect()\` / \`clientWidth\` / \`offsetTop\` on every \`pointermove\`/\`scroll\` or inside \`requestAnimationFrame\` (cache via \`ResizeObserver\` or \`pointerenter\`); NEVER use \`setInterval(..., 16)\` for animations; attach \`{ passive: true }\` to all \`scroll\`/\`touchmove\`/\`pointermove\` listeners.
   - **GPU VRAM & Off-Screen Zero-Drain**: Never apply static \`will-change\` broadly (promote only on \`:hover\`/\`:focus-visible\`); cap WebGL/Canvas DPR to \`Math.min(window.devicePixelRatio || 1, 2)\` (and auto-degrade on \`isLowPowerDevice()\`); pause every 3D/Canvas RAF loop via \`IntersectionObserver\` + \`visibilitychange\` when off-screen or backgrounded; defer heavy 3D boot via \`schedulePostPaint\` (\`requestIdleCallback\`) so LCP paints immediately; use \`loading="lazy" decoding="async"\` on below-the-fold media and \`content-visibility: auto\` on long below-the-fold sections.
+
+${buildPerLayerStandardsCharterBlock({
+  requirement: ctx.requirement,
+  targetType,
+  frontendFramework: frameworkPlan.frontend.id,
+  isStaticMockOnly: frameworkPlan.isStaticMockOnly,
+})}
 `;
 }
 

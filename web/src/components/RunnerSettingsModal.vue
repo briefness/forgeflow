@@ -316,7 +316,7 @@ watch(
     aria-labelledby="runner-settings-title"
     @close="handleClose"
   >
-    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 ff-hairline-b">
       <div>
         <h1 id="runner-settings-title" class="text-lg font-semibold tracking-tight">
           国内外大模型 API 与本地 Ollama 免重启配置
@@ -396,11 +396,11 @@ watch(
               v-for="preset in PRESETS_BY_RUNNER[cfg.runnerId]"
               :key="preset.label"
               type="button"
-              class="h-6 px-2 rounded-md text-[11px] ring-1 transition"
+              class="h-6 px-2 rounded-md text-[11px] ring-1 ff-press"
               :class="
                 drafts[cfg.runnerId]?.baseUrl === preset.baseUrl &&
                 drafts[cfg.runnerId]?.model === preset.model
-                  ? 'bg-blue-600 text-white ring-blue-600 font-medium'
+                  ? 'ff-btn-primary ring-transparent font-medium'
                   : 'bg-[var(--surface)] ring-slate-500/20 hover:bg-slate-500/10'
               "
               @click="applyRunnerPreset(cfg.runnerId, preset)"
@@ -496,7 +496,7 @@ watch(
             <button
               type="button"
               :disabled="savingId === cfg.runnerId"
-              class="h-8 px-3.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
+              class="h-8 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50"
               @click="handleSave(cfg)"
             >
               {{ savingId === cfg.runnerId ? '保存中...' : cfg.runnerId === 'api-ollama' ? '保存并启用本地模型' : '保存并立即启用' }}

@@ -831,6 +831,24 @@ export class RepairLoopGuard {
     };
   }
 
+  /**
+   * Progress-aware stuckness predicate (OpenHands / SWE-agent / Claude Code pattern):
+   * Returns true only when recent repair rounds are strictly advancing to distinct error fingerprints
+   * without repeats, oscillation, band-aid reverts, or stagnation — allowing safe adaptive budget
+   * extension so real multi-bug integration slices finish cleanly without false-positive interrupts.
+   */
+  isMakingMonotonicProgress(): boolean {
+    if (this.history.length === 0) return false;
+    const latest = this.history[this.history.length - 1];
+    if (!latest || latest.verdict !== 'continue') return false;
+    for (const count of this.errorCounts.values()) {
+      if (count > 1) return false;
+    }
+    const recent = this.history.slice(-3);
+    if (recent.some((h) => h.verdict !== 'continue')) return false;
+    return true;
+  }
+
   formatEpisodicMemory(): string {
     if (this.history.length === 0) return '';
     const lines = ['PREVIOUS REPAIR ATTEMPTS (DO NOT REPEAT THESE FAILED APPROACHES):'];

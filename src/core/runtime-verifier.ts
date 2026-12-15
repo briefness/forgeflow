@@ -9,7 +9,12 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptance-runner.js';
+import {
+  auditIterationArchitectureDrift,
+  type ArchitectureDriftReport,
+} from './iteration-drift.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
+import type { TerminalFormFactor } from './profiles/terminal-standards.js';
 import { runIncrementalMutationTesting, type MutationTestReport } from './mutation-tester.js';
 import { isDockerAvailable, resolveDockerMountPath, type SandboxMode } from './sandbox.js';
 import { buildSafeSubprocessEnv } from './security.js';
@@ -67,6 +72,7 @@ export interface RuntimeVerificationReport {
   mutationTest?: MutationTestReport | null;
   shadowReplay?: ShadowReplayReport | null;
   visualDiff?: VisualRegressionReport | null;
+  architectureDrift?: ArchitectureDriftReport | null;
 }
 
 export interface RuntimeBootOptions {
@@ -563,6 +569,8 @@ export async function runRuntimeVerification(
     isBrownfield?: boolean;
     sandboxMode?: SandboxMode;
     dockerImage?: string | null;
+    iterationNo?: number;
+    terminalFormFactor?: TerminalFormFactor;
   }
 ): Promise<RuntimeVerificationReport> {
   const checks: VerificationCheckItem[] = [];
@@ -571,6 +579,7 @@ export async function runRuntimeVerification(
   let mutationTest: MutationTestReport | null = null;
   let shadowReplay: ShadowReplayReport | null = null;
   let visualDiff: VisualRegressionReport | null = null;
+  let architectureDrift: ArchitectureDriftReport | null = null;
   let perfMetrics: PerformanceMetrics | null = null;
 
   const recordCheck = async (
@@ -706,9 +715,26 @@ export async function runRuntimeVerification(
       }
 
       // ---- 1.45 Requirement-Driven Locked Business Acceptance Scenarios (.pipeline/acceptance-scenarios.json) ----
-      const scenarioRun = await runAcceptanceScenarios(workspacePath, app.baseUrl);
+      const scenarioRun = await runAcceptanceScenarios(workspacePath, app.baseUrl, {
+        terminalFormFactor: options?.terminalFormFactor,
+      });
       checks.push(...scenarioRun.checks);
       scenarioResults.push(...scenarioRun.results);
+
+      // ---- 1.48 Cross-Iteration Architecture Drift & Database/Table Standards Guard ----
+      const driftStart = performance.now();
+      architectureDrift = auditIterationArchitectureDrift(workspacePath, {
+        iterationNo: options?.iterationNo ?? 1,
+        persistBaselineOnPass: true,
+      });
+      checks.push({
+        dimension: 'ui_contract',
+        id: 'ARCHITECTURE_DRIFT_GUARD',
+        title: '跨迭代架构漂移与数据库表规范体检',
+        passed: architectureDrift.passed,
+        durationMs: Number((performance.now() - driftStart).toFixed(2)),
+        detail: architectureDrift.summary,
+      });
 
       // ---- 1.5 Mobile-Specific Verification Pyramid (Store Config, Maestro<->testID Sync, SafeArea/A11y, Offline/Security, Multi-Provider Device Farm + Fallback) ----
       if (targetType === 'mobile') {
@@ -1034,5 +1060,6 @@ export async function runRuntimeVerification(
     mutationTest,
     shadowReplay,
     visualDiff,
+    architectureDrift,
   };
 }

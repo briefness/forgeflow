@@ -6,6 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  auditPrototypeToProductionParity,
+  comparePrototypeToProductionPixels,
+} from './qa/pixel-parity.js';
+export { auditPrototypeToProductionParity, comparePrototypeToProductionPixels };
+import {
   DESIGN_PROTOTYPE_REL,
   DESIGN_TOKENS_CSS_REL,
   inspectPrototypeStaticIntegrity,
@@ -15,9 +20,14 @@ import {
   readDesignReferenceBuffer,
 } from './design-system.js';
 import { decodePngScanlines } from './shadow-replay.js';
-import { fetchWithRetry } from './runners/api-runner.js';
+import { fetchWithRetry, isAnthropicProtocolUrl } from './runners/api-runner.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { decryptSecretValue, redactSecrets } from './security.js';
+import {
+  inferTerminalFormFactor,
+  isMobileLikeTerminal,
+  type TerminalFormFactor,
+} from './profiles/terminal-standards.js';
 import {
   detectBrowserToolchain,
   launchIsolatedHeadlessChrome,
@@ -138,10 +148,13 @@ function resolveVlmCandidates(workspacePath?: string): VlmProviderTarget[] {
           } else if (rid === 'api-gemini') {
             candidates.push({ provider: 'gemini', apiKey, model: model || 'gemini-2.5-flash' });
           } else if (
-            (rid === 'api-cn' || rid === 'api-custom') &&
-            /(?:vl|vision|gpt-4o|claude|gemini|omni|kimi-latest|glm-4v)/i.test(model)
+            (rid === 'api-cn' || rid === 'api-custom' || rid.startsWith('api-')) &&
+            /(?:vl|vision|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|omni|kimi-latest|kimi-k2\.5|glm-4(?:\.\d)?v|doubao-seed|doubao-1\.5-vision|doubao-vision|minimax-01|step-1v|internvl)/i.test(
+              model
+            )
           ) {
-            candidates.push({ provider: 'openai', apiKey, model, baseUrl });
+            const proto = baseUrl && isAnthropicProtocolUrl(baseUrl) ? 'anthropic' : 'openai';
+            candidates.push({ provider: proto, apiKey, model, baseUrl });
           }
         }
       } catch {
@@ -399,201 +412,7 @@ function collectCandidateScreenshots(workspacePath: string): string[] {
  * Catches catastrophic visual drift (dropped navbar links, dropped sections, broken reveal CSS hiding KPIs)
  * even when no external VLM API key is available.
  */
-export function auditPrototypeToProductionParity(
-  workspacePath: string,
-  options?: { forceCheck?: boolean }
-): VisualQaFinding[] {
-  const findings: VisualQaFinding[] = [];
-  const motionCssAbs = path.join(workspacePath, 'public', 'motion-kit.css');
-  if (fs.existsSync(motionCssAbs)) {
-    const motionCss = fs.readFileSync(motionCssAbs, 'utf8');
-    const hasUnscopedHiddenReveal =
-      /(?:^|\n)\s*\[data-ff-reveal\]\s*\{[^}]*\bopacity\s*:\s*0(?:\s*;|\s*\})/i.test(motionCss) &&
-      !motionCss.includes('html.ff-motion-ready [data-ff-reveal]:not(.is-revealed)');
-    if (hasUnscopedHiddenReveal) {
-      findings.push({
-        screenshot: 'web-desktop-screenshot.png',
-        severity: 'critical',
-        category: 'missing_ui',
-        title: 'public/motion-kit.css 被错误覆写导致 [data-ff-reveal] 首屏区块永久隐身 (opacity: 0)',
-        detail:
-          '检测到非作用域化的 `[data-ff-reveal] { opacity: 0 }`，会使首屏 KPI 栏或卡片区域完全不可见。请恢复内置 `public/motion-kit.css`（使用 `html.ff-motion-ready [data-ff-reveal]:not(.is-revealed)`）。',
-      });
-    }
-  }
-
-  const designSpec = loadDesignSpec(workspacePath);
-  if (
-    !options?.forceCheck &&
-    (!designSpec ||
-      designSpec.mode === 'preserve-existing' ||
-      (designSpec.authoredBy !== 'ai-art-director' && designSpec.authoredBy !== 'user-edited'))
-  ) {
-    return findings;
-  }
-
-  const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
-  const prodAbs = path.join(workspacePath, 'public', 'index.html');
-  if (!fs.existsSync(protoAbs) || !fs.existsSync(prodAbs)) {
-    return findings;
-  }
-
-  const protoHtml = fs.readFileSync(protoAbs, 'utf8');
-  const prodHtml = fs.readFileSync(prodAbs, 'utf8');
-
-  // 1. Compare top navigation link count
-  const firstNavLinks = (html: string): number => {
-    const navMatch = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/i);
-    if (!navMatch) return 0;
-    return (navMatch[1]!.match(/<a\b[^>]*>/gi) ?? []).length;
-  };
-  const protoNavCount = firstNavLinks(protoHtml);
-  const prodNavCount = firstNavLinks(prodHtml);
-  if (protoNavCount >= 4 && prodNavCount < Math.ceil(protoNavCount * 0.65)) {
-    const lost = protoNavCount - prodNavCount;
-    findings.push({
-      screenshot: 'web-desktop-screenshot.png',
-      severity: lost >= 3 ? 'critical' : 'warning',
-      category: 'design_mismatch',
-      title: `顶部导航栏与设计稿不一致（设计稿 ${protoNavCount} 项链接，成品仅保留 ${prodNavCount} 项）`,
-      detail:
-        'S4 成品擅自删减了已确认设计稿 `.pipeline/design-prototype.html` 的顶栏导航项，请直接沿用设计稿 `<nav>` 结构与链接文案。',
-    });
-  }
-
-  // 2. Compare major <section> landmark count
-  const sectionCount = (html: string): number => (html.match(/<section\b[^>]*>/gi) ?? []).length;
-  const protoSections = sectionCount(protoHtml);
-  const prodSections = sectionCount(prodHtml);
-  if (protoSections >= 4 && prodSections < protoSections - 1) {
-    findings.push({
-      screenshot: 'web-desktop-screenshot.png',
-      severity: 'critical',
-      category: 'design_mismatch',
-      title: `页面模块数量与设计稿偏离（设计稿 ${protoSections} 个区块，成品仅 ${prodSections} 个）`,
-      detail:
-        '成品遗漏了设计稿 `.pipeline/design-prototype.html` 中已确认的核心 `<section>` 区块，请与设计稿保持 1:1 模块结构一致。',
-    });
-  }
-
-  // 3. Verify primary <h1> headline presence
-  if (/<h1\b[^>]*>/i.test(protoHtml) && !/<h1\b[^>]*>/i.test(prodHtml)) {
-    findings.push({
-      screenshot: 'web-desktop-screenshot.png',
-      severity: 'critical',
-      category: 'design_mismatch',
-      title: '成品缺失设计稿首屏主标题 (<h1>)',
-      detail: '设计稿包含首屏 `<h1>` 主标题，但 `public/index.html` 缺失该元素。',
-    });
-  }
-
-  // 4. Verify declarative 3D WebGL / Globe stage preservation AND exact preset parity (prevents S2 vs S4 shader swap!)
-  const protoHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(protoHtml);
-  const prodHas3dStage = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(prodHtml);
-  if (protoHas3dStage && !prodHas3dStage) {
-    findings.push({
-      screenshot: 'web-desktop-screenshot.png',
-      severity: 'critical',
-      category: 'design_mismatch',
-      title: '成品丢失了设计稿中的 3D WebGL / 地球舞台 (<canvas data-ff-webgl/globe>)',
-      detail:
-        'S2 设计稿包含声明式 3D 舞台，但 `public/index.html` 将其删改或移除了 `data-ff-webgl` / `data-ff-globe` 属性，请完整保留原 `<canvas>` 标签。',
-    });
-  } else if (protoHas3dStage && prodHas3dStage) {
-    const protoPreset = protoHtml.match(/\bdata-ff-webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
-    const prodPreset = prodHtml.match(/\bdata-ff-webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
-    if (protoPreset && prodPreset && protoPreset !== prodPreset) {
-      findings.push({
-        screenshot: 'web-desktop-screenshot.png',
-        severity: 'critical',
-        category: 'design_mismatch',
-        title: `3D WebGL 着色器预设漂移（设计稿为 "${protoPreset}"，成品被改成了 "${prodPreset}"）`,
-        detail:
-          'S4 成品必须 1:1 保持 S2 设计稿批准的 3D 动效预设，请恢复 `public/index.html` 中一致的 `data-ff-webgl` 属性。',
-      });
-    }
-  }
-
-  // 5. Real zero-dependency pixel-level fidelity comparison (design-prototype-preview.png vs web-desktop-screenshot.png)
-  const protoPngAbs = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
-  const prodPngAbs = path.join(workspacePath, '.pipeline', 'web-desktop-screenshot.png');
-  if (fs.existsSync(protoPngAbs) && fs.existsSync(prodPngAbs)) {
-    const pixelDiff = comparePrototypeToProductionPixels(protoPngAbs, prodPngAbs);
-    if (pixelDiff) {
-      if (pixelDiff.diffPercent > 38) {
-        findings.push({
-          screenshot: 'web-desktop-screenshot.png',
-          severity: 'critical',
-          category: 'design_mismatch',
-          title: `设计稿与成品首屏像素差异过大（差异 ${pixelDiff.diffPercent}% · 视觉还原度 ${pixelDiff.fidelityPercent}%）`,
-          detail:
-            'S5 成品首屏截图与已批准的 S2 设计稿截图存在大幅视觉偏离（疑似改写了 `public/styles.css` 配色/排版、丢失 3D 舞台或部分区块未渲染）。请严格保持与 `.pipeline/design-prototype.html` 1:1 视觉一致。',
-        });
-      } else if (pixelDiff.diffPercent > 22) {
-        findings.push({
-          screenshot: 'web-desktop-screenshot.png',
-          severity: 'warning',
-          category: 'design_mismatch',
-          title: `设计稿与成品首屏存在中度视觉偏移（差异 ${pixelDiff.diffPercent}% · 还原度 ${pixelDiff.fidelityPercent}%）`,
-          detail:
-            '请核对 Hero 留白、主色调、字体层级与卡片边框是否与已确认设计稿完全一致。',
-        });
-      }
-    }
-  }
-
-  return findings;
-}
-
-/**
- * Deterministic zero-dependency pixel-level visual fidelity comparator between
- * S2 approved prototype screenshot and S5 rendered production screenshot.
- * Uses strided RGB channel tolerance (>24) so subtle live ticker numbers, font hinting,
- * or 3D rotation frames do not false-alarm while real layout/theme/canvas regressions are caught immediately.
- */
-export function comparePrototypeToProductionPixels(
-  protoPngPath: string,
-  prodPngPath: string
-): { diffPercent: number; fidelityPercent: number; comparedPixels: number } | null {
-  const protoPng = decodePngScanlines(protoPngPath);
-  const prodPng = decodePngScanlines(prodPngPath);
-  if (!protoPng || !prodPng) return null;
-  if (protoPng.width < 16 || protoPng.height < 16 || prodPng.width < 16 || prodPng.height < 16) {
-    return null;
-  }
-  const protoBpp = Math.round(protoPng.raw.length / Math.max(1, protoPng.width * protoPng.height));
-  const prodBpp = Math.round(prodPng.raw.length / Math.max(1, prodPng.width * prodPng.height));
-  if (protoBpp < 3 || prodBpp < 3) return null;
-
-  const sampleCols = Math.min(protoPng.width, prodPng.width, 320);
-  const sampleRows = Math.min(protoPng.height, prodPng.height, 200);
-  let compared = 0;
-  let differed = 0;
-
-  for (let sy = 0; sy < sampleRows; sy += 1) {
-    const py1 = Math.min(protoPng.height - 1, Math.floor((sy * protoPng.height) / sampleRows));
-    const py2 = Math.min(prodPng.height - 1, Math.floor((sy * prodPng.height) / sampleRows));
-    for (let sx = 0; sx < sampleCols; sx += 1) {
-      const px1 = Math.min(protoPng.width - 1, Math.floor((sx * protoPng.width) / sampleCols));
-      const px2 = Math.min(prodPng.width - 1, Math.floor((sx * prodPng.width) / sampleCols));
-      const idx1 = (py1 * protoPng.width + px1) * protoBpp;
-      const idx2 = (py2 * prodPng.width + px2) * prodBpp;
-      if (idx1 + 2 >= protoPng.raw.length || idx2 + 2 >= prodPng.raw.length) continue;
-      compared += 1;
-      const dr = Math.abs(protoPng.raw[idx1]! - prodPng.raw[idx2]!);
-      const dg = Math.abs(protoPng.raw[idx1 + 1]! - prodPng.raw[idx2 + 1]!);
-      const db = Math.abs(protoPng.raw[idx1 + 2]! - prodPng.raw[idx2 + 2]!);
-      if (dr > 24 || dg > 24 || db > 24) {
-        differed += 1;
-      }
-    }
-  }
-
-  if (compared === 0) return null;
-  const diffPercent = Number(((differed / compared) * 100).toFixed(1));
-  const fidelityPercent = Number(Math.max(0, 100 - diffPercent).toFixed(1));
-  return { diffPercent, fidelityPercent, comparedPixels: compared };
-}
+// S2-to-S5 structural & pixel-level parity extracted to `src/core/qa/pixel-parity.ts` (re-exported above)
 
 export async function runVisualQa(
   workspacePath: string
@@ -994,7 +813,7 @@ export interface InteractivePrototypeAuditResult {
  */
 export async function auditInteractiveDesignPrototype(
   workspacePath: string,
-  options?: { skipBrowser?: boolean }
+  options?: { skipBrowser?: boolean; terminalFormFactor?: TerminalFormFactor; requirement?: string }
 ): Promise<InteractivePrototypeAuditResult> {
   const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
   if (!fs.existsSync(protoAbs)) {
@@ -1111,12 +930,22 @@ export async function auditInteractiveDesignPrototype(
         if (msg && !pageExceptions.includes(msg)) pageExceptions.push(msg);
       });
 
-      await cdp.send('Emulation.setDeviceMetricsOverride', {
-        width: 1280,
-        height: 840,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
+      let inferredTerminal = options?.terminalFormFactor;
+      if (!inferredTerminal) {
+        let reqHint = options?.requirement ?? '';
+        if (!reqHint) {
+          const prdAbs = path.join(workspacePath, '.pipeline', '01-prd.md');
+          if (fs.existsSync(prdAbs)) {
+            reqHint = fs.readFileSync(prdAbs, 'utf8').slice(0, 1200);
+          }
+        }
+        inferredTerminal = inferTerminalFormFactor({ requirement: reqHint });
+      }
+      const isMobileTarget = isMobileLikeTerminal(inferredTerminal);
+      const primaryViewport = isMobileTarget
+        ? { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }
+        : { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false };
+      await cdp.send('Emulation.setDeviceMetricsOverride', primaryViewport);
 
       const loadDone = new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 8000);
@@ -1650,6 +1479,119 @@ export async function auditInteractiveDesignPrototype(
           if (textCollisionReported) break;
         }
 
+        // 5l. Universal Ancestor overflow:hidden/clip Amputation & Content-Box Breach Detector
+        //     Catches ANY visible SVG/chart/ring/text/button sliced off by a parent card's overflow:hidden
+        //     or pushed completely past the card's content padding box!
+        const detectOverflowAmputation = (viewportLabel) => {
+          const hits = [];
+          const isIntentionalClipHost = (anc) => {
+            if (!anc || anc === document.body || anc === document.documentElement) return true;
+            if (anc.matches('[data-ff-marquee], [data-ff-marquee-track], .marquee, [class*="marquee"], [class*="ticker"], [data-ff-kinetic-text], .ff-k-mask, .kline, [class*="carousel"], [class*="slider"]')) {
+              return true;
+            }
+            const ast = getComputedStyle(anc);
+            if (ast.textOverflow === 'ellipsis' || (ast.webkitLineClamp && ast.webkitLineClamp !== 'none')) return true;
+            return false;
+          };
+          const targets = Array.from(
+            document.querySelectorAll('main svg, main canvas, main img, main button, main [class*="ring"], main [class*="chart"], main [class*="balance"], main h1, main h2, main h3')
+          ).filter((el) => {
+            if (!isVisible(el)) return false;
+            if (el.closest('[aria-hidden="true"], [data-ff-marquee], .marquee, [class*="ticker"], .bg')) return false;
+            const st = getComputedStyle(el);
+            if (st.pointerEvents === 'none' && (el.tagName === 'CANVAS' || el.tagName === 'DIV')) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 16 && r.height >= 14;
+          }).slice(0, 120);
+
+          for (const el of targets) {
+            const er = el.getBoundingClientRect();
+            let anc = el.parentElement;
+            let depth = 0;
+            while (anc && anc !== document.body && depth < 7) {
+              depth += 1;
+              const ast = getComputedStyle(anc);
+              const clipsX = ast.overflowX === 'hidden' || ast.overflowX === 'clip';
+              const clipsY = ast.overflowY === 'hidden' || ast.overflowY === 'clip';
+              if ((clipsX || clipsY) && !isIntentionalClipHost(anc)) {
+                const ar = anc.getBoundingClientRect();
+                if (ar.width >= 40 && ar.height >= 24) {
+                  const bl = parseFloat(ast.borderLeftWidth) || 0;
+                  const br = parseFloat(ast.borderRightWidth) || 0;
+                  const bt = parseFloat(ast.borderTopWidth) || 0;
+                  const bb = parseFloat(ast.borderBottomWidth) || 0;
+                  const pr = parseFloat(ast.paddingRight) || 0;
+                  const clipRight = clipsX ? Math.round(er.right - (ar.right - br)) : 0;
+                  const clipLeft = clipsX ? Math.round((ar.left + bl) - er.left) : 0;
+                  const clipBottom = clipsY ? Math.round(er.bottom - (ar.bottom - bb)) : 0;
+                  const clipTop = clipsY ? Math.round((ar.top + bt) - er.top) : 0;
+                  const maxClip = Math.max(clipRight, clipLeft, clipBottom, clipTop);
+                  const padBreachRight = clipsX && pr >= 14 ? Math.round(er.right - (ar.right - br - pr)) : 0;
+                  if (maxClip >= 4 || padBreachRight >= 12) {
+                    const side =
+                      clipRight === maxClip || padBreachRight >= 12 ? '右侧' : clipLeft === maxClip ? '左侧' : clipBottom === maxClip ? '底部' : '顶部';
+                    const px = maxClip >= 4 ? maxClip : padBreachRight;
+                    const elLabel = (el.tagName.toLowerCase() + (el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\\s+/)[0] : '')).slice(0, 32);
+                    const ancLabel = (anc.tagName.toLowerCase() + (anc.className && typeof anc.className === 'string' ? '.' + anc.className.trim().split(/\\s+/)[0] : '')).slice(0, 32);
+                    hits.push(
+                      \`[\${viewportLabel}] 元素 <\${elLabel}> \${side}被父容器 <\${ancLabel}> (overflow:hidden) 切割/挤出内容区 \${px}px（请给横向 Flex 卡片头部加 flex-wrap: wrap、左侧文字区加 min-width: 0、窄容器内勿用 vw 字号并给图表/圆环预留足够宽度）\`
+                    );
+                    break;
+                  }
+                }
+              }
+              anc = anc.parentElement;
+            }
+            if (hits.length >= 2) break;
+          }
+          return hits;
+        };
+        for (const h of detectOverflowAmputation('桌面 1280px')) {
+          pushUnique(layoutViolations, h);
+        }
+
+        // 5m. HTML Ring-Center Text Overflow & Orphaned Currency Symbol Line-Break
+        const ringContainers = Array.from(document.querySelectorAll('[class*="ring"], [class*="donut"]')).filter((el) => {
+          if (!isVisible(el)) return false;
+          return Boolean(el.querySelector('svg circle')) && (el.textContent || '').trim().length > 0;
+        }).slice(0, 12);
+        for (const rc of ringContainers) {
+          const svgEl = rc.querySelector('svg');
+          const overlay = Array.from(rc.children).find((ch) => ch !== svgEl && isVisible(ch));
+          if (!svgEl || !overlay) continue;
+          const sr = svgEl.getBoundingClientRect();
+          const maxInnerW = sr.width * 0.72;
+          const inlineKids = Array.from(overlay.querySelectorAll('b, strong, span')).filter(isVisible);
+          if (inlineKids.length >= 2) {
+            const r0 = inlineKids[0].getBoundingClientRect();
+            const r1 = inlineKids[1].getBoundingClientRect();
+            const sameLine = Math.abs(r0.top - r1.top) < 8;
+            const combinedW = Math.max(r0.right, r1.right) - Math.min(r0.left, r1.left);
+            if (sameLine && combinedW > maxInnerW) {
+              pushUnique(
+                layoutViolations,
+                \`圆环图中心文字 ("\${(overlay.textContent || '').trim().slice(0, 18)}") 同行排布宽度 \${Math.round(combinedW)}px 超出圆环内径 (\${Math.round(maxInnerW)}px)（请将主副文案设为 display: block 上下居中堆叠）\`
+              );
+              break;
+            }
+          }
+        }
+        const currencyMetrics = Array.from(document.querySelectorAll('[class*="balance"], [id*="balance" i], [id*="Balance"], .kpi strong, .ff-kpi-value')).filter(isVisible).slice(0, 12);
+        for (const cm of currencyMetrics) {
+          const txt = (cm.textContent || '').trim();
+          if (!/^[$¥€£]\\s*[0-9]/.test(txt)) continue;
+          const st = getComputedStyle(cm);
+          const lh = parseFloat(st.lineHeight) || parseFloat(st.fontSize) * 1.15 || 32;
+          const r = cm.getBoundingClientRect();
+          if (r.height > lh * 1.65) {
+            pushUnique(
+              layoutViolations,
+              \`核心金额指标 ("\${txt.slice(0, 18)}") 发生异常折行（如货币符号 "$" 与数字被迫分成两行，请加 white-space: nowrap 并在窄卡片内缩小字号或改用纵向堆叠布局）\`
+            );
+            break;
+          }
+        }
+
         // 6. Live Mock Demo Interactivity, Motion Kit & 3D Stage Verification
         const ffStages = Array.from(document.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe]')).filter(isVisible);
         for (const stage of ffStages) {
@@ -1737,7 +1679,7 @@ export async function auditInteractiveDesignPrototype(
             verifiedInteractions += 1;
           }
           const resetBtn = document.querySelector(
-            '[data-filter="all"], [data-trend="all"], .state-btn[data-state="ready"], .pill[data-lane="all"], .pill[data-lens="0"]'
+            '[data-filter="all"], [data-trend="all"], [data-state="ready"], .state-btn[data-state="ready"], .pill[data-lane="all"], .pill[data-lens="0"]'
           );
           if (resetBtn && resetBtn !== filterBtn) {
             resetBtn.click();
@@ -1836,23 +1778,90 @@ export async function auditInteractiveDesignPrototype(
         mobile: true,
       });
       await new Promise((r) => setTimeout(r, 80));
-      const mobileOverflow = await cdp.evaluate<{ scrollWidth: number; innerWidth: number }>(`({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      })`);
-      if (mobileOverflow.scrollWidth > mobileOverflow.innerWidth + 4) {
+      const mobileAudit = await cdp.evaluate<{ scrollWidth: number; innerWidth: number; clipHits: string[] }>(`(() => {
+        const isVisible = (el) => {
+          if (!el || !el.getBoundingClientRect) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        };
+        const isIntentionalClipHost = (anc) => {
+          if (!anc || anc === document.body || anc === document.documentElement) return true;
+          if (anc.matches('[data-ff-marquee], [data-ff-marquee-track], .marquee, [class*="marquee"], [class*="ticker"], [data-ff-kinetic-text], .ff-k-mask, .kline, [class*="carousel"], [class*="slider"]')) {
+            return true;
+          }
+          const ast = getComputedStyle(anc);
+          return ast.textOverflow === 'ellipsis' || Boolean(ast.webkitLineClamp && ast.webkitLineClamp !== 'none');
+        };
+        const clipHits = [];
+        const targets = Array.from(
+          document.querySelectorAll('main svg, main canvas, main img, main button, main [class*="ring"], main [class*="chart"], main [class*="balance"], main h1, main h2, main h3')
+        ).filter((el) => {
+          if (!isVisible(el)) return false;
+          if (el.closest('[aria-hidden="true"], [data-ff-marquee], .marquee, [class*="ticker"], .bg')) return false;
+          const st = getComputedStyle(el);
+          if (st.pointerEvents === 'none' && (el.tagName === 'CANVAS' || el.tagName === 'DIV')) return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 16 && r.height >= 14;
+        }).slice(0, 120);
+        for (const el of targets) {
+          const er = el.getBoundingClientRect();
+          let anc = el.parentElement;
+          let depth = 0;
+          while (anc && anc !== document.body && depth < 7) {
+            depth += 1;
+            const ast = getComputedStyle(anc);
+            const clipsX = ast.overflowX === 'hidden' || ast.overflowX === 'clip';
+            const clipsY = ast.overflowY === 'hidden' || ast.overflowY === 'clip';
+            if ((clipsX || clipsY) && !isIntentionalClipHost(anc)) {
+              const ar = anc.getBoundingClientRect();
+              if (ar.width >= 40 && ar.height >= 24) {
+                const bl = parseFloat(ast.borderLeftWidth) || 0;
+                const br = parseFloat(ast.borderRightWidth) || 0;
+                const bt = parseFloat(ast.borderTopWidth) || 0;
+                const bb = parseFloat(ast.borderBottomWidth) || 0;
+                const pr = parseFloat(ast.paddingRight) || 0;
+                const clipRight = clipsX ? Math.round(er.right - (ar.right - br)) : 0;
+                const clipLeft = clipsX ? Math.round((ar.left + bl) - er.left) : 0;
+                const clipBottom = clipsY ? Math.round(er.bottom - (ar.bottom - bb)) : 0;
+                const clipTop = clipsY ? Math.round((ar.top + bt) - er.top) : 0;
+                const maxClip = Math.max(clipRight, clipLeft, clipBottom, clipTop);
+                const padBreachRight = clipsX && pr >= 14 ? Math.round(er.right - (ar.right - br - pr)) : 0;
+                if (maxClip >= 4 || padBreachRight >= 12) {
+                  const side =
+                    clipRight === maxClip || padBreachRight >= 12 ? '右侧' : clipLeft === maxClip ? '左侧' : clipBottom === maxClip ? '底部' : '顶部';
+                  const px = maxClip >= 4 ? maxClip : padBreachRight;
+                  const elLabel = (el.tagName.toLowerCase() + (el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\\s+/)[0] : '')).slice(0, 32);
+                  const ancLabel = (anc.tagName.toLowerCase() + (anc.className && typeof anc.className === 'string' ? '.' + anc.className.trim().split(/\\s+/)[0] : '')).slice(0, 32);
+                  clipHits.push(
+                    '[移动 390px] 元素 <' + elLabel + '> ' + side + '被父容器 <' + ancLabel + '> (overflow:hidden) 切割/挤出内容区 ' + px + 'px（请给横向 Flex 卡片头部加 flex-wrap: wrap、左侧文字区加 min-width: 0、或在 <=420px 断点下改为纵向堆叠）'
+                  );
+                  break;
+                }
+              }
+            }
+            anc = anc.parentElement;
+          }
+          if (clipHits.length >= 2) break;
+        }
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          clipHits,
+        };
+      })()`);
+      if (mobileAudit.scrollWidth > mobileAudit.innerWidth + 4) {
         layoutViolations.push(
-          `390px 移动视口存在横向溢出截断 (scrollWidth=${mobileOverflow.scrollWidth}px > ${mobileOverflow.innerWidth}px)`
+          `390px 移动视口存在横向溢出截断 (scrollWidth=${mobileAudit.scrollWidth}px > ${mobileAudit.innerWidth}px)`
         );
       }
+      for (const hit of mobileAudit.clipHits) {
+        if (!layoutViolations.includes(hit)) layoutViolations.push(hit);
+      }
 
-      // Restore 1280x840 desktop viewport and capture clean Gate 1 preview PNG
-      await cdp.send('Emulation.setDeviceMetricsOverride', {
-        width: 1280,
-        height: 840,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
+      // Restore primary terminal viewport (390x844 for mobile/mini-program, 1280x840 for web) and capture Gate 1 preview PNG
+      await cdp.send('Emulation.setDeviceMetricsOverride', primaryViewport);
       await new Promise((r) => setTimeout(r, 60));
       const shot = (await cdp.send(
         'Page.captureScreenshot',
@@ -1907,6 +1916,7 @@ export async function captureAndCritiqueDesignPrototype(
   const vqaDisabled = process.env.FORGEFLOW_VISUAL_QA === 'false';
   const detAudit = await auditInteractiveDesignPrototype(workspacePath, {
     skipBrowser: vqaDisabled,
+    requirement,
   });
   const deterministicViolations = [
     ...detAudit.staticViolations,
@@ -1941,11 +1951,11 @@ export async function captureAndCritiqueDesignPrototype(
       hasRefShot
         ? 'IMPORTANT: Image #2 (`reference-url-desktop.png`) is the LIVE BENCHMARK WEBSITE screenshot the user asked to replicate/match! Compare Image #1 directly against Image #2 on background polarity, accent color, top nav bar structure, Hero split/layout density, CTA styling, and visual craft. Penalize harshly (< 72) if Image #1 drifts into a generic template or ignores the benchmark visual identity!'
         : '',
-      'Evaluate ruthlessly as an Awwwards Site-of-the-Day & Godly.website Art Director across 4 axes:',
-      '1) Designer Originality & Non-Generic Color/Layout Creativity: REJECT generic "dark navy + sky cyan (#38bdf8/#2dd4bf) + left text / right 1 box / 4 identical cards" SaaS templates! Reward bold editorial palettes (Carbon × Acid Volt, Obsidian × International Vermilion, Deep Emerald × Champagne Gold, Raw Linen × Terracotta, Bone × Klein Cobalt, Titanium × Amber), architectural blueprint grids + `+` crosshairs, 2-row tall asymmetric Bento tiles, sticky scroll-storytelling stages, and rich inline SVG charts.',
-      '2) Flagship Motion & Layering Discipline: Verify dramatic 3D/GLSL visual presence (`liquid` raymarched metal, `vortex`, `silk`, upgraded 3D globe), STRICT Z-Index Figure-Ground Separation (NEVER let `<canvas>`, HUD bars, or `mask-image` dim/cover/black-out text or buttons!), and zero protruding pseudo-element icon boxes.',
-      '3) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–54px, `text-wrap: balance`) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts, crushed CJK tracking, or 1-char orphan wraps)?',
-      '4) Zero Obvious CSS/Positioning Defects: Verify >=20px card padding, aligned single-row search+filter+sort toolbars (`.ff-search-field` + `.ff-toolbar`, NO escaped search icons or orphan-wrapped `<select>`), >=48px section spacing, and zero empty icon boxes.',
+      'Evaluate ruthlessly as a Principal Design Director (Apple.com / Linear / Aesop / Stripe / Pentagram caliber) across 4 axes:',
+      '1) Taste, Restraint & Originality (90-8-2 Principle): PENALIZE (< 74) generic AI-slop templates — dark-navy+cyan neon soup, competing rainbow buttons, card-in-card box clutter, or a pointless generic spinning 3D orb/globe slapped onto a non-3D domain! REWARD museum-grade neutral restraint (Apple Studio Porcelain/OLED, Linear Monochrome Graphite, Archival Linen, Pentagram Swiss Editorial), generous breathing room, crisp 1px hairlines, and a domain-authentic focal visual (product mockup, bespoke SVG illustration/chart, interactive configurator, or tailored 2D Canvas).',
+      '2) Purposeful Choreography & Layering Discipline: Verify clean figure-ground separation (NEVER let `<canvas>`, HUD bars, or `mask-image` obscure/black-out text or buttons), zero protruding icon boxes, and purposeful visual rhythm (scroll-scale framing, editorial curtain framing, or clean product window — NEVER demand generic 3D blobs when Apple/Linear/Editorial clarity fits better!).',
+      '3) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–54px, tight `-0.03em` tracking, `text-wrap: balance`) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts, crushed CJK tracking, or 1-char orphan wraps)?',
+      '4) Zero Obvious CSS/Positioning Defects: Verify >=20px card padding, aligned single-row toolbars, >=48px section spacing on desktop, clean mobile proportions, and zero empty icon boxes or unrendered placeholders.',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
       'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string (concrete visual, layout, padding, overflow, and interactive improvements)" }.',
       'Set needsPolish=true if aestheticScore < 82 or if any generic AI-template smell, benchmark mismatch, or layout defect is visible.',

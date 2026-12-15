@@ -47,6 +47,7 @@ ${body}
     mountStaggerReveals,
     mountKineticText,
     mountScrollStory,
+    mountEditorialChoreography,
     mountSlidingTabs,
     mountScrollEffects,
     mountDeclarativeStages,

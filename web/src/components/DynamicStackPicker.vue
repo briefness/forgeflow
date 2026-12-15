@@ -109,7 +109,7 @@ function resetAuto() {
       </span>
     </summary>
 
-    <div class="pt-3 mt-2.5 border-t border-slate-500/15 space-y-3">
+    <div class="pt-3 mt-2.5 ff-hairline-t space-y-3">
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <div>
           <label :for="`${idPrefix}-fe`" class="block text-[11px] font-medium text-[var(--text-muted)] mb-1">

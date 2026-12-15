@@ -146,7 +146,7 @@ defineProps<{
       </div>
 
       <!-- 4-Dimensional Runtime Verification Suite -->
-      <div v-if="runDetail.verificationReport" class="pt-3 border-t border-slate-500/15 space-y-3">
+      <div v-if="runDetail.verificationReport" class="pt-4 ff-hairline-t space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-sm font-bold">
             S5 四维运行时实战验证（UI 交互契约 · 动态安全 DAST · 弱网断连韧性 · 并发性能基线）
@@ -296,6 +296,12 @@ defineProps<{
                   <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300">
                     {{ sc.kind === 'browser' ? 'Chrome CDP 真实点击/跳转' : '业务接口规则' }}
                   </span>
+                  <span
+                    v-if="sc.viewportLabel"
+                    class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-500/10 text-[var(--text-muted)]"
+                  >
+                    {{ sc.viewportLabel }}
+                  </span>
                 </div>
                 <span class="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                   {{ sc.steps.length }} 步 · {{ sc.durationMs }}ms
@@ -324,6 +330,37 @@ defineProps<{
                 </li>
               </ol>
 
+              <!-- Playwright Trace-Style Before/After Visual Proof -->
+              <div
+                v-if="sc.beforeScreenshot || sc.afterScreenshot"
+                class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1"
+              >
+                <figure v-if="sc.beforeScreenshot" class="rounded-xl p-2 bg-slate-500/5 space-y-1.5 m-0">
+                  <figcaption class="text-[11px] font-mono text-[var(--text-muted)] flex items-center justify-between">
+                    <span>操作前 (Before)</span>
+                    <span>{{ sc.beforeScreenshot }}</span>
+                  </figcaption>
+                  <img
+                    :src="api.getScreenshotUrl(runDetail.run.id, sc.beforeScreenshot)"
+                    :alt="`${sc.title} 操作前`"
+                    loading="lazy"
+                    class="w-full max-h-52 object-contain rounded-lg ff-img-outline bg-white dark:bg-slate-900"
+                  />
+                </figure>
+                <figure v-if="sc.afterScreenshot" class="rounded-xl p-2 bg-slate-500/5 space-y-1.5 m-0">
+                  <figcaption class="text-[11px] font-mono text-[var(--text-muted)] flex items-center justify-between">
+                    <span>操作后 (After)</span>
+                    <span>{{ sc.afterScreenshot }}</span>
+                  </figcaption>
+                  <img
+                    :src="api.getScreenshotUrl(runDetail.run.id, sc.afterScreenshot)"
+                    :alt="`${sc.title} 操作后`"
+                    loading="lazy"
+                    class="w-full max-h-52 object-contain rounded-lg ff-img-outline bg-white dark:bg-slate-900"
+                  />
+                </figure>
+              </div>
+
               <div
                 v-if="sc.forensics"
                 class="rounded-xl p-2.5 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 space-y-1 font-mono"
@@ -345,6 +382,54 @@ defineProps<{
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- Cross-Iteration Architecture Drift & Database/Table Standards Card -->
+        <div
+          v-if="runDetail.verificationReport.architectureDrift"
+          class="surface-subtle rounded-2xl p-3.5 space-y-2 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-semibold">跨迭代架构漂移与数据库/API 契约体检</span>
+              <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-indigo-300">
+                {{ runDetail.verificationReport.architectureDrift.currentTableCount }} 张表 ·
+                {{ runDetail.verificationReport.architectureDrift.currentRouteCount }} 条 API
+              </span>
+            </div>
+            <span
+              class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+              :class="
+                runDetail.verificationReport.architectureDrift.passed
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+              "
+            >
+              {{ runDetail.verificationReport.architectureDrift.passed ? '零破坏性变更' : '拦截高危漂移' }}
+            </span>
+          </div>
+          <div class="text-[var(--text-muted)]">{{ runDetail.verificationReport.architectureDrift.summary }}</div>
+          <ul
+            v-if="runDetail.verificationReport.architectureDrift.findings.length > 0"
+            class="space-y-1.5 pt-1"
+          >
+            <li
+              v-for="(df, dIdx) in runDetail.verificationReport.architectureDrift.findings"
+              :key="dIdx"
+              class="rounded-xl p-2"
+              :class="
+                df.severity === 'critical'
+                  ? 'bg-rose-500/15'
+                  : df.severity === 'warning'
+                    ? 'bg-amber-500/10'
+                    : 'bg-emerald-500/10'
+              "
+            >
+              <span class="font-mono font-semibold uppercase">[{{ df.severity }} · {{ df.rule }}]</span>
+              <span class="font-mono text-[var(--text-muted)] ml-1">{{ df.target }}</span>
+              <div class="mt-0.5">{{ df.detail }}</div>
+            </li>
+          </ul>
         </div>
 
         <!-- Multimodal VLM Visual QA Card -->
@@ -415,7 +500,7 @@ defineProps<{
                 :src="api.getScreenshotUrl(runDetail.run.id, shot)"
                 :alt="shot"
                 loading="lazy"
-                class="w-full max-h-64 object-contain rounded-xl ring-1 ring-slate-500/20 bg-white dark:bg-slate-900"
+                class="w-full max-h-64 object-contain rounded-lg ff-img-outline bg-white dark:bg-slate-900"
               />
             </figure>
           </div>

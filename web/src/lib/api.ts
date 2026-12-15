@@ -417,6 +417,10 @@ export const api = {
     return `/api/runs/${encodeURIComponent(runId)}/download`;
   },
 
+  getTerminalExportUrl(runId: string): string {
+    return `/api/runs/${encodeURIComponent(runId)}/export-terminal`;
+  },
+
   getScreenshotUrl(runId: string, filename: string): string {
     return `/api/runs/${encodeURIComponent(runId)}/screenshots/${encodeURIComponent(filename)}`;
   },

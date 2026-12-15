@@ -165,6 +165,44 @@ function runSpawnedCommand(params: {
   });
 }
 
+export function buildHardenedDockerRunArgs(opts: {
+  cwd: string;
+  command: string;
+  image: string;
+  env: Record<string, string>;
+  allowNetwork?: boolean;
+}): string[] {
+  const envArgs: string[] = [];
+  for (const [k, v] of Object.entries(opts.env)) {
+    envArgs.push('-e', `${k}=${v}`);
+  }
+  return [
+    'run',
+    '--rm',
+    ...(opts.allowNetwork ? [] : ['--network=none']),
+    '--read-only',
+    '--tmpfs',
+    '/tmp:rw,noexec,nosuid,size=128m',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges:true',
+    '--memory=512m',
+    '--cpus=1',
+    '--pids-limit=128',
+    '-v',
+    `${resolveDockerMountPath(opts.cwd)}:/workspace`,
+    '-w',
+    '/workspace',
+    '-e',
+    'HOME=/tmp',
+    ...envArgs,
+    '--',
+    opts.image,
+    'sh',
+    '-lc',
+    opts.command,
+  ];
+}
+
 export async function runInSandbox(
   opts: SandboxExecOptions
 ): Promise<{ ok: boolean; output: string; modeUsed: SandboxMode }> {
@@ -180,33 +218,13 @@ export async function runInSandbox(
     }
 
     const image = opts.dockerImage ?? process.env.FORGEFLOW_SANDBOX_IMAGE ?? 'node:22-alpine';
-    const envArgs: string[] = [];
-    for (const [k, v] of Object.entries(opts.env)) {
-      envArgs.push('-e', `${k}=${v}`);
-    }
-
-    const args = [
-      'run',
-      '--rm',
-      '--network=none',
-      '--cap-drop=ALL',
-      '--security-opt=no-new-privileges',
-      '--memory=512m',
-      '--cpus=1',
-      '--pids-limit=128',
-      '-v',
-      `${resolveDockerMountPath(opts.cwd)}:/workspace`,
-      '-w',
-      '/workspace',
-      '-e',
-      'HOME=/tmp',
-      ...envArgs,
-      '--',
+    const args = buildHardenedDockerRunArgs({
+      cwd: opts.cwd,
+      command: opts.command,
       image,
-      'sh',
-      '-lc',
-      opts.command,
-    ];
+      env: opts.env,
+      allowNetwork: process.env.FORGEFLOW_DOCKER_ALLOW_NETWORK === 'true',
+    });
 
     const res = await runSpawnedCommand({
       bin: 'docker',

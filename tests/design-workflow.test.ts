@@ -1122,7 +1122,27 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     const tbody = document.getElementById('marketBody');
     function render() {
       const list = coins.filter(c => (filter === 'all' || c.up) && (!q || c.s.toLowerCase().includes(q)));
-      tbody.innerHTML = list.map(c => '<tr><td style="padding:10px;">' + c.s + '</td><td style="padding:10px;">$' + c.p + '</td></tr>').join('') || '<tr><td style="padding:10px;">无匹配币种</td></tr>';
+      tbody.replaceChildren();
+      if (!list.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.style.padding = '10px';
+        td.textContent = '无匹配币种';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const c of list) {
+        const tr = document.createElement('tr');
+        const td1 = document.createElement('td');
+        td1.style.padding = '10px';
+        td1.textContent = c.s;
+        const td2 = document.createElement('td');
+        td2.style.padding = '10px';
+        td2.textContent = '$' + c.p;
+        tr.append(td1, td2);
+        tbody.appendChild(tr);
+      }
     }
     render();
     document.getElementById('searchInput').addEventListener('input', e => { q = e.target.value.trim().toLowerCase(); render(); });

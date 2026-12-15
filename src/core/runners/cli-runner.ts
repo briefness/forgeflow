@@ -548,6 +548,7 @@ export function buildStagePrompt(
       requirement: ctx.requirement,
       workspacePath: ctx.workspacePath,
       designNotes: existingDesign?.designNotes,
+      terminalFormFactor: fwPlan.terminalFormFactor,
       usesBuiltinUiKit: fwPlan.usesBuiltinUiKit,
       uiLibraryName: fwPlan.uiLibrary.name,
       cssLibraryName: fwPlan.cssLibrary.name,
@@ -577,7 +578,7 @@ export function buildStagePrompt(
       `\nWrite .pipeline/02-spec.md (keep it crisp and focused at 110–190 lines max) and .pipeline/schema.sql (clean DDL WITH explicit CREATE INDEX IF NOT EXISTS on filter/sort/foreign-key columns).${showcaseHint}${designHint}`,
       'Architecture, Middleware & Evolvability Requirements in .pipeline/02-spec.md:',
       '1. Modular Ports & Adapters Extensibility (NO God Files): Separate pure domain services/invariants from infrastructure adapters (HTTP routes, DB repository, L1/L2 CachePort, Outbox/MQ EventBusPort, frontend api-client, FSM state store, and reusable UI components; target <= 300 lines/file, >550 lines is hard-blocked).',
-      '2. Optimal Data Store, Redis & MQ Middleware Selection: Match storage & middleware to workload — OLTP relational schema with composite indexes & cursor/keyset pagination (avoid deep OFFSET); multi-tier caching (`createBoundedCache` L1 + optional Redis L2 with Singleflight anti-stampede, randomized TTL jitter anti-avalanche, negative-cache anti-penetration, and write-through invalidation); and when async side effects/bursts apply, Transactional Outbox + MQ consumer idempotency + exponential backoff + Dead-Letter Queue (DLQ). Isolate DB/Redis/MQ on private networks with auth/TLS.',
+      '2. Optimal Data Store, Database/Table Design Standards, Redis & MQ Middleware: Enforce production DB & table specs in `.pipeline/schema.sql` (`snake_case` tables/columns, mandatory `id`/`created_at`/`updated_at` + optimistic `version` or `deleted_at` where needed, integer cents or `DECIMAL` NEVER `FLOAT`/`DOUBLE` for money, UTC ISO-8601/`TIMESTAMPTZ`, composite indexes following leftmost-prefix & cursor/keyset pagination — zero `SELECT *`, zero deep `OFFSET`, zero N+1 SQL); multi-tier caching (`createBoundedCache` L1 + optional Redis L2 with Singleflight, TTL jitter, negative-cache, write-through invalidation); and when async side effects/bursts apply, Transactional Outbox + MQ consumer idempotency + exponential backoff + DLQ. Isolate DB/Redis/MQ on private networks with auth/TLS.',
       '3. Pragmatic Third-Party Ecosystem & Optimal Algorithms: Use optimal O(1)/O(log N) algorithms & native Node 22/Web standards for simple primitives; pragmatically adopt mature, actively maintained, secure third-party libraries (wrapped behind adapter interfaces with pinned SemVer versions) where they avoid reinventing complex wheels.',
       '4. Production Backend Guarantees & Observability: Specify High Concurrency (non-blocking I/O, rate-limiting, connection/request coalescing), Data Consistency (`runInTransaction` ACID + `Idempotency-Key` mutation safety), Fault Tolerance (`createCircuitBreaker` + timeouts + `SIGTERM` graceful shutdown), Security (parameterized SQL, anti-IDOR, CSP), and Observability (`X-Request-Id` tracing, secret-redacted structured logs, `/api/health` readiness checks), alongside measurable acceptance criteria AC-1..AC-8.'
     );

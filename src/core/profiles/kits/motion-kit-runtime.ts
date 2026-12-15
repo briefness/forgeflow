@@ -44,6 +44,7 @@ export function withViewTransition(mutateFn) {
 
 export const SPRING_PRESETS = Object.freeze({
   snappy: Object.freeze({ stiffness: 380, damping: 32, mass: 1 }),
+  apple: Object.freeze({ stiffness: 260, damping: 28, mass: 1 }),
   smooth: Object.freeze({ stiffness: 220, damping: 26, mass: 1 }),
   gentle: Object.freeze({ stiffness: 150, damping: 22, mass: 1 }),
   bouncy: Object.freeze({ stiffness: 300, damping: 18, mass: 0.9 }),
@@ -577,12 +578,173 @@ export function mountScrollStory(root = document) {
   }
 }
 
+export function mountEditorialChoreography(root = document) {
+  // 1. Editorial Curtain Unveil ([data-ff-curtain]) & Precision SVG Line-Draw ([data-ff-svg-draw])
+  const revealNodes = Array.from(root.querySelectorAll('[data-ff-curtain], [data-ff-svg-draw]'));
+  for (const el of revealNodes) {
+    if (el.hasAttribute('data-ff-svg-draw') && el.dataset.ffDrawReady !== '1') {
+      el.dataset.ffDrawReady = '1';
+      const shapes = el.querySelectorAll('path, circle, ellipse, rect, line, polyline, polygon');
+      shapes.forEach((sh, idx) => {
+        if (typeof sh.getTotalLength !== 'function') return;
+        try {
+          const len = Math.ceil(sh.getTotalLength());
+          if (len > 0 && Number.isFinite(len)) {
+            sh.style.strokeDasharray = String(len);
+            sh.style.setProperty('--ff-draw-len', String(len));
+            sh.style.setProperty('--ff-draw-idx', String(idx));
+            sh.setAttribute('data-ff-draw-len', String(len));
+          }
+        } catch {
+          // ignore non-rendered SVG elements
+        }
+      });
+    }
+    if (prefersReducedMotion()) {
+      el.classList.add('is-revealed');
+      continue;
+    }
+  }
+  if (!prefersReducedMotion() && revealNodes.length > 0) {
+    if (typeof IntersectionObserver === 'function') {
+      const io = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add('is-revealed');
+              io.unobserve(entry.target);
+            }
+          }
+        },
+        { threshold: 0.12, rootMargin: '0px 0px -40px 0px' }
+      );
+      for (const el of revealNodes) io.observe(el);
+    } else {
+      for (const el of revealNodes) el.classList.add('is-revealed');
+    }
+    setTimeout(() => {
+      for (const el of revealNodes) el.classList.add('is-revealed');
+    }, 1400);
+  }
+
+  // 2. Apple.com Keynote Scroll-Scrubbed Scale ([data-ff-scroll-scale]) & Scroll-Illuminated Manifesto ([data-ff-text-scrub])
+  const scaleNodes = Array.from(root.querySelectorAll('[data-ff-scroll-scale]'));
+  const scrubNodes = Array.from(root.querySelectorAll('[data-ff-text-scrub]'));
+  const scrubGroups = [];
+
+  for (const el of scrubNodes) {
+    if (el.dataset.ffScrubReady === '1') continue;
+    el.dataset.ffScrubReady = '1';
+    const raw = (el.textContent || '').trim();
+    if (!raw) continue;
+    const segments = raw
+      .split(/(?<=[，。；！？.!?;,])\s*|\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length <= 1) continue;
+    const frag = document.createDocumentFragment();
+    const spans = [];
+    const isCjk = /[\u4e00-\u9fff]/.test(raw);
+    segments.forEach((seg, idx) => {
+      const sp = document.createElement('span');
+      sp.className = 'ff-scrub-seg';
+      sp.textContent = !isCjk && idx < segments.length - 1 ? seg + ' ' : seg;
+      sp.style.setProperty('--ff-seg-o', prefersReducedMotion() ? '1' : idx === 0 ? '1' : '0.24');
+      frag.appendChild(sp);
+      spans.push(sp);
+    });
+    el.replaceChildren(frag);
+    scrubGroups.push({ el, spans });
+  }
+
+  if (!prefersReducedMotion() && !isLowPowerDevice() && (scaleNodes.length > 0 || scrubGroups.length > 0)) {
+    let rafPending = false;
+    const updateScrollChoreography = () => {
+      rafPending = false;
+      const vh = window.innerHeight || 800;
+      for (const el of scaleNodes) {
+        const rect = el.getBoundingClientRect();
+        const progress = Math.max(0, Math.min(1, (vh - rect.top) / (vh * 0.72)));
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const scale = 0.92 + 0.08 * eased;
+        const y = (1 - eased) * 18;
+        const mediaScale = 1.06 - 0.06 * eased;
+        el.style.setProperty('--ff-ss-scale', scale.toFixed(4));
+        el.style.setProperty('--ff-ss-y', y.toFixed(2) + 'px');
+        el.style.setProperty('--ff-ss-media', mediaScale.toFixed(4));
+      }
+      for (const grp of scrubGroups) {
+        const rect = grp.el.getBoundingClientRect();
+        const progress = Math.max(0.08, Math.min(1, (vh * 0.86 - rect.top) / (vh * 0.56)));
+        const total = grp.spans.length;
+        for (let i = 0; i < total; i++) {
+          const threshold = i / total;
+          const local = Math.max(0, Math.min(1, (progress - threshold) * total * 1.15));
+          grp.spans[i].style.setProperty('--ff-seg-o', (0.24 + 0.76 * local).toFixed(3));
+        }
+      }
+    };
+    const onScroll = () => {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(updateScrollChoreography);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    updateScrollChoreography();
+  }
+
+  // 3. macOS / Rauno.me Proximity Magnification Dock ([data-ff-dock])
+  for (const dock of root.querySelectorAll('[data-ff-dock]')) {
+    if (dock.dataset.ffDockBound === '1' || prefersReducedMotion() || isLowPowerDevice()) continue;
+    dock.dataset.ffDockBound = '1';
+    const items = Array.from(dock.querySelectorAll('[data-ff-dock-item]'));
+    if (items.length === 0) continue;
+    let centers = null;
+    const measure = () => {
+      centers = items.map((item) => {
+        const r = item.getBoundingClientRect();
+        return r.left + r.width / 2;
+      });
+    };
+    let pointerX = null;
+    let rafId = 0;
+    const renderDock = () => {
+      rafId = 0;
+      if (pointerX === null || !centers) return;
+      for (let i = 0; i < items.length; i++) {
+        const dist = Math.abs(pointerX - centers[i]);
+        const influence = Math.exp(-(dist * dist) / (2 * 64 * 64));
+        const sc = 1 + 0.24 * influence;
+        const lift = -6 * influence;
+        items[i].style.setProperty('--ff-dock-scale', sc.toFixed(3));
+        items[i].style.setProperty('--ff-dock-y', lift.toFixed(2) + 'px');
+      }
+    };
+    dock.addEventListener('pointerenter', measure, { passive: true });
+    dock.addEventListener('pointermove', (e) => {
+      if (!centers) measure();
+      pointerX = e.clientX;
+      if (!rafId) rafId = requestAnimationFrame(renderDock);
+    }, { passive: true });
+    dock.addEventListener('pointerleave', () => {
+      pointerX = null;
+      centers = null;
+      for (const item of items) {
+        item.style.setProperty('--ff-dock-scale', '1');
+        item.style.setProperty('--ff-dock-y', '0px');
+      }
+    }, { passive: true });
+  }
+}
+
 let motionKitMounted = false;
 export function initMotionKit(root = document) {
   if (!prefersReducedMotion()) document.documentElement.classList.add('ff-motion-ready');
   mountStaggerReveals(root);
   mountKineticText(root);
   mountScrollStory(root);
+  mountEditorialChoreography(root);
   mountMagneticControls(root);
   mountNumberTickers(root);
   mountSlidingTabs(root);
@@ -610,6 +772,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mountStaggerReveals,
       mountKineticText,
       mountScrollStory,
+      mountEditorialChoreography,
       mountSlidingTabs,
       mountScrollEffects,
       mountDeclarativeStages,

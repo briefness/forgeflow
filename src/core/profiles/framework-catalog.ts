@@ -5,6 +5,12 @@
  * dynamic framework selector) and the backend S1–S4 orchestrator share one single source of truth.
  */
 import type { TargetType } from '../types.js';
+import {
+  getTerminalProfileSpec,
+  inferTerminalFormFactor,
+  type TerminalFormFactor,
+  type TerminalProfileSpec,
+} from './terminal-standards.js';
 
 export type FrontendFrameworkId =
   | 'auto'
@@ -15,6 +21,11 @@ export type FrontendFrameworkId =
   | 'astro-islands'
   | 'svelte-kit'
   | 'expo-rn'
+  | 'taro-miniprogram'
+  | 'uniapp-miniprogram'
+  | 'flutter-mobile'
+  | 'ios-swiftui'
+  | 'android-compose'
   | 'none';
 
 export type BackendFrameworkId =
@@ -153,7 +164,67 @@ export const FRONTEND_FRAMEWORKS: readonly FrameworkOptionMeta<Exclude<FrontendF
     moduleLayout:
       '`app/src/domain/`、`app/src/api-client.ts`、`app/src/state.ts`、`app/src/components/`、`app/src/screens/`',
     abstractionRule:
-      '统一 44pt 触控热区与 SafeArea 适配，网络请求与离线状态通过独立适配器隔离',
+      '统一 44pt 触控热区与 SafeArea 适配，长列表虚拟化，网络请求与离线状态通过独立适配器隔离，敏感凭据走 SecureStore',
+  },
+  {
+    id: 'taro-miniprogram',
+    name: 'Taro 4 (React/TS) 小程序（微信 / 支付宝 / 抖音）',
+    shortName: 'Taro 小程序',
+    tagline: '主包 <=2MB 分包治理、胶囊按钮避让、差量 setData 与多端小程序编译',
+    bestFor: '微信小程序、支付宝小程序、抖音小程序与多端轻应用',
+    keywords: /微信小程序|支付宝小程序|抖音小程序|小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i,
+    moduleLayout:
+      '`src/app.config.ts`（主包 + `subPackages` 分包 + `tabBar`）、`src/domain/`、`src/adapters/wx-request.ts`、`src/pages/`、`src/subpackages/`、`src/components/`',
+    abstractionRule:
+      '严禁依赖浏览器 DOM/Window API；主包 <=2MB 强制分包与按需注入；顶部导航动态避让微信右上角胶囊；`setData` 仅传最小差量路径',
+  },
+  {
+    id: 'uniapp-miniprogram',
+    name: 'UniApp (Vue 3 + TS) 多端小程序与 H5',
+    shortName: 'UniApp 小程序',
+    tagline: 'Vue 3 `<script setup>` 语法一套代码编译微信小程序 / H5 / App',
+    bestFor: 'Vue 生态微信小程序、多端营销与交易小程序',
+    keywords: /uni-?app|uniapp/i,
+    moduleLayout:
+      '`src/pages.json`（路由与 `subPackages` 分包）、`src/domain/`、`src/services/request.ts`、`src/stores/`、`src/pages/`、`src/components/`',
+    abstractionRule:
+      '全量使用 `uni.*` 跨端 API 适配器，严禁直调浏览器 `window`/`document`；主包 <=2MB 分包并适配状态栏/胶囊/底部安全区',
+  },
+  {
+    id: 'flutter-mobile',
+    name: 'Flutter (Dart) 跨端原生高性能 App',
+    shortName: 'Flutter',
+    tagline: 'Impeller/Skia 自绘 120fps 一致体验、Clean Architecture 与强类型状态管理',
+    bestFor: '高性能视觉一致 iOS / Android 跨端 App',
+    keywords: /\bflutter\b|\bdart\b/i,
+    moduleLayout:
+      '`lib/domain/`（Entities & UseCases）、`lib/data/`（Repositories & Dio Adapters）、`lib/presentation/`（Riverpod/Bloc + Widgets）',
+    abstractionRule:
+      '长列表强制 `ListView.builder` 懒加载，优先 `const` Widget 减少重建，敏感存储走 `flutter_secure_storage`',
+  },
+  {
+    id: 'ios-swiftui',
+    name: '原生 iOS (SwiftUI + Swift Concurrency)',
+    shortName: '原生 iOS',
+    tagline: '严格遵循 Apple HIG、@MainActor 并发安全与 Keychain 硬件级加密',
+    bestFor: '原生 iPhone / iPad 高品质应用',
+    keywords: /原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i,
+    moduleLayout:
+      '`Sources/Domain/`、`Sources/Data/`（URLSession + Keychain）、`Sources/Presentation/`（MVVM `@Observable` ViewModels + SwiftUI Views）',
+    abstractionRule:
+      'UI 更新严格 `@MainActor`，异步采用 `async/await` 结构化并发与 `[weak self]` 防循环引用，凭据只存 Keychain Services',
+  },
+  {
+    id: 'android-compose',
+    name: '原生 Android (Kotlin + Jetpack Compose · Material 3)',
+    shortName: '原生 Android',
+    tagline: 'Material 3 设计语言、StateFlow 单向数据流与 Room + Keystore 安全存储',
+    bestFor: '原生 Android 手机与平板应用',
+    keywords: /原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i,
+    moduleLayout:
+      '`app/src/main/java/.../domain/`、`data/`（Room + EncryptedSharedPreferences）、`ui/`（Compose 无状态组件 + ViewModel StateFlow）',
+    abstractionRule:
+      '遵循 UDF 单向数据流与 State Hoisting，`LazyColumn` 必配稳定 key，适配 Edge-to-Edge WindowInsets 与 R8 混淆',
   },
   {
     id: 'none',
@@ -493,6 +564,8 @@ export interface ResolvedFrameworkPlan {
   database: (typeof DATABASE_CHOICES)[number];
   uiLibrary: UiLibraryOptionMeta;
   cssLibrary: CssLibraryOptionMeta;
+  terminalFormFactor: TerminalFormFactor;
+  terminalProfile: TerminalProfileSpec;
   usesBuiltinUiKit: boolean;
   isStaticMockOnly: boolean;
   inferred: {
@@ -584,10 +657,31 @@ export function resolveFrameworkPlan(params: {
   } else if (targetType === 'api') {
     feId = 'none';
   } else if (targetType === 'mobile') {
-    feId = 'expo-rn';
+    if (/uni-?app|uniapp/i.test(lower)) {
+      feId = 'uniapp-miniprogram';
+    } else if (/小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i.test(lower)) {
+      feId = 'taro-miniprogram';
+    } else if (/\bflutter\b|\bdart\b/i.test(lower)) {
+      feId = 'flutter-mobile';
+    } else if (/原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i.test(lower)) {
+      feId = 'ios-swiftui';
+    } else if (/原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i.test(lower)) {
+      feId = 'android-compose';
+    } else {
+      feId = 'expo-rn';
+    }
   } else {
+    const mobileOnlyIds = new Set([
+      'none',
+      'expo-rn',
+      'taro-miniprogram',
+      'uniapp-miniprogram',
+      'flutter-mobile',
+      'ios-swiftui',
+      'android-compose',
+    ]);
     const matchedFe = FRONTEND_FRAMEWORKS.find(
-      (f) => f.id !== 'none' && f.id !== 'expo-rn' && f.keywords?.test(lower)
+      (f) => !mobileOnlyIds.has(f.id) && f.keywords?.test(lower)
     );
     feId = matchedFe ? matchedFe.id : 'vanilla-esm';
   }
@@ -623,7 +717,15 @@ export function resolveFrameworkPlan(params: {
   if (preferences?.uiLibrary && preferences.uiLibrary !== 'auto') {
     uiId = preferences.uiLibrary;
     uiInferred = false;
-  } else if (feId === 'none' || feId === 'expo-rn') {
+  } else if (
+    feId === 'none' ||
+    feId === 'expo-rn' ||
+    feId === 'taro-miniprogram' ||
+    feId === 'uniapp-miniprogram' ||
+    feId === 'flutter-mobile' ||
+    feId === 'ios-swiftui' ||
+    feId === 'android-compose'
+  ) {
     uiId = 'none';
   } else {
     const matchedUi = UI_LIBRARIES.find((u) => u.keywords?.test(lower));
@@ -675,13 +777,21 @@ export function resolveFrameworkPlan(params: {
   const usesBuiltinUiKit = feId !== 'none' && feId !== 'expo-rn' && uiLibrary.usesBuiltinUiKit;
   const isStaticMockOnly = backend.id === 'static-mock';
 
+  const terminalFormFactor = inferTerminalFormFactor({
+    requirement,
+    targetType,
+    frontendFramework: frontend.id,
+  });
+  const terminalProfile = getTerminalProfileSpec(terminalFormFactor);
+
   const sandboxCompatibilityNote =
     frontend.id === 'vanilla-esm' && (backend.id === 'node-native' || backend.id === 'static-mock')
       ? 'Zero-dependency runtime aligns natively with the pre-scaffolded sandbox scripts (`typecheck`, `test`, `build`, `e2e`, `healthcheck`).'
       : 'Align architecture & module layout to the selected stack while keeping `package.json` verification scripts (`typecheck`, `test`, `build`, `e2e`, `healthcheck`) executable and green inside the workspace sandbox (if external package installation is unavailable in an offline sandbox, keep adapters clean and runnable with local/Node 22 primitives rather than failing on missing registry access).';
 
   const promptBlock = [
-    `Dynamic Framework, CSS Library, UI Library & Modular Architecture Plan:`,
+    `Dynamic Framework, Terminal Form-Factor, CSS/UI Library & Modular Architecture Plan:`,
+    `- Target Terminal: ${terminalProfile.label} (${terminalProfile.shortBadge})`,
     `- Frontend: ${frontend.name} (${feInferred ? 'auto-matched' : 'user-selected'})`,
     `- CSS Styling Library: ${cssLibrary.name} [${cssLibrary.githubRepo}] (${cssInferred ? 'auto-matched' : 'user-selected'})`,
     `- CSS Library Guideline: ${cssLibrary.stylingGuideline}`,
@@ -693,11 +803,13 @@ export function resolveFrameworkPlan(params: {
     `- Frontend Abstraction Rule: ${frontend.abstractionRule}`,
     `- Backend Modular Split: ${backend.moduleLayout}`,
     `- Backend Abstraction Rule: ${backend.abstractionRule}`,
+    `- DB & Table Standards: snake_case tables/columns, mandatory id/created_at/updated_at (+ version/deleted_at where needed), integer cents or DECIMAL (NEVER FLOAT/DOUBLE) for money, UTC timestamps, composite indexes + cursor/keyset pagination (zero N+1 / zero SELECT *), forward-compatible migrations inside ACID transactions.`,
     `- Maintainability & Robustness Invariants: Strictly separate Domain (pure rules/calculations) -> Service/State (use-case orchestration) -> Adapter (HTTP/DB/Mock/Storage) -> UI Components (<=300 lines/file, <=60 lines/fn, zero circular dependencies, explicit error boundaries). ${sandboxCompatibilityNote}`,
   ].join('\n');
 
   const charterBlock = [
-    `### Selected Stack Blueprint (Dynamic Framework, CSS & UI Library Contract)`,
+    `### Selected Stack Blueprint (Dynamic Framework, Terminal, CSS & UI Library Contract)`,
+    `- **Target Terminal**: ${terminalProfile.label}`,
     `- **Frontend**: ${frontend.name} — ${frontend.moduleLayout}`,
     `- **CSS Styling Library**: ${cssLibrary.name} — ${cssLibrary.stylingGuideline}`,
     `- **UI Library & Icons**: ${uiLibrary.name} — ${uiLibrary.componentGuideline}`,
@@ -713,6 +825,8 @@ export function resolveFrameworkPlan(params: {
     database,
     uiLibrary,
     cssLibrary,
+    terminalFormFactor,
+    terminalProfile,
     usesBuiltinUiKit,
     isStaticMockOnly,
     inferred: {

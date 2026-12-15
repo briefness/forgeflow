@@ -227,7 +227,7 @@ async function handleLogout() {
     aria-labelledby="team-auth-title"
     @close="handleClose"
   >
-    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 ff-hairline-b">
       <div>
         <h1 id="team-auth-title" class="text-lg font-semibold tracking-tight">
           团队多用户、RBAC 权限与 API Token
@@ -275,7 +275,7 @@ async function handleLogout() {
         <button
           type="submit"
           :disabled="busy"
-          class="h-10 px-5 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 active:scale-[0.96] transition-[transform,background-color]"
+          class="h-10 px-5 rounded-xl text-sm font-medium ff-btn-primary"
         >
           启用团队多用户模式并初始化管理员
         </button>
@@ -319,7 +319,7 @@ async function handleLogout() {
             <button
               type="submit"
               :disabled="busy"
-              class="h-9 px-4 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 shrink-0"
+              class="h-9 px-4 rounded-xl text-xs font-medium ff-btn-primary shrink-0"
             >
               添加成员
             </button>
@@ -373,7 +373,7 @@ async function handleLogout() {
                 </div>
               </div>
 
-              <div v-if="resetTargetId === u.id" class="flex items-center gap-2 pt-1 border-t border-slate-500/15">
+              <div v-if="resetTargetId === u.id" class="flex items-center gap-2 pt-1 ff-hairline-t">
                 <input
                   v-model="resetPasswordValue"
                   type="password"
@@ -383,7 +383,7 @@ async function handleLogout() {
                 />
                 <button
                   type="button"
-                  class="h-8 px-3 rounded-lg bg-blue-600 text-white text-xs font-semibold shrink-0"
+                  class="h-8 px-3 rounded-lg ff-btn-primary text-xs font-medium shrink-0"
                   @click="handleResetPassword(u.id)"
                 >
                   确认重置
@@ -414,7 +414,7 @@ async function handleLogout() {
             <button
               type="submit"
               :disabled="busy"
-              class="h-9 px-4 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 shrink-0"
+              class="h-9 px-4 rounded-xl text-xs font-medium ff-btn-primary shrink-0"
             >
               生成 Token
             </button>
@@ -431,7 +431,7 @@ async function handleLogout() {
               <code class="flex-1 font-mono text-[11px] break-all select-all">{{ createdTokenPlaintext }}</code>
               <button
                 type="button"
-                class="h-7 px-3 rounded-lg bg-blue-600 text-white text-[11px] font-semibold shrink-0"
+                class="h-7 px-3 rounded-lg ff-btn-primary text-[11px] font-medium shrink-0"
                 @click="copyToken"
               >
                 复制

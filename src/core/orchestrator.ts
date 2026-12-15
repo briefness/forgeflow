@@ -93,6 +93,14 @@ import {
 import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
 import type { LivePreviewInfo, LivePreviewManager } from './preview-manager.js';
 import { getProfileById, recommendProfile } from './profiles/registry.js';
+import { resolveFrameworkPlan } from './profiles/framework-catalog.js';
+import { exportTerminalArchiveBuffer } from './terminal-exporter.js';
+import {
+  isAllowedScreenshotName,
+  parseExternalIncidentPayload as normalizeIncidentPayload,
+  sanitizeHealthPath,
+  sanitizeStartCommand,
+} from './orchestration/incident-parser.js';
 import type { StackProfile } from './profiles/types.js';
 import { evaluateWorkspaceQuality, type QualityScorecard } from './quality-gate.js';
 import {
@@ -356,7 +364,7 @@ export class PipelineOrchestrator extends EventEmitter {
     const id = crypto.randomUUID();
     const slug = slugify(cleanName);
     const workspacePath = path.join(this.workspacesRoot, slug);
-    const maxRepairAttempts = Math.max(1, Math.min(8, Number(input.maxRepairAttempts ?? 3)));
+    const maxRepairAttempts = Math.max(1, Math.min(10, Number(input.maxRepairAttempts ?? 5)));
     const maxBudgetUsd = Math.max(0.1, Math.min(200, Number(input.maxBudgetUsd ?? 5.0)));
     const sandboxImage = validateSandboxImage(input.sandboxImage);
     const customCommands = sanitizeCustomCommands(input.customCommands);
@@ -561,7 +569,7 @@ export class PipelineOrchestrator extends EventEmitter {
       autoHotfixOnIncident: input.autoHotfixOnIncident,
       maxRepairAttempts:
         input.maxRepairAttempts !== undefined
-          ? Math.max(1, Math.min(8, Number(input.maxRepairAttempts)))
+          ? Math.max(1, Math.min(10, Number(input.maxRepairAttempts)))
           : undefined,
       maxBudgetUsd:
         input.maxBudgetUsd !== undefined
@@ -1137,6 +1145,37 @@ export class PipelineOrchestrator extends EventEmitter {
         resolve();
       });
     });
+  }
+
+  async streamTerminalExportArchive(
+    runId: string,
+    res: ServerResponse,
+    securityHeaders: Record<string, string>
+  ): Promise<void> {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    const project = this.db.getProject(run.projectId);
+    if (!project) throw new Error('Project not found');
+    const profile = this.resolveProjectProfile(project);
+    const fwPlan = resolveFrameworkPlan({
+      requirement: project.requirement,
+      targetType: profile.targetType,
+      preferences: project.stackPreferences,
+    });
+    const exported = await exportTerminalArchiveBuffer(project.workspacePath, {
+      projectName: project.name,
+      slug: project.slug,
+      requirement: project.requirement,
+      terminalFormFactor: fwPlan.terminalFormFactor,
+      frontendFramework: fwPlan.frontend.id,
+    });
+    res.writeHead(200, {
+      ...securityHeaders,
+      'content-type': 'application/gzip',
+      'content-disposition': `attachment; filename="${exported.filename}"`,
+      'content-length': String(exported.buffer.length),
+    });
+    res.end(exported.buffer);
   }
 
   startRun(
@@ -2960,6 +2999,12 @@ export class PipelineOrchestrator extends EventEmitter {
             isBrownfield: liveBf.isBrownfield,
             sandboxMode: project.sandboxMode,
             dockerImage: project.sandboxImage,
+            iterationNo: run.iterationNo,
+            terminalFormFactor: resolveFrameworkPlan({
+              requirement: project.requirement,
+              targetType: profile.targetType,
+              preferences: project.stackPreferences,
+            }).terminalFormFactor,
           });
           fs.writeFileSync(
             path.join(project.workspacePath, verifyReportRel),
@@ -3609,11 +3654,12 @@ export class PipelineOrchestrator extends EventEmitter {
     ).length;
     const effectiveSliceMaxAttempts = run.maxRepairAttempts * (1 + humanRepairOverrides);
     const baseRunMaxRepairs = Math.min(
-      8,
-      Math.max(run.maxRepairAttempts + 2, run.maxRepairAttempts * 2)
+      14,
+      Math.max(run.maxRepairAttempts + 4, run.maxRepairAttempts * 2)
     );
     const effectiveRunMaxRepairs =
       baseRunMaxRepairs + humanRepairOverrides * run.maxRepairAttempts;
+    const maxProgressBonusPerSlice = 3;
     const loopGuardLimits = loopGuardApproved
       ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 }
       : undefined;
@@ -3804,16 +3850,36 @@ export class PipelineOrchestrator extends EventEmitter {
         const totalS4RepairsSoFar = this.db
           .listRepairAttempts(run.id)
           .filter((r) => r.sliceId !== 'S5_VERIFY').length;
-        if (
+        const canProgressExtend =
+          attempt > effectiveSliceMaxAttempts &&
+          attempt <= effectiveSliceMaxAttempts + maxProgressBonusPerSlice &&
+          totalS4RepairsSoFar + 1 <= effectiveRunMaxRepairs &&
+          loopGuard.isMakingMonotonicProgress();
+        if (canProgressExtend) {
+          this.recordAudit(
+            run,
+            'repair_budget_auto_extended',
+            'S4_BUILD_HEAL',
+            'orchestrator',
+            `切片 ${slice.id} 处于单调收敛进展（每轮均解决不同错误指纹且无死循环），按进展感知策略自动顺延至第 ${attempt} 轮继续收口（免人工中断）`,
+            {
+              sliceId: slice.id,
+              attempt,
+              baseSliceCap: effectiveSliceMaxAttempts,
+              errorFingerprint: failureFp,
+            }
+          );
+        } else if (
           attempt > effectiveSliceMaxAttempts ||
           totalS4RepairsSoFar + 1 > effectiveRunMaxRepairs
         ) {
           const hitGlobalCap =
-            attempt <= effectiveSliceMaxAttempts &&
+            attempt <= effectiveSliceMaxAttempts + maxProgressBonusPerSlice &&
             totalS4RepairsSoFar + 1 > effectiveRunMaxRepairs;
+          const salientError = extractSalientErrorExcerpt(gateFailure.output, 280);
           const msg = hitGlobalCap
-            ? `本轮流水线累计自动修复已达全局防无限循环上限 (${effectiveRunMaxRepairs} 轮)，已自动熔断转人工介入（当前切片 ${slice.id}，最近报错指纹 ${failureFp}）：${gateFailure.output.slice(0, 260)}`
-            : `切片 ${slice.id} 达到最大自动修复上限 (${effectiveSliceMaxAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${failureFp}：${gateFailure.output.slice(0, 260)}`;
+            ? `本轮流水线累计自动修复已达全局防无限循环上限 (${effectiveRunMaxRepairs} 轮)，已自动熔断转人工介入（当前切片 ${slice.id}，最近报错指纹 ${failureFp}）：${salientError}`
+            : `切片 ${slice.id} 达到最大自动修复上限 (${effectiveSliceMaxAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${failureFp}：${salientError}`;
           this.recordAudit(run, 'circuit_breaker_triggered', 'S4_BUILD_HEAL', 'orchestrator', msg, {
             sliceId: slice.id,
             gateLayer: gateFailure.layer,
@@ -4602,90 +4668,4 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 }
 
-function normalizeIncidentPayload(raw: Record<string, unknown>): {
-  source: IncidentSource;
-  severity: IncidentSeverity;
-  title: string;
-  errorDetail: string;
-  reportedBy: string;
-} {
-  // 1. Prometheus Alertmanager Webhook format
-  if (Array.isArray(raw.alerts) && raw.alerts.length > 0) {
-    const first = raw.alerts[0] as {
-      labels?: Record<string, string>;
-      annotations?: Record<string, string>;
-    };
-    const sev = String(first.labels?.severity ?? 'critical').toLowerCase();
-    return {
-      source: 'alertmanager',
-      severity: sev === 'warning' || sev === 'medium' ? 'medium' : sev === 'high' ? 'high' : 'critical',
-      title:
-        first.annotations?.summary ||
-        first.labels?.alertname ||
-        'Prometheus Alertmanager 生产告警',
-      errorDetail:
-        first.annotations?.description || JSON.stringify(first.labels ?? raw.alerts[0]),
-      reportedBy: 'alertmanager-webhook',
-    };
-  }
-
-  // 2. Sentry Webhook format
-  if (raw.data && typeof raw.data === 'object' && 'issue' in (raw.data as Record<string, unknown>)) {
-    const issue = (raw.data as { issue?: Record<string, unknown> }).issue ?? {};
-    const level = String(issue.level ?? 'error').toLowerCase();
-    return {
-      source: 'sentry',
-      severity: level === 'fatal' ? 'critical' : level === 'warning' ? 'medium' : 'high',
-      title: String(issue.title ?? 'Sentry 线上异常事件'),
-      errorDetail: String(issue.culprit ?? issue.permalink ?? JSON.stringify(issue).slice(0, 800)),
-      reportedBy: 'sentry-webhook',
-    };
-  }
-
-  // 3. Direct ForgeFlow / Manual / Generic Webhook format
-  const rawSource = String(raw.source ?? 'manual');
-  const source: IncidentSource = ['watchdog', 'sentry', 'alertmanager', 'webhook', 'manual'].includes(
-    rawSource
-  )
-    ? (rawSource as IncidentSource)
-    : 'webhook';
-  const rawSev = String(raw.severity ?? 'high').toLowerCase();
-  const severity: IncidentSeverity = ['critical', 'high', 'medium'].includes(rawSev)
-    ? (rawSev as IncidentSeverity)
-    : 'high';
-  const title = String(raw.title ?? '').trim();
-  const errorDetail = String(raw.errorDetail ?? raw.message ?? '').trim();
-  if (!title) {
-    throw new Error('事故标题不能为空');
-  }
-  return {
-    source,
-    severity,
-    title,
-    errorDetail: errorDetail || title,
-    reportedBy: String(raw.reportedBy ?? 'human-operator'),
-  };
-}
-
-function sanitizeStartCommand(raw: string): string {
-  const clean = raw.trim();
-  if (/[\r\n\0]/.test(clean) || clean.length > 400) {
-    throw new Error('自定义启动命令 (appStartCommand) 不合法（禁止换行/空字节且长度 <= 400）');
-  }
-  return clean;
-}
-
-function sanitizeHealthPath(raw: string): string {
-  const clean = raw.trim();
-  if (!clean.startsWith('/') || /[\s\r\n\0]/.test(clean) || clean.includes('..')) {
-    throw new Error('自定义健康检查路径 (appHealthPath) 必须以 "/" 开头且不含空白或路径穿越');
-  }
-  return clean;
-}
-
-const ALLOWED_SCREENSHOT_RE =
-  /^(?:web-desktop-screenshot|web-mobile-screenshot|mobile-device-screenshot|design-prototype-preview|(?:scenario|failure)-[a-zA-Z0-9_-]{1,64})\.png$/;
-
-function isAllowedScreenshotName(name: string): boolean {
-  return ALLOWED_SCREENSHOT_RE.test(name);
-}
+// Incident payload normalization & command/screenshot sanitizers extracted to `src/core/orchestration/incident-parser.ts`

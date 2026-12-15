@@ -220,7 +220,7 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     });
     expect(s1Prompt).toContain('P0 FIRST-PRIORITY LAW');
     expect(s1Prompt).toContain('Dynamic Stack: Vue 3 + Tailwind v4 + shadcn-vue + Hono + PostgreSQL');
-    expect(s1Prompt).toContain('Dynamic Framework, CSS Library, UI Library & Modular Architecture Plan');
+    expect(s1Prompt).toContain('Dynamic Framework, Terminal Form-Factor, CSS/UI Library & Modular Architecture Plan');
     expect(charter).toContain('P0 FIRST-PRIORITY LAW: Performance & Security Above All Else');
 
     const s4StaticPrompt = buildStagePrompt({
@@ -1065,9 +1065,9 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       profile: webFullstackProfile,
       workspacePath: ws,
     });
-    expect(s2CreativePrompt).toContain('NON-MASKING VISUAL EFFECTS LAW');
-    expect(s2CreativePrompt).toContain('ZERO-BOILERPLATE & FOUR VISUAL-INTEGRITY RED LINES');
-    expect(s2CreativePrompt).toContain('BESPOKE FIRST-PRINCIPLES ART DIRECTION');
+    expect(s2CreativePrompt).toContain('NON-MASKING & ZERO-BOILERPLATE');
+    expect(s2CreativePrompt).toContain('ZERO-BOILERPLATE');
+    expect(s2CreativePrompt).toContain('BESPOKE ART DIRECTION');
     expect(s2CreativePrompt.length).toBeLessThan(9500);
   });
 
@@ -1386,6 +1386,334 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(glslCheck.hasFatalSyntaxOrTagError).toBe(true);
     expect(glslCheck.violations.some((v) => v.includes('createShader'))).toBe(true);
     expect(glslCheck.violations.some((v) => v.includes('.innerHTML'))).toBe(true);
+
+    //    (e) Rejects leaked debug prototype state-switcher bars ("正常 / 骨架加载 / 空态 / 离线错误")
+    const devbarProto =
+      '<!doctype html><html><body><div class="devbar"><button>正常</button><button>骨架加载</button><button>空态</button><button>离线错误</button></div></body></html>';
+    const devbarCheck = inspectPrototypeStaticIntegrity(devbarProto);
+    expect(devbarCheck.violations.some((v) => v.includes('调试状态切换栏'))).toBe(true);
+
+    //    (f) Terminal-aware routing, S2 design contract, and per-layer engineering & DB/table standards
+    const miniPlan = resolveFrameworkPlan({
+      requirement: '做一个点餐微信小程序，支持扫码点单与会员积分',
+      targetType: 'mobile',
+    });
+    expect(miniPlan.frontend.id).toBe('taro-miniprogram');
+    expect(miniPlan.terminalFormFactor).toBe('miniprogram');
+    expect(miniPlan.terminalProfile.hasWechatCapsule).toBe(true);
+    expect(miniPlan.terminalProfile.defaultPreviewViewport).toBe('mobile');
+
+    const iosPlan = resolveFrameworkPlan({
+      requirement: '做一个原生 iOS SwiftUI 记账应用',
+      targetType: 'mobile',
+    });
+    expect(iosPlan.frontend.id).toBe('ios-swiftui');
+    expect(iosPlan.terminalFormFactor).toBe('native-ios');
+
+    const androidPlan = resolveFrameworkPlan({
+      requirement: '做一个原生 Android Jetpack Compose 健身追踪应用',
+      targetType: 'mobile',
+    });
+    expect(androidPlan.frontend.id).toBe('android-compose');
+    expect(androidPlan.terminalFormFactor).toBe('native-android');
+
+    const miniBrief = compileBespokeDesignBrief({
+      projectName: '茶屿点单小程序',
+      requirement: '做一个点餐微信小程序',
+      workspacePath: liftWs,
+      terminalFormFactor: miniPlan.terminalFormFactor,
+      usesBuiltinUiKit: false,
+      uiLibraryName: '无内置 UI',
+      cssLibraryName: 'Open Props',
+      cssLibraryShortName: 'Open Props',
+    });
+    expect(miniBrief.promptBlock).toContain('MINI-PROGRAM TERMINAL FORM FACTOR');
+    expect(miniBrief.promptBlock).toContain('padding-right: 104px');
+    expect(miniBrief.promptBlock.length).toBeLessThan(8500);
+
+    const miniCharter = buildProjectAgentsCharter(
+      {
+        projectName: '茶屿点单小程序',
+        slug: 'tea-mini',
+        requirement: '做一个点餐微信小程序，支持订单与积分表',
+      },
+      'mobile'
+    );
+    expect(miniCharter).toContain('主包体积严格 <= 2MB');
+    expect(miniCharter).toContain('数据库与表结构设计规范');
+    expect(miniCharter).toContain('DECIMAL(18,8)');
+  });
+
+  it('exports compilable MiniProgram/iOS/Android/Flutter terminal bundles and guards cross-iteration DB/API drift', async () => {
+    const { buildTerminalExportFiles, exportTerminalArchiveBuffer } = await import(
+      '../src/core/terminal-exporter.js'
+    );
+    const { auditIterationArchitectureDrift } = await import('../src/core/iteration-drift.js');
+
+    // 1. Mini-Program (Taro) bundle
+    const taroBundle = buildTerminalExportFiles({
+      projectName: '茶屿点单',
+      slug: 'tea-order',
+      requirement: '点餐微信小程序',
+      terminalFormFactor: 'miniprogram',
+      frontendFramework: 'taro-miniprogram',
+      schemaSql: 'CREATE TABLE orders (id TEXT PRIMARY KEY, amount_cents INTEGER NOT NULL, created_at TEXT NOT NULL);',
+    });
+    expect(taroBundle.files.some((f) => f.path === 'project.config.json')).toBe(true);
+    expect(taroBundle.files.some((f) => f.path === 'src/app.config.ts' && f.content.includes('subPackages'))).toBe(true);
+    expect(taroBundle.files.some((f) => f.path === 'src/hooks/useCapsuleMetrics.ts')).toBe(true);
+    expect(taroBundle.files.some((f) => f.path === 'docs/schema.sql')).toBe(true);
+
+    // 2. Native iOS SwiftUI & Native Android Compose bundles
+    const iosBundle = buildTerminalExportFiles({
+      projectName: 'Vault iOS',
+      slug: 'vault-ios',
+      requirement: '原生 iOS 钱包',
+      terminalFormFactor: 'native-ios',
+      frontendFramework: 'ios-swiftui',
+    });
+    expect(iosBundle.files.some((f) => f.path === 'Package.swift')).toBe(true);
+    expect(iosBundle.files.some((f) => f.path === 'Sources/Data/KeychainStore.swift')).toBe(true);
+
+    const androidBundle = buildTerminalExportFiles({
+      projectName: 'Vault Android',
+      slug: 'vault-android',
+      requirement: '原生 Android 钱包',
+      terminalFormFactor: 'native-android',
+      frontendFramework: 'android-compose',
+    });
+    expect(androidBundle.files.some((f) => f.path === 'app/build.gradle.kts')).toBe(true);
+    expect(
+      androidBundle.files.some(
+        (f) => f.path === 'app/src/main/res/xml/network_security_config.xml' && f.content.includes('cleartextTrafficPermitted="false"')
+      )
+    ).toBe(true);
+
+    // 3. Real .tar.gz archive export
+    const exportWs = createTempDir('ff-term-export-ws-');
+    fs.mkdirSync(path.join(exportWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(exportWs, '.pipeline/schema.sql'),
+      'CREATE TABLE orders (id TEXT PRIMARY KEY, total_cents INTEGER NOT NULL, created_at TEXT NOT NULL);\n',
+      'utf8'
+    );
+    const archived = await exportTerminalArchiveBuffer(exportWs, {
+      projectName: '茶屿点单',
+      slug: 'tea-order',
+      requirement: '点餐微信小程序',
+      terminalFormFactor: 'miniprogram',
+      frontendFramework: 'taro-miniprogram',
+    });
+    expect(archived.filename).toBe('tea-order-miniprogram.tar.gz');
+    expect(archived.buffer.length).toBeGreaterThan(200);
+
+    // 4. Cross-Iteration DB/API Drift Guard:
+    //    (a) Catches FLOAT money violation on v1
+    const driftWs = createTempDir('ff-drift-guard-');
+    fs.mkdirSync(path.join(driftWs, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(driftWs, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(driftWs, '.pipeline/schema.sql'),
+      'CREATE TABLE orders (id TEXT PRIMARY KEY, total_amount FLOAT NOT NULL, created_at TEXT NOT NULL);\n',
+      'utf8'
+    );
+    const floatFail = auditIterationArchitectureDrift(driftWs, { iterationNo: 1, persistBaselineOnPass: true });
+    expect(floatFail.passed).toBe(false);
+    expect(floatFail.findings.some((f) => f.rule === 'DB_FLOAT_MONEY_FORBIDDEN')).toBe(true);
+
+    //    (b) Clean v1 passes and persists baseline
+    fs.writeFileSync(
+      path.join(driftWs, '.pipeline/schema.sql'),
+      'CREATE TABLE orders (id TEXT PRIMARY KEY, total_cents INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(driftWs, 'src/server.mjs'),
+      "app.get('/api/health', h); app.get('/api/orders', list); app.post('/api/orders', create);\n",
+      'utf8'
+    );
+    const v1Pass = auditIterationArchitectureDrift(driftWs, { iterationNo: 1, persistBaselineOnPass: true });
+    expect(v1Pass.passed).toBe(true);
+    expect(v1Pass.currentTableCount).toBe(1);
+    expect(v1Pass.currentRouteCount).toBe(3);
+
+    //    (c) v2 breaking regression (dropped column + removed route) is hard-blocked!
+    fs.writeFileSync(
+      path.join(driftWs, '.pipeline/schema.sql'),
+      'CREATE TABLE orders (id TEXT PRIMARY KEY, total_cents INTEGER NOT NULL, created_at TEXT NOT NULL);\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(driftWs, 'src/server.mjs'),
+      "app.get('/api/health', h); app.post('/api/orders', create);\n",
+      'utf8'
+    );
+    const v2Break = auditIterationArchitectureDrift(driftWs, { iterationNo: 2, persistBaselineOnPass: true });
+    expect(v2Break.passed).toBe(false);
+    expect(v2Break.findings.some((f) => f.rule === 'SCHEMA_BREAKING_COLUMN_DROPPED')).toBe(true);
+    expect(v2Break.findings.some((f) => f.rule === 'API_BREAKING_ROUTE_REMOVED')).toBe(true);
+  });
+
+  it('verifies Phase A-D world-class upgrades: Tool-Use agent tools, domain-wired Vite/Native export, hardened Docker sandbox, Postgres DDL, and OTel/Prometheus telemetry', async () => {
+    const { executeWorkspaceTool } = await import('../src/core/runners/tool-agent-loop.js');
+    const { buildTerminalExportFiles } = await import('../src/core/terminal-exporter.js');
+    const { buildHardenedDockerRunArgs } = await import('../src/core/sandbox.js');
+    const { buildControlPlanePostgresSchema, resolveControlPlaneStorageConfig } = await import(
+      '../src/core/storage-port.js'
+    );
+    const { formatPrometheusMetrics, startTelemetrySpan } = await import('../src/core/telemetry.js');
+
+    // Phase A: Tool-Use workspace tools (read, search, surgical edit, path-jail & lock enforcement)
+    const toolWs = createTempDir('ff-tool-agent-');
+    fs.mkdirSync(path.join(toolWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(toolWs, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(toolWs, 'src/app.mjs'), 'export const VERSION = "v1";\n', 'utf8');
+    fs.writeFileSync(path.join(toolWs, 'tests/locked.test.mjs'), '// locked\n', 'utf8');
+    const written = new Set<string>();
+    const skipped = new Set<string>();
+    const ctx = {
+      lockedFiles: new Set(['tests/locked.test.mjs']),
+      filesWritten: written,
+      skippedReadonlyFiles: skipped,
+    };
+    const listed = await executeWorkspaceTool(toolWs, 'list_files', {}, ctx);
+    expect(listed).toContain('src/app.mjs');
+    const found = await executeWorkspaceTool(toolWs, 'search_code', { query: 'VERSION' }, ctx);
+    expect(found).toContain('src/app.mjs:1');
+    const edited = await executeWorkspaceTool(
+      toolWs,
+      'edit_file',
+      { path: 'src/app.mjs', target: '"v1"', replacement: '"v2"' },
+      ctx
+    );
+    expect(edited).toContain('OK:');
+    expect(fs.readFileSync(path.join(toolWs, 'src/app.mjs'), 'utf8')).toContain('"v2"');
+    const blockedLock = await executeWorkspaceTool(
+      toolWs,
+      'write_file',
+      { path: 'tests/locked.test.mjs', content: '// tampered' },
+      ctx
+    );
+    expect(blockedLock).toContain('BLOCKED:');
+    const blockedTraversal = await executeWorkspaceTool(
+      toolWs,
+      'read_file',
+      { path: '../../etc/passwd' },
+      ctx
+    );
+    expect(blockedTraversal).toContain('Path traversal rejected');
+
+    // Phase C: Domain-wired Vite React/Vue + Native Swift/Kotlin models from real SQL tables
+    const reactBundle = buildTerminalExportFiles({
+      projectName: 'Nova Console',
+      slug: 'nova-console',
+      requirement: 'React 管理后台',
+      terminalFormFactor: 'web',
+      frontendFramework: 'react-vite',
+      tables: { orders: { columns: { id: 'TEXT', total_cents: 'INTEGER', created_at: 'TEXT' } } },
+      apiRoutes: ['GET /api/health', 'GET /api/orders', 'POST /api/orders'],
+    });
+    expect(reactBundle.files.some((f) => f.path === 'vite.config.ts')).toBe(true);
+    expect(
+      reactBundle.files.some(
+        (f) => f.path === 'src/domain/models.ts' && f.content.includes('export interface OrdersRecord')
+      )
+    ).toBe(true);
+    expect(
+      reactBundle.files.some(
+        (f) => f.path === 'src/api/client.ts' && f.content.includes('POST /api/orders')
+      )
+    ).toBe(true);
+
+    // Phase D: Hardened Docker sandbox, PostgreSQL 16 control-plane port, OTel & Prometheus
+    const dockerArgs = buildHardenedDockerRunArgs({
+      cwd: toolWs,
+      command: 'npm test',
+      image: 'node:22-alpine',
+      env: {},
+    });
+    expect(dockerArgs).toContain('--network=none');
+    expect(dockerArgs).toContain('--read-only');
+    expect(dockerArgs).toContain('--cap-drop=ALL');
+    expect(dockerArgs).toContain('--security-opt=no-new-privileges:true');
+
+    const pgCfg = resolveControlPlaneStorageConfig({
+      FORGEFLOW_DATABASE_URL: 'postgresql://admin:secret@db.internal:5432/forgeflow',
+    });
+    expect(pgCfg.driver).toBe('postgresql');
+    expect(pgCfg.redactedTarget).toBe('postgresql://db.internal:5432/forgeflow');
+    expect(pgCfg.redactedTarget).not.toContain('secret');
+    expect(buildControlPlanePostgresSchema()).toContain('CREATE TABLE IF NOT EXISTS pipeline_runs');
+
+    const span = startTelemetrySpan('S4_BUILD_HEAL', { project: 'nova' });
+    const ended = span.end('ok');
+    expect(ended.traceId).toHaveLength(32);
+    const metricsText = formatPrometheusMetrics();
+    expect(metricsText).toContain('forgeflow_spans_recorded_total');
+    expect(metricsText).toContain('forgeflow_storage_driver');
+
+    // Async PostgreSQL Control-Plane Adapter (parameterized cursor pagination, schema bootstrap & readiness)
+    const { createPostgresControlPlaneAdapter } = await import('../src/core/postgres-adapter.js');
+    const executedSql: { text: string; values?: unknown[] }[] = [];
+    const pgAdapter = await createPostgresControlPlaneAdapter({
+      env: { FORGEFLOW_DATABASE_URL: 'postgresql://u:p@pg.internal:5432/ff' },
+      injectedPool: {
+        async query(text, values) {
+          executedSql.push({ text, values });
+          return { rows: [{ id: 'p-1', name: 'Cloud App' }] as never[] };
+        },
+        async end() {},
+      },
+    });
+    await pgAdapter.bootstrapSchema();
+    const ready = await pgAdapter.checkReadiness();
+    expect(ready.driver).toBe('postgresql');
+    expect(ready.connected).toBe(true);
+    const cursorRows = await pgAdapter.listProjectsCursor({
+      limit: 10,
+      cursorCreatedAt: '2026-01-01T00:00:00Z',
+      cursorId: 'p-9',
+    });
+    expect(cursorRows).toHaveLength(1);
+    expect(executedSql.some((q) => q.text.includes('WHERE (created_at, id) < ($1::timestamptz, $2)'))).toBe(true);
+    await pgAdapter.appendAuditEvent({
+      runId: 'run-1',
+      eventType: 'stage_done',
+      actor: 'orchestrator',
+      message: 'ok',
+      metadata: { stage: 'S5' },
+    });
+    expect(executedSql.some((q) => q.text.includes('INSERT INTO audit_events'))).toBe(true);
+    await pgAdapter.close();
+
+    // Synthesized interactive CRUD screens for Taro Mini-Program, SwiftUI iOS, Compose Android, and React Vite
+    const taroInteractive = buildTerminalExportFiles({
+      projectName: '茶屿点单',
+      slug: 'tea-order',
+      requirement: '点餐微信小程序',
+      terminalFormFactor: 'miniprogram',
+      frontendFramework: 'taro-miniprogram',
+      tables: { orders: { columns: { id: 'TEXT', title: 'TEXT', total_cents: 'INTEGER' } } },
+      apiRoutes: ['GET /api/orders', 'POST /api/orders'],
+      tokensCss: ':root { --color-primary: #10b981; --color-bg: #07130f; }',
+    });
+    const taroPage = taroInteractive.files.find((f) => f.path === 'src/pages/index/index.tsx')!;
+    expect(taroPage.content).toContain('/api/orders');
+    expect(taroPage.content).toContain('handleCreate');
+    expect(taroPage.content).toContain('#10b981');
+
+    const swiftInteractive = buildTerminalExportFiles({
+      projectName: 'Vault iOS',
+      slug: 'vault-ios',
+      requirement: '原生 iOS',
+      terminalFormFactor: 'native-ios',
+      frontendFramework: 'ios-swiftui',
+      tables: { wallets: { columns: { id: 'TEXT', title: 'TEXT' } } },
+      apiRoutes: ['GET /api/wallets'],
+    });
+    const swiftView = swiftInteractive.files.find((f) => f.path === 'Sources/Presentation/HomeView.swift')!;
+    expect(swiftView.content).toContain('.searchable(');
+    expect(swiftView.content).toContain('/api/wallets');
   });
 
   it('strips CORP same-site on sandboxed LivePreviewManager assets and promotes S2 design 1:1 for mobile-expo', async () => {
@@ -1484,5 +1812,97 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
+  });
+
+  it('breaks repetitive 3D clichés via 6 distinct Apple/Editorial/Linear choreography signatures and auto-inlines Apple motion primitives', () => {
+    const parentDir = createTempDir('ff-choreo-root-');
+    const ws1 = path.join(parentDir, 'apple-launch');
+    const ws2 = path.join(parentDir, 'cafe-editorial');
+    const ws3 = path.join(parentDir, 'linear-app');
+    const ws4 = path.join(parentDir, 'miniprogram-app');
+    const ws5 = path.join(parentDir, 'explicit-3d-art');
+    [ws1, ws2, ws3, ws4, ws5].forEach((d) => fs.mkdirSync(path.join(d, '.pipeline'), { recursive: true }));
+
+    // 1. Apple flagship product launch -> apple-keynote, ZERO WebGL shader, Apple Studio Porcelain palette
+    const appleBrief = compileBespokeDesignBrief({
+      projectName: 'Aura Pro 耳机',
+      requirement: '做一个苹果风格的旗舰降噪耳机官网，追求极简高级动画和沉浸浏览体验',
+      workspacePath: ws1,
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI',
+      cssLibraryName: 'Vanilla CSS',
+      cssLibraryShortName: 'CSS',
+    });
+    expect(appleBrief.choreographySignature).toBe('apple-keynote');
+    expect(appleBrief.recommendedShader).toBe('none');
+    expect(appleBrief.inspirationSeed.id).toBe('apple-studio-porcelain');
+    expect(appleBrief.promptBlock).toContain('ANTI-CLICHÉ 3D GUARD');
+    expect(appleBrief.promptBlock).toContain('[data-ff-scroll-scale]');
+    expect(appleBrief.promptBlock).toContain('[data-ff-text-scrub]');
+
+    // 2. Editorial cafe/architecture brand -> editorial-monograph, ZERO WebGL shader
+    const cafeBrief = compileBespokeDesignBrief({
+      projectName: '山海手冲咖啡馆',
+      requirement: '做一个高奢人文美学手冲咖啡品牌官网，支持豆单筛选和在线品鉴预约',
+      workspacePath: ws2,
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI',
+      cssLibraryName: 'Vanilla CSS',
+      cssLibraryShortName: 'CSS',
+    });
+    expect(cafeBrief.choreographySignature).toBe('editorial-monograph');
+    expect(cafeBrief.recommendedShader).toBe('none');
+    expect(cafeBrief.promptBlock).toContain('[data-ff-curtain]');
+
+    // 3. Linear/SaaS workbench -> linear-precision-craft, ZERO WebGL shader
+    const linearBrief = compileBespokeDesignBrief({
+      projectName: '北辰协作看板',
+      requirement: '做一个 Linear 风格的极简敏捷任务看板与协作工作台',
+      workspacePath: ws3,
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI',
+      cssLibraryName: 'Vanilla CSS',
+      cssLibraryShortName: 'CSS',
+    });
+    expect(linearBrief.choreographySignature).toBe('linear-precision-craft');
+    expect(linearBrief.recommendedShader).toBe('none');
+    expect(linearBrief.inspirationSeed.id).toBe('linear-pure-graphite');
+
+    // 4. Mini-Program -> tactile-spring-native, ZERO WebGL shader
+    const miniBrief = compileBespokeDesignBrief({
+      projectName: '茶屿小程序',
+      requirement: '做一个极简茶饮点单微信小程序',
+      workspacePath: ws4,
+      terminalFormFactor: 'miniprogram',
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI',
+      cssLibraryName: 'Vanilla CSS',
+      cssLibraryShortName: 'CSS',
+    });
+    expect(miniBrief.choreographySignature).toBe('tactile-spring-native');
+    expect(miniBrief.recommendedShader).toBe('none');
+
+    // 5. Explicit 3D/WebGL request STILL unlocks spatial-webgl-sculpt cleanly
+    const webglBrief = compileBespokeDesignBrief({
+      projectName: 'Lumina 3D 展厅',
+      requirement: '做一个带交互式 3D WebGL 液态雕塑的创意艺术展厅网站',
+      workspacePath: ws5,
+      usesBuiltinUiKit: true,
+      uiLibraryName: 'ForgeFlow UI',
+      cssLibraryName: 'Vanilla CSS',
+      cssLibraryShortName: 'CSS',
+    });
+    expect(webglBrief.choreographySignature).toBe('spatial-webgl-sculpt');
+    expect(webglBrief.recommendedShader).not.toBe('none');
+
+    // 6. Auto-inlining motion-kit CSS/JS works for prototypes using ONLY the new Apple/Editorial primitives
+    const prepared = prepareSandboxedPrototypeHtml(
+      ws1,
+      '<!doctype html><html><head><title>Apple Demo</title></head><body><section data-ff-scroll-scale><p data-ff-text-scrub>Crafted with silence and precision.</p><svg data-ff-svg-draw><path d="M0 0 L100 100"/></svg></section></body></html>'
+    );
+    expect(prepared).toContain('id="ff-motion-kit-css"');
+    expect(prepared).toContain('mountEditorialChoreography');
+    expect(prepared).toContain('SPRING_PRESETS');
+    expect(prepared).toContain('[data-ff-scroll-scale]');
   });
 });

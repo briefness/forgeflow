@@ -111,7 +111,7 @@ function incidentStatusLabel(status: string): string {
             v-if="canWrite && selectedProject?.productionUrl"
             type="button"
             :disabled="actionBusy"
-            class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 shrink-0"
+            class="h-9 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50 shrink-0"
             @click="emit('probeProduction')"
           >
             立即探测
@@ -226,7 +226,7 @@ function incidentStatusLabel(status: string): string {
           <button
             type="submit"
             :disabled="actionBusy"
-            class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
+            class="h-9 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50"
           >
             + 添加开关
           </button>
@@ -287,7 +287,7 @@ function incidentStatusLabel(status: string): string {
             <button
               type="submit"
               :disabled="actionBusy"
-              class="h-9 px-3.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
+              class="h-9 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50"
             >
               + 沉淀铁律
             </button>
@@ -447,7 +447,7 @@ function incidentStatusLabel(status: string): string {
             v-if="inc.status !== 'hotfix_running'"
             type="button"
             :disabled="actionBusy"
-            class="h-8 px-3 rounded-lg font-semibold text-white bg-blue-600 hover:bg-blue-500"
+            class="h-8 px-3 rounded-lg font-medium ff-btn-primary"
             @click="emit('startHotfix', inc.id)"
           >
             一键发起 AI 热修（含回归测试锁）

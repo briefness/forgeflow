@@ -646,18 +646,95 @@ html [data-ff-kinetic-text].is-revealed .ff-k-chunk {
   opacity: 1;
 }
 
+/* 7. Apple Keynote & Editorial Choreography Primitives (100% GPU-Composited, Zero 3D Cliché) */
+/* 7a. Apple.com Scroll-Scrubbed Showcase Stage ([data-ff-scroll-scale]) */
+[data-ff-scroll-scale] {
+  transform: translate3d(0, var(--ff-ss-y, 0px), 0) scale(var(--ff-ss-scale, 1));
+  transform-origin: center top;
+  will-change: transform;
+}
+[data-ff-scroll-scale] [data-ff-scroll-media] {
+  transform: scale(var(--ff-ss-media, 1));
+  transition: transform 80ms linear;
+}
+
+/* 7b. Editorial Aperture Curtain Unveil ([data-ff-curtain]) */
+html.ff-motion-ready [data-ff-curtain]:not(.is-revealed) {
+  clip-path: inset(12% 0 0 0 round var(--ff-curtain-r, 16px));
+  opacity: 0;
+  transform: translate3d(0, 18px, 0) scale(0.985);
+}
+[data-ff-curtain] {
+  transition:
+    clip-path 720ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 540ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 720ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+html [data-ff-curtain].is-revealed {
+  clip-path: inset(0 0 0 0 round var(--ff-curtain-r, 16px)) !important;
+  opacity: 1 !important;
+  transform: translate3d(0, 0, 0) scale(1) !important;
+}
+
+/* 7c. Apple Keynote Scroll-Illuminated Manifesto ([data-ff-text-scrub]) */
+.ff-scrub-seg {
+  opacity: var(--ff-seg-o, 1);
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 7d. Stripe / Apple Precision SVG Path Draw ([data-ff-svg-draw]) */
+html.ff-motion-ready [data-ff-svg-draw]:not(.is-revealed) [data-ff-draw-len] {
+  stroke-dashoffset: var(--ff-draw-len);
+}
+[data-ff-svg-draw] [data-ff-draw-len] {
+  transition: stroke-dashoffset 960ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: calc(var(--ff-draw-idx, 0) * 90ms);
+}
+html [data-ff-svg-draw].is-revealed [data-ff-draw-len] {
+  stroke-dashoffset: 0 !important;
+}
+
+/* 7e. macOS / Rauno.me Proximity Magnification Dock ([data-ff-dock]) */
+[data-ff-dock] {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+[data-ff-dock-item] {
+  transform: translate3d(0, var(--ff-dock-y, 0px), 0) scale(var(--ff-dock-scale, 1));
+  transform-origin: bottom center;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-ff-dock]:hover [data-ff-dock-item] {
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html.ff-motion-ready [data-ff-reveal]:not(.is-revealed),
   [data-ff-reveal],
   html.ff-motion-ready [data-ff-text-reveal]:not(.is-revealed),
   [data-ff-text-reveal],
   html.ff-motion-ready [data-ff-blur-in]:not(.is-revealed),
-  [data-ff-blur-in] {
+  [data-ff-blur-in],
+  html.ff-motion-ready [data-ff-curtain]:not(.is-revealed),
+  [data-ff-curtain] {
     opacity: 1 !important;
     transform: none !important;
     filter: none !important;
+    clip-path: none !important;
     transition: none !important;
   }
+  .ff-scrub-seg {
+    opacity: 1 !important;
+    transition: none !important;
+  }
+  [data-ff-svg-draw] [data-ff-draw-len] {
+    stroke-dashoffset: 0 !important;
+    transition: none !important;
+  }
+  [data-ff-scroll-scale],
+  [data-ff-scroll-scale] [data-ff-scroll-media],
+  [data-ff-dock-item],
   [data-ff-spotlight],
   [data-ff-spotlight]::before,
   [data-ff-glow-border]::after,

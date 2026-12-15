@@ -15,12 +15,22 @@ import type {
   UpdateProjectInput,
 } from '../../src/core/types.js';
 import { resolveFrameworkPlan } from '../../src/core/profiles/framework-catalog.js';
+import {
+  getTerminalProfileSpec,
+  isMobileLikeTerminal,
+  type TerminalFormFactor,
+} from '../../src/core/profiles/terminal-standards.js';
 import type { AuthStatePayload, MetaPayload } from './lib/api.js';
 import { api } from './lib/api.js';
 import { parseMarkdownBlocks } from './lib/markdown.js';
+import CodeExplorerPane from './components/CodeExplorerPane.vue';
+import CommandPaletteModal from './components/CommandPaletteModal.vue';
+import ConfirmDialog from './components/ConfirmDialog.vue';
 import CreateProjectModal from './components/CreateProjectModal.vue';
 import DesignStudioModal, { type DesignStudioTab } from './components/DesignStudioModal.vue';
 import GateBanner from './components/GateBanner.vue';
+import LaunchpadComposer from './components/LaunchpadComposer.vue';
+import LiveActivityPane from './components/LiveActivityPane.vue';
 import OpsPanel from './components/OpsPanel.vue';
 import ProjectSettingsModal from './components/ProjectSettingsModal.vue';
 import QualityVerificationPanel from './components/QualityVerificationPanel.vue';
@@ -294,6 +304,21 @@ const latestLiveActivityLine = computed(() => {
     : 'AI 引擎与沙箱流水线正在执行当前阶段...';
 });
 
+const activeTerminalFormFactor = computed<TerminalFormFactor>(() => {
+  const p = selectedProject.value;
+  if (!p) return 'web';
+  const profileId = p.resolvedProfileId || p.requestedProfileId || '';
+  const targetType: TargetType =
+    profileId === 'mobile-expo' ? 'mobile' : profileId === 'api-service' ? 'api' : 'web';
+  return resolveFrameworkPlan({
+    requirement: p.requirement,
+    targetType,
+    preferences: p.stackPreferences,
+  }).terminalFormFactor;
+});
+const activeTerminalSpec = computed(() => getTerminalProfileSpec(activeTerminalFormFactor.value));
+const isMobileTerminalPreview = computed(() => isMobileLikeTerminal(activeTerminalFormFactor.value));
+
 const isMarkdownFile = computed(() =>
   Boolean(selectedFilePath.value && selectedFilePath.value.toLowerCase().endsWith('.md'))
 );
@@ -320,26 +345,183 @@ const hasExportableDesign = computed(() =>
 );
 const designExportMenuOpen = ref(false);
 const designExportMenuRef = ref<HTMLElement | null>(null);
+const artifactExportMenuOpen = ref(false);
+const artifactExportMenuRef = ref<HTMLElement | null>(null);
 const designStudioOpen = ref(false);
 const designStudioTab = ref<DesignStudioTab>('prototype');
+const commandPaletteOpen = ref(false);
+const projectSearchQuery = ref('');
+const mobileSidebarOpen = ref(false);
+const moreTabsMenuOpen = ref(false);
+const moreTabsMenuRef = ref<HTMLElement | null>(null);
+const infoDrawerOpen = ref(false);
+
+const confirmDialogState = ref<{
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger: boolean;
+  resolve: ((accepted: boolean) => void) | null;
+}>({
+  open: false,
+  title: '',
+  message: '',
+  confirmLabel: '确认',
+  danger: true,
+  resolve: null,
+});
+
+function requestConfirm(opts: {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  danger?: boolean;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    confirmDialogState.value = {
+      open: true,
+      title: opts.title,
+      message: opts.message,
+      confirmLabel: opts.confirmLabel ?? '确认',
+      danger: opts.danger ?? true,
+      resolve,
+    };
+  });
+}
+
+function settleConfirmDialog(accepted: boolean) {
+  const resolver = confirmDialogState.value.resolve;
+  confirmDialogState.value = {
+    ...confirmDialogState.value,
+    open: false,
+    resolve: null,
+  };
+  resolver?.(accepted);
+}
+
+type ThemePreference = 'system' | 'dark' | 'light';
+const themePreference = ref<ThemePreference>(
+  (typeof localStorage !== 'undefined' &&
+    (['system', 'dark', 'light'].includes(localStorage.getItem('ff-theme') ?? '')
+      ? (localStorage.getItem('ff-theme') as ThemePreference)
+      : 'system')) ||
+    'system'
+);
+const themeLabel = computed(() =>
+  themePreference.value === 'dark' ? '暗黑' : themePreference.value === 'light' ? '浅色' : '跟随系统'
+);
+let colorSchemeMedia: MediaQueryList | null = null;
+function resolveEffectiveTheme(pref: ThemePreference): 'dark' | 'light' {
+  if (pref === 'dark' || pref === 'light') return pref;
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
+}
+function applyThemePreference(pref: ThemePreference) {
+  themePreference.value = pref;
+  try {
+    localStorage.setItem('ff-theme', pref);
+  } catch {
+    // ignore storage quota errors
+  }
+  document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(pref));
+}
+function handleSystemThemeChange() {
+  if (themePreference.value === 'system') {
+    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme('system'));
+  }
+}
+function cycleThemePreference() {
+  const order: ThemePreference[] = ['system', 'dark', 'light'];
+  const next = order[(order.indexOf(themePreference.value) + 1) % order.length]!;
+  applyThemePreference(next);
+  showToast(`外观已切换为「${next === 'dark' ? '暗黑' : next === 'light' ? '浅色' : '跟随系统'}」模式`);
+}
+
+const filteredSidebarProjects = computed(() => {
+  const q = projectSearchQuery.value.trim().toLowerCase();
+  if (!q) return projects.value;
+  return projects.value.filter(
+    (p) =>
+      p.name.toLowerCase().includes(q) ||
+      p.requirement.toLowerCase().includes(q) ||
+      (p.resolvedProfileId ?? p.requestedProfileId).toLowerCase().includes(q)
+  );
+});
+
+const pipelineProgressRatio = computed(() => {
+  const stages = meta.value?.stages ?? [];
+  if (stages.length === 0) return 0;
+  let score = 0;
+  for (const s of stages) {
+    const st = getStageRecord(s.id)?.status;
+    if (st === 'completed') score += 1;
+    else if (st === 'running' || st === 'waiting_gate') score += 0.5;
+  }
+  return Math.min(1, score / stages.length);
+});
+
+function handleStageCardClick(stageId: StageId) {
+  const st = getStageRecord(stageId)?.status;
+  if (st === 'waiting_gate' && pendingGate.value && canWrite.value) {
+    activeTab.value = 'gate';
+    return;
+  }
+  if (st === 'running') {
+    activeTab.value = 'logs';
+    return;
+  }
+  if (stageId === 'S2_ARCH_DB' && runDetail.value?.hasDesignPrototype) {
+    activeTab.value = 'files';
+    void openWorkspaceFile('.pipeline/design-prototype.html');
+    return;
+  }
+  if (stageId === 'S5_STAGE_VERIFY') {
+    activeTab.value = 'quality';
+    return;
+  }
+  if (stageId === 'S6_DEPLOY_VERIFY') {
+    activeTab.value = 'ops';
+    return;
+  }
+  activeTab.value = 'files';
+}
 
 function openDesignStudio(tab: DesignStudioTab = 'prototype') {
   designExportMenuOpen.value = false;
+  artifactExportMenuOpen.value = false;
   designStudioTab.value = tab;
   designStudioOpen.value = true;
 }
 
 function handleDesignMenuOutsideClick(event: MouseEvent) {
-  if (!designExportMenuOpen.value) return;
   const target = event.target as Node | null;
-  if (designExportMenuRef.value && target && !designExportMenuRef.value.contains(target)) {
+  if (designExportMenuOpen.value && designExportMenuRef.value && target && !designExportMenuRef.value.contains(target)) {
     designExportMenuOpen.value = false;
+  }
+  if (artifactExportMenuOpen.value && artifactExportMenuRef.value && target && !artifactExportMenuRef.value.contains(target)) {
+    artifactExportMenuOpen.value = false;
+  }
+  if (moreTabsMenuOpen.value && moreTabsMenuRef.value && target && !moreTabsMenuRef.value.contains(target)) {
+    moreTabsMenuOpen.value = false;
   }
 }
 
 function handleDesignMenuKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && designExportMenuOpen.value) {
-    designExportMenuOpen.value = false;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    commandPaletteOpen.value = !commandPaletteOpen.value;
+    return;
+  }
+  if (event.key === 'Escape') {
+    if (commandPaletteOpen.value) commandPaletteOpen.value = false;
+    if (mobileSidebarOpen.value) mobileSidebarOpen.value = false;
+    if (designExportMenuOpen.value) designExportMenuOpen.value = false;
+    if (artifactExportMenuOpen.value) artifactExportMenuOpen.value = false;
+    if (moreTabsMenuOpen.value) moreTabsMenuOpen.value = false;
+    if (infoDrawerOpen.value) infoDrawerOpen.value = false;
   }
 }
 
@@ -361,15 +543,16 @@ const openIncidentCount = computed(
 interface WorkspaceTabItem {
   id: ActiveTab;
   label: string;
+  count?: number | string;
   accent?: 'gate';
 }
 
-const workspaceTabs = computed<WorkspaceTabItem[]>(() => {
+const primaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => {
   const tabs: WorkspaceTabItem[] = [];
   if (pendingGate.value && canWrite.value) {
     tabs.push({
       id: 'gate',
-      label: `待审批 · ${pendingGate.value.gateKey}`,
+      label: '审阅放行',
       accent: 'gate',
     });
   }
@@ -377,17 +560,36 @@ const workspaceTabs = computed<WorkspaceTabItem[]>(() => {
     runDetail.value?.verificationReport?.overallScore ??
     runDetail.value?.qualityScorecard?.overallScore;
   tabs.push(
-    { id: 'files', label: `产物与源码 (${runDetail.value?.workspaceFiles.length ?? 0})` },
-    { id: 'logs', label: `运行日志 (${mergedLogSections.value.length})` },
-    { id: 'quality', label: `质量与验证${qualityScore !== undefined ? ` (${qualityScore})` : ''}` },
-    { id: 'ops', label: `线上运维${openIncidentCount.value > 0 ? ` (${openIncidentCount.value})` : ''}` },
-    { id: 'repairs', label: `自愈修复 (${runDetail.value?.repairs.length ?? 0})` },
-    { id: 'audit', label: `留痕回放 (${runDetail.value?.events.length ?? 0})` },
-    { id: 'secrets', label: `密钥隔离 (${runDetail.value?.secretKeys.length ?? 0})` },
-    { id: 'profiles', label: `技术栈 (${meta.value?.profiles.length ?? 0})` }
+    { id: 'files', label: '预览与源码', count: runDetail.value?.workspaceFiles.length ?? 0 },
+    { id: 'quality', label: '质量验收', count: qualityScore !== undefined ? `${qualityScore}` : undefined },
+    { id: 'logs', label: '实时日志', count: mergedLogSections.value.length || undefined }
   );
   return tabs;
 });
+
+const secondaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => [
+  { id: 'ops', label: '上线运维与回滚', count: openIncidentCount.value > 0 ? openIncidentCount.value : undefined },
+  { id: 'repairs', label: '自愈修复轨迹', count: runDetail.value?.repairs.length ?? 0 },
+  { id: 'audit', label: '留痕与时间轴回放', count: runDetail.value?.events.length ?? 0 },
+  { id: 'secrets', label: '隔离环境变量与密钥', count: runDetail.value?.secretKeys.length ?? 0 },
+  { id: 'profiles', label: '技术栈模板规范', count: meta.value?.profiles.length ?? 0 },
+]);
+
+const activeSecondaryTab = computed(
+  () => secondaryWorkspaceTabs.value.find((t) => t.id === activeTab.value) ?? null
+);
+
+function shortStageLabel(order: number, fallback: string): string {
+  const map: Record<number, string> = {
+    1: '需求',
+    2: '设计',
+    3: '切片',
+    4: '开发',
+    5: '验收',
+    6: '发布',
+  };
+  return map[order] ?? fallback;
+}
 
 function stageDotClass(status: string): string {
   switch (status) {
@@ -800,7 +1002,13 @@ async function handleSaveSecret() {
 
 async function handleDeleteSecret(key: string) {
   if (!selectedProject.value) return;
-  if (!window.confirm(`确认删除隔离密钥「${key}」？删除后下次构建与部署将不再生效。`)) return;
+  const ok = await requestConfirm({
+    title: '删除隔离密钥',
+    message: `确认删除环境变量「${key}」？删除后下次构建与部署将不再生效。`,
+    confirmLabel: '确认删除',
+    danger: true,
+  });
+  if (!ok) return;
   await api.deleteSecret(selectedProject.value.id, key);
   await refreshSelectedRun();
   showToast(`已删除环境变量 ${key}`);
@@ -895,13 +1103,13 @@ async function handleInstantRollback(payload: {
 }) {
   if (!selectedProject.value || actionBusy.value) return;
   const tagLabel = payload.targetTag || '上一稳定版本';
-  if (
-    !window.confirm(
-      `确认将项目「${selectedProject.value.name}」紧急回滚至 ${tagLabel} 并触发生产重新部署？`
-    )
-  ) {
-    return;
-  }
+  const ok = await requestConfirm({
+    title: '确认紧急回滚',
+    message: `将项目「${selectedProject.value.name}」立即回滚至 ${tagLabel} 并触发生产重新部署？`,
+    confirmLabel: '立即回滚',
+    danger: true,
+  });
+  if (!ok) return;
   actionBusy.value = true;
   try {
     const res = await api.rollbackProject(selectedProject.value.id, {
@@ -1084,13 +1292,13 @@ async function handleDeleteLesson(lessonId: string) {
 }
 
 async function handleDeleteProject(project: ProjectRecord) {
-  if (
-    !window.confirm(
-      `确认永久删除项目「${project.name}」及其运行记录与本地工作区文件？该操作不可恢复。`
-    )
-  ) {
-    return;
-  }
+  const ok = await requestConfirm({
+    title: '永久删除项目',
+    message: `确认删除「${project.name}」及其所有运行记录与本地工作区文件？该操作不可恢复。`,
+    confirmLabel: '永久删除',
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.deleteProject(project.id);
     if (selectedProjectId.value === project.id) {
@@ -1115,6 +1323,10 @@ function selectProject(proj: ProjectRecord) {
   showIterationBox.value = false;
   requirementExpanded.value = false;
   designExportMenuOpen.value = false;
+  artifactExportMenuOpen.value = false;
+  moreTabsMenuOpen.value = false;
+  infoDrawerOpen.value = false;
+  mobileSidebarOpen.value = false;
 }
 
 function getStageRecord(stageId: StageId) {
@@ -1268,6 +1480,11 @@ function handleWindowOffline() {
 }
 
 onMounted(() => {
+  applyThemePreference(themePreference.value);
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    colorSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    colorSchemeMedia.addEventListener?.('change', handleSystemThemeChange);
+  }
   window.addEventListener('online', handleWindowOnline);
   window.addEventListener('offline', handleWindowOffline);
   window.addEventListener('click', handleDesignMenuOutsideClick);
@@ -1277,6 +1494,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  colorSchemeMedia?.removeEventListener?.('change', handleSystemThemeChange);
   window.removeEventListener('online', handleWindowOnline);
   window.removeEventListener('offline', handleWindowOffline);
   window.removeEventListener('click', handleDesignMenuOutsideClick);
@@ -1296,8 +1514,10 @@ onBeforeUnmount(() => {
   <div v-if="requiresLogin" class="min-h-dvh grid place-items-center p-6">
     <section class="surface-card rounded-3xl p-8 max-w-md w-full space-y-5">
       <div class="space-y-1">
-        <div class="h-10 w-10 rounded-xl bg-blue-600 text-white font-bold grid place-items-center text-sm mb-3">
-          FF
+        <div class="h-10 w-10 rounded-xl ff-btn-primary grid place-items-center mb-3" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" />
+          </svg>
         </div>
         <h1 class="text-xl font-bold tracking-tight">登录 ForgeFlow 团队云端平台</h1>
         <p class="text-xs text-[var(--text-muted)]">
@@ -1330,7 +1550,7 @@ onBeforeUnmount(() => {
         />
         <button
           type="submit"
-          class="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold active:scale-[0.96] transition-[transform,background-color]"
+          class="w-full h-11 rounded-xl text-sm font-medium ff-btn-primary"
         >
           登录团队空间
         </button>
@@ -1368,418 +1588,365 @@ onBeforeUnmount(() => {
     />
   </div>
 
-  <!-- Main Authenticated Dashboard: Zero-Outer-Scroll Desktop Cockpit -->
-  <div v-else class="min-h-dvh lg:h-dvh lg:overflow-hidden flex flex-col lg:flex-row">
-    <!-- Left Sidebar -->
+  <!-- Main Authenticated Studio: Edge-to-Edge Hairline Cockpit -->
+  <div v-else class="h-dvh overflow-hidden flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <!-- Mobile Slide-Over Backdrop (< lg) -->
+    <Transition name="ff-drawer">
+      <div
+        v-if="mobileSidebarOpen"
+        class="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px] lg:hidden"
+        aria-hidden="true"
+        @click="mobileSidebarOpen = false"
+      ></div>
+    </Transition>
+
+    <!-- Left Navigation Rail (Desktop Fixed | Mobile Slide-Over Drawer) -->
     <aside
-      class="w-full lg:w-[248px] 2xl:w-[272px] shrink-0 surface-card lg:h-full lg:overflow-hidden flex flex-col border-b lg:border-b-0 lg:border-r border-slate-500/15"
+      class="fixed inset-y-0 left-0 z-50 lg:static w-[264px] max-w-[82vw] lg:w-[236px] 2xl:w-[252px] shrink-0 h-full bg-[var(--bg-surface)] ff-hairline-r flex flex-col transition-transform duration-200 ease-out"
+      :class="mobileSidebarOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'"
     >
-      <!-- Sidebar Top: Brand + New Project CTA -->
-      <div class="shrink-0 p-3 pb-2.5 space-y-2.5 border-b border-slate-500/10">
+      <!-- Sidebar Top: Monochrome Brand + Actions -->
+      <div class="shrink-0 px-3 pt-3 pb-2.5 space-y-2 ff-hairline-b">
         <div class="flex items-center justify-between gap-2 px-0.5">
-          <div class="flex items-center gap-2 min-w-0">
-            <div class="h-8 w-8 rounded-xl bg-blue-600 text-white font-bold grid place-items-center text-xs shadow-sm shrink-0">
-              FF
-            </div>
-            <div class="min-w-0">
-              <div class="text-sm font-semibold tracking-tight leading-tight truncate">ForgeFlow</div>
-              <div class="text-[10px] text-[var(--text-muted)] truncate">全自动研发控制台</div>
-            </div>
-          </div>
-          <span
-            class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full surface-subtle shrink-0 font-medium"
-            :title="sseConnected ? '实时事件流已连接' : '实时事件流未连接'"
+          <button
+            type="button"
+            class="flex items-center gap-2 min-w-0 text-left ff-press"
+            @click="selectedProjectId = null; mobileSidebarOpen = false"
           >
-            <span class="h-1.5 w-1.5 rounded-full" :class="sseConnected ? 'bg-emerald-500' : 'bg-slate-400'"></span>
-            SSE
+            <span
+              class="h-6 w-6 rounded-md ff-btn-primary grid place-items-center shrink-0"
+              aria-hidden="true"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" />
+              </svg>
+            </span>
+            <span class="text-[13px] font-semibold tracking-tight truncate">ForgeFlow</span>
+          </button>
+
+          <div class="flex items-center gap-1 shrink-0">
+            <span
+              class="h-6 w-6 grid place-items-center"
+              :title="sseConnected ? '实时事件流已连接' : '实时事件流连接中'"
+            >
+              <span class="relative flex h-1.5 w-1.5">
+                <span v-if="sseConnected" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60"></span>
+                <span class="relative inline-flex rounded-full h-1.5 w-1.5" :class="sseConnected ? 'bg-emerald-500' : 'bg-zinc-400'"></span>
+              </span>
+            </span>
+            <button
+              type="button"
+              :title="`外观主题：${themeLabel}（点击切换）`"
+              :aria-label="`切换外观主题，当前：${themeLabel}`"
+              class="ff-hit-40 ff-btn-ghost h-6 w-6 rounded-md grid place-items-center"
+              @click="cycleThemePreference"
+            >
+              <svg v-if="themePreference === 'dark'" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              <svg v-else-if="themePreference === 'light'" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+              </svg>
+              <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8m-4-4v4" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              aria-label="关闭侧栏"
+              class="lg:hidden ff-hit-40 ff-btn-ghost h-6 w-6 rounded-md grid place-items-center"
+              @click="mobileSidebarOpen = false"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <button
+            v-if="canWrite"
+            type="button"
+            class="flex-1 h-8 rounded-lg text-xs font-medium ff-btn-primary inline-flex items-center justify-center gap-1.5"
+            @click="selectedProjectId ? (selectedProjectId = null, mobileSidebarOpen = false) : (modalOpen = true, mobileSidebarOpen = false)"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            <span>新建项目</span>
+          </button>
+          <button
+            type="button"
+            title="打开全局命令面板 (⌘K)"
+            aria-label="打开全局命令面板"
+            class="h-8 px-2 rounded-lg text-[11px] ff-btn-ghost bg-black/[0.03] dark:bg-white/[0.04] inline-flex items-center gap-1 shrink-0"
+            @click="commandPaletteOpen = true; mobileSidebarOpen = false"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+            <span class="ff-kbd">⌘K</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Sidebar Middle: Flat Clean Project List -->
+      <div class="flex-1 min-h-0 flex flex-col px-2 py-2 gap-1.5 overflow-hidden">
+        <div class="shrink-0 flex items-center justify-between gap-2 px-1.5">
+          <span class="text-[11px] font-medium text-[var(--text-muted)]">项目</span>
+          <span class="text-[11px] text-[var(--text-muted)] tabular-nums">
+            {{ filteredSidebarProjects.length }}<template v-if="projectSearchQuery.trim()">/{{ projects.length }}</template>
           </span>
         </div>
 
-        <button
-          v-if="canWrite"
-          type="button"
-          class="w-full h-9 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold active:scale-[0.97] transition-[transform,background-color] duration-150 shadow-sm"
-          @click="modalOpen = true"
-        >
-          + 提交新需求
-        </button>
-      </div>
-
-      <!-- Sidebar Middle: Independently Scrollable Project List -->
-      <div class="flex-1 min-h-0 flex flex-col px-3 py-2.5 gap-1.5 overflow-hidden">
-        <div class="shrink-0 flex items-center justify-between px-0.5">
-          <span class="text-[11px] font-semibold text-[var(--text-muted)]">项目列表</span>
-          <span class="text-[11px] text-[var(--text-muted)] tabular-nums">{{ projects.length }}</span>
-        </div>
+        <input
+          v-if="projects.length >= 4"
+          v-model="projectSearchQuery"
+          type="search"
+          aria-label="筛选项目"
+          placeholder="搜索项目…"
+          class="ff-input !h-7 !py-0 !px-2 !text-[11px] shrink-0 mx-1"
+        />
 
         <div
-          v-if="projects.length === 0"
-          class="rounded-xl surface-subtle p-3.5 text-center text-xs text-[var(--text-muted)]"
+          v-if="filteredSidebarProjects.length === 0"
+          class="px-2 py-6 text-center text-[11px] text-[var(--text-muted)] leading-relaxed"
         >
-          还没有项目。点击上方按钮提交一个网站、移动 App 或后端服务需求即可开始。
+          {{ projects.length === 0 ? '暂无项目，在右侧输入想法即可开始' : '无匹配项目' }}
         </div>
 
-        <ul v-else class="flex-1 min-h-0 max-h-[34dvh] lg:max-h-none overflow-y-auto scroller space-y-1.5 pr-0.5">
-          <li v-for="proj in projects" :key="proj.id">
+        <ul v-else class="flex-1 min-h-0 overflow-y-auto scroller space-y-0.5 pr-0.5">
+          <li v-for="proj in filteredSidebarProjects" :key="proj.id">
             <div
-              class="group rounded-xl px-2.5 py-2 cursor-pointer transition-[background-color,box-shadow] duration-150"
+              class="group relative rounded-lg px-2 py-2 cursor-pointer transition-[background-color] duration-150"
               :class="
                 proj.id === selectedProjectId
-                  ? 'bg-blue-500/12 ring-1 ring-blue-500/40'
-                  : 'surface-subtle hover:bg-slate-500/10'
+                  ? 'bg-black/[0.06] dark:bg-white/[0.08]'
+                  : 'hover:bg-black/[0.035] dark:hover:bg-white/[0.04]'
               "
               @click="selectProject(proj)"
             >
               <div class="flex items-center justify-between gap-1.5">
-                <div class="font-semibold text-xs truncate min-w-0" :title="proj.name">{{ proj.name }}</div>
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="h-1.5 w-1.5 rounded-full shrink-0"
+                    :class="stageDotClass(proj.status)"
+                  ></span>
+                  <span
+                    class="text-xs truncate min-w-0"
+                    :class="proj.id === selectedProjectId ? 'font-semibold text-[var(--text-primary)]' : 'font-medium text-[var(--text-primary)]/90'"
+                    :title="proj.name"
+                  >
+                    {{ proj.name }}
+                  </span>
+                </div>
                 <button
                   v-if="canWrite"
                   type="button"
-                  aria-label="删除项目记录"
-                  class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 h-5 w-5 rounded-md text-[11px] text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 transition-[opacity,color] shrink-0 grid place-items-center"
+                  aria-label="删除项目"
+                  class="ff-hit-40 ff-press opacity-0 group-hover:opacity-100 focus-visible:opacity-100 h-5 w-5 rounded text-[10px] text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 transition-[opacity,color] shrink-0 grid place-items-center"
                   @click.stop="handleDeleteProject(proj)"
                 >
                   ✕
                 </button>
               </div>
-              <div class="mt-1 flex items-center justify-between gap-1.5">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <span
-                    class="text-[10px] px-1.5 py-px rounded font-medium shrink-0"
-                    :class="statusBadgeClass(proj.status)"
-                  >
-                    {{ statusLabel(proj.status) }}
-                  </span>
-                  <span class="text-[10px] text-[var(--text-muted)] truncate">
-                    {{ proj.resolvedProfileId ?? proj.requestedProfileId }} · {{ proj.sandboxMode }}
-                  </span>
-                </div>
-                <span class="text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
-                  {{ formatTime(proj.updatedAt) }}
-                </span>
+              <div class="mt-0.5 pl-3.5 flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                <span class="truncate">{{ statusLabel(proj.status) }}</span>
+                <span class="tabular-nums shrink-0 opacity-80">{{ formatTime(proj.updatedAt) }}</span>
               </div>
             </div>
           </li>
         </ul>
       </div>
 
-      <!-- Sidebar Footer: Compact 2x2 Infra Grid + Settings -->
-      <div class="shrink-0 p-2.5 border-t border-slate-500/12 space-y-1.5">
-        <div class="surface-subtle rounded-xl p-2 grid grid-cols-2 gap-x-2 gap-y-1.5 text-[10px] tabular-nums">
-          <div
-            class="flex items-center justify-between gap-1 min-w-0"
-            :title="`运行 ${meta?.queue.activeCount ?? 0}/${meta?.queue.maxConcurrency ?? 2} · 排队 ${meta?.queue.queuedCount ?? 0}`"
-          >
-            <span class="text-[var(--text-muted)] shrink-0">队列</span>
-            <span class="font-mono font-semibold truncate">
-              {{ meta?.queue.activeCount ?? 0 }}/{{ meta?.queue.maxConcurrency ?? 2 }}
-              <template v-if="(meta?.queue.queuedCount ?? 0) > 0">+{{ meta?.queue.queuedCount }}</template>
-            </span>
-          </div>
-          <div class="flex items-center justify-between gap-1 min-w-0">
-            <span class="text-[var(--text-muted)] shrink-0">沙箱</span>
-            <span
-              class="px-1 py-px rounded font-medium truncate"
-              :class="
-                meta?.dockerAvailable
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-500/15 text-[var(--text-muted)]'
-              "
-            >
-              {{ meta?.dockerAvailable ? 'Docker' : '本机' }}
-            </span>
-          </div>
-          <div class="flex items-center justify-between gap-1 min-w-0">
-            <span class="text-[var(--text-muted)] shrink-0">浏览器</span>
-            <span
-              class="px-1 py-px rounded font-medium truncate"
-              :title="meta?.browserToolchain?.summary"
-              :class="
-                meta?.browserToolchain?.available
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-500/15 text-[var(--text-muted)]'
-              "
-            >
-              {{ meta?.browserToolchain?.available ? 'CDP' : '契约' }}
-            </span>
-          </div>
-          <div class="flex items-center justify-between gap-1 min-w-0">
-            <span class="text-[var(--text-muted)] shrink-0">移动端</span>
-            <span
-              class="px-1 py-px rounded font-medium truncate"
-              :title="meta?.mobileToolchain?.bootedDeviceSummary"
-              :class="
-                meta?.mobileToolchain?.iosSimulatorBooted || meta?.mobileToolchain?.androidDeviceConnected
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-500/15 text-[var(--text-muted)]'
-              "
-            >
-              {{
-                meta?.mobileToolchain?.iosSimulatorBooted || meta?.mobileToolchain?.androidDeviceConnected
-                  ? (meta.mobileToolchain.maestroAvailable ? '真机+M' : '在线')
-                  : '契约'
-              }}
-            </span>
-          </div>
+      <!-- Sidebar Footer: Quiet Hairline Infra Strip + Flat Settings Links -->
+      <div class="shrink-0 px-2.5 py-2 ff-hairline-t space-y-1">
+        <div
+          class="px-1.5 py-1 flex items-center justify-between text-[10px] text-[var(--text-muted)] tabular-nums"
+          :title="`队列 ${meta?.queue.activeCount ?? 0}/${meta?.queue.maxConcurrency ?? 2} · 沙箱 ${meta?.dockerAvailable ? 'Docker' : '本机'} · 浏览器 ${meta?.browserToolchain?.available ? 'CDP' : '契约'}`"
+        >
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-1.5 w-1.5 rounded-full" :class="meta?.browserToolchain?.available ? 'bg-emerald-500' : 'bg-zinc-400'"></span>
+            <span>{{ meta?.browserToolchain?.available ? 'CDP 就绪' : '契约模式' }}</span>
+          </span>
+          <span>队列 {{ meta?.queue.activeCount ?? 0 }}/{{ meta?.queue.maxConcurrency ?? 2 }} · {{ meta?.dockerAvailable ? 'Docker' : '本机' }}</span>
         </div>
 
         <button
           v-if="isAdmin"
           type="button"
-          title="配置 DeepSeek / 千问 / 豆包 / 智谱 / Kimi / Ollama 等 AI 引擎"
-          class="w-full surface-subtle hover:bg-slate-500/15 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 text-left transition-[background-color]"
-          @click="runnerModalOpen = true"
+          class="w-full h-7 px-2 rounded-md ff-btn-ghost flex items-center justify-between text-[11px] font-medium"
+          @click="runnerModalOpen = true; mobileSidebarOpen = false"
         >
-          <span class="text-[11px] font-semibold truncate">AI 大模型 / Ollama</span>
-          <span class="text-[11px] text-blue-600 dark:text-blue-400 shrink-0 font-medium">配置</span>
+          <span class="truncate">AI 模型引擎</span>
+          <span class="text-[10px] opacity-65">配置</span>
         </button>
 
         <button
           type="button"
-          class="w-full surface-subtle hover:bg-slate-500/15 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 text-left transition-[background-color]"
-          @click="teamModalOpen = true"
+          class="w-full h-7 px-2 rounded-md ff-btn-ghost flex items-center justify-between text-[11px] font-medium"
+          @click="teamModalOpen = true; mobileSidebarOpen = false"
         >
-          <div class="min-w-0 flex items-center gap-1.5">
-            <span class="text-[11px] font-semibold truncate">
-              {{ meta?.currentUser.displayName ?? '本地管理员' }}
-            </span>
-            <span class="text-[10px] text-[var(--text-muted)] truncate">
-              {{ meta?.teamAuthActive ? meta.currentUser.role : '本地' }}
-            </span>
-          </div>
-          <span class="text-[11px] text-blue-600 dark:text-blue-400 shrink-0 font-medium">管理</span>
+          <span class="truncate">{{ meta?.currentUser.displayName ?? '本地管理员' }}</span>
+          <span class="text-[10px] opacity-65">{{ meta?.teamAuthActive ? meta.currentUser.role : '权限' }}</span>
         </button>
       </div>
     </aside>
 
-    <!-- Main Workspace: Fixed-Viewport Flex Column -->
-    <main class="flex-1 min-w-0 lg:h-full lg:overflow-hidden flex flex-col p-2.5 sm:p-3 gap-2.5">
-      <!-- Offline / Weak-Network Reconnection Banner -->
+    <!-- Main Workspace Column: Edge-to-Edge Canvas -->
+    <main class="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
+      <!-- Offline / Weak-Network Banner -->
       <div
         v-if="!browserOnline || sseDisconnected"
         role="status"
         aria-live="polite"
-        class="shrink-0 rounded-xl px-3 py-1.5 bg-amber-500/15 ring-1 ring-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+        class="shrink-0 px-3 sm:px-4 py-1.5 bg-amber-500/12 ff-hairline-b flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200"
       >
         <span class="truncate">
-          <strong>{{ !browserOnline ? '当前处于离线断网状态' : '实时事件流连接中断（弱网重连中）' }}：</strong>
-          网络恢复后将自动补拉最新阶段、审批卡点与审计日志。
+          <strong>{{ !browserOnline ? '离线状态' : '实时流重连中' }}：</strong>网络恢复后自动同步最新进度。
         </span>
         <button
           type="button"
-          class="h-7 px-2.5 rounded-lg font-semibold bg-amber-600 text-white hover:bg-amber-500 shrink-0 text-[11px]"
+          class="h-6 px-2.5 rounded-md font-medium bg-amber-600 text-white hover:bg-amber-500 shrink-0 text-[11px] ff-press"
           @click="bootApp"
         >
-          立即重连同步
+          重连
         </button>
       </div>
 
-      <div
-        v-if="toastMessage"
-        role="status"
-        class="fixed bottom-4 right-4 z-40 rounded-xl px-3.5 py-2 text-xs font-medium surface-card ring-1 ring-blue-500/35 shadow-lg"
-      >
-        {{ toastMessage }}
-      </div>
+      <!-- Animated Sonner-style Toast -->
+      <Transition name="ff-toast">
+        <div
+          v-if="toastMessage"
+          role="status"
+          class="fixed bottom-4 right-4 z-50 rounded-xl px-3.5 py-2.5 text-xs font-medium surface-card shadow-xl flex items-center gap-2 cursor-pointer ff-press"
+          @click="toastMessage = null"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-[var(--text-primary)] shrink-0" aria-hidden="true"></span>
+          <span>{{ toastMessage }}</span>
+        </div>
+      </Transition>
 
-      <div
-        v-if="!selectedProject"
-        class="flex-1 min-h-0 flex items-center justify-center overflow-y-auto scroller p-2"
-      >
-        <section class="surface-card rounded-3xl p-8 sm:p-10 max-w-3xl w-full space-y-5">
-          <div class="space-y-2">
-            <span class="inline-flex items-center rounded-full px-3 py-1 text-xs font-medium bg-blue-500/15 text-blue-700 dark:text-blue-300">
-              多用户 RBAC · 云端并发队列 · 6 层防死循环 · Docker 断网沙箱 · Webhook 告警
-            </span>
-            <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">
-              面向团队与云端无人值守的全自动软件工程流水线
+      <!-- Empty / New Project State: Zero-Friction Centered AI Prompt Launchpad -->
+      <template v-if="!selectedProject">
+        <!-- Mobile Top Bar on Empty State -->
+        <header class="lg:hidden shrink-0 h-12 px-3 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between">
+          <button
+            type="button"
+            aria-label="打开项目侧栏"
+            class="ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center"
+            @click="mobileSidebarOpen = true"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+          </button>
+          <span class="text-xs font-semibold">ForgeFlow</span>
+          <button
+            type="button"
+            aria-label="打开命令面板"
+            class="ff-hit-40 ff-btn-ghost h-8 px-2 rounded-lg text-[11px]"
+            @click="commandPaletteOpen = true"
+          >
+            ⌘K
+          </button>
+        </header>
+
+        <LaunchpadComposer
+          :can-write="canWrite"
+          :is-admin="isAdmin"
+          :submitting="submitting"
+          :runners="meta?.runners ?? []"
+          :preferred-runner-id="preferredRunnerId"
+          :docker-available="Boolean(meta?.dockerAvailable)"
+          @submit="handleCreateProject"
+          @open-advanced-modal="modalOpen = true"
+          @open-runner-settings="runnerModalOpen = true"
+        />
+      </template>
+
+      <!-- Active Project Studio -->
+      <template v-else>
+        <!-- Slim Single-Row Top Command Bar (48px) -->
+        <header class="shrink-0 h-12 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
+          <!-- Left: Drawer Toggle (Mobile) + Identity + Info Trigger -->
+          <div class="flex items-center gap-2 min-w-0 flex-1">
+            <button
+              type="button"
+              aria-label="打开项目侧栏"
+              class="lg:hidden ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center shrink-0"
+              @click="mobileSidebarOpen = true"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+            </button>
+
+            <h1
+              class="text-sm font-semibold tracking-tight whitespace-nowrap truncate min-w-0 flex-1 sm:flex-none sm:max-w-[260px]"
+              :title="selectedProject.name"
+            >
+              {{ selectedProject.name }}
             </h1>
-            <p class="text-sm text-[var(--text-muted)] leading-relaxed">
-              支持 Web 全栈、Expo 移动 App、独立后端 API；自动拦截破坏性 SQL 迁移与硬编码密钥；采用指纹去重 + 状态哈希振荡检测 + 倒退自动回滚从结构上杜绝修复死循环。
-            </p>
+
+            <span class="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] shrink-0">
+              <span class="h-1.5 w-1.5 rounded-full" :class="stageDotClass(runDetail?.run.status ?? selectedProject.status)"></span>
+              <span>{{ statusLabel(runDetail?.run.status ?? selectedProject.status) }}</span>
+            </span>
+
+            <span class="hidden md:inline-flex text-[11px] px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] font-mono shrink-0">
+              {{ activeTerminalSpec.shortBadge }}
+            </span>
+
+            <button
+              type="button"
+              :aria-expanded="infoDrawerOpen"
+              title="展开需求原文、技术栈选型与运行遥测"
+              class="h-6 px-1.5 rounded-md text-[11px] ff-btn-ghost inline-flex items-center gap-1 shrink-0 tabular-nums"
+              :class="infoDrawerOpen ? 'bg-black/[0.06] dark:bg-white/[0.08] text-[var(--text-primary)]' : ''"
+              @click="infoDrawerOpen = !infoDrawerOpen"
+            >
+              <span>v{{ runDetail?.run.iterationNo ?? 1 }}</span>
+              <span class="text-[9px] opacity-70">{{ infoDrawerOpen ? '▴' : '▾' }}</span>
+            </button>
           </div>
 
-          <button
-            v-if="canWrite"
-            type="button"
-            class="h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold active:scale-[0.96] transition-[transform,background-color] duration-150"
-            @click="modalOpen = true"
-          >
-            立即创建第一个项目并进入调度队列
-          </button>
-        </section>
-      </div>
+          <!-- Right: Quiet Secondary Actions + 1 Monochrome Primary CTA -->
+          <div class="flex items-center gap-1 shrink-0">
+            <button
+              v-if="canWrite"
+              type="button"
+              class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost"
+              @click="showIterationBox = !showIterationBox"
+            >
+              + 迭代
+            </button>
 
-      <template v-else>
-        <!-- Compact Unified Command Header -->
-        <header class="shrink-0 surface-card rounded-2xl px-3.5 py-2.5 space-y-2">
-          <!-- Row 1: Identity + Primary Actions -->
-          <div class="flex flex-wrap xl:flex-nowrap items-center justify-between gap-2">
-            <div class="flex flex-wrap xl:flex-nowrap items-center gap-1.5 min-w-0 flex-1">
-              <h1
-                class="text-base sm:text-lg font-bold tracking-tight truncate max-w-[200px] 2xl:max-w-[320px] shrink-0"
-                :title="selectedProject.name"
-              >
-                {{ selectedProject.name }}
-              </h1>
-              <span
-                class="text-[11px] px-2 py-0.5 rounded-full font-medium shrink-0"
-                :class="statusBadgeClass(runDetail?.run.status ?? selectedProject.status)"
-              >
-                {{ statusLabel(runDetail?.run.status ?? selectedProject.status) }}
-              </span>
-              <span class="text-[11px] px-2 py-0.5 rounded-full surface-subtle font-mono hidden sm:inline-flex shrink-0">
-                {{ selectedProject.resolvedProfileId ?? selectedProject.requestedProfileId }} · {{ selectedProject.sandboxMode }}
-              </span>
+            <!-- Design Popover -->
+            <div
+              v-if="selectedProject && (hasExportableDesign || canWrite)"
+              ref="designExportMenuRef"
+              class="relative hidden sm:block"
+            >
               <button
-                v-if="selectedProjectStackPlan"
                 type="button"
-                title="点击动态调整前端、UI 组件库、后端与数据库选型"
-                class="text-[11px] px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 active:scale-[0.97] transition-[transform,background-color] duration-150 font-medium truncate min-w-0 max-w-[165px] 2xl:max-w-[240px]"
-                @click="settingsModalOpen = true"
+                aria-haspopup="menu"
+                :aria-expanded="designExportMenuOpen"
+                class="h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost inline-flex items-center gap-1"
+                @click.stop="designExportMenuOpen = !designExportMenuOpen; artifactExportMenuOpen = false; moreTabsMenuOpen = false"
               >
-                {{ selectedProjectStackPlan.frontend.shortName }} · {{ selectedProjectStackPlan.uiLibrary.shortName }} · {{ selectedProjectStackPlan.backend.shortName }}
+                <span>设计稿</span>
+                <span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
               </button>
-              <span
-                v-if="runDetail?.run.releaseTag"
-                class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono shrink-0"
-              >
-                {{ runDetail.run.releaseTag }}
-              </span>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-              <select
-                v-if="(runDetail?.runs.length ?? 0) > 1"
-                v-model="selectedRunId"
-                aria-label="切换历史迭代运行"
-                class="ff-input !h-8 !py-0 !px-2 !text-xs !w-auto tabular-nums"
-              >
-                <option v-for="r in runDetail?.runs ?? []" :key="r.id" :value="r.id">
-                  v{{ r.iterationNo }} · {{ statusLabel(r.status) }}
-                </option>
-              </select>
-
-              <button
-                v-if="canWrite && canResume"
-                type="button"
-                class="h-8 px-2.5 rounded-lg text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 active:scale-[0.97] transition-[transform,background-color]"
-                @click="handleResumeRun"
-              >
-                断点续跑
-              </button>
-
-              <button
-                v-if="canWrite && canCancel"
-                type="button"
-                class="h-8 px-2.5 rounded-lg text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-500/15 hover:bg-rose-500/25 active:scale-[0.97] transition-[transform,background-color]"
-                @click="handleCancelRun"
-              >
-                中止运行
-              </button>
-
-              <button
-                v-if="canWrite"
-                type="button"
-                class="h-8 px-2.5 rounded-lg text-xs font-semibold surface-subtle hover:bg-slate-500/15 active:scale-[0.97] transition-[transform,background-color]"
-                @click="showIterationBox = !showIterationBox"
-              >
-                + 迭代
-              </button>
-
-              <button
-                v-if="canWrite"
-                type="button"
-                title="项目设置"
-                class="h-8 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-slate-500/15 active:scale-[0.97] transition-[transform,background-color]"
-                @click="settingsModalOpen = true"
-              >
-                设置
-              </button>
-
-              <template v-if="runDetail && canWrite">
-                <a
-                  v-if="!isAppCodeBuiltForPreview && runDetail.hasDesignPrototype"
-                  :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="S4 正式应用仍在构建或待续跑，点击直接预览 S2 生成的完整交互设计原型"
-                  class="inline-flex items-center h-8 px-2.5 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 active:scale-[0.97] transition-[transform,background-color]"
-                >
-                  预览 S2 ↗
-                </a>
-                <template v-if="runDetail.livePreview?.active">
-                  <a
-                    v-if="isAppCodeBuiltForPreview"
-                    :href="runDetail.livePreview.previewUrl"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="inline-flex items-center h-8 px-2.5 rounded-lg text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 active:scale-[0.97] transition-[transform,background-color]"
-                  >
-                    实时预览 ↗
-                  </a>
-                  <button
-                    type="button"
-                    :disabled="previewBusy"
-                    class="h-8 px-2.5 rounded-lg text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20"
-                    @click="handleStopPreview"
-                  >
-                    回收
-                  </button>
-                </template>
-                <button
-                  v-else-if="isAppCodeBuiltForPreview"
-                  type="button"
-                  :disabled="previewBusy"
-                  class="h-8 px-2.5 rounded-lg text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 active:scale-[0.97] transition-[transform,background-color]"
-                  @click="handleStartPreview"
-                >
-                  {{ previewBusy ? '启动中...' : '在线预览' }}
-                </button>
-                <span
-                  v-else-if="!runDetail.hasDesignPrototype"
-                  title="S1–S3 阶段正在生成需求、高保真设计原型与锁定测试，S2 完成后可预览设计稿，S4 完成后可启动全栈在线预览"
-                  class="inline-flex items-center h-8 px-2.5 rounded-lg text-[11px] font-medium text-[var(--text-muted)] surface-subtle cursor-not-allowed select-none"
-                >
-                  待预览
-                </span>
-              </template>
-
-              <div
-                v-if="selectedProject && (hasExportableDesign || canWrite)"
-                ref="designExportMenuRef"
-                class="relative"
-              >
-                <button
-                  type="button"
-                  aria-haspopup="menu"
-                  :aria-expanded="designExportMenuOpen"
-                  class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-500/12 hover:bg-indigo-500/20 ring-1 ring-indigo-500/25 active:scale-[0.97] transition-[transform,background-color]"
-                  @click.stop="designExportMenuOpen = !designExportMenuOpen"
-                >
-                  <span>设计稿</span>
-                  <span class="text-[10px] opacity-80" aria-hidden="true">{{ designExportMenuOpen ? '▴' : '▾' }}</span>
-                </button>
+              <Transition name="ff-menu">
                 <div
                   v-if="designExportMenuOpen"
                   role="menu"
-                  aria-label="设计稿导出与再导入菜单"
-                  class="absolute right-0 mt-1.5 w-64 rounded-2xl surface-card ring-1 ring-slate-500/20 shadow-xl p-1.5 z-40 space-y-0.5"
+                  aria-label="设计稿导出与编辑"
+                  class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5"
                 >
                   <button
                     v-if="canWrite"
                     type="button"
                     role="menuitem"
-                    class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-500/10 hover:bg-indigo-500/20 transition-colors text-left"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left"
                     @click="openDesignStudio('prototype')"
                   >
-                    <span>导入 / 调整设计稿…</span>
-                    <span class="text-[11px] opacity-80">随时生效</span>
+                    <span>打开设计工作室…</span>
+                    <span class="text-[10px] text-[var(--text-muted)]">编辑/导入</span>
                   </button>
-                  <div
-                    v-if="canWrite && runDetail && hasExportableDesign"
-                    class="my-1 border-t border-slate-500/15"
-                  ></div>
+                  <div v-if="canWrite && runDetail && hasExportableDesign" class="my-1 ff-hairline-t"></div>
                   <template v-if="runDetail && hasExportableDesign">
                     <a
                       v-if="runDetail.hasDesignPrototype"
@@ -1787,386 +1954,476 @@ onBeforeUnmount(() => {
                       :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
                       @click="designExportMenuOpen = false"
                     >
-                      <span>新窗口预览设计稿</span>
-                      <span class="text-[11px] text-[var(--text-muted)]">↗</span>
+                      <span>新窗口预览</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">↗</span>
                     </a>
                     <a
                       v-if="runDetail.hasDesignPrototype"
                       role="menuitem"
                       :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
                       download
-                      title="单文件离线可运行 HTML（含 Token 与 120fps 动效/3D，支持修改后再导入）"
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
                       @click="designExportMenuOpen = false"
                     >
-                      <span>下载交互原型 (.html)</span>
-                      <span class="text-[11px] text-[var(--text-muted)]">离线可改</span>
+                      <span>下载交互原型</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">.html</span>
                     </a>
-                    <div
-                      v-if="runDetail.hasDesignPrototype && canExportFigmaDesign"
-                      class="my-1 border-t border-slate-500/15"
-                    ></div>
                     <button
                       v-if="canExportFigmaDesign"
                       type="button"
                       role="menuitem"
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 hover:bg-blue-500/12 transition-colors text-left"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left"
                       @click="handleCopyDesignToFigma(runDetail.run.id)"
                     >
                       <span>复制至 Figma</span>
-                      <span class="text-[11px] opacity-80">⌘V 粘贴图层</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">⌘V</span>
                     </button>
                     <a
                       v-if="canExportFigmaDesign"
                       role="menuitem"
                       :href="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
                       download
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
                       @click="designExportMenuOpen = false"
                     >
-                      <span>导出 Figma 分层稿</span>
-                      <span class="text-[11px] text-[var(--text-muted)]">.svg</span>
+                      <span>导出 Figma 图层</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">.svg</span>
                     </a>
                     <a
                       v-if="canExportFigmaDesign"
                       role="menuitem"
                       :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
                       download
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
+                      class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
                       @click="designExportMenuOpen = false"
                     >
-                      <span>导出 Figma Variables</span>
-                      <span class="text-[11px] text-[var(--text-muted)]">.json</span>
-                    </a>
-                    <a
-                      v-if="selectedProject && runDetail.designSpec?.tokensCssFile"
-                      role="menuitem"
-                      :href="api.projectDesignArtifactUrl(selectedProject.id, 'tokens-css', { rev: runDetail.designSpec?.generatedAt ?? '', download: true })"
-                      download
-                      class="flex items-center justify-between w-full px-3 py-2 rounded-xl text-xs font-medium hover:bg-slate-500/12 transition-colors"
-                      @click="designExportMenuOpen = false"
-                    >
-                      <span>导出 CSS Tokens</span>
-                      <span class="text-[11px] text-[var(--text-muted)]">.css</span>
+                      <span>导出 Variables</span>
+                      <span class="text-[10px] text-[var(--text-muted)]">.json</span>
                     </a>
                   </template>
                 </div>
-              </div>
-
-              <a
-                v-if="runDetail"
-                :href="api.getDownloadUrl(runDetail.run.id)"
-                title="下载完整源码包"
-                class="inline-flex items-center h-8 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-slate-500/15 active:scale-[0.97] transition-[transform,background-color]"
-              >
-                源码包
-              </a>
-
-              <a
-                v-if="runDetail"
-                :href="api.getExportUrl(runDetail.run.id)"
-                title="导出全程审计报告"
-                class="inline-flex items-center h-8 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-slate-500/15 active:scale-[0.97] transition-[transform,background-color]"
-              >
-                审计报告
-              </a>
+              </Transition>
             </div>
-          </div>
 
-          <!-- Row 2: Requirement Line + Inline Telemetry Metrics -->
-          <div class="flex flex-wrap xl:flex-nowrap items-center justify-between gap-x-3 gap-y-1.5 text-xs">
-            <div class="flex items-center gap-1.5 min-w-0 flex-1">
-              <p
-                class="m-0 text-[var(--text-muted)] min-w-0"
-                :class="requirementExpanded ? 'whitespace-normal leading-relaxed' : 'truncate'"
-                :title="selectedProject.requirement"
-              >
-                {{ selectedProject.requirement }}
-              </p>
+            <!-- Export Popover -->
+            <div v-if="runDetail" ref="artifactExportMenuRef" class="relative hidden sm:block">
               <button
-                v-if="selectedProject.requirement.length > 48"
                 type="button"
-                class="shrink-0 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                @click="requirementExpanded = !requirementExpanded"
+                aria-haspopup="menu"
+                :aria-expanded="artifactExportMenuOpen"
+                class="h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost inline-flex items-center gap-1"
+                @click.stop="artifactExportMenuOpen = !artifactExportMenuOpen; designExportMenuOpen = false; moreTabsMenuOpen = false"
               >
-                {{ requirementExpanded ? '收起' : '展开' }}
+                <span>导出</span>
+                <span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
               </button>
-              <span
-                v-if="runDetail?.run.changeRequest"
-                class="shrink-0 max-w-[220px] truncate text-[11px] px-2 py-0.5 rounded-md bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                :title="`v${runDetail.run.iterationNo} 迭代变更：${runDetail.run.changeRequest}`"
-              >
-                v{{ runDetail.run.iterationNo }} 变更：{{ runDetail.run.changeRequest }}
-              </span>
-            </div>
-
-            <div
-              v-if="runDetail"
-              class="flex flex-wrap items-center gap-1.5 shrink-0 text-[11px] tabular-nums"
-            >
-              <span class="surface-subtle rounded-lg px-2 py-0.5 inline-flex items-center gap-1">
-                <span class="text-[var(--text-muted)]">迭代</span>
-                <strong class="font-semibold">v{{ runDetail.run.iterationNo }} · {{ runDetail.run.triggeredBy }}</strong>
-              </span>
-              <span class="surface-subtle rounded-lg px-2 py-0.5 inline-flex items-center gap-1">
-                <span class="text-[var(--text-muted)]">耗时</span>
-                <strong class="font-semibold">{{ (runDetail.run.durationMs / 1000).toFixed(2) }}s</strong>
-              </span>
-              <span class="surface-subtle rounded-lg px-2 py-0.5 inline-flex items-center gap-1">
-                <span class="text-[var(--text-muted)]">成本</span>
-                <strong class="font-semibold">
-                  ${{ runDetail.run.estimatedCostUsd.toFixed(4) }}/${{ runDetail.run.maxBudgetUsd.toFixed(2) }}
-                </strong>
-              </span>
-              <span class="surface-subtle rounded-lg px-2 py-0.5 inline-flex items-center gap-1">
-                <span class="text-[var(--text-muted)]">质量</span>
-                <strong class="font-semibold">
-                  <template v-if="runDetail.qualityScorecard">
-                    {{ runDetail.qualityScorecard.overallScore }}/100 · AC {{ runDetail.qualityScorecard.acCoveragePercent }}%
-                  </template>
-                  <template v-else>
-                    {{ runDetail.repairs.length }} 修复 · {{ runDetail.secretKeys.length }} 密钥
-                  </template>
-                </strong>
-              </span>
-            </div>
-          </div>
-
-          <!-- Incremental Iteration Form -->
-          <div
-            v-if="showIterationBox && canWrite"
-            class="surface-subtle rounded-xl p-3 space-y-2 ring-1 ring-blue-500/30"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <label for="change-req-input" class="text-xs font-semibold">
-                提交增量迭代需求（开启 v{{ (runDetail?.run.iterationNo ?? 1) + 1 }}，保留已有代码、迁移与 Tag）
-              </label>
-              <div class="flex items-center gap-1.5">
-                <button type="button" class="h-7 px-2.5 rounded-lg text-xs font-medium surface-card" @click="showIterationBox = false">
-                  取消
-                </button>
-                <button
-                  type="button"
-                  class="h-7 px-3 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 active:scale-[0.97]"
-                  @click="handleStartIteration"
+              <Transition name="ff-menu">
+                <div
+                  v-if="artifactExportMenuOpen"
+                  role="menu"
+                  aria-label="工程导出菜单"
+                  class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5"
                 >
-                  启动下一轮迭代
-                </button>
-              </div>
-            </div>
-            <textarea
-              id="change-req-input"
-              v-model="iterationChangeRequest"
-              rows="2"
-              placeholder="例如：在现有基础上新增 CSV 导出接口，并在数据库补充 priority 字段。"
-              class="ff-input !py-1.5 text-xs"
-            ></textarea>
-          </div>
-
-          <!-- Row 3: Compact Horizontal 6-Stage Pipeline Bar -->
-          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
-            <div
-              v-for="stage in meta?.stages ?? []"
-              :key="stage.id"
-              class="rounded-xl px-2.5 py-1.5 surface-subtle flex flex-col gap-1 min-w-0"
-              :class="
-                getStageRecord(stage.id)?.status === 'running'
-                  ? 'ring-2 ring-blue-500/60'
-                  : getStageRecord(stage.id)?.status === 'completed'
-                    ? 'ring-1 ring-emerald-500/30'
-                    : ''
-              "
-            >
-              <div class="flex items-center justify-between gap-1.5 min-w-0">
-                <div class="flex items-center gap-1 min-w-0">
-                  <span class="text-[10px] font-mono font-semibold text-[var(--text-muted)] tabular-nums shrink-0">
-                    S{{ stage.order }}
-                  </span>
-                  <span class="text-[11px] font-semibold truncate" :title="stage.label">
-                    {{ stage.label }}
-                  </span>
+                  <a
+                    v-if="activeTerminalFormFactor !== 'api'"
+                    role="menuitem"
+                    :href="api.getTerminalExportUrl(runDetail.run.id)"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
+                    @click="artifactExportMenuOpen = false"
+                  >
+                    <span>{{ isMobileTerminalPreview ? `${activeTerminalSpec.shortBadge} 工程包` : 'Vite 编译工程包' }}</span>
+                    <span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span>
+                  </a>
+                  <a
+                    role="menuitem"
+                    :href="api.getDownloadUrl(runDetail.run.id)"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
+                    @click="artifactExportMenuOpen = false"
+                  >
+                    <span>完整工作区源码</span>
+                    <span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span>
+                  </a>
+                  <a
+                    role="menuitem"
+                    :href="api.getExportUrl(runDetail.run.id)"
+                    class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors"
+                    @click="artifactExportMenuOpen = false"
+                  >
+                    <span>审计与验收报告</span>
+                    <span class="text-[10px] text-[var(--text-muted)]">.md</span>
+                  </a>
                 </div>
-                <span
-                  class="h-1.5 w-1.5 rounded-full shrink-0"
-                  :class="stageDotClass(getStageRecord(stage.id)?.status ?? 'pending')"
-                ></span>
-              </div>
-              <div class="flex items-center justify-between gap-1 text-[10px]">
-                <span
-                  class="px-1.5 py-px rounded font-medium leading-tight shrink-0"
-                  :class="statusBadgeClass(getStageRecord(stage.id)?.status ?? 'pending')"
-                >
-                  {{ statusLabel(getStageRecord(stage.id)?.status ?? 'pending') }}
-                </span>
-                <span
-                  v-if="getStageRecord(stage.id)?.commitSha"
-                  class="font-mono text-[var(--text-muted)] tabular-nums truncate"
-                >
-                  {{ getStageRecord(stage.id)?.commitSha?.slice(0, 7) }}
-                </span>
-              </div>
+              </Transition>
             </div>
-          </div>
 
-          <!-- Row 4: Slim Live Streaming Activity Bar while run is running or queued -->
-          <div
-            v-if="canCancel && runDetail"
-            role="status"
-            aria-live="polite"
-            class="rounded-xl px-2.5 py-1.5 bg-blue-500/10 ring-1 ring-blue-500/30 flex items-center justify-between gap-2 text-xs"
-          >
-            <div class="flex items-center gap-2 min-w-0 flex-1">
-              <span class="relative flex h-2 w-2 shrink-0">
-                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                <span class="relative inline-flex rounded-full h-2 w-2 bg-blue-600"></span>
-              </span>
-              <span class="font-semibold text-blue-700 dark:text-blue-300 shrink-0 text-[11px]">
-                {{ currentRunningStageLabel }}
-              </span>
-              <span class="font-mono text-[11px] text-[var(--text-muted)] truncate">
-                {{ latestLiveActivityLine }}
-              </span>
-            </div>
             <button
-              v-if="activeTab !== 'logs'"
+              v-if="canWrite"
               type="button"
-              class="h-6 px-2 rounded-md text-[11px] font-semibold bg-blue-600 text-white hover:bg-blue-500 shrink-0 transition"
-              @click="activeTab = 'logs'"
+              title="项目设置与技术栈"
+              aria-label="项目设置"
+              class="ff-hit-40 ff-btn-ghost h-7 w-7 rounded-md grid place-items-center"
+              @click="settingsModalOpen = true"
             >
-              实时日志 →
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" /></svg>
             </button>
+
+            <!-- Single Contextual High-Contrast Action -->
+            <template v-if="canWrite">
+              <button
+                v-if="canResume"
+                type="button"
+                class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1"
+                @click="handleResumeRun"
+              >
+                断点续跑
+              </button>
+              <button
+                v-else-if="canCancel"
+                type="button"
+                class="h-7 px-2.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-500/10 hover:bg-rose-500/18 ff-press ml-1"
+                @click="handleCancelRun"
+              >
+                中止
+              </button>
+              <template v-else-if="runDetail">
+                <a
+                  v-if="isAppCodeBuiltForPreview && runDetail.livePreview?.active"
+                  :href="runDetail.livePreview.previewUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1"
+                >
+                  预览 ↗
+                </a>
+                <button
+                  v-else-if="isAppCodeBuiltForPreview"
+                  type="button"
+                  :disabled="previewBusy"
+                  class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1"
+                  @click="handleStartPreview"
+                >
+                  {{ previewBusy ? '启动中…' : '启动预览' }}
+                </button>
+                <a
+                  v-else-if="runDetail.hasDesignPrototype"
+                  :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1"
+                >
+                  预览 ↗
+                </a>
+              </template>
+            </template>
           </div>
         </header>
 
-        <!-- Compact Pending Gate Reminder Bar (when user switched to inspect another tab) -->
+        <!-- Collapsible Project Details & Telemetry Drawer (Zero Permanent Height Cost) -->
+        <div
+          v-if="infoDrawerOpen && runDetail"
+          class="shrink-0 px-3 sm:px-4 py-2.5 ff-hairline-b bg-[var(--bg-elevated)]/60 text-xs space-y-2"
+        >
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <p class="m-0 text-[var(--text-primary)]/90 leading-relaxed max-w-3xl">
+              {{ selectedProject.requirement }}
+            </p>
+            <div class="flex flex-wrap items-center gap-2 shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
+              <select
+                v-if="runDetail.runs.length > 1"
+                v-model="selectedRunId"
+                aria-label="切换历史迭代"
+                class="ff-input !h-6 !py-0 !px-2 !text-[11px] !w-auto"
+              >
+                <option v-for="r in runDetail.runs" :key="r.id" :value="r.id">
+                  v{{ r.iterationNo }} · {{ statusLabel(r.status) }}
+                </option>
+              </select>
+              <span>耗时 <strong class="text-[var(--text-primary)] font-medium">{{ (runDetail.run.durationMs / 1000).toFixed(2) }}s</strong></span>
+              <span>成本 <strong class="text-[var(--text-primary)] font-medium">${{ runDetail.run.estimatedCostUsd.toFixed(4) }}/${{ runDetail.run.maxBudgetUsd.toFixed(2) }}</strong></span>
+              <span v-if="runDetail.qualityScorecard">质量 <strong class="text-[var(--text-primary)] font-medium">{{ runDetail.qualityScorecard.overallScore }}/100</strong></span>
+              <button
+                v-if="selectedProjectStackPlan"
+                type="button"
+                class="underline decoration-dotted hover:text-[var(--text-primary)]"
+                @click="settingsModalOpen = true"
+              >
+                {{ selectedProjectStackPlan.frontend.shortName }} · {{ selectedProjectStackPlan.backend.shortName }}
+              </button>
+              <button
+                v-if="runDetail.livePreview?.active && canWrite"
+                type="button"
+                class="text-rose-600 dark:text-rose-400 hover:underline"
+                @click="handleStopPreview"
+              >
+                回收预览实例
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Incremental Iteration Composer (On Demand) -->
+        <div
+          v-if="showIterationBox && canWrite"
+          class="shrink-0 px-3 sm:px-4 py-2.5 ff-hairline-b bg-[var(--bg-elevated)]/70 flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+        >
+          <input
+            id="change-req-input"
+            v-model="iterationChangeRequest"
+            type="text"
+            :placeholder="`输入 v${(runDetail?.run.iterationNo ?? 1) + 1} 增量迭代需求，例如：新增 CSV 导出与优先级筛选…`"
+            class="ff-input !h-8 !py-0 text-xs flex-1"
+            @keydown.enter.prevent="handleStartIteration"
+          />
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" class="h-8 px-2.5 rounded-md text-xs ff-btn-ghost" @click="showIterationBox = false">
+              取消
+            </button>
+            <button type="button" class="h-8 px-3 rounded-md text-xs font-medium ff-btn-primary" @click="handleStartIteration">
+              启动迭代
+            </button>
+          </div>
+        </div>
+
+        <!-- Unified Slim Tab + 6-Step Inline Stepper Bar (40px) -->
+        <div class="shrink-0 relative h-10 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-3">
+          <!-- Left: 4 Focused Underline Tabs + Unclipped More Overflow -->
+          <div class="flex items-center h-full min-w-0 flex-1 xl:flex-none">
+            <div
+              role="tablist"
+              aria-label="工作台视图"
+              class="flex items-center gap-0.5 sm:gap-1 h-full overflow-x-auto scroller-x min-w-0"
+            >
+              <button
+                v-for="tab in primaryWorkspaceTabs"
+                :key="tab.id"
+                role="tab"
+                :aria-selected="activeTab === tab.id"
+                type="button"
+                class="relative h-full px-2 sm:px-2.5 text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors"
+                :class="
+                  activeTab === tab.id
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                "
+                @click="activeTab = tab.id"
+              >
+                <span
+                  v-if="tab.accent === 'gate'"
+                  class="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse"
+                ></span>
+                <span>{{ tab.label }}</span>
+                <span
+                  v-if="tab.count !== undefined"
+                  class="text-[10px] tabular-nums opacity-65"
+                >
+                  {{ tab.count }}
+                </span>
+                <span
+                  v-if="activeTab === tab.id"
+                  aria-hidden="true"
+                  class="absolute bottom-0 left-1.5 right-1.5 h-[2px] rounded-t-full bg-[var(--text-primary)]"
+                ></span>
+              </button>
+            </div>
+
+            <!-- Secondary Tabs Overflow Dropdown (Outside overflow-x-auto so menu never clips) -->
+            <div ref="moreTabsMenuRef" class="relative h-full flex items-center shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                :aria-expanded="moreTabsMenuOpen"
+                class="relative h-full px-2 sm:px-2.5 text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors"
+                :class="
+                  activeSecondaryTab
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                "
+                @click.stop="moreTabsMenuOpen = !moreTabsMenuOpen; designExportMenuOpen = false; artifactExportMenuOpen = false"
+              >
+                <span>{{ activeSecondaryTab ? activeSecondaryTab.label : '更多' }}</span>
+                <span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
+                <span
+                  v-if="activeSecondaryTab"
+                  aria-hidden="true"
+                  class="absolute bottom-0 left-1.5 right-1.5 h-[2px] rounded-t-full bg-[var(--text-primary)]"
+                ></span>
+              </button>
+
+              <Transition name="ff-menu">
+                <div
+                  v-if="moreTabsMenuOpen"
+                  role="menu"
+                  aria-label="更多工程视图"
+                  class="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 w-52 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5"
+                >
+                  <button
+                    v-for="tab in secondaryWorkspaceTabs"
+                    :key="tab.id"
+                    type="button"
+                    role="menuitem"
+                    class="w-full px-3 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors text-left"
+                    :class="
+                      activeTab === tab.id
+                        ? 'bg-black/[0.06] dark:bg-white/[0.09] font-semibold text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                    "
+                    @click="activeTab = tab.id; moreTabsMenuOpen = false"
+                  >
+                    <span>{{ tab.label }}</span>
+                    <span v-if="tab.count !== undefined" class="text-[10px] tabular-nums opacity-70">{{ tab.count }}</span>
+                  </button>
+                </div>
+              </Transition>
+            </div>
+          </div>
+
+          <!-- Right (xl+): Razor-Thin 6-Step Inline Pipeline Stepper -->
+          <nav
+            aria-label="六阶段工程进度"
+            class="hidden xl:flex items-center gap-0.5 shrink-0"
+          >
+            <button
+              v-for="stage in meta?.stages ?? []"
+              :key="stage.id"
+              type="button"
+              :title="`S${stage.order} ${stage.label} · ${statusLabel(getStageRecord(stage.id)?.status ?? 'pending')}${getStageRecord(stage.id)?.commitSha ? ' · ' + getStageRecord(stage.id)?.commitSha?.slice(0, 7) : ''}`"
+              class="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition-colors ff-press"
+              :class="
+                getStageRecord(stage.id)?.status === 'waiting_gate'
+                  ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 font-medium'
+                  : getStageRecord(stage.id)?.status === 'running'
+                    ? 'text-blue-600 dark:text-blue-300 bg-blue-500/10 font-medium'
+                    : getStageRecord(stage.id)?.status === 'completed'
+                      ? 'text-[var(--text-primary)]/85 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                      : 'text-[var(--text-muted)]/65 hover:text-[var(--text-muted)]'
+              "
+              @click="handleStageCardClick(stage.id)"
+            >
+              <span
+                v-if="getStageRecord(stage.id)?.status === 'completed'"
+                class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold"
+                aria-hidden="true"
+              >✓</span>
+              <span
+                v-else
+                class="h-1.5 w-1.5 rounded-full shrink-0"
+                :class="stageDotClass(getStageRecord(stage.id)?.status ?? 'pending')"
+              ></span>
+              <span class="tabular-nums">{{ shortStageLabel(stage.order, stage.label) }}</span>
+            </button>
+          </nav>
+
+          <!-- Subtle 1.5px Progress Hairline Along Bottom Edge -->
+          <div class="pointer-events-none absolute left-0 right-0 bottom-0 h-[1.5px] overflow-hidden" aria-hidden="true">
+            <div
+              class="h-full w-full bg-[var(--text-primary)]/25 origin-left transition-transform duration-300 ease-out"
+              :style="{ transform: `scaleX(${pipelineProgressRatio})` }"
+            ></div>
+          </div>
+        </div>
+
+        <!-- Live Streaming Activity Strip (Only When Running) -->
+        <div
+          v-if="canCancel && runDetail"
+          role="status"
+          aria-live="polite"
+          class="shrink-0 h-8 px-3 sm:px-4 ff-hairline-b bg-blue-500/[0.06] flex items-center justify-between gap-2 text-[11px]"
+        >
+          <div class="flex items-center gap-2 min-w-0 flex-1">
+            <span class="relative flex h-1.5 w-1.5 shrink-0">
+              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+              <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-blue-500"></span>
+            </span>
+            <span class="font-medium text-blue-700 dark:text-blue-300 shrink-0">{{ currentRunningStageLabel }}</span>
+            <span class="font-mono text-[var(--text-muted)] truncate">{{ latestLiveActivityLine }}</span>
+          </div>
+          <button
+            v-if="activeTab !== 'logs'"
+            type="button"
+            class="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+            @click="activeTab = 'logs'"
+          >
+            查看日志 →
+          </button>
+        </div>
+
+        <!-- Pending Gate Strip (Only When User Left Gate Tab) -->
         <div
           v-if="pendingGate && canWrite && activeTab !== 'gate'"
           role="status"
-          class="shrink-0 rounded-xl px-3 py-1.5 bg-amber-500/12 ring-1 ring-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-xs"
+          class="shrink-0 h-8 px-3 sm:px-4 ff-hairline-b bg-amber-500/[0.08] flex items-center justify-between gap-2 text-[11px]"
         >
           <div class="flex items-center gap-2 min-w-0">
-            <span class="h-2 w-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
-            <span class="font-semibold text-amber-800 dark:text-amber-200 shrink-0">
-              等待人工审批 · {{ pendingGate.gateKey }}
-            </span>
-            <span class="text-[var(--text-muted)] truncate">{{ pendingGate.title }}</span>
+            <span class="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
+            <span class="font-medium text-amber-800 dark:text-amber-200 truncate">{{ pendingGate.title }}</span>
           </div>
           <button
             type="button"
-            class="h-6 px-2.5 rounded-md text-[11px] font-semibold bg-amber-600 text-white hover:bg-amber-500 shrink-0"
+            class="font-medium text-amber-800 dark:text-amber-200 hover:underline shrink-0"
             @click="activeTab = 'gate'"
           >
-            去审阅放行 →
+            回到审阅 →
           </button>
         </div>
 
         <!-- Compact Error Recovery Strip -->
-        <section
+        <div
           v-if="runDetail?.run.errorMessage"
-          class="shrink-0 rounded-xl px-3 py-2 bg-rose-500/10 ring-1 ring-rose-500/35 text-xs text-rose-700 dark:text-rose-300 space-y-1.5"
+          class="shrink-0 px-3 sm:px-4 py-2 ff-hairline-b bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300"
         >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="min-w-0">
-              <strong>运行提示：</strong> {{ runDetail.run.errorMessage }}
-              <span
-                v-if="selectedProjectRunnerInfo && !selectedProjectRunnerInfo.available"
-                class="ml-1.5 text-[var(--text-primary)]"
-              >
-                （根因：引擎「{{ selectedProjectRunnerInfo.name }}」未就绪 — {{ selectedProjectRunnerInfo.detail }}）
-              </span>
-            </div>
-            <div
-              v-if="canWrite && runDetail.run.status === 'failed'"
-              class="flex flex-wrap items-center gap-1.5 shrink-0"
-            >
-              <button
-                v-if="selectedProjectRunnerInfo?.available"
-                type="button"
-                :disabled="actionBusy"
-                class="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 transition"
-                @click="handleResumeRun"
-              >
-                重试续跑 ({{ runDetail.run.currentStage }})
-              </button>
-              <button
-                v-else-if="alternateReadyRealRunner"
-                type="button"
-                :disabled="actionBusy"
-                class="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 transition"
-                @click="handleSwitchRunnerAndResume(alternateReadyRealRunner.id)"
-              >
-                切换「{{ alternateReadyRealRunner.name }}」续跑
-              </button>
-              <button
-                v-if="isAdmin"
-                type="button"
-                class="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-blue-600 text-white hover:bg-blue-500 transition"
-                @click="runnerModalOpen = true"
-              >
-                配置 AI 模型
-              </button>
-              <button
-                v-if="selectedProject?.runnerId !== 'builtin-sandbox'"
-                type="button"
-                :disabled="actionBusy"
-                class="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--surface)] text-[var(--text-primary)] ring-1 ring-slate-500/25 hover:bg-slate-500/10 disabled:opacity-50 transition"
-                @click="handleSwitchRunnerAndResume('builtin-sandbox')"
-              >
-                内置离线体验 ($0)
-              </button>
-            </div>
+          <div class="min-w-0 flex-1">
+            <strong>运行异常：</strong> {{ runDetail.run.errorMessage }}
+            <span v-if="selectedProjectRunnerInfo && !selectedProjectRunnerInfo.available" class="ml-1 opacity-85">
+              （{{ selectedProjectRunnerInfo.name }} 未就绪）
+            </span>
           </div>
-        </section>
-
-        <!-- Full-Height Tabbed Inspector (Zero Outer Scroll; Internal Scroll Per Pane) -->
-        <section class="flex-1 min-h-0 surface-card rounded-2xl flex flex-col overflow-hidden">
-          <div
-            role="tablist"
-            aria-label="项目工作台视图切换"
-            class="shrink-0 flex items-center gap-1 px-2.5 py-2 border-b border-slate-500/15 overflow-x-auto scroller-x"
-          >
+          <div v-if="canWrite && runDetail.run.status === 'failed'" class="flex items-center gap-1.5 shrink-0">
             <button
-              v-for="tab in workspaceTabs"
-              :key="tab.id"
-              role="tab"
-              :aria-selected="activeTab === tab.id"
+              v-if="selectedProjectRunnerInfo?.available"
               type="button"
-              class="whitespace-nowrap shrink-0 h-8 px-3 rounded-lg text-xs font-medium tabular-nums inline-flex items-center gap-1.5 active:scale-[0.97] transition-[transform,background-color,color] duration-150"
-              :class="
-                activeTab === tab.id
-                  ? tab.accent === 'gate'
-                    ? 'bg-amber-600 text-white shadow-xs'
-                    : 'bg-blue-600 text-white shadow-xs'
-                  : tab.accent === 'gate'
-                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200 ring-1 ring-amber-500/35 hover:bg-amber-500/25'
-                    : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-slate-500/12'
-              "
-              @click="activeTab = tab.id"
+              :disabled="actionBusy"
+              class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50"
+              @click="handleResumeRun"
             >
-              <span
-                v-if="tab.accent === 'gate'"
-                class="h-1.5 w-1.5 rounded-full animate-pulse"
-                :class="activeTab === tab.id ? 'bg-white' : 'bg-amber-500'"
-              ></span>
-              {{ tab.label }}
+              重试续跑
+            </button>
+            <button
+              v-else-if="alternateReadyRealRunner"
+              type="button"
+              :disabled="actionBusy"
+              class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50"
+              @click="handleSwitchRunnerAndResume(alternateReadyRealRunner.id)"
+            >
+              切换 {{ alternateReadyRealRunner.name }}
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="h-6 px-2 rounded-md text-[11px] font-medium ff-btn-ghost"
+              @click="runnerModalOpen = true"
+            >
+              配置模型
             </button>
           </div>
+        </div>
 
-          <!-- Tab Content Viewport -->
+        <!-- Full-Height Edge-to-Edge Content Viewport -->
+        <section class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
           <div class="flex-1 min-h-0 overflow-hidden flex flex-col">
-            <!-- Tab 0: Pending Human Approval Gate -->
+            <!-- Tab 0: Full-Height Edge-to-Edge Split Studio Gate -->
             <div
               v-if="activeTab === 'gate' && pendingGate && canWrite"
-              class="flex-1 min-h-0 overflow-y-auto scroller p-3"
+              class="flex-1 min-h-0 flex flex-col overflow-hidden"
             >
               <GateBanner
                 :gate="pendingGate"
                 :busy="gateBusy"
                 :preview-busy="previewBusy"
                 :run-id="runDetail?.run.id"
+                :terminal-form-factor="activeTerminalFormFactor"
                 :design-spec="runDetail?.designSpec"
                 :has-design-prototype="runDetail?.hasDesignPrototype"
                 :design-refs="runDetail?.designRefs"
@@ -2182,560 +2439,229 @@ onBeforeUnmount(() => {
               />
             </div>
 
-            <!-- Tab 1: Files -->
-            <div
+            <!-- Tab 1: World-Class Code & Artifact Explorer -->
+            <CodeExplorerPane
               v-else-if="activeTab === 'files'"
-              class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 overflow-hidden"
-            >
-              <div class="lg:col-span-3 min-h-0 flex flex-col overflow-hidden">
-                <ul
-                  v-if="runDetail?.workspaceFiles.length"
-                  class="flex-1 min-h-0 max-h-56 lg:max-h-none overflow-y-auto scroller space-y-1 pr-1"
-                >
-                  <li v-for="f in runDetail.workspaceFiles" :key="f.path">
-                    <button
-                      type="button"
-                      class="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-mono flex items-center justify-between gap-2 transition-[background-color]"
-                      :class="
-                        selectedFilePath === f.path
-                          ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold'
-                          : 'surface-subtle hover:bg-slate-500/10'
-                      "
-                      @click="openWorkspaceFile(f.path)"
-                    >
-                      <span class="truncate" :title="f.path">{{ f.path }}</span>
-                      <span class="text-[10px] text-[var(--text-muted)] shrink-0 tabular-nums">
-                        {{ (f.size / 1024).toFixed(1) }}K
-                      </span>
-                    </button>
-                  </li>
-                </ul>
-                <div v-else class="surface-subtle rounded-xl p-4 text-xs text-[var(--text-muted)]">暂无文件</div>
-              </div>
+              :run-detail="runDetail"
+              :project-id="selectedProject?.id ?? null"
+              :selected-file-path="selectedFilePath"
+              :file-content="fileContent"
+              :file-loading="fileLoading"
+              :can-write="canWrite"
+              :preview-design-proto="previewDesignProto"
+              :preview-markdown="previewMarkdown"
+              :is-design-prototype-file="isDesignPrototypeFile"
+              :is-design-figma-svg-file="isDesignFigmaSvgFile"
+              :is-design-tokens-file="isDesignTokensFile"
+              :is-markdown-file="isMarkdownFile"
+              :is-mobile-terminal-preview="isMobileTerminalPreview"
+              :active-terminal-spec="activeTerminalSpec"
+              :markdown-blocks="markdownBlocks"
+              @select-file="openWorkspaceFile"
+              @update:preview-design-proto="previewDesignProto = $event"
+              @update:preview-markdown="previewMarkdown = $event"
+              @copy-figma="handleCopyDesignToFigma"
+              @open-design-studio="openDesignStudio"
+            />
 
-              <div class="lg:col-span-9 min-h-0 flex flex-col gap-2 overflow-hidden">
-                <div v-if="selectedFilePath" class="shrink-0 flex flex-wrap items-center justify-between gap-2 px-0.5">
-                  <span class="font-mono text-xs text-[var(--text-muted)] truncate">{{ selectedFilePath }}</span>
-                  <div v-if="isDesignPrototypeFile && runDetail" class="flex flex-wrap items-center gap-1 text-xs">
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewDesignProto = true"
-                    >
-                      交互沙箱预览
-                    </button>
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="!previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewDesignProto = false"
-                    >
-                      HTML 源码
-                    </button>
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15"
-                      @click="handleCopyDesignToFigma(runDetail.run.id)"
-                    >
-                      复制至 Figma (⌘V)
-                    </button>
-                    <a
-                      :href="api.designFigmaSvgUrl(runDetail.run.id, { download: true })"
-                      download
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      Figma (.svg)
-                    </a>
-                    <a
-                      :href="api.designFigmaTokensUrl(runDetail.run.id, true)"
-                      download
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      Variables (.json)
-                    </a>
-                    <a
-                      :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '', true)"
-                      download
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      下载 .html
-                    </a>
-                    <button
-                      v-if="canWrite"
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
-                      @click="openDesignStudio('prototype')"
-                    >
-                      导入修改稿
-                    </button>
-                    <a
-                      :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      新窗口 ↗
-                    </a>
-                  </div>
-                  <div v-else-if="isDesignFigmaSvgFile && runDetail" class="flex flex-wrap items-center gap-1 text-xs">
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewDesignProto = true"
-                    >
-                      Figma 画板预览
-                    </button>
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="!previewDesignProto ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewDesignProto = false"
-                    >
-                      SVG 源码
-                    </button>
-                    <button
-                      v-if="canWrite"
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
-                      @click="openDesignStudio('svg')"
-                    >
-                      导入修改稿
-                    </button>
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-semibold bg-blue-600 text-white hover:bg-blue-500"
-                      @click="handleCopyDesignToFigma(runDetail.run.id)"
-                    >
-                      复制至 Figma (⌘V)
-                    </button>
-                    <a
-                      :href="api.designFigmaSvgUrl(runDetail.run.id, { download: true })"
-                      download
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      下载 .svg
-                    </a>
-                  </div>
-                  <div v-else-if="isDesignTokensFile && selectedProject" class="flex flex-wrap items-center gap-1 text-xs">
-                    <button
-                      v-if="canWrite"
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-semibold bg-indigo-600 text-white hover:bg-indigo-500"
-                      @click="openDesignStudio('tokens')"
-                    >
-                      导入修改稿 / 在线编辑
-                    </button>
-                    <a
-                      :href="
-                        api.projectDesignArtifactUrl(
-                          selectedProject.id,
-                          selectedFilePath === '.pipeline/design-tokens.css' ? 'tokens-css' : 'figma-tokens',
-                          { rev: runDetail?.designSpec?.generatedAt ?? '', download: true }
-                        )
-                      "
-                      download
-                      class="h-7 px-2.5 rounded-lg font-medium surface-subtle hover:bg-slate-500/15 inline-flex items-center"
-                    >
-                      下载
-                    </a>
-                  </div>
-                  <div v-else-if="isMarkdownFile" class="flex items-center gap-1 text-xs">
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="previewMarkdown ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewMarkdown = true"
-                    >
-                      渲染预览
-                    </button>
-                    <button
-                      type="button"
-                      class="h-7 px-2.5 rounded-lg font-medium"
-                      :class="!previewMarkdown ? 'bg-blue-600 text-white' : 'surface-subtle'"
-                      @click="previewMarkdown = false"
-                    >
-                      原文
-                    </button>
-                  </div>
-                </div>
-                <div class="flex-1 min-h-[300px] lg:min-h-0 surface-subtle rounded-xl p-3.5 overflow-auto scroller flex flex-col">
-                  <div v-if="fileLoading" class="text-xs text-[var(--text-muted)]">加载文件内容中...</div>
-                  <div
-                    v-else-if="isDesignPrototypeFile && previewDesignProto && runDetail"
-                    class="flex-1 min-h-[340px] w-full"
-                  >
-                    <iframe
-                      :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')"
-                      title="交互设计原型预览"
-                      sandbox="allow-scripts"
-                      class="block w-full h-full min-h-[340px] rounded-lg border border-slate-500/20 bg-white"
-                    ></iframe>
-                  </div>
-                  <div
-                    v-else-if="isDesignFigmaSvgFile && previewDesignProto && runDetail"
-                    class="w-full overflow-x-auto"
-                  >
-                    <img
-                      :src="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '' })"
-                      alt="Figma 多画板矢量分层设计稿预览"
-                      loading="lazy"
-                      decoding="async"
-                      class="block min-w-[860px] w-full rounded-xl bg-slate-200 ff-img-outline"
-                    />
-                  </div>
-                  <div
-                    v-else-if="fileContent && isMarkdownFile && previewMarkdown"
-                    class="space-y-1.5"
-                  >
-                    <template v-for="(blk, bIdx) in markdownBlocks" :key="bIdx">
-                      <h1
-                        v-if="blk.kind === 'heading' && blk.level === 1"
-                        class="text-base font-bold mt-3 mb-1.5"
-                      >
-                        <template v-for="(sp, sIdx) in blk.spans" :key="sIdx">
-                          <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                          <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                          <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                          <template v-else>{{ sp.value }}</template>
-                        </template>
-                      </h1>
-                      <h2
-                        v-else-if="blk.kind === 'heading' && blk.level === 2"
-                        class="text-sm font-bold mt-3 mb-1 border-b border-slate-500/15 pb-1"
-                      >
-                        <template v-for="(sp, sIdx) in blk.spans" :key="sIdx">
-                          <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                          <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                          <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                          <template v-else>{{ sp.value }}</template>
-                        </template>
-                      </h2>
-                      <h3
-                        v-else-if="blk.kind === 'heading'"
-                        class="text-xs font-semibold mt-2 mb-1"
-                      >
-                        <template v-for="(sp, sIdx) in blk.spans" :key="sIdx">
-                          <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                          <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                          <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                          <template v-else>{{ sp.value }}</template>
-                        </template>
-                      </h3>
-                      <blockquote
-                        v-else-if="blk.kind === 'quote'"
-                        class="border-l-2 border-blue-500/60 pl-3 py-0.5 my-1.5 text-xs text-[var(--text-muted)]"
-                      >
-                        <template v-for="(sp, sIdx) in blk.spans" :key="sIdx">
-                          <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                          <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                          <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                          <template v-else>{{ sp.value }}</template>
-                        </template>
-                      </blockquote>
-                      <ul
-                        v-else-if="blk.kind === 'list'"
-                        class="list-disc pl-5 space-y-1 my-1.5 text-xs leading-relaxed"
-                      >
-                        <li v-for="(item, iIdx) in blk.items" :key="iIdx">
-                          <template v-for="(sp, sIdx) in item" :key="sIdx">
-                            <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                            <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                            <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                            <template v-else>{{ sp.value }}</template>
-                          </template>
-                        </li>
-                      </ul>
-                      <pre
-                        v-else-if="blk.kind === 'code'"
-                        class="rounded-xl p-3 bg-slate-900/90 text-slate-100 text-[11px] overflow-x-auto my-2"
-                      ><code>{{ blk.code }}</code></pre>
-                      <p v-else class="text-xs leading-relaxed my-1.5">
-                        <template v-for="(sp, sIdx) in blk.spans" :key="sIdx">
-                          <code v-if="sp.kind === 'code'" class="px-1 py-0.5 rounded bg-slate-500/15 text-[11px]">{{ sp.value }}</code>
-                          <strong v-else-if="sp.kind === 'strong'">{{ sp.value }}</strong>
-                          <em v-else-if="sp.kind === 'em'">{{ sp.value }}</em>
-                          <template v-else>{{ sp.value }}</template>
-                        </template>
-                      </p>
-                    </template>
-                  </div>
-                  <pre v-else-if="fileContent" class="text-xs leading-relaxed whitespace-pre-wrap break-words m-0">{{ fileContent }}</pre>
-                  <div v-else class="text-xs text-[var(--text-muted)]">选择左侧文件查看内容（敏感凭据已自动脱敏）</div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Tab 1.5: Execution & Command Logs (Independently Scrollable Terminal) -->
-            <div
+            <!-- Tab 1.5: Structured Live Execution Timeline -->
+            <LiveActivityPane
               v-else-if="activeTab === 'logs'"
-              class="flex-1 min-h-0 flex flex-col gap-2 p-3 overflow-hidden"
-            >
-              <div class="shrink-0 flex flex-wrap items-center justify-between gap-2">
-                <div class="text-xs text-[var(--text-muted)] truncate min-w-0">
-                  记录阶段任务动作、文件生成回执、沙箱测试/构建命令输出与报错堆栈（源码全文在「产物与源码」查看）
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    class="h-7 px-2.5 rounded-lg text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-500/12 hover:bg-blue-500/20 transition"
-                    @click="activeTab = 'audit'"
-                  >
-                    阶段步骤日志 →
-                  </button>
-                  <a
-                    v-if="runDetail?.run.id"
-                    :href="api.getLogsDownloadUrl(runDetail.run.id)"
-                    class="h-7 px-2.5 rounded-lg text-xs inline-flex items-center font-medium surface-subtle hover:bg-slate-500/15"
-                  >
-                    下载 .log
-                  </a>
-                  <button
-                    v-if="liveLogs.length > 0"
-                    type="button"
-                    class="h-7 px-2.5 rounded-lg text-xs surface-subtle hover:bg-slate-500/15"
-                    @click="liveLogs = []"
-                  >
-                    清屏
-                  </button>
-                </div>
-              </div>
-              <div
-                ref="logContainerRef"
-                class="flex-1 min-h-[280px] lg:min-h-0 rounded-xl bg-slate-950 text-slate-100 p-3.5 overflow-y-auto scroller scroller-dark font-mono text-xs space-y-3"
-              >
-                <div v-if="mergedLogSections.length === 0" class="text-slate-400">
-                  暂无实时流输出。启动运行或触发下一轮迭代后，AI 思考/生成过程与沙箱命令输出将按阶段整洁展示在此处。
-                </div>
-                <section
-                  v-for="(sec, sIdx) in mergedLogSections"
-                  :key="sec.id"
-                  class="rounded-xl bg-slate-900/80 ring-1 ring-slate-800 overflow-hidden"
-                >
-                  <div class="px-3 py-1.5 bg-slate-900 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <div class="flex items-center gap-2">
-                      <span class="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold">
-                        {{ formatLogStageLabel(sec.stageId) }}
-                      </span>
-                      <span class="text-slate-300 font-medium">
-                        {{ formatLogSourceLabel(sec.source) }}
-                      </span>
-                    </div>
-                    <span class="text-slate-500 tabular-nums select-none">
-                      {{ formatTime(sec.timestamp) }}
-                    </span>
-                  </div>
-                  <pre
-                    v-if="sec.text"
-                    class="p-3 m-0 leading-relaxed whitespace-pre-wrap break-words font-mono text-xs"
-                    :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-slate-200'"
-                  >{{ sec.text }}</pre>
-                  <div
-                    v-if="sIdx === mergedLogSections.length - 1 && runDetail?.run.status === 'running'"
-                    class="px-3 py-2 bg-blue-950/45 border-t border-blue-500/20 flex items-center justify-between gap-3 text-[11px] text-blue-200"
-                  >
-                    <div class="flex items-center gap-2 min-w-0">
-                      <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
-                      <span class="truncate">{{ activeSectionStatusHint(sec) }}</span>
-                    </div>
-                    <span class="tabular-nums text-blue-300 font-semibold shrink-0 select-none">
-                      已运行 {{ formatSectionElapsed(sec.timestamp) }}
-                    </span>
-                  </div>
-                </section>
+              :sections="mergedLogSections"
+              :run-id="runDetail?.run.id ?? null"
+              :can-cancel="canCancel && runDetail?.run.status === 'running'"
+              :live-elapsed-label="mergedLogSections.length ? formatSectionElapsed(mergedLogSections[mergedLogSections.length - 1]!.timestamp) : '0s'"
+              :format-stage-label="formatLogStageLabel"
+              :format-source-label="formatLogSourceLabel"
+              :format-time="formatTime"
+              :summarize-running-section="activeSectionStatusHint"
+              @open-audit="activeTab = 'audit'"
+              @clear-logs="liveLogs = []"
+            />
+
+            <!-- Tab 1.6: Quality Scorecard & 4D Runtime Verification -->
+            <div v-else-if="activeTab === 'quality'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5">
+              <div class="max-w-5xl mx-auto">
+                <QualityVerificationPanel :run-detail="runDetail" />
               </div>
             </div>
 
-            <!-- Tab 1.6: Quality Scorecard & AC Traceability -->
-            <div v-else-if="activeTab === 'quality'" class="flex-1 min-h-0 overflow-y-auto scroller p-3">
-              <QualityVerificationPanel :run-detail="runDetail" />
-            </div>
-
-            <!-- Tab 1.7: Day-2 Production Operations, Instant Rollback & Auto-Hotfix -->
-            <div v-else-if="activeTab === 'ops'" class="flex-1 min-h-0 overflow-y-auto scroller p-3">
-              <OpsPanel
-                :selected-project="selectedProject"
-                :run-detail="runDetail"
-                :can-write="canWrite"
-                :action-busy="actionBusy"
-                @open-settings="settingsModalOpen = true"
-                @probe-production="handleProbeProduction"
-                @instant-rollback="handleInstantRollback"
-                @add-flag="handleAddFlag"
-                @toggle-flag="handleToggleFlag"
-                @delete-flag="handleDeleteFlag"
-                @add-lesson="handleAddLesson"
-                @delete-lesson="handleDeleteLesson"
-                @report-incident="handleReportIncident"
-                @start-hotfix="handleStartHotfix"
-                @resolve-incident="handleResolveIncident"
-              />
+            <!-- Tab 1.7: Day-2 Production Operations -->
+            <div v-else-if="activeTab === 'ops'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5">
+              <div class="max-w-5xl mx-auto">
+                <OpsPanel
+                  :selected-project="selectedProject"
+                  :run-detail="runDetail"
+                  :can-write="canWrite"
+                  :action-busy="actionBusy"
+                  @open-settings="settingsModalOpen = true"
+                  @probe-production="handleProbeProduction"
+                  @instant-rollback="handleInstantRollback"
+                  @add-flag="handleAddFlag"
+                  @toggle-flag="handleToggleFlag"
+                  @delete-flag="handleDeleteFlag"
+                  @add-lesson="handleAddLesson"
+                  @delete-lesson="handleDeleteLesson"
+                  @report-incident="handleReportIncident"
+                  @start-hotfix="handleStartHotfix"
+                  @resolve-incident="handleResolveIncident"
+                />
+              </div>
             </div>
 
             <!-- Tab 2: Anti-Loop Self-Heal Repairs -->
-            <div v-else-if="activeTab === 'repairs'" class="flex-1 min-h-0 overflow-y-auto scroller p-3 space-y-3">
-              <div v-if="!runDetail?.repairs.length" class="surface-subtle rounded-2xl p-6 text-center text-sm text-[var(--text-muted)]">
-                当前运行尚未触发 Bug 自愈修复循环。
-              </div>
+            <div v-else-if="activeTab === 'repairs'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5">
+              <div class="max-w-4xl mx-auto space-y-4">
+                <div v-if="!runDetail?.repairs.length" class="py-16 text-center text-xs text-[var(--text-muted)]">
+                  当前运行尚未触发 Bug 自愈修复循环。
+                </div>
 
-              <article
-                v-for="r in runDetail?.repairs ?? []"
-                :key="r.id"
-                class="surface-subtle rounded-2xl p-4 space-y-3"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300">
-                      {{ r.sliceId }} · 第 {{ r.attemptNo }} 轮
-                    </span>
-                    <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-500/15">{{ r.gateLayer }}</span>
-                    <span v-if="r.errorFingerprint" class="text-xs font-mono px-2 py-0.5 rounded bg-slate-500/15">
-                      fp:{{ r.errorFingerprint }}
-                    </span>
+                <article
+                  v-for="r in runDetail?.repairs ?? []"
+                  :key="r.id"
+                  class="rounded-xl surface-subtle overflow-hidden"
+                >
+                  <div class="px-4 py-3 ff-hairline-b flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-mono font-semibold">{{ r.sliceId }} · #{{ r.attemptNo }}</span>
+                      <span class="font-mono text-[11px] text-[var(--text-muted)]">{{ r.gateLayer }}</span>
+                      <span v-if="r.errorFingerprint" class="font-mono text-[10px] text-[var(--text-muted)]">fp:{{ r.errorFingerprint }}</span>
+                      <span class="text-[11px] text-[var(--text-muted)]">· {{ verdictLabel(r.loopVerdict) }}</span>
+                    </div>
                     <span
-                      class="text-xs px-2 py-0.5 rounded font-medium"
-                      :class="
-                        r.loopVerdict === 'continue'
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
-                      "
+                      class="inline-flex items-center gap-1.5 text-[11px] font-medium"
+                      :class="r.passed ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
                     >
-                      {{ verdictLabel(r.loopVerdict) }}
+                      <span class="h-1.5 w-1.5 rounded-full" :class="r.passed ? 'bg-emerald-500' : 'bg-rose-500'"></span>
+                      {{ r.passed ? '回归通过' : '未通过' }}
                     </span>
                   </div>
-                  <span
-                    class="text-xs font-semibold px-2.5 py-0.5 rounded-full"
-                    :class="
-                      r.passed
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    "
-                  >
-                    {{ r.passed ? '回归通过' : '未通过' }}
-                  </span>
-                </div>
 
-                <div class="text-sm">
-                  <span class="font-semibold">根因诊断：</span>
-                  <span class="text-[var(--text-muted)]">{{ r.rootCause }}</span>
-                </div>
+                  <div class="p-4 space-y-3">
+                    <div class="text-xs leading-relaxed">
+                      <span class="font-medium">根因诊断：</span>
+                      <span class="text-[var(--text-muted)]">{{ r.rootCause }}</span>
+                    </div>
 
-                <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                  <div class="rounded-xl p-3 bg-rose-500/8 ring-1 ring-rose-500/20">
-                    <div class="text-[11px] font-semibold mb-1.5 text-rose-600 dark:text-rose-300">触发报错栈</div>
-                    <pre class="text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto scroller m-0">{{ r.errorSummary }}</pre>
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <div class="rounded-lg bg-zinc-950 text-rose-200 p-3 ff-img-outline">
+                        <div class="text-[10px] font-mono uppercase tracking-wider text-rose-400 mb-1.5">Error Trace</div>
+                        <pre class="text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto scroller scroller-dark m-0">{{ r.errorSummary }}</pre>
+                      </div>
+                      <div class="rounded-lg bg-zinc-950 text-emerald-200 p-3 ff-img-outline">
+                        <div class="text-[10px] font-mono uppercase tracking-wider text-emerald-400 mb-1.5">Patch Diff</div>
+                        <pre class="text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto scroller scroller-dark m-0">{{ r.gitDiff }}</pre>
+                      </div>
+                    </div>
                   </div>
-                  <div class="rounded-xl p-3 bg-emerald-500/8 ring-1 ring-emerald-500/20">
-                    <div class="text-[11px] font-semibold mb-1.5 text-emerald-700 dark:text-emerald-300">纯净源码补丁 Diff</div>
-                    <pre class="text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto scroller m-0">{{ r.gitDiff }}</pre>
-                  </div>
-                </div>
-              </article>
+                </article>
+              </div>
             </div>
 
-            <!-- Tab 3: Audit Replay -->
+            <!-- Tab 3: Audit Replay & Git Commits -->
             <div
               v-else-if="activeTab === 'audit'"
-              class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 overflow-hidden"
+              class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden"
             >
-              <div class="lg:col-span-8 min-h-0 flex flex-col gap-2 overflow-hidden">
-                <div class="shrink-0 flex flex-wrap items-center justify-between gap-2 surface-subtle rounded-xl px-3 py-2">
+              <div class="flex-1 min-h-0 flex flex-col overflow-hidden lg:ff-hairline-r">
+                <div class="shrink-0 h-11 px-4 ff-hairline-b flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div class="flex items-center gap-2">
-                    <label for="stage-filter" class="text-xs text-[var(--text-muted)]">阶段筛选</label>
-                    <select id="stage-filter" v-model="eventFilterStage" class="ff-input !py-1 !text-xs !w-auto">
+                    <label for="stage-filter" class="text-[var(--text-muted)]">阶段</label>
+                    <select id="stage-filter" v-model="eventFilterStage" class="ff-input !h-7 !py-0 !text-xs !w-auto">
                       <option value="ALL">全部阶段</option>
                       <option v-for="s in meta?.stages ?? []" :key="s.id" :value="s.id">
                         S{{ s.order }} {{ s.label }}
                       </option>
                     </select>
                   </div>
-
-                  <div v-if="(runDetail?.events.length ?? 0) > 0" class="flex items-center gap-2 text-xs">
-                    <label for="replay-range" class="text-[var(--text-muted)]">时间轴回放</label>
-                    <input id="replay-range" v-model.number="replayStep" type="range" min="1" :max="runDetail?.events.length ?? 1" class="w-32" />
-                    <span class="font-mono tabular-nums">{{ Math.min(replayStep, runDetail?.events.length ?? 0) }}/{{ runDetail?.events.length ?? 0 }}</span>
+                  <div v-if="(runDetail?.events.length ?? 0) > 0" class="flex items-center gap-2">
+                    <label for="replay-range" class="text-[var(--text-muted)]">回放</label>
+                    <input id="replay-range" v-model.number="replayStep" type="range" min="1" :max="runDetail?.events.length ?? 1" class="w-28" />
+                    <span class="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">{{ Math.min(replayStep, runDetail?.events.length ?? 0) }}/{{ runDetail?.events.length ?? 0 }}</span>
                   </div>
                 </div>
 
-                <ol class="flex-1 min-h-0 max-h-96 lg:max-h-none overflow-y-auto scroller space-y-1.5 pr-1">
-                  <li v-for="ev in filteredEvents" :key="ev.id" class="surface-subtle rounded-xl px-3 py-2 text-xs space-y-0.5">
+                <ol class="flex-1 min-h-0 overflow-y-auto scroller divide-y divide-[var(--hairline)]">
+                  <li v-for="ev in filteredEvents" :key="ev.id" class="px-4 py-2.5 text-xs space-y-0.5 hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <div class="flex items-center gap-2">
-                        <span class="font-mono px-1.5 py-0.5 rounded bg-slate-500/15 text-[10px]">{{ ev.stageId ?? 'SYSTEM' }}</span>
-                        <span class="font-semibold">{{ ev.actor }}</span>
+                        <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.07] text-[var(--text-muted)]">{{ ev.stageId ?? 'SYSTEM' }}</span>
+                        <span class="font-medium">{{ ev.actor }}</span>
                         <span class="text-[var(--text-muted)] font-mono text-[10px]">{{ ev.eventType }}</span>
                       </div>
                       <span class="text-[11px] text-[var(--text-muted)] tabular-nums">{{ formatTime(ev.createdAt) }}</span>
                     </div>
-                    <div class="text-xs leading-snug">{{ ev.message }}</div>
+                    <div class="text-xs text-[var(--text-primary)]/85 leading-snug">{{ ev.message }}</div>
                   </li>
                 </ol>
               </div>
 
-              <div class="lg:col-span-4 min-h-0 flex flex-col gap-2 overflow-hidden">
-                <div class="shrink-0 text-xs font-semibold text-[var(--text-muted)] px-1">
-                  Git 提交留痕 ({{ runDetail?.gitCommits.length ?? 0 }})
+              <div class="w-full lg:w-[320px] xl:w-[360px] shrink-0 max-h-60 lg:max-h-none flex flex-col overflow-hidden ff-hairline-t lg:border-t-0">
+                <div class="shrink-0 h-11 px-4 ff-hairline-b flex items-center justify-between text-xs">
+                  <span class="font-medium">Git 提交留痕</span>
+                  <span class="text-[11px] text-[var(--text-muted)] tabular-nums">{{ runDetail?.gitCommits.length ?? 0 }}</span>
                 </div>
-                <ul class="flex-1 min-h-0 max-h-72 lg:max-h-none overflow-y-auto scroller space-y-1.5 pr-1">
-                  <li v-for="c in runDetail?.gitCommits ?? []" :key="c.sha" class="surface-subtle rounded-xl px-3 py-2 text-xs space-y-0.5">
+                <ul class="flex-1 min-h-0 overflow-y-auto scroller divide-y divide-[var(--hairline)]">
+                  <li v-for="c in runDetail?.gitCommits ?? []" :key="c.sha" class="px-4 py-2.5 text-xs space-y-0.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="font-mono font-semibold text-blue-600 dark:text-blue-400">{{ c.shortSha }}</span>
+                      <span class="font-mono text-[11px] font-medium text-[var(--text-primary)]">{{ c.shortSha }}</span>
                       <span class="text-[10px] text-[var(--text-muted)] tabular-nums">{{ formatTime(c.date) }}</span>
                     </div>
-                    <div class="leading-snug">{{ c.message }}</div>
+                    <div class="text-[11px] text-[var(--text-muted)] leading-snug">{{ c.message }}</div>
                   </li>
                 </ul>
               </div>
             </div>
 
-            <!-- Tab 4: Secrets -->
-            <div v-else-if="activeTab === 'secrets'" class="flex-1 min-h-0 overflow-y-auto scroller p-3 space-y-3">
-              <div v-if="canWrite" class="surface-subtle rounded-2xl p-4 space-y-3">
-                <div>
-                  <h2 class="text-sm font-semibold">隔离环境变量与密钥 (.env.local)</h2>
-                  <p class="text-xs text-[var(--text-muted)] mt-0.5">
-                    写入权限 0600 且自动 gitignore；不回显明文，不入库，审计日志自动脱敏。
-                  </p>
-                </div>
-                <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                  <input v-model="newSecretKey" type="text" placeholder="KEY（如 DATABASE_URL）" aria-label="环境变量名" class="ff-input text-sm font-mono sm:col-span-4" />
-                  <input v-model="newSecretValue" type="password" placeholder="密钥明文值" aria-label="环境变量值" class="ff-input text-sm sm:col-span-6" />
-                  <button type="button" class="h-10 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 active:scale-[0.96] sm:col-span-2" @click="handleSaveSecret">
-                    安全保存
-                  </button>
-                </div>
-              </div>
-
-              <ul v-if="runDetail?.secretKeys.length" class="space-y-2">
-                <li v-for="k in runDetail.secretKeys" :key="k" class="surface-subtle rounded-xl px-4 py-3 flex items-center justify-between gap-2 text-xs">
-                  <div class="flex items-center gap-3">
-                    <span class="font-mono font-semibold">{{ k }}</span>
-                    <span class="font-mono text-[var(--text-muted)]">••••••••••••</span>
+            <!-- Tab 4: Isolated Secrets -->
+            <div v-else-if="activeTab === 'secrets'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-6">
+              <div class="max-w-3xl mx-auto space-y-6">
+                <div v-if="canWrite" class="space-y-3 pb-5 ff-hairline-b">
+                  <div>
+                    <h2 class="text-sm font-semibold">隔离环境变量与密钥 (.env.local)</h2>
+                    <p class="m-0 text-xs text-[var(--text-muted)] mt-0.5">
+                      权限 0600 且自动忽略提交；不回显明文、不入库、日志自动脱敏。
+                    </p>
                   </div>
-                  <button v-if="canWrite" type="button" class="h-8 px-3 rounded-lg text-rose-600 dark:text-rose-300 hover:bg-rose-500/15" @click="handleDeleteSecret(k)">
-                    删除
-                  </button>
-                </li>
-              </ul>
-              <div v-else class="text-xs text-[var(--text-muted)] px-1">当前项目尚未配置隔离密钥。</div>
+                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <input v-model="newSecretKey" type="text" placeholder="KEY（如 DATABASE_URL）" aria-label="环境变量名" class="ff-input !h-9 text-xs font-mono sm:col-span-4" />
+                    <input v-model="newSecretValue" type="password" placeholder="密钥明文值" aria-label="环境变量值" class="ff-input !h-9 text-xs sm:col-span-6" />
+                    <button type="button" class="h-9 rounded-lg text-xs font-medium ff-btn-primary sm:col-span-2" @click="handleSaveSecret">
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <ul v-if="runDetail?.secretKeys.length" class="divide-y divide-[var(--hairline)] rounded-xl surface-subtle overflow-hidden">
+                  <li v-for="k in runDetail.secretKeys" :key="k" class="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div class="flex items-center gap-3">
+                      <span class="font-mono font-medium">{{ k }}</span>
+                      <span class="font-mono text-[var(--text-muted)]">••••••••••••</span>
+                    </div>
+                    <button v-if="canWrite" type="button" class="h-7 px-2.5 rounded-md text-xs text-[var(--text-muted)] hover:text-rose-600 dark:hover:text-rose-400 ff-press" @click="handleDeleteSecret(k)">
+                      删除
+                    </button>
+                  </li>
+                </ul>
+                <div v-else class="text-xs text-[var(--text-muted)]">当前项目尚未配置隔离密钥。</div>
+              </div>
             </div>
 
-            <!-- Tab 5: Profiles -->
-            <div v-else class="flex-1 min-h-0 overflow-y-auto scroller p-3">
-              <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <article v-for="p in meta?.profiles ?? []" :key="p.id" class="surface-subtle rounded-2xl p-4 space-y-2.5">
+            <!-- Tab 5: Profiles Catalog -->
+            <div v-else class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-6">
+              <div class="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-4">
+                <article v-for="p in meta?.profiles ?? []" :key="p.id" class="rounded-xl surface-subtle p-4 space-y-3">
                   <div class="flex items-center justify-between gap-2">
                     <h3 class="text-sm font-semibold">{{ p.name }}</h3>
-                    <span class="font-mono text-[11px] px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300">{{ p.id }}</span>
+                    <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.07] text-[var(--text-muted)]">{{ p.id }}</span>
                   </div>
-                  <p class="text-xs text-[var(--text-muted)] leading-relaxed">{{ p.tagline }}</p>
+                  <p class="m-0 text-xs text-[var(--text-muted)] leading-relaxed">{{ p.tagline }}</p>
                   <div class="flex flex-wrap gap-1.5">
-                    <span v-for="tech in p.stack" :key="tech" class="text-[11px] px-2 py-0.5 rounded-md surface-card">{{ tech }}</span>
+                    <span v-for="tech in p.stack" :key="tech" class="text-[10px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)]">{{ tech }}</span>
                   </div>
-                  <ul class="space-y-1 font-mono text-[11px] pt-2 border-t border-slate-500/15">
+                  <ul class="space-y-1 font-mono text-[11px] pt-2.5 ff-hairline-t">
                     <li v-for="(cmd, key) in p.commands" :key="key" class="flex gap-2">
-                      <span class="text-blue-600 dark:text-blue-400 w-20 shrink-0">{{ key }}</span>
+                      <span class="text-[var(--text-primary)]/80 w-20 shrink-0">{{ key }}</span>
                       <span class="truncate text-[var(--text-muted)]" :title="cmd">{{ cmd }}</span>
                     </li>
                   </ul>
@@ -2797,6 +2723,35 @@ onBeforeUnmount(() => {
       :current-user="meta?.currentUser ?? authState?.user ?? null"
       @close="teamModalOpen = false"
       @auth-changed="bootApp"
+    />
+
+    <CommandPaletteModal
+      :open="commandPaletteOpen"
+      :projects="projects"
+      :selected-project-id="selectedProjectId"
+      :can-write="canWrite"
+      :is-admin="isAdmin"
+      :has-active-project="Boolean(selectedProject)"
+      :theme-label="themeLabel"
+      @close="commandPaletteOpen = false"
+      @select-project="selectProject"
+      @create-project="modalOpen = true"
+      @open-runners="runnerModalOpen = true"
+      @open-settings="settingsModalOpen = true"
+      @open-design-studio="openDesignStudio('prototype')"
+      @open-team="teamModalOpen = true"
+      @switch-tab="(t) => (activeTab = t)"
+      @toggle-theme="cycleThemePreference"
+    />
+
+    <ConfirmDialog
+      :open="confirmDialogState.open"
+      :title="confirmDialogState.title"
+      :message="confirmDialogState.message"
+      :confirm-label="confirmDialogState.confirmLabel"
+      :danger="confirmDialogState.danger"
+      @confirm="settleConfirmDialog(true)"
+      @cancel="settleConfirmDialog(false)"
     />
   </div>
 </template>

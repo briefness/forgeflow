@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
+import {
+  ANTI_SLOP_RULES,
+  inspectPrototypeStaticIntegrity,
+  liftInlineStylesToClasses,
+  type PrototypeStaticIntegrityReport,
+} from './design/static-integrity.js';
+export {
+  inspectPrototypeStaticIntegrity,
+  liftInlineStylesToClasses,
+  type PrototypeStaticIntegrityReport,
+};
 import {
   buildInlineMotionKitBundleJs,
   buildMotionKitCss,
@@ -422,20 +432,36 @@ export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide 
   }
   if (
     hasExplicitMotionAsk ||
-    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|landing|hero|showcase|portfolio|studio/.test(
+    /官网|落地页|发布页|品牌|虚拟币|加密|web3|crypto|defi|nft|元宇宙|空间|数字藏品|创意|工作室|展厅|硬件|游戏|苹果|apple|landing|hero|showcase|portfolio|studio/.test(
       lower
     )
   ) {
-    const escalationNote = hasExplicitMotionAsk
-      ? ' USER EXPLICITLY REQUESTED ANIMATIONS/EFFECTS — proactively enrich the draft with cohesive multi-zone 120fps choreography: Hero 3D/Shader centerpiece + [data-ff-blur-in] headline + [data-ff-shimmer] eyebrow + [data-ff-glow-border]/[data-ff-spotlight]/[data-ff-tilt]/[data-ff-stagger-group] Bento cards + [data-ff-tabs] sliding pill + [data-ff-scroll-progress] reading bar + SPRING_PRESETS.snappy micro-feedback!'
+    const isExplicit3dDomain =
+      /3d|webgl|粒子|地球|globe|shader|流体雕塑|元宇宙|数字藏品|空间计算|虚拟币|web3|crypto|defi|nft|blockchain/.test(
+        lower
+      );
+    const isMarketDomain = /虚拟币|加密|行情|交易|web3|crypto|defi|token|dex|swap|股票|期货/.test(lower);
+    if (isExplicit3dDomain) {
+      return {
+        tier: 'showcase-3d',
+        label: hasExplicitMotionAsk
+          ? 'Tier A+ · 定制空间动效旗舰档 (Bespoke Spatial & Motion)'
+          : 'Tier A · 品牌旗舰视觉动效档 (Flagship Visual Craft)',
+        directive: isMarketDomain
+          ? 'Motion & Visual Craft [showcase-3d — Market/Spatial]: Combine ONE bespoke focal centerpiece (a domain-tailored 2D Canvas live chart/orderflow OR single <canvas data-ff-webgl|data-ff-globe> stage >=300px) with Apple/Linear optical restraint: crisp tabular-nums KPIs ([data-ff-ticker]), [data-ff-svg-draw] area/depth curves, [data-ff-tabs] sliding indicator, animateFlipLayout on filter/search, and <=1 subtle [data-ff-beam] max. NEVER spam tilt/magnetic on forms, tables, or every card.'
+          : 'Motion & Visual Craft [showcase-3d — Spatial/Creative]: Pair ONE intentional visual centerpiece (custom domain-native interactive 2D Canvas/SVG stage OR single <canvas data-ff-webgl="..."> matched to brand tokens — NEVER recycle the same globe/wireframe cliché!) with Apple/Awwwards editorial choreography: [data-ff-scroll-scale] expanding hero frame, [data-ff-curtain] mask unveils, [data-ff-kinetic-text] or [data-ff-text-scrub], [data-ff-svg-draw] line schematics, and animateFlipLayout. AVOID unrequested scrolling ticker marquees and gaudy spinning neon borders.',
+      };
+    }
+    const explicitNote = hasExplicitMotionAsk
+      ? ' USER EXPLICITLY REQUESTED ANIMATIONS/EFFECTS — proactively enrich with cohesive 120fps Apple/Editorial choreography (`[data-ff-scroll-scale]`, `[data-ff-text-scrub]`, `[data-ff-curtain]`, `[data-ff-svg-draw]`, `[data-ff-dock]`, `animateFlipLayout`, `SPRING_PRESETS.apple`) without falling back to generic 3D blobs!'
       : '';
     return {
       tier: 'showcase-3d',
       label: hasExplicitMotionAsk
-        ? 'Tier A+ · 丰富动效与 3D 旗舰舞台档 (Rich Showcase FX)'
-        : 'Tier A · 品牌首屏 3D 旗舰舞台档 (Showcase 3D)',
+        ? 'Tier A+ · Apple / Editorial 丰富编排动效档 (Rich Apple & Editorial Choreography)'
+        : 'Tier A · Apple / Editorial 编排美学档 (Apple & Editorial Choreography)',
       directive:
-        `Motion & Visual Richness Directive [showcase-3d — FLAGSHIP SHOWCASE]: The user expects a visually breathtaking flagship brand/product showcase (Linear/Stripe/OKX/Raycast caliber — NEVER deliver sparse empty boxes or faint 0.03-opacity background dust!): (1) Mount ONE bold, clearly visible Hero 3D centerpiece (\`mountInteractiveGlobe(canvas)\` with live flight arcs OR \`mountWebglStage(canvas, { preset: "prism" | "aurora" | "mesh" | "cosmos" | "ribbon" | "rings" })\` inside a dedicated >=300px Hero visual stage — DO NOT hide it behind \`z-index:-1; opacity:0.03\`!); (2) Include a live seamless \`[data-ff-marquee]\` ticker strip, \`<= 2\` razor-sharp \`[data-ff-beam]\` 1.5px laser-border hero/console panels, \`[data-ff-glow-border]\` + \`[data-ff-spotlight]\` + \`[data-ff-tilt]\` on Bento/market cards, \`[data-ff-blur-in]\` + \`[data-ff-stagger-group]\` reveals, \`[data-ff-magnetic]\` on the single primary Hero CTA, \`animateFlipLayout\` on every filter/sort grid update, and \`[data-ff-ticker="NUMERIC_VALUE"]\` (always pass explicit numeric target!) on KPI counters; (3) High Visual & Content Density: build an Asymmetric Bento Grid (\`grid-column: span 2\` flagship card + \`span 1\` cards) where EVERY feature card embeds a bespoke inline SVG mini-chart/diagram/depth-meter (NEVER empty tall cards with just 1 sentence!), pair the Hero card with a gradient-filled \`<svg>\` area chart + live bid/ask depth bars + 3-4 inline Hero KPIs, seed 6-8 rich items, and place disclaimers ONLY once in the footer (NEVER put [data-ff-tilt]/[data-ff-magnetic] on \`<form>\`, \`<input>\`, \`<table>\`, or destructive buttons).${escalationNote}`,
+        `Motion & Aesthetic Craft [Apple / Linear / Editorial Choreography — ZERO Generic 3D Blobs]: Craft a museum-grade, Apple.com / Linear / Aesop / Stripe caliber experience using purposeful choreography instead of generic 3D clichés! (1) BAN recycled abstract WebGL blobs, spinning wireframe globes, gaudy [data-ff-beam] laser borders, and unrequested [data-ff-marquee] tickers; (2) Build a DOMAIN-AUTHENTIC focal centerpiece (interactive product configurator/colorway switcher, live .ff-window product preview, custom domain 2D <canvas> visualization, or bespoke animated [data-ff-svg-draw] illustration/diagram); (3) Choreograph with Apple-grade scroll & spring primitives: [data-ff-scroll-scale] scroll-scrubbed product frame, [data-ff-text-scrub] scroll-illuminated manifesto, [data-ff-curtain] aperture mask reveals, [data-ff-dock] proximity dock (when appropriate), [data-ff-tabs] spring pills, animateFlipLayout on filters, and SPRING_PRESETS.apple tactile press (scale 0.96); (4) Enforce 90-8-2 color restraint, generous studio breathing space, and razor-sharp typographic hierarchy.${explicitNote}`,
     };
   }
   return {
@@ -785,43 +811,7 @@ function normalizeDeclarativeCanvasAttrs(html: string): string {
   });
 }
 
-/**
- * Lifts static inline `style="..."` attributes on HTML elements into deterministic `.ff-p-sN`
- * CSS classes so BOTH S2 sandboxed previews and S4 strict-CSP (`style-src 'self'`) production
- * apps render 100% identical padding, widths, and colors with zero Dev/Prod CSP drift.
- */
-function liftInlineStylesToClasses(html: string): { html: string; liftedCss: string } {
-  const liftedStyleMap = new Map<string, string>();
-  const liftedStyleRules: string[] = [];
-  const nextHtml = html.replace(
-    /<([a-z][a-z0-9-]*)(\b[^>]*?)\s+style=(["'])([^"']+)\3([^>]*)>/gi,
-    (full, tag: string, before: string, _q: string, rawCss: string, after: string) => {
-      if (/^(?:svg|path|circle|rect|line|polygon|linearGradient|stop)$/i.test(tag)) return full;
-      const decl = rawCss.trim().replace(/;+\s*$/, '');
-      if (!decl) return `<${tag}${before}${after}>`;
-      let cls = liftedStyleMap.get(decl);
-      if (!cls) {
-        cls = `ff-p-s${liftedStyleMap.size + 1}`;
-        liftedStyleMap.set(decl, cls);
-        liftedStyleRules.push(`.${cls} { ${decl}; }`);
-      }
-      const combinedAttrs = `${before}${after}`;
-      if (/\bclass\s*=\s*(["'])([^"']*)\1/i.test(combinedAttrs)) {
-        const patched = combinedAttrs.replace(
-          /\bclass\s*=\s*(["'])([^"']*)\1/i,
-          (_cm, cq: string, existing: string) => `class=${cq}${existing} ${cls}${cq}`
-        );
-        return `<${tag}${patched}>`;
-      }
-      return `<${tag}${combinedAttrs} class="${cls}">`;
-    }
-  );
-  const liftedCss =
-    liftedStyleRules.length > 0
-      ? `/* Auto-lifted inline styles for S2/S4 strict-CSP style-src 'self' parity */\n${liftedStyleRules.join('\n')}`
-      : '';
-  return { html: nextHtml, liftedCss };
-}
+// `liftInlineStylesToClasses` extracted to `src/core/design/static-integrity.ts`
 
 export function promoteDesignPrototypeToPublic(workspacePath: string): {
   promoted: boolean;
@@ -1187,7 +1177,7 @@ export function prepareSandboxedPrototypeHtml(
       ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
       : '';
   const usesMotionKit =
-    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
+    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
       baseHtml
     );
   const usesUiKit =
@@ -1276,236 +1266,7 @@ export function prepareSandboxedPrototypeHtml(
   return outputHtml;
 }
 
-export interface PrototypeStaticIntegrityReport {
-  valid: boolean;
-  hasFatalSyntaxOrTagError: boolean;
-  violations: string[];
-}
-
-const FUSED_HTML_TAG_RE =
-  /<(svg|div|span|button|input|img|path|circle|rect|g|section|article|header|footer|main|nav|aside|form|label|table|ul|ol|li|a|p|h[1-6])(width|height|viewBox|fill|stroke|class|id|style|href|src|type|role|tabindex|aria-[a-z-]+|data-[a-z-]+)\s*=/gi;
-
-/**
- * Pure-Node (<1ms) structural integrity verifier for HTML prototypes and UI templates:
- *  1) Compiles every inline `<script>` block with `node:vm` to catch `SyntaxError` typos
- *     (which otherwise kill 100% of event listeners, tickers, modals, and scroll handlers).
- *  2) Detects fused HTML tag names missing whitespace (e.g. `<svgwidth="19"` rendering blank icon boxes).
- *  3) Verifies every fallback-less `var(--token)` is defined in `<style>`, `:root`, inline styles,
- *     `.pipeline/design-tokens.css`, or JS `setProperty('--token', ...)`.
- *  4) Runs `ANTI_SLOP_RULES` (including engineering prompt meta-copy leakage).
- */
-export function inspectPrototypeStaticIntegrity(
-  html: string,
-  extraTokensCss?: string | null
-): PrototypeStaticIntegrityReport {
-  const violations: string[] = [];
-  let hasFatalSyntaxOrTagError = false;
-
-  // 0. Truncated HTML / unclosed <script> or <style> detection (catches LLM max_tokens mid-file cutoff!)
-  const openScriptCount = (html.match(/<script\b[^>]*>/gi) ?? []).length;
-  const closeScriptCount = (html.match(/<\/script\s*>/gi) ?? []).length;
-  if (openScriptCount > closeScriptCount) {
-    hasFatalSyntaxOrTagError = true;
-    violations.push(
-      `HTML 内联 <script> 标签未闭合（共 ${openScriptCount} 个起始标签但仅 ${closeScriptCount} 个闭合标签，疑似模型输出被 max_tokens 截断，会导致整页动态列表与交互全部空白失效）`
-    );
-  }
-  const openStyleCount = (html.match(/<style\b[^>]*>/gi) ?? []).length;
-  const closeStyleCount = (html.match(/<\/style\s*>/gi) ?? []).length;
-  if (openStyleCount > closeStyleCount) {
-    hasFatalSyntaxOrTagError = true;
-    violations.push(
-      `HTML 内联 <style> 标签未闭合（${openStyleCount} 开 / ${closeStyleCount} 闭，疑似输出被截断）`
-    );
-  }
-  if (/(?:<!doctype\s+html|<html\b|<body\b)/i.test(html) && !/<\/(?:body|html)\s*>/i.test(html)) {
-    hasFatalSyntaxOrTagError = true;
-    violations.push(
-      'HTML 文档尾部缺少 </body> 或 </html> 闭合标签（疑似输出被截断，无法安全渲染）'
-    );
-  }
-
-  // 1. Fused HTML tag attribute check (e.g. <svgwidth="19")
-  FUSED_HTML_TAG_RE.lastIndex = 0;
-  const fusedMatches: string[] = [];
-  let fm: RegExpExecArray | null = FUSED_HTML_TAG_RE.exec(html);
-  while (fm && fusedMatches.length < 4) {
-    const snippet = `<${fm[1]}${fm[2]}=` ;
-    if (!fusedMatches.includes(snippet)) fusedMatches.push(snippet);
-    fm = FUSED_HTML_TAG_RE.exec(html);
-  }
-  if (fusedMatches.length > 0) {
-    hasFatalSyntaxOrTagError = true;
-    violations.push(
-      `HTML 标签与属性缺少空格粘连 (${fusedMatches.join(', ')})，会导致浏览器识别为未知标签、SVG 图标渲染为空白方框`
-    );
-  }
-
-  // 1b. Unclosed attribute quote inside HTML opening tags (e.g. `<div class="kpi-mini>`)
-  const markupWithoutScriptsAndStyles = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '');
-  const unclosedTagHits: string[] = [];
-  const openTagRe = /<[a-z][a-z0-9-]*\s+[^>]*>/gi;
-  let tm: RegExpExecArray | null = openTagRe.exec(markupWithoutScriptsAndStyles);
-  while (tm && unclosedTagHits.length < 3) {
-    const tagText = tm[0]!;
-    const stripped = tagText
-      .replace(/=\s*"[^"]*"/g, '=')
-      .replace(/=\s*'[^']*'/g, '=');
-    if (/=\s*["']/.test(stripped)) {
-      unclosedTagHits.push(tagText.slice(0, 64));
-    }
-    tm = openTagRe.exec(markupWithoutScriptsAndStyles);
-  }
-  if (unclosedTagHits.length > 0) {
-    hasFatalSyntaxOrTagError = true;
-    violations.push(
-      `HTML 标签属性引号未闭合 (${unclosedTagHits.join(' ; ')})，会吞噬后续 DOM 节点导致卡片样式错乱`
-    );
-  }
-
-  // 1c. Empty icon / broken empty <img> placeholder check (Zero-Empty-Icon Law)
-  if (/<[a-z0-9-]+\b[^>]*\bdata-ff-icon\s*=\s*(?:""|''|\s*>)/i.test(markupWithoutScriptsAndStyles)) {
-    violations.push(
-      '存在空的 data-ff-icon="" 图标占位，必须填写有效内置矢量图标名（如 shield-check / sparkles / coins / chart / zap 等 78+ 图标）'
-    );
-  }
-  if (/<img\b[^>]*\bsrc\s*=\s*(?:""|''|"#"|'#')/i.test(markupWithoutScriptsAndStyles)) {
-    violations.push(
-      '存在空 src 的 <img> 破损图片占位，请改用内置 <i data-ff-icon="..."> 矢量图标或合法 data:image/svg+xml 图形'
-    );
-  }
-
-  // 2. Inline <script> JS syntax compilation & DOM-ID function shadowing check via node:vm
-  const htmlIds = new Set<string>();
-  const idAttrRe = /\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/gi;
-  let idm: RegExpExecArray | null = idAttrRe.exec(markupWithoutScriptsAndStyles);
-  while (idm) {
-    if (idm[1]) htmlIds.add(idm[1]);
-    idm = idAttrRe.exec(markupWithoutScriptsAndStyles);
-  }
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let sm: RegExpExecArray | null = scriptRe.exec(html);
-  let scriptIdx = 0;
-  while (sm) {
-    scriptIdx += 1;
-    const attrs = sm[1] ?? '';
-    const code = sm[2] ?? '';
-    const isJsonOrImportMap = /\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|speculationrules)["']/i.test(
-      attrs
-    );
-    const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
-    if (!isJsonOrImportMap && code.trim().length > 0) {
-      // Strip top-level ESM import/export keywords lightly when syntax-checking module blocks via vm.Script
-      const syntaxProbe = isModule
-        ? code
-            .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"]\s*;?/gm, '')
-            .replace(/^\s*import\s+['"][^'"]+['"]\s*;?/gm, '')
-            .replace(/^\s*export\s+default\s+/gm, '')
-            .replace(/^\s*export\s+(?=(?:async\s+)?function|const|let|var|class|\{)/gm, '')
-        : code;
-      try {
-        new vm.Script(syntaxProbe, { filename: `prototype-inline-script-${scriptIdx}.js` });
-      } catch (err) {
-        hasFatalSyntaxOrTagError = true;
-        const msg = err instanceof Error ? err.message : String(err);
-        const stackFirst = err instanceof Error ? (err.stack ?? '').split('\n').slice(0, 3).join(' ').trim() : msg;
-        violations.push(
-          `内联 <script> 存在 JavaScript 语法错误，导致页面全部点击/弹窗/折叠交互失效 (${stackFirst.slice(0, 220)})`
-        );
-      }
-      // Catch dual-renderer canvas collision: a <canvas id="X" data-(ff-)webgl|globe> ALSO grabbing
-      // getContext('2d'|'webgl'|'webgl2') in inline script (causes S2 vs S4 shader hijacking & drift!)
-      const stageCanvasRe = /<canvas\b([^>]*\bdata-(?:ff-)?(?:webgl|globe)\b[^>]*)>/gi;
-      let scm: RegExpExecArray | null = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
-      while (scm) {
-        const idMatch = scm[1]?.match(/\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/i);
-        const canvasId = idMatch?.[1];
-        if (
-          canvasId &&
-          new RegExp(`['"#]${canvasId}['"]`).test(code) &&
-          /\.getContext\s*\(\s*['"](?:2d|webgl|webgl2|experimental-webgl)['"]/.test(code)
-        ) {
-          hasFatalSyntaxOrTagError = true;
-          violations.push(
-            `3D 画布 #${canvasId} 同时声明了 data-ff-webgl/data-ff-globe 且内联脚本又调用了 getContext()，双渲染器争抢同一画布会导致 S2 与 S4 动效完全不一致（请只使用内置 data-ff-webgl，或移除 data-ff-webgl 仅保留自研画布）`
-          );
-        }
-        scm = stageCanvasRe.exec(markupWithoutScriptsAndStyles);
-      }
-      // Ban blind hand-coded raw GLSL WebGL shaders in prototypes (models writing raw GLSL blind produce
-      // broken flat artifacts like solid yellow donuts; MUST use ForgeFlow's verified data-ff-webgl presets!)
-      if (/\b(?:createShader|shaderSource)\s*\(/.test(code)) {
-        hasFatalSyntaxOrTagError = true;
-        violations.push(
-          '禁止在内联脚本中盲写原生 GLSL/WebGL 着色器 (gl.createShader/shaderSource)，极易出现渲染瑕疵与性能失控；请直接使用已验证的内置 GPU 舞台 `<canvas data-ff-webgl="liquid|vortex|silk|mesh|aurora|ribbon|rings|prism|cosmos" data-ff-primary="..." data-ff-accent="...">` 或 `<canvas data-ff-globe>`'
-        );
-      }
-      // Enforce P0 XSS hygiene in S2 prototype scripts too (prevents innerHTML XSS & S2->S4 rewrite drift)
-      if (/\.innerHTML\s*[+]?=/.test(code)) {
-        violations.push(
-          '设计稿内联脚本中使用了 `.innerHTML =` 拼接 HTML/SVG（违反 P0 安全底线且导致 S4 重写漂移）；请改用 `document.createElement` / `ForgeFlowUI.el()` 与内置 `<i data-ff-icon="..."></i>`'
-        );
-      }
-      const fnDeclRe = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
-      let fnm: RegExpExecArray | null = fnDeclRe.exec(code);
-      while (fnm) {
-        const fnName = fnm[1]!;
-        if (htmlIds.has(fnName) && new RegExp(`\\b${fnName}\\s*\\.\\s*addEventListener\\s*\\(`).test(code)) {
-          hasFatalSyntaxOrTagError = true;
-          violations.push(
-            `内联 <script> 中函数名 "${fnName}()" 与 HTML id="${fnName}" 重名并直接调用了 ${fnName}.addEventListener(...)，会导致运行时 TypeError 崩溃；请改用 document.getElementById('${fnName}')`
-          );
-        }
-        fnm = fnDeclRe.exec(code);
-      }
-    }
-    sm = scriptRe.exec(html);
-  }
-
-  // 3. Undefined fallback-less CSS custom property check
-  const combinedCss = [
-    extraTokensCss ?? '',
-    ...Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)).map((m) => m[1] ?? ''),
-    ...Array.from(html.matchAll(/\bstyle\s*=\s*["']([^"']+)["']/gi)).map((m) => m[1] ?? ''),
-  ].join('\n');
-  const definedVars = new Set<string>();
-  for (const dm of combinedCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
-    if (dm[1]) definedVars.add(dm[1]);
-  }
-  for (const jm of html.matchAll(/setProperty\(\s*['"](--[a-zA-Z0-9_-]+)['"]/g)) {
-    if (jm[1]) definedVars.add(jm[1]);
-  }
-  const missingVars: string[] = [];
-  for (const um of combinedCss.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*([,)])/g)) {
-    const varName = um[1];
-    const sep = um[2];
-    // Only flag fallback-less `var(--foo)` whose `--foo` is never defined anywhere
-    if (varName && sep === ')' && !definedVars.has(varName) && !missingVars.includes(varName)) {
-      missingVars.push(varName);
-    }
-  }
-  if (missingVars.length > 0) {
-    violations.push(
-      `使用了未定义且无回退值的 CSS 变量 (${missingVars.slice(0, 6).join(', ')})，会导致卡片 padding 或区块间距坍缩为 0px`
-    );
-  }
-
-  // 4. Anti-Slop & Prompt Meta-Copy Leakage rules
-  for (const rule of ANTI_SLOP_RULES) {
-    if (rule.regex.test(html)) {
-      violations.push(`[${rule.rule}] ${rule.detail}`);
-    }
-  }
-
-  return {
-    valid: violations.length === 0,
-    hasFatalSyntaxOrTagError,
-    violations,
-  };
-}
+// `inspectPrototypeStaticIntegrity` & `PrototypeStaticIntegrityReport` extracted to `src/core/design/static-integrity.ts`
 
 export function readDesignReferenceBuffer(
   workspacePath: string,
@@ -2684,7 +2445,13 @@ export function buildInteractivePrototypeHtml(params: {
       -webkit-font-smoothing: antialiased;
     }
     h1, h2, h3, .brand-title { font-family: var(--ff-font-heading); letter-spacing: -0.02em; }
-    .shell { max-width: 1100px; margin: 0 auto; padding: 18px; }
+    .shell { max-width: 1100px; width: 100%; margin: 0 auto; padding: 18px; }
+    @media (max-width: 520px) {
+      .shell { padding: 12px; }
+      .topbar { padding: 10px 12px; }
+      .kanban-grid { grid-template-columns: 1fr !important; }
+      .search-box { min-width: 0; width: 100%; }
+    }
     .topbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; padding: 12px 16px; background: var(--ff-color-surface);
@@ -4721,70 +4488,6 @@ export function attachVisualDnaToDesignSpec(
 
 const FRONTEND_EXTS = new Set(['.vue', '.tsx', '.jsx', '.html', '.css', '.scss']);
 const AUDIT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'data', '.pipeline']);
-
-const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
-  {
-    rule: 'SLOP_PURPLE_BLUE_GRADIENT',
-    regex:
-      /(?:from-(?:indigo|purple|violet|blue)-[4567]00[\s\S]{0,60}to-(?:purple|violet|pink|fuchsia|indigo)-[4567]00)|(?:linear-gradient\([^)]*(?:#6366f1|#8b5cf6|#a855f7)[^)]*(?:#8b5cf6|#a855f7|#ec4899|#3b82f6))/i,
-    detail: '检测到高频 AI 味蓝紫/紫粉渐变，建议改用 DESIGN.md 约定的克制 60-30-10 配色方案',
-  },
-  {
-    rule: 'SLOP_GENERIC_AI_COPY',
-    regex:
-      /\b(?:Lorem ipsum|Revolutionize your workflow|Seamless AI-powered|Supercharge your productivity)\b|一站式智能赋能|颠覆传统工作流/i,
-    detail: '检测到典型 AI 味空泛营销文案或 Lorem ipsum 占位文本，请替换为贴合业务的真实微文案',
-  },
-  {
-    rule: 'SLOP_PROMPT_META_LEAKAGE',
-    regex:
-      /不是三张空泛概念卡|骨架屏、异常重试和空态|异常重试和空态全部可直接体验|领域真实币种|支持\s*Tab\s*聚焦、?\s*Enter\s*展开/,
-    detail: '检测到将内部 PRD/提示词工程术语（如“骨架屏/异常重试和空态/不是三张空泛概念卡/支持Tab聚焦Enter展开”）直接暴露为面向终端用户的界面文案，请改为真实自然的产品业务表达',
-  },
-  {
-    rule: 'SLOP_EMOJI_UI_ICONS',
-    regex: /(?:🚀|✨|🔥|💡|🎯|⚡){2,}|<button[^>]*>\s*(?:🚀|✨|🔥|💡|🎯)/,
-    detail: '检测到按钮或界面中堆砌原始 Emoji 当图标，建议改用规范 SVG 图标或简洁文字',
-  },
-  {
-    rule: 'SLOP_TRANSITION_ALL',
-    regex: /\btransition\s*:\s*all\b|\btransition-all\b/i,
-    detail: '检测到 transition: all / transition-all，动效请明确限定 GPU 合成属性（transform / opacity）并遵循 design-tokens.css 动效时长',
-  },
-  {
-    rule: 'SLOP_FLOATING_GLOW_BLOBS',
-    regex: /\bblur-3xl\b[\s\S]{0,120}\b(?:rounded-full|opacity-(?:20|30|40))\b/i,
-    detail: '检测到典型 AI Landing Page 彩色悬浮发光球（blur-3xl + rounded-full），请改用克制网格/纸纹表面肌理',
-  },
-  {
-    rule: 'SLOP_NAKED_OUTLINE_NONE',
-    regex: /\boutline-none\b(?![^\n>]{0,120}\bfocus(?:-visible)?:(?:ring|outline|border))/,
-    detail: '检测到移除焦点轮廓（outline-none）却未提供 focus-visible 替代高亮，破坏键盘无障碍体验',
-  },
-  {
-    rule: 'SLOP_OVERSIZED_BILLBOARD_FONT',
-    regex:
-      /font-size\s*:[^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]|\d{2,})(?:\.\d+)?\s*vw\b)/i,
-    detail: '检测到失控巨型字号（>=5rem / >=70px / >=7vw），会撑爆首屏视口并造成中文单字孤行；H1 请控制在 clamp(2rem, 3.6vw, 3.25rem) 以内',
-  },
-  {
-    rule: 'SLOP_HOSTILE_CONTROL_MOTION',
-    regex:
-      /<(?:form|table|thead|tbody|tr|input|textarea|select)\b[^>]*\bdata-ff-(?:tilt|magnetic)\b|<button\b[^>]*\bdata-ff-magnetic\b[^>]*>[^<]*(?:删除|移除|清空|注销|取消|delete|remove|destroy|cancel)/i,
-    detail: '检测到在表单/表格/输入框或危险删除/取消按钮上滥用 3D 倾斜（data-ff-tilt）或磁吸（data-ff-magnetic），严重干扰输入与点击精度',
-  },
-  {
-    rule: 'PERF_NON_COMPOSITED_ANIMATION',
-    regex:
-      /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{(?:\s*(?:from|to|\d+%)\s*\{[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:|[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:)/im,
-    detail: '检测到 CSS 动画/过渡直接驱动非 GPU 合成属性（width/height/top/left/margin/padding/filter），会引发主线程高频重排重绘掉帧；请一律改用 transform (translate3d/scale) 与 opacity',
-  },
-  {
-    rule: 'PERF_WILL_CHANGE_ABUSE',
-    regex: /\bwill-change\s*:\s*all\b|\*\s*\{[^}]*\bwill-change\s*:/i,
-    detail: '检测到滥用 will-change: all 或全局通配符 will-change，会导致浏览器合成层显存暴涨卡顿；请仅在 :hover/:focus-visible 按需激活 transform/opacity',
-  },
-];
 
 function countRegexMatches(source: string, pattern: RegExp): number {
   const matches = source.match(pattern);

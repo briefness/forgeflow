@@ -4,6 +4,11 @@ import { performance } from 'node:perf_hooks';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { redactSecrets } from './security.js';
 import {
+  inferTerminalFormFactor,
+  isMobileLikeTerminal,
+  type TerminalFormFactor,
+} from './profiles/terminal-standards.js';
+import {
   detectBrowserToolchain,
   launchIsolatedHeadlessChrome,
   MinimalCdpClient,
@@ -164,6 +169,9 @@ export interface ScenarioExecutionResult {
   durationMs: number;
   steps: ScenarioStepTrace[];
   screenshots: string[];
+  beforeScreenshot?: string | null;
+  afterScreenshot?: string | null;
+  viewportLabel?: string;
   forensics?: ScenarioForensics;
 }
 
@@ -486,7 +494,8 @@ async function runBrowserScenario(
   scenario: AcceptanceScenario,
   workspacePath: string,
   baseUrl: string,
-  cdp: MinimalCdpClient
+  cdp: MinimalCdpClient,
+  defaultMobileViewport = false
 ): Promise<ScenarioExecutionResult> {
   const tStart = performance.now();
   const vars: Record<string, string> = {
@@ -619,17 +628,45 @@ async function runBrowserScenario(
     };
   };
 
+  let beforeScreenshot: string | null = null;
+  let afterScreenshot: string | null = null;
+
   try {
-    const vpWidth = Math.min(2560, Math.max(280, Number(scenario.viewport?.width ?? 1280)));
-    const vpHeight = Math.min(2000, Math.max(400, Number(scenario.viewport?.height ?? 800)));
-    const vpDpr = Math.min(3, Math.max(1, Number(scenario.viewport?.deviceScaleFactor ?? 1)));
-    const vpMobile = Boolean(scenario.viewport?.isMobile ?? scenario.viewport?.mobile ?? vpWidth <= 640);
+    const defaultW = defaultMobileViewport ? 390 : 1280;
+    const defaultH = defaultMobileViewport ? 844 : 800;
+    const defaultDpr = defaultMobileViewport ? 2 : 1;
+    const vpWidth = Math.min(2560, Math.max(280, Number(scenario.viewport?.width ?? defaultW)));
+    const vpHeight = Math.min(2000, Math.max(400, Number(scenario.viewport?.height ?? defaultH)));
+    const vpDpr = Math.min(3, Math.max(1, Number(scenario.viewport?.deviceScaleFactor ?? defaultDpr)));
+    const vpMobile = Boolean(
+      scenario.viewport?.isMobile ?? scenario.viewport?.mobile ?? (defaultMobileViewport || vpWidth <= 640)
+    );
+    const viewportLabel = `${vpWidth}×${vpHeight}${vpMobile ? ' Mobile' : ' Desktop'}`;
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: vpWidth,
       height: vpHeight,
       deviceScaleFactor: vpDpr,
       mobile: vpMobile,
     });
+
+    const captureTracePng = async (suffix: 'before' | 'after'): Promise<string | null> => {
+      try {
+        const shot = (await cdp.send(
+          'Page.captureScreenshot',
+          { format: 'png', captureBeyondViewport: false },
+          10_000
+        )) as { data?: string };
+        if (shot.data) {
+          const fileName = `scenario-${sanitizeName(`${scenario.id}-${suffix}`)}.png`;
+          fs.writeFileSync(path.join(pipelineDir, fileName), Buffer.from(shot.data, 'base64'));
+          if (!screenshots.includes(fileName)) screenshots.push(fileName);
+          return fileName;
+        }
+      } catch {
+        // non-fatal trace screenshot failure
+      }
+      return null;
+    };
 
     for (let i = 0; i < scenario.steps.length; i += 1) {
       const step = scenario.steps[i]!;
@@ -837,6 +874,9 @@ async function runBrowserScenario(
           passed: true,
           durationMs: Number((performance.now() - tStep).toFixed(2)),
         });
+        if (!beforeScreenshot && step.action === 'goto') {
+          beforeScreenshot = await captureTracePng('before');
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         steps.push({
@@ -856,9 +896,16 @@ async function runBrowserScenario(
           durationMs: Number((performance.now() - tStart).toFixed(2)),
           steps,
           screenshots,
+          beforeScreenshot,
+          afterScreenshot: forensics.failureScreenshot ?? afterScreenshot,
+          viewportLabel,
           forensics,
         };
       }
+    }
+
+    if (scenario.steps.some((s) => s.action !== 'goto')) {
+      afterScreenshot = await captureTracePng('after');
     }
 
     // Post-scenario runtime cleanliness checks (console errors, uncaught exceptions, unexpected API 4xx/5xx)
@@ -889,6 +936,9 @@ async function runBrowserScenario(
         durationMs: Number((performance.now() - tStart).toFixed(2)),
         steps,
         screenshots,
+        beforeScreenshot,
+        afterScreenshot: forensics.failureScreenshot ?? afterScreenshot,
+        viewportLabel,
         forensics,
       };
     }
@@ -901,6 +951,9 @@ async function runBrowserScenario(
       durationMs: Number((performance.now() - tStart).toFixed(2)),
       steps,
       screenshots,
+      beforeScreenshot,
+      afterScreenshot,
+      viewportLabel,
     };
   } finally {
     active = false;
@@ -913,12 +966,20 @@ async function runBrowserScenario(
  */
 export async function runAcceptanceScenarios(
   workspacePath: string,
-  baseUrl: string
+  baseUrl: string,
+  options?: { terminalFormFactor?: TerminalFormFactor }
 ): Promise<{ checks: VerificationCheckItem[]; results: ScenarioExecutionResult[] }> {
   const suite = loadAcceptanceScenarios(workspacePath);
   if (!suite) {
     return { checks: [], results: [] };
   }
+  let terminalFormFactor = options?.terminalFormFactor;
+  if (!terminalFormFactor) {
+    const prdAbs = path.join(workspacePath, '.pipeline/01-prd.md');
+    const reqHint = fs.existsSync(prdAbs) ? fs.readFileSync(prdAbs, 'utf8').slice(0, 1200) : '';
+    terminalFormFactor = inferTerminalFormFactor({ requirement: reqHint });
+  }
+  const defaultMobileViewport = isMobileLikeTerminal(terminalFormFactor);
 
   const results: ScenarioExecutionResult[] = [];
   const apiScenarios = suite.scenarios.filter((s) => s.kind === 'api');
@@ -966,7 +1027,7 @@ export async function runAcceptanceScenarios(
           await cdp.send('Network.enable');
 
           for (const s of browserScenarios) {
-            results.push(await runBrowserScenario(s, workspacePath, baseUrl, cdp));
+            results.push(await runBrowserScenario(s, workspacePath, baseUrl, cdp, defaultMobileViewport));
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

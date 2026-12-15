@@ -9,6 +9,10 @@ import type {
   DesignUploadInput,
 } from '../../../src/core/design-system.js';
 import type { ProjectRecord } from '../../../src/core/types.js';
+import {
+  inferTerminalFormFactor,
+  isMobileLikeTerminal,
+} from '../../../src/core/profiles/terminal-standards.js';
 import { api } from '../lib/api.js';
 import { attachDialogLightDismissFallback } from '../lib/form-a11y.js';
 
@@ -44,7 +48,20 @@ const dragActive = ref(false);
 const activeTab = ref<DesignStudioTab>('prototype');
 const showInlinePreview = ref(false);
 const previewKind = ref<'prototype' | 'svg'>('prototype');
-const previewViewport = ref<'desktop' | 'mobile'>('desktop');
+const defaultPreviewViewport = computed<'desktop' | 'mobile'>(() => {
+  const p = props.project;
+  if (!p) return 'desktop';
+  const ff = inferTerminalFormFactor({
+    requirement: p.requirement,
+    targetType: p.resolvedProfileId === 'mobile-expo' || p.requestedProfileId === 'mobile-expo' ? 'mobile' : 'web',
+    frontendFramework: p.stackPreferences?.frontendFramework,
+  });
+  return isMobileLikeTerminal(ff) ? 'mobile' : 'desktop';
+});
+const previewViewport = ref<'desktop' | 'mobile'>(defaultPreviewViewport.value);
+watch(defaultPreviewViewport, (next) => {
+  previewViewport.value = next;
+});
 const showDiscardConfirm = ref(false);
 const discardBtnRef = ref<HTMLButtonElement | null>(null);
 const justSavedAfterBuild = ref(false);
@@ -576,7 +593,7 @@ async function handleSave() {
     @close="handleClose"
     @keydown="handleDialogKeydown"
   >
-    <div class="flex items-start justify-between gap-3 px-6 pt-5 pb-4 border-b border-slate-500/15">
+    <div class="flex items-start justify-between gap-3 px-6 pt-5 pb-4 ff-hairline-b">
       <div class="min-w-0 space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <h1 id="design-studio-title" class="text-lg font-semibold tracking-tight">
@@ -639,7 +656,7 @@ async function handleSave() {
               :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev })"
               target="_blank"
               rel="noopener noreferrer"
-              class="h-8 px-3 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-500 active:scale-[0.96] transition-[transform,background-color] duration-150 inline-flex items-center"
+              class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-primary inline-flex items-center"
             >
               新窗口预览 ↗
             </a>
@@ -655,7 +672,7 @@ async function handleSave() {
               v-if="hasFigmaSvg"
               type="button"
               :disabled="figmaCopyStatus === 'copying'"
-              class="h-8 px-3 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 active:scale-[0.96] transition-[transform,background-color] duration-150"
+              class="h-8 px-3 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press"
               @click="handleCopySvgToFigma"
             >
               {{
@@ -706,7 +723,7 @@ async function handleSave() {
                   v-if="hasDesignPrototype"
                   type="button"
                   class="h-7 px-2.5 rounded-lg text-[11px] font-medium transition-[background-color,color] duration-150"
-                  :class="previewKind === 'prototype' ? 'bg-blue-600 text-white' : 'surface-subtle text-[var(--text-muted)]'"
+                  :class="previewKind === 'prototype' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'"
                   @click="previewKind = 'prototype'"
                 >
                   交互原型预览
@@ -715,7 +732,7 @@ async function handleSave() {
                   v-if="hasFigmaSvg"
                   type="button"
                   class="h-7 px-2.5 rounded-lg text-[11px] font-medium transition-[background-color,color] duration-150"
-                  :class="previewKind === 'svg' ? 'bg-blue-600 text-white' : 'surface-subtle text-[var(--text-muted)]'"
+                  :class="previewKind === 'svg' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'"
                   @click="previewKind = 'svg'"
                 >
                   Figma 矢量画板
@@ -725,7 +742,7 @@ async function handleSave() {
                 <button
                   type="button"
                   class="h-7 px-2 rounded-lg text-[11px] font-medium transition-[background-color,color] duration-150"
-                  :class="previewViewport === 'desktop' ? 'bg-blue-600 text-white' : 'surface-subtle text-[var(--text-muted)]'"
+                  :class="previewViewport === 'desktop' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'"
                   @click="previewViewport = 'desktop'"
                 >
                   Desktop
@@ -733,7 +750,7 @@ async function handleSave() {
                 <button
                   type="button"
                   class="h-7 px-2 rounded-lg text-[11px] font-medium transition-[background-color,color] duration-150"
-                  :class="previewViewport === 'mobile' ? 'bg-blue-600 text-white' : 'surface-subtle text-[var(--text-muted)]'"
+                  :class="previewViewport === 'mobile' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'"
                   @click="previewViewport = 'mobile'"
                 >
                   Mobile
@@ -850,7 +867,7 @@ async function handleSave() {
           </div>
 
           <!-- Editor Tabs -->
-          <div class="flex flex-wrap items-center gap-1.5 border-b border-slate-500/15 pb-2.5">
+          <div class="flex flex-wrap items-center gap-1.5 ff-hairline-b pb-2.5">
             <button
               v-for="tab in [
                 { id: 'prototype', label: 'HTML 交互原型', dirty: prototypeDirty && Boolean(prototypeHtml.trim()) },
@@ -871,7 +888,7 @@ async function handleSave() {
               class="h-8 px-3 rounded-xl text-xs font-medium tabular-nums inline-flex items-center gap-1.5 active:scale-[0.96] transition-[transform,background-color,color] duration-150"
               :class="
                 activeTab === tab.id
-                  ? 'bg-blue-600 text-white'
+                  ? 'ff-btn-primary'
                   : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               "
               @click="activeTab = tab.id as DesignStudioTab"
@@ -1145,7 +1162,7 @@ async function handleSave() {
       </template>
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-slate-500/15">
+    <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4 ff-hairline-t">
       <div class="text-xs text-[var(--text-muted)] min-w-0 flex-1">
         <template v-if="showDiscardConfirm">
           <span id="design-studio-discard-msg" class="font-medium text-amber-700 dark:text-amber-300">
@@ -1182,7 +1199,7 @@ async function handleSave() {
           v-if="canWrite"
           type="button"
           :disabled="saving || !hasPendingChanges"
-          class="h-10 px-5 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color] duration-150"
+          class="h-10 px-5 rounded-xl text-sm font-medium ff-btn-primary disabled:opacity-50"
           @click="handleSave"
         >
           {{ saving ? '导入生效中...' : '导入并立即生效' }}

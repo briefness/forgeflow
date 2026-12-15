@@ -62,7 +62,7 @@ const appHealthPath = ref('');
 const productionUrl = ref('');
 const autoRollbackOnIncident = ref(true);
 const autoHotfixOnIncident = ref(false);
-const maxRepairAttempts = ref(3);
+const maxRepairAttempts = ref(5);
 const maxBudgetUsd = ref(5);
 const requirePrdGate = ref(false);
 const requireGate1 = ref(true);
@@ -256,7 +256,7 @@ function handleSubmit() {
     aria-labelledby="project-settings-title"
     @close="handleClose"
   >
-    <div class="flex items-center justify-between px-6 pt-5 pb-4 border-b border-slate-500/15">
+    <div class="flex items-center justify-between px-6 pt-5 pb-4 ff-hairline-b">
       <div>
         <h1 id="project-settings-title" class="text-lg font-semibold tracking-tight">
           项目运行配置与策略
@@ -367,13 +367,13 @@ function handleSubmit() {
               <div
                 v-for="(img, idx) in designImages"
                 :key="`${img.name}-${idx}`"
-                class="relative rounded-lg overflow-hidden ring-1 ring-slate-500/20 w-16 h-12"
+                class="relative rounded-lg overflow-hidden ff-img-outline w-16 h-12"
               >
                 <img :src="img.dataUrl" :alt="img.label || img.name" class="w-full h-full object-cover" />
                 <button
                   type="button"
                   aria-label="移除设计稿"
-                  class="absolute top-0.5 right-0.5 h-4 w-4 rounded-full bg-slate-900/80 text-white text-[9px] flex items-center justify-center"
+                  class="absolute top-0.5 right-0.5 h-4 w-4 rounded-full bg-slate-900/80 text-white text-[9px] flex items-center justify-center ff-hit-40 ff-press"
                   @click="removeDesignImage(idx)"
                 >
                   ✕
@@ -643,7 +643,7 @@ function handleSubmit() {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-500/15">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 ff-hairline-t">
           <label class="flex items-center gap-2 cursor-pointer text-sm">
             <input v-model="requireGate1" type="checkbox" class="h-4 w-4" />
             <span>卡点 1：架构与 UI 设计稿确认</span>
@@ -674,7 +674,7 @@ function handleSubmit() {
         <button
           type="submit"
           :disabled="saving"
-          class="h-10 px-5 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 active:scale-[0.96] transition-[transform,background-color]"
+          class="h-10 px-5 rounded-xl text-sm font-medium ff-btn-primary disabled:opacity-50"
         >
           {{ saving ? '保存中...' : '保存配置' }}
         </button>

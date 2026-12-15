@@ -44,32 +44,32 @@ export interface EditorialColorStory {
 
 export const DESIGN_INSPIRATION_BENCHMARKS: readonly DesignReferenceShowcase[] = [
   {
-    id: 'awwwards-lusion-codrops',
-    name: 'Awwwards SOTD · Lusion · Codrops — Raymarched Liquid Shaders & Kinetic Type',
-    source: 'awwwards.com · lusion.co · tympanus.net/codrops',
+    id: 'apple-keynote-studio',
+    name: 'Apple.com · Braun · Nothing — Studio Light, Scroll-Scrubbed Scale & Display Restraint',
+    source: 'apple.com · nothing.tech · braun.de',
     signatureCraft:
-      'GLSL 光线步进液态金属雕塑 (`data-ff-webgl="liquid"` / `"vortex"` / `"silk"`) + 遮罩升起式动态排版 (`[data-ff-kinetic-text]`) + 2.8% 胶片颗粒肌理 (`.ff-grain-overlay`)，第一眼即具备艺术展级震撼力',
+      '纯净工作室瓷白 (`#fbfbfd`/`#f5f5f7`) 或纯黑 OLED (`#000`)、90-8-2 极度克制配色、大呼吸留白、随滚动缩放的焦点舞台 (`[data-ff-scroll-scale]`)、随滚动逐句点亮的宣言 (`[data-ff-text-scrub]`)、光圈幕布揭示 (`[data-ff-curtain]`) 与精密线稿自绘 (`[data-ff-svg-draw]`) — 绝不堆砌廉价霓虹边框与泛用 3D 球',
   },
   {
-    id: 'godly-swiss-blueprint',
-    name: 'Godly.website · Pentagram · Teenage Engineering — Swiss Blueprint & Tactile Deck',
-    source: 'godly.website · teenage.engineering · siteinspire.com',
+    id: 'linear-vercel-rauno',
+    name: 'Linear · Vercel · Raycast · Rauno · Emil Kowalski — Monochrome Precision & Spring Craft',
+    source: 'linear.app · vercel.com · rauno.me · emilkowal.ski',
     signatureCraft:
-      '外露 1px 建筑蓝图发丝网格 + 交叉点 `+` 十字准星刻度 (`.ff-blueprint-grid` / `.ff-crosshair`)、大胆的非对称 65/35 张力排版、超高对比编辑索引号 (`01 / 02 / 03`) 与工业仪器触感',
+      '95% 中性灰阶 + 1px 发丝分割线 + 顶部微弱高光棱线、真实可操作产品视窗 (`.ff-window`)、macOS 邻近放大坞 (`[data-ff-dock]`)、FLIP 布局平滑重排 (`animateFlipLayout`) 与弹簧按压 (`scale(0.96)`)',
   },
   {
-    id: '21st-shadcnblocks',
-    name: '21st.dev & Shadcnblocks — Bento 2.0 Asymmetric Mosaic & Product Window',
-    source: 'github.com/serafimcloud/21st · shadcnblocks.com',
+    id: 'aesop-pentagram-editorial',
+    name: 'Aesop · Monocle · Pentagram · Stripe Press — Editorial Monograph & Bespoke Diagrams',
+    source: 'aesop.com · pentagram.com · stripe.com · refero.design',
     signatureCraft:
-      '打破常规等高网格：跨 2 行竖向旗舰主卡 (`grid-row: span 2`) 搭配横向实时走势卡、金属反光倾斜 (`[data-ff-glare-card]`)、发光图标底座 (`.ff-icon-box`) 与 Linear 产品视窗 (`.ff-window`)',
+      '馆藏暖纸/瑞士网格、非对称 65/35 杂志版式、吸顶章节叙事 (`[data-ff-scroll-story]`) 与贴合真实业务的定制 SVG/2D Canvas 动态数据可视化 (`[data-ff-svg-draw]`)',
   },
   {
-    id: 'refero-stripe-scrollytelling',
-    name: 'Refero.design · Stripe · Make-Interfaces-Feel-Better — Sticky Scroll Story & Micro-Craft',
-    source: 'refero.design · stripe.com · make-interfaces-feel-better',
+    id: 'awwwards-lusion-spatial',
+    name: 'Awwwards SOTD · Godly.website · Lusion · Codrops — Spatial 3D (ONLY when 3D/Creative Showcase)',
+    source: 'awwwards.com · godly.website · lusion.co · tympanus.net/codrops',
     signatureCraft:
-      '左侧吸顶交互舞台随右侧章节滚动自动切换状态 (`[data-ff-scroll-story]`) + 首屏直觉演算控件 + 同心圆角与多层光学阴影替代粉笔硬框 + 严格分层 Z-Index 零遮挡',
+      '仅在明确需要 3D/空间艺术展示时启用单焦点 WebGL/GLSL (`data-ff-webgl`) + 遮罩动态排版 (`[data-ff-kinetic-text]`) + 金属反光倾斜 (`[data-ff-glare-card]`)',
   },
 ];
 
@@ -210,6 +210,57 @@ export const CURATED_EDITORIAL_PALETTES: readonly EditorialColorStory[] = [
     compatibleFamilies: ['apple-cinematic-hardware', 'swiss-precision-terminal', 'neo-brutalist-creative'],
     recommendedShader: 'rings',
   },
+  {
+    id: 'apple-studio-porcelain',
+    name: '苹果工作室瓷白 × 视网膜深墨 (Apple Studio Porcelain)',
+    inspiration: 'Apple.com · Dieter Rams Braun · Studio Daylight',
+    polarity: 'light',
+    bg: '#fbfbfd',
+    surface: '#f5f5f7',
+    surfaceElevated: '#ffffff',
+    border: 'rgba(29, 29, 31, 0.08)',
+    primary: '#1d1d1f',
+    onPrimary: '#ffffff',
+    accent: '#0071e3',
+    text: '#1d1d1f',
+    muted: '#6e6e73',
+    compatibleFamilies: ['apple-cinematic-hardware', 'playful-tactile-consumer', 'calm-saas-workbench', 'stripe-atmospheric-fintech'],
+    recommendedShader: 'none',
+  },
+  {
+    id: 'apple-studio-oled',
+    name: '苹果暗房纯黑 OLED × 钛灰银光 (Apple Pro Studio OLED)',
+    inspiration: 'Apple Pro Keynote · Leica · Monochrome Luxury',
+    polarity: 'dark',
+    bg: '#000000',
+    surface: '#111113',
+    surfaceElevated: '#1c1c1e',
+    border: 'rgba(255, 255, 255, 0.1)',
+    primary: '#f5f5f7',
+    onPrimary: '#000000',
+    accent: '#2997ff',
+    text: '#f5f5f7',
+    muted: '#86868b',
+    compatibleFamilies: ['apple-cinematic-hardware', 'linear-spatial-product'],
+    recommendedShader: 'none',
+  },
+  {
+    id: 'linear-pure-graphite',
+    name: '黑曜石墨极简单色 × 镜面发丝白 (Linear & Vercel Monochrome)',
+    inspiration: 'Linear · Vercel · Raycast · Cursor',
+    polarity: 'dark',
+    bg: '#090a0d',
+    surface: '#101217',
+    surfaceElevated: '#171a22',
+    border: 'rgba(255, 255, 255, 0.085)',
+    primary: '#f3f5f9',
+    onPrimary: '#090a0d',
+    accent: '#5e6ad2',
+    text: '#f3f5f9',
+    muted: '#8e98aa',
+    compatibleFamilies: ['linear-spatial-product', 'calm-saas-workbench', 'swiss-precision-terminal'],
+    recommendedShader: 'none',
+  },
 ];
 
 function deterministicStringHash(input: string): number {
@@ -234,6 +285,15 @@ export function selectEditorialPalette(
   const lower = combined.toLowerCase();
   const bp = resolveDynamicAestheticBlueprint(requirement, designNotes);
 
+  if (/苹果暗|oled|pro\s*黑|dark\s*apple|leica/.test(lower)) {
+    return CURATED_EDITORIAL_PALETTES[9]!;
+  }
+  if (/苹果|apple|cupertino|keynote|macbook|iphone|vision\s*pro|陶瓷白|工作室白/.test(lower)) {
+    return CURATED_EDITORIAL_PALETTES[8]!;
+  }
+  if (/linear|vercel|raycast|cursor|黑白极简|单色极简|monochrome/.test(lower)) {
+    return CURATED_EDITORIAL_PALETTES[10]!;
+  }
   if (/黑金|香槟金|私行|奢华|主权|gold|champagne|forest|emerald/.test(lower)) {
     return CURATED_EDITORIAL_PALETTES[2]!;
   }

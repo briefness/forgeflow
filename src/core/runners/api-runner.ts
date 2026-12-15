@@ -10,6 +10,7 @@ import type {
   RunnerRuntimeConfig,
 } from './types.js';
 import { buildStagePrompt } from './cli-runner.js';
+import { runToolUseCodingLoop } from './tool-agent-loop.js';
 import { extractFocusedFailureLog } from '../anti-loop.js';
 import {
   applySearchReplacePatches,
@@ -806,16 +807,85 @@ export class DirectApiAgentRunner implements AgentRunner {
       return { ...candidate, files, patches };
     };
 
-    let { text: rawText, usage } = await this.callProvider(
-      effectiveKey,
-      eff.baseUrl,
-      eff.model,
-      systemPrompt,
-      userPrompt,
-      ctx.signal,
-      ctx.onLog,
-      { reasoningEffort }
-    );
+    let rawText = '';
+    let usage: AgentUsageMetrics = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    let reusedToolTurnText = false;
+
+    const enableToolLoop =
+      process.env.FORGEFLOW_AGENT_TOOL_LOOP !== 'false' &&
+      (this.config.provider === 'anthropic' ||
+        this.config.provider === 'openai' ||
+        this.config.provider === 'ollama') &&
+      (ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S3_TASKS_TESTS') &&
+      (ctx.role === 'fullstack-coder' || ctx.role === 'repair-engineer' || ctx.role === 'qa-engineer');
+
+    if (enableToolLoop) {
+      ctx.onLog?.(
+        `🛠 启动多轮 Tool-Use Coding Agent 模式（read_file / search_code / edit_file / write_file / run_check）\n`,
+        'stdout'
+      );
+      try {
+        const toolRes = await runToolUseCodingLoop({
+          protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama',
+          apiKey: effectiveKey,
+          baseUrl: eff.baseUrl,
+          model: eff.model,
+          systemPrompt,
+          userPrompt,
+          workspacePath: ctx.workspacePath,
+          lockedFiles: lockedSet,
+          reasoningEffort,
+          signal: ctx.signal,
+          onLog: ctx.onLog,
+          label: this.config.id,
+        });
+        if (toolRes.completed && toolRes.filesWritten.length > 0) {
+          return {
+            summary: `[${this.config.id} · Tool-Loop ${toolRes.turnsUsed}轮] ${toolRes.summary}`,
+            rootCause: toolRes.rootCause,
+            filesWritten: toolRes.filesWritten,
+            skippedReadonlyFiles:
+              toolRes.skippedReadonlyFiles.length > 0 ? toolRes.skippedReadonlyFiles : undefined,
+            rawOutput: toolRes.rawOutput.slice(0, 8000),
+            usage: toolRes.usage,
+          };
+        }
+        // Zero-waste reuse: if the model replied directly with structured text/patches on turn 1
+        // without emitting tool_calls, hand that response straight to the structured parser without burning a 2nd API call!
+        if (toolRes.turnsUsed >= 1 && toolRes.rawOutput.trim().length > 0) {
+          rawText = toolRes.rawOutput;
+          usage = toolRes.usage;
+          reusedToolTurnText = true;
+        } else {
+          ctx.onLog?.(
+            `ⓘ 端点未支持原生 tools，自动无缝回退单轮结构化文件生成模式...\n`,
+            'stdout'
+          );
+        }
+      } catch (toolErr) {
+        const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+        if (errMsg === 'RUN_CANCELLED') throw toolErr;
+        ctx.onLog?.(
+          `ⓘ Tool-Use 模式降级回退单轮生成：${errMsg.slice(0, 140)}\n`,
+          'stdout'
+        );
+      }
+    }
+
+    if (!reusedToolTurnText) {
+      const singleRes = await this.callProvider(
+        effectiveKey,
+        eff.baseUrl,
+        eff.model,
+        systemPrompt,
+        userPrompt,
+        ctx.signal,
+        ctx.onLog,
+        { reasoningEffort }
+      );
+      rawText = singleRes.text;
+      usage = singleRes.usage;
+    }
 
     let parsed: StructuredFileResponse | null = null;
     let firstParseError: Error | null = null;

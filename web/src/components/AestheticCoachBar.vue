@@ -111,7 +111,7 @@ const litSignalCount = computed(
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
       <button
         type="button"
-        class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-left transition active:scale-[0.97]"
+        class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-left ff-press"
         :class="
           signals.hasRefUrl
             ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-500/30'
@@ -125,7 +125,7 @@ const litSignalCount = computed(
 
       <button
         type="button"
-        class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-left transition active:scale-[0.97]"
+        class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-left ff-press"
         :class="
           signals.hasMoodboard
             ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-500/30'
