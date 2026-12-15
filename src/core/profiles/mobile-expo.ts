@@ -6,6 +6,13 @@ import {
   buildRecursiveTypecheckScript,
   buildResilienceAndObservabilityModule,
 } from './engineering-charter.js';
+import {
+  buildGlobe3dJs,
+  buildMotionKitCss,
+  buildMotionKitJs,
+  buildWebglStageJs,
+} from './motion-kit-template.js';
+import { buildUiKitCss, buildUiKitJs } from './ui-kit-template.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
 function writeFileEnsure(base: string, rel: string, content: string): string {
@@ -512,28 +519,74 @@ export function listRecords(db) {
       )
     );
 
+    written.push(writeFileEnsure(workspacePath, 'public/motion-kit.css', buildMotionKitCss()));
+    written.push(writeFileEnsure(workspacePath, 'public/motion-kit.js', buildMotionKitJs()));
+    written.push(writeFileEnsure(workspacePath, 'public/globe-3d.js', buildGlobe3dJs()));
+    written.push(writeFileEnsure(workspacePath, 'public/webgl-stage.js', buildWebglStageJs()));
+    written.push(writeFileEnsure(workspacePath, 'public/ui-kit.css', buildUiKitCss()));
+    written.push(writeFileEnsure(workspacePath, 'public/ui-kit.js', buildUiKitJs()));
+
     written.push(
       writeFileEnsure(
         workspacePath,
         'backend/src/api.mjs',
         `/**
- * Mobile Backend HTTP API Router.
- * Enforces security headers, ETag conditional caching, and bounded payload parsing.
+ * Mobile Backend HTTP API Router & Approved Web-Preview Static Server.
+ * Enforces security headers, ETag conditional caching, bounded payload parsing,
+ * and serves the 1:1 promoted interactive mobile preview from public/.
  */
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 import { openMobileDb, createRecord, listRecords } from './store.mjs';
 
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const PUBLIC_DIR = path.resolve(ROOT_DIR, 'public');
 const MAX_BODY_BYTES = 256 * 1024;
 const SEC_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'strict-origin-when-cross-origin',
 });
+const STATIC_MIME = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+});
 
 function sendJson(res, status, data) {
   res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
+}
+
+function tryServePublicAsset(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\\/+/, '');
+  if (!rel || path.basename(rel).startsWith('.') || rel.includes('\\0')) return false;
+  const abs = path.resolve(PUBLIC_DIR, rel);
+  if (abs !== PUBLIC_DIR && !abs.startsWith(PUBLIC_DIR + path.sep)) return false;
+  const ext = path.extname(abs).toLowerCase();
+  const mime = STATIC_MIME[ext];
+  if (!mime || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) return false;
+  const body = fs.readFileSync(abs);
+  res.writeHead(200, {
+    ...SEC_HEADERS,
+    'content-type': mime,
+    'cache-control': 'no-cache',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+  return true;
 }
 
 export function createMobileApiServer(dbPath) {
@@ -597,6 +650,9 @@ export function createMobileApiServer(dbPath) {
           sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' });
         }
       });
+      return;
+    }
+    if (!url.pathname.startsWith('/api/') && tryServePublicAsset(req, res, url.pathname)) {
       return;
     }
     sendJson(res, 404, { error: 'Not found' });

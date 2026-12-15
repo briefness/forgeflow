@@ -2729,7 +2729,7 @@ export class PipelineOrchestrator extends EventEmitter {
         const designSpec = loadDesignSpec(project.workspacePath);
         const runner = this.runners.get(project.runnerId);
         if (
-          profile.targetType === 'web' &&
+          (profile.targetType === 'web' || profile.targetType === 'mobile') &&
           designSpec?.mode !== 'preserve-existing' &&
           hasDesignPrototype(project.workspacePath) &&
           (runner.info.kind !== 'builtin' || designSpec?.authoredBy === 'user-edited')
@@ -2742,7 +2742,7 @@ export class PipelineOrchestrator extends EventEmitter {
               'design_prototype_promoted',
               stageId,
               'design-system',
-              `已将确认后的 S2 设计稿 1:1 注入前端骨架（${promoted.filesWritten.join(', ')}），确保成品与设计稿像素级同源`,
+              `已将确认后的 S2 设计稿 1:1 注入前端预览骨架（${promoted.filesWritten.join(', ')}），确保 Web / 移动端预览与设计稿像素级同源`,
               { files: promoted.filesWritten }
             );
           }
@@ -3964,11 +3964,12 @@ export class PipelineOrchestrator extends EventEmitter {
           evaluation.verdict === 'stop_stagnation'
         ) {
           let gateReason = evaluation.reason;
+          const activeFailureLayer = recheck?.layer ?? gateFailure.layer;
           const salientFailure = redactSecrets(
-            extractSalientErrorExcerpt(gateFailure.output, 280)
+            extractSalientErrorExcerpt(recheck?.output ?? gateFailure.output, 280)
           ).replace(/\s+/g, ' ');
           if (evaluation.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length) {
-            gateReason = `检测到只读文件与测试锁死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）以满足被锁定的测试，导致补丁被安全护栏拦截为空改动。失败门禁（${gateFailure.layer}）：${salientFailure}。建议点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
+            gateReason = `检测到只读文件与测试锁死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）以满足被锁定的测试，导致补丁被安全护栏拦截为空改动。失败门禁（${activeFailureLayer}）：${salientFailure}。建议点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
           } else if (evaluation.verdict === 'stop_blast_radius') {
             const progressedCleanly =
               postLock.valid &&
@@ -3986,7 +3987,7 @@ export class PipelineOrchestrator extends EventEmitter {
               this.invalidateWorkspaceView(project.workspacePath);
             }
           } else if (salientFailure) {
-            gateReason = `${evaluation.reason}（当前失败门禁 ${gateFailure.layer}：${salientFailure}）`;
+            gateReason = `${evaluation.reason}（当前失败门禁 ${activeFailureLayer}：${salientFailure}）`;
           }
           this.recordAudit(
             run,

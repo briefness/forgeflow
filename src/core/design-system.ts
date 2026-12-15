@@ -939,9 +939,20 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): {
   fs.writeFileSync(path.join(publicDir, 'index.html'), `${html.trim()}\n`, 'utf8');
   filesWritten.push('public/index.html');
 
+  const tokensCssPath = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
+  const designTokensCss = fs.existsSync(tokensCssPath)
+    ? fs.readFileSync(tokensCssPath, 'utf8').trim()
+    : '';
+  const cssParts: string[] = [];
+  if (designTokensCss) {
+    cssParts.push(`/* Embedded single-source design tokens (.pipeline/design-tokens.css) */\n${designTokensCss}`);
+  }
+  if (styleBlocks.length > 0) {
+    cssParts.push(`/* Promoted 1:1 from approved .pipeline/design-prototype.html */\n${styleBlocks.join('\n\n')}`);
+  }
   const rawMergedCss =
-    styleBlocks.length > 0
-      ? `/* Promoted 1:1 from approved .pipeline/design-prototype.html */\n${styleBlocks.join('\n\n')}\n`
+    cssParts.length > 0
+      ? `${cssParts.join('\n\n')}\n`
       : '/* Promoted from approved .pipeline/design-prototype.html */\n';
   // Guard bare static `[data-ff-reveal]{opacity:0...}` and `html.js-anim [data-ff-reveal]:not(.in)`
   // rules promoted from prototypes so elements never stay permanently invisible when MotionKit toggles `.is-revealed` / `.in`

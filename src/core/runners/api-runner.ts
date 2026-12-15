@@ -10,6 +10,7 @@ import type {
   RunnerRuntimeConfig,
 } from './types.js';
 import { buildStagePrompt } from './cli-runner.js';
+import { extractFocusedFailureLog } from '../anti-loop.js';
 import {
   applySearchReplacePatches,
   parseSearchReplaceBlocks,
@@ -967,7 +968,7 @@ export class DirectApiAgentRunner implements AgentRunner {
           `You are role "${ctx.role}" in stage "${ctx.stageId}" for project "${ctx.projectName}".`,
           ctx.slice ? `Active Slice: ${ctx.slice.id} — ${ctx.slice.title}\n${ctx.slice.description}` : '',
           ctx.repairContext
-            ? `Active Repair (${ctx.repairContext.gateLayer}):\n${ctx.repairContext.errorOutput.slice(0, 3000)}`
+            ? `Active Repair (${ctx.repairContext.gateLayer}):\n${extractFocusedFailureLog(ctx.repairContext.errorOutput, 3000)}`
             : '',
           lockedSet.size > 0 ? `LOCKED FILES (DO NOT OUTPUT): ${[...lockedSet].join(', ')}` : '',
           '\n[SYSTEM PATCH AUTO-CORRECTION]: One or more of your SEARCH/REPLACE patches did not match the current on-disk file contents.',
@@ -1890,7 +1891,37 @@ export function validateFileWriteIntegrity(
   relPath: string,
   candidateContent: string
 ): string | null {
-  const ext = path.extname(relPath).toLowerCase();
+  const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const ext = path.extname(normalizedRel).toLowerCase();
+
+  // Guard JS/TS modules against catastrophic LLM truncation (e.g. overwriting a 120-line module with an 8-line stub
+  // that silently wipes existing named exports and triggers cascading SyntaxError import failures).
+  if (ext === '.mjs' || ext === '.js' || ext === '.ts' || ext === '.tsx') {
+    const absPath = path.resolve(workspacePath, normalizedRel);
+    if (!fs.existsSync(absPath)) return null;
+    const existing = fs.readFileSync(absPath, 'utf8');
+    const existingLines = existing.split(/\r?\n/).length;
+    const candidateLines = candidateContent.split(/\r?\n/).length;
+    if (existingLines >= 40 && candidateLines < Math.floor(existingLines * 0.25)) {
+      const extractExports = (src: string): string[] => {
+        const names = new Set<string>();
+        for (const m of src.matchAll(
+          /^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)/gm
+        )) {
+          if (m[1]) names.add(m[1]);
+        }
+        return [...names];
+      };
+      const existingExports = extractExports(existing);
+      const candidateExports = new Set(extractExports(candidateContent));
+      const dropped = existingExports.filter((e) => !candidateExports.has(e));
+      if (existingExports.length >= 2 && dropped.length >= 2) {
+        return `TRUNCATED_MODULE_OVERWRITE: Refused to overwrite "${normalizedRel}" (${existingLines} lines -> ${candidateLines} lines) dropping existing exports [${dropped.join(', ')}] — emit a surgical SEARCH/REPLACE patch or preserve all existing exports`;
+      }
+    }
+    return null;
+  }
+
   if (ext !== '.html' && ext !== '.htm') return null;
 
   // Reject any truncated HTML document (unclosed <script>/<style> or missing closing </body>/</html>)
@@ -1898,19 +1929,19 @@ export function validateFileWriteIntegrity(
   const openScripts = (candidateContent.match(/<script\b[^>]*>/gi) ?? []).length;
   const closeScripts = (candidateContent.match(/<\/script\s*>/gi) ?? []).length;
   if (openScripts > closeScripts) {
-    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" with unclosed <script> tag (${openScripts} opened vs ${closeScripts} closed — likely max_tokens truncation mid-script)`;
+    return `TRUNCATED_HTML_FILE: Refused to write "${normalizedRel}" with unclosed <script> tag (${openScripts} opened vs ${closeScripts} closed — likely max_tokens truncation mid-script)`;
   }
   const openStyles = (candidateContent.match(/<style\b[^>]*>/gi) ?? []).length;
   const closeStyles = (candidateContent.match(/<\/style\s*>/gi) ?? []).length;
   if (openStyles > closeStyles) {
-    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" with unclosed <style> tag (${openStyles} opened vs ${closeStyles} closed — likely max_tokens truncation)`;
+    return `TRUNCATED_HTML_FILE: Refused to write "${normalizedRel}" with unclosed <style> tag (${openStyles} opened vs ${closeStyles} closed — likely max_tokens truncation mid-style)`;
   }
   const startsAsDoc = /(?:<!doctype\s+html|<html\b|<body\b)/i.test(candidateContent);
   if (startsAsDoc && !/<\/(?:html|body)\s*>/i.test(candidateContent)) {
-    return `TRUNCATED_HTML_FILE: Refused to write "${relPath}" missing closing </body>/</html> tag (likely max_tokens truncation)`;
+    return `TRUNCATED_HTML_FILE: Refused to write "${normalizedRel}" missing closing </body>/</html> tag (likely max_tokens truncation)`;
   }
 
-  const absPath = path.resolve(workspacePath, relPath);
+  const absPath = path.resolve(workspacePath, normalizedRel);
   if (!fs.existsSync(absPath)) return null;
   const existing = fs.readFileSync(absPath, 'utf8');
   const existingIsFullDoc = /<!doctype\s+html|<html\b/i.test(existing) && /<body\b/i.test(existing);
@@ -1918,7 +1949,16 @@ export function validateFileWriteIntegrity(
   const candidateIsFullDoc =
     /(?:<!doctype\s+html|<html\b)/i.test(candidateContent) && /<body\b/i.test(candidateContent);
   if (!candidateIsFullDoc) {
-    return `CORRUPTED_HTML_OVERWRITE: Refused to overwrite full HTML document "${relPath}" (${existing.length} bytes) with a non-HTML fragment (${candidateContent.trim().length} bytes)`;
+    return `CORRUPTED_HTML_OVERWRITE: Refused to overwrite full HTML document "${normalizedRel}" (${existing.length} bytes) with a non-HTML fragment (${candidateContent.trim().length} bytes)`;
+  }
+  // Protect promoted 1:1 S2 design prototype (`public/index.html`) from being downgraded into a bare skeleton
+  if (
+    normalizedRel === 'public/index.html' &&
+    existing.length >= 6000 &&
+    candidateContent.length < Math.floor(existing.length * 0.3) &&
+    fs.existsSync(path.join(workspacePath, '.pipeline/design-prototype.html'))
+  ) {
+    return `PROTOTYPE_DOWNGRADE_BLOCKED: Refused to shrink promoted design shell "public/index.html" from ${existing.length} bytes to ${candidateContent.length} bytes — preserve the approved S2 DOM shell and use surgical SEARCH/REPLACE patches`;
   }
   return null;
 }

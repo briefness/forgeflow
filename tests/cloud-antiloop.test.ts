@@ -775,4 +775,117 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     expect(doneDetail.repairs[1]!.passed).toBe(true);
     db.close();
   });
+
+  it('hashes only failing TAP blocks (zero false-positive stop_duplicate_error) and auto-traces failing test regex targets', async () => {
+    const {
+      diagnoseCausalFaultContext,
+      extractFocusedFailureLog,
+      normalizeErrorFingerprint,
+      RepairLoopGuard,
+    } = await import('../src/core/anti-loop.js');
+    const { validateFileWriteIntegrity } = await import('../src/core/runners/api-runner.js');
+
+    // 1. Long passing AC-1 TAP header (>1000 chars) must NEVER mask progress from (AC-2 + AC-5 failing) -> (only AC-5 failing)
+    const longPassingPrefix = [
+      'TAP version 13',
+      '# (node:46770) ExperimentalWarning: SQLite is an experimental feature',
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `    # Subtest: AC-1: cold-start wallet dashboard check #${i + 1}\n    ok ${i + 1} - AC-1: cold-start wallet dashboard check #${i + 1}\n      ---\n      duration_ms: 0.42\n      type: 'test'\n      ...`
+      ),
+      'ok 1 - AC-1: cold-start wallet dashboard',
+    ].join('\n');
+    expect(longPassingPrefix.length).toBeGreaterThan(1000);
+
+    const failAc2AndAc5 = [
+      longPassingPrefix,
+      '    # Subtest: AC-2: repositories use cursor predicates and no deep OFFSET pagination',
+      '    not ok 2 - AC-2: repositories use cursor predicates and no deep OFFSET pagination',
+      '      ---',
+      "      location: '/tmp/ws/tests/acceptance.test.mjs:61:3'",
+      "      error: 'The input was expected to not match the regular expression /\\\\bOFFSET\\\\b/i'",
+      '      ...',
+      '    # Subtest: AC-5: SQL statements do not interpolate untrusted values',
+      '    not ok 3 - AC-5: SQL statements do not interpolate untrusted values',
+      '      ---',
+      "      location: '/tmp/ws/tests/acceptance.test.mjs:139:3'",
+      "      error: 'backend/src/store.mjs has interpolated SQL'",
+      '      ...',
+    ].join('\n');
+
+    const failOnlyAc5 = [
+      longPassingPrefix,
+      '    ok 2 - AC-2: repositories use cursor predicates and no deep OFFSET pagination',
+      '    # Subtest: AC-5: SQL statements do not interpolate untrusted values',
+      '    not ok 3 - AC-5: SQL statements do not interpolate untrusted values',
+      '      ---',
+      "      location: '/tmp/ws/tests/acceptance.test.mjs:139:3'",
+      "      error: 'backend/src/store.mjs has interpolated SQL'",
+      '      ...',
+    ].join('\n');
+
+    const focusedBefore = extractFocusedFailureLog(failAc2AndAc5);
+    const focusedAfter = extractFocusedFailureLog(failOnlyAc5);
+    expect(focusedBefore).toContain('not ok 2 - AC-2');
+    expect(focusedBefore).toContain('not ok 3 - AC-5');
+    expect(focusedBefore).not.toContain('ok 1 - AC-1');
+    expect(focusedAfter).not.toContain('not ok 2 - AC-2');
+    expect(focusedAfter).toContain('not ok 3 - AC-5');
+
+    const fpBefore = normalizeErrorFingerprint('L2_TEST', failAc2AndAc5);
+    const fpAfter = normalizeErrorFingerprint('L2_TEST', failOnlyAc5);
+    expect(fpBefore).not.toBe(fpAfter);
+
+    const guard = new RepairLoopGuard('state_0');
+    guard.recordInitialFailure('L2_TEST', failAc2AndAc5);
+    const verdict = guard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: failOnlyAc5,
+      rootCause: 'Removed OFFSET word from repository doc comment',
+      gitDiff: 'diff --git a/backend/src/repositories/transactions.mjs b/backend/src/repositories/transactions.mjs\n- * no OFFSET\n+ * cursor only',
+      postStateHash: 'state_1',
+    });
+    expect(verdict.verdict).toBe('continue');
+
+    // 2. Claude-style deterministic fault tracing automatically inspects read('...') targets inside failing tests
+    const ws = makeTempDir('ff-causal-regex-');
+    fs.mkdirSync(path.join(ws, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'backend/src/repositories'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'backend/src/repositories/transactions.mjs'),
+      '/**\n * Keyset pagination only.\n * There are no OFFSET scans here.\n */\nexport function listTx() { return []; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'tests/acceptance.test.mjs'),
+      `import assert from 'node:assert/strict';\nimport fs from 'node:fs';\nconst read = (p) => fs.readFileSync(p, 'utf8');\ntest('AC-2: no deep OFFSET', () => {\n  const source = read('backend/src/repositories/transactions.mjs');\n  assert.doesNotMatch(source, /\\bOFFSET\\b/i);\n});\n`,
+      'utf8'
+    );
+    const trace = diagnoseCausalFaultContext(
+      ws,
+      'L2_TEST',
+      `not ok 2 - AC-2: no deep OFFSET\n  ---\n  location: '${ws}/tests/acceptance.test.mjs:4:1'\n  ...`
+    );
+    expect(trace).toContain('FORBIDDEN_MATCH in backend/src/repositories/transactions.mjs');
+    expect(trace).toContain('L3: * There are no OFFSET scans here.');
+
+    // 3. Anti-truncation guard blocks destructive module wipes (e.g. 120-line store.mjs -> 8-line stub)
+    const bigStore = [
+      'export function openMobileDb() { return {}; }',
+      'export function createRecord() { return {}; }',
+      'export function listRecords() { return []; }',
+      ...Array.from({ length: 45 }, (_, i) => `const line${i} = ${i};`),
+    ].join('\n');
+    fs.writeFileSync(path.join(ws, 'backend/src/store.mjs'), bigStore, 'utf8');
+    const truncErr = validateFileWriteIntegrity(
+      ws,
+      'backend/src/store.mjs',
+      'export function openMobileDb() { return {}; }\n'
+    );
+    expect(truncErr).toContain('TRUNCATED_MODULE_OVERWRITE');
+    expect(truncErr).toContain('createRecord');
+  });
 });

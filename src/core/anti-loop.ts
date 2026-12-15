@@ -172,10 +172,77 @@ function collectExportedSymbols(fileContent: string): string[] {
 }
 
 /**
- * AutoCodeRover / Agentless-inspired deterministic Causal Fault Localization:
- * Parses stack-trace `file:line` sites from gate failure output, extracts exact +/-12 line code windows,
- * verifies cross-module local `import` <-> `export` symbol contracts, and links failing `AC-*` specs
- * so `repair-engineer` fixes the true upstream root cause instead of guessing blind band-aids.
+ * Extracts ONLY failing blocks & error diagnostics from verbose TAP (`node --test`),
+ * Vitest/Jest, or Node compiler output, stripping passing `ok N - ...` subtest blocks.
+ * Ensures both error fingerprinting and LLM repair prompts focus on the true remaining
+ * failures rather than getting truncated inside passing `AC-1` TAP headers.
+ */
+export function extractFocusedFailureLog(rawError: string, maxChars = 4000): string {
+  const cleanedRaw = rawError
+    .replace(/^\s*\(node:\d+\)\s*ExperimentalWarning:[^\n]*\n?/gim, '')
+    .replace(/^\s*\(Use `node --trace-warnings[^\n]*\n?/gim, '')
+    .trim();
+  if (!cleanedRaw) return '';
+
+  const lines = cleanedRaw.split(/\r?\n/);
+  const looksLikeTap =
+    lines.some((l) => /^\s*not ok \d+\b/.test(l)) &&
+    (lines.some((l) => /^\s*ok \d+\b/.test(l)) || lines.some((l) => /^TAP version \d+/i.test(l)));
+
+  if (!looksLikeTap) {
+    return cleanedRaw.slice(0, maxChars);
+  }
+
+  const kept: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    if (/^not ok \d+\b/.test(trimmed)) {
+      const prevLine = i > 0 ? lines[i - 1]?.trim() ?? '' : '';
+      if (prevLine.startsWith('# Subtest:') && kept[kept.length - 1] !== lines[i - 1]) {
+        kept.push(lines[i - 1]!);
+      }
+      kept.push(line);
+      i += 1;
+      // Capture indented YAML diagnostic block (`---` ... `...`) belonging to this `not ok`
+      if (i < lines.length && lines[i]!.trim() === '---') {
+        kept.push(lines[i]!);
+        i += 1;
+        while (i < lines.length) {
+          kept.push(lines[i]!);
+          const curTrim = lines[i]!.trim();
+          i += 1;
+          if (curTrim === '...') break;
+        }
+      }
+      continue;
+    }
+
+    // Preserve standalone runtime errors / crash lines outside YAML blocks (e.g. SyntaxError at import time)
+    if (
+      /^#?\s*(?:SyntaxError|ReferenceError|TypeError|AssertionError|RangeError|Error):/i.test(
+        trimmed
+      ) ||
+      /^#\s+at\s+/.test(trimmed)
+    ) {
+      kept.push(line);
+    }
+    i += 1;
+  }
+
+  const focused = kept.join('\n').trim();
+  return (focused || cleanedRaw).slice(0, maxChars);
+}
+
+/**
+ * AutoCodeRover / Claude-Code-inspired deterministic Causal Fault Localization:
+ * Parses stack-trace `file:line` sites from FAILING gate output (stripping passing TAP noise),
+ * extracts exact +/-12 line code windows, verifies cross-module local `import` <-> `export`
+ * symbol contracts, automatically follows `read('...')` targets inside failing acceptance tests
+ * (pinpointing exact offending lines for `assert.doesNotMatch` / `assert.match`), and links
+ * failing `AC-*` specs so `repair-engineer` fixes the true upstream root cause on Attempt #1.
  */
 export function diagnoseCausalFaultContext(
   workspacePath: string,
@@ -184,11 +251,12 @@ export function diagnoseCausalFaultContext(
 ): string {
   if (!fs.existsSync(workspacePath) || !errorOutput.trim()) return '';
 
+  const focusedError = extractFocusedFailureLog(errorOutput, 5000);
   const sections: string[] = [
     `[CAUSAL FAULT LOCALIZATION & CONTRACT TRACE — Gate ${gateLayer}]`,
   ];
 
-  // 1. Extract workspace file:line locations from Node/TS/TAP/ESM stack traces
+  // 1. Extract workspace file:line locations from FAILING output first, falling back to full output
   const normalizedWs = workspacePath.replace(/\\/g, '/').replace(/\/$/, '');
   const hits: { relPath: string; lineNo: number }[] = [];
   const addHit = (candidateRel: string, lineNo: number) => {
@@ -207,25 +275,103 @@ export function diagnoseCausalFaultContext(
     }
   };
 
-  const locRegex = /((?:file:\/\/)?[^\s()'":]+?\.[a-zA-Z0-9]+):(\d+)(?::\d+)?/g;
-  let m: RegExpExecArray | null = locRegex.exec(errorOutput);
-  while (m && hits.length < 3) {
-    addHit(m[1]!, Number(m[2]!));
-    m = locRegex.exec(errorOutput);
+  const scanForHits = (sourceText: string) => {
+    const locRegex = /((?:file:\/\/)?[^\s()'":]+?\.[a-zA-Z0-9]+):(\d+)(?::\d+)?/g;
+    let m: RegExpExecArray | null = locRegex.exec(sourceText);
+    while (m && hits.length < 4) {
+      addHit(m[1]!, Number(m[2]!));
+      m = locRegex.exec(sourceText);
+    }
+  };
+  scanForHits(focusedError);
+  if (hits.length === 0) {
+    scanForHits(errorOutput);
   }
 
-  // 2. For each pinpointed fault file, extract exact numbered window + cross-module import/export contract verification
+  // 2. For each pinpointed fault file, extract exact numbered window, import/export check,
+  //    and (for failing test files) auto-inspect referenced target files & regex assertions!
   for (const hit of hits) {
     try {
       const abs = path.join(workspacePath, hit.relPath);
       const raw = fs.readFileSync(abs, 'utf8');
       const allLines = raw.split(/\r?\n/);
-      const start = Math.max(1, hit.lineNo - 10);
-      const end = Math.min(allLines.length, hit.lineNo + 10);
+      const isTestFile = /(?:^|\/)(?:tests?|__tests__)\/|\.test\.|\.spec\./i.test(hit.relPath);
+      const start = Math.max(1, hit.lineNo - (isTestFile ? 4 : 10));
+      const end = Math.min(allLines.length, hit.lineNo + (isTestFile ? 18 : 10));
       const snippet: string[] = [`Fault Site: ${hit.relPath}:${hit.lineNo}`];
       for (let ln = start; ln <= end; ln += 1) {
         const marker = ln === hit.lineNo ? '>>' : '  ';
         snippet.push(`${marker} ${String(ln).padStart(4, ' ')} | ${allLines[ln - 1] ?? ''}`);
+      }
+
+      // Claude-style auto-read: when a failing test calls read('path') / exists('path') / readFileSync(..., 'path'),
+      // inspect the target file and pinpoint exact lines matching assert.doesNotMatch / assert.match regexes!
+      if (isTestFile) {
+        const testWindow = allLines.slice(start - 1, end).join('\n');
+        const referencedFiles = new Set<string>();
+        for (const rm of testWindow.matchAll(
+          /\b(?:read|exists|readFileSync)\s*\([^)'"`\n]*['"`]([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)['"`]/g
+        )) {
+          if (rm[1]) referencedFiles.add(rm[1].replace(/^\.\//, ''));
+        }
+        const doesNotMatchRegexes: { pattern: string; flags: string }[] = [];
+        for (const dm of testWindow.matchAll(
+          /assert\.doesNotMatch\s*\([^,\n]+,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g
+        )) {
+          if (dm[1]) doesNotMatchRegexes.push({ pattern: dm[1], flags: dm[2] ?? '' });
+        }
+        const mustMatchRegexes: { pattern: string; flags: string }[] = [];
+        for (const mm of testWindow.matchAll(
+          /assert\.match\s*\([^,\n]+,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g
+        )) {
+          if (mm[1]) mustMatchRegexes.push({ pattern: mm[1], flags: mm[2] ?? '' });
+        }
+
+        const testTargetNotes: string[] = [];
+        for (const refRel of [...referencedFiles].slice(0, 3)) {
+          const refAbs = path.resolve(workspacePath, refRel);
+          if (!refAbs.startsWith(path.resolve(workspacePath) + path.sep)) continue;
+          if (!fs.existsSync(refAbs)) {
+            testTargetNotes.push(`  ! MISSING_TARGET_FILE: failing test expects "${refRel}", which does not exist`);
+            continue;
+          }
+          const refContent = fs.readFileSync(refAbs, 'utf8');
+          const refLines = refContent.split(/\r?\n/);
+          for (const rx of doesNotMatchRegexes) {
+            try {
+              const safeFlags = rx.flags.replace(/g/g, '');
+              const lineRe = new RegExp(rx.pattern, safeFlags);
+              const offending: string[] = [];
+              for (let idx = 0; idx < refLines.length && offending.length < 4; idx += 1) {
+                if (lineRe.test(refLines[idx]!)) {
+                  offending.push(`L${idx + 1}: ${refLines[idx]!.trim().slice(0, 140)}`);
+                }
+              }
+              if (offending.length > 0) {
+                testTargetNotes.push(
+                  `  ! FORBIDDEN_MATCH in ${refRel} for /${rx.pattern}/${rx.flags} -> ${offending.join(' | ')}`
+                );
+              }
+            } catch {
+              // Skip invalid regex literal
+            }
+          }
+          for (const rx of mustMatchRegexes) {
+            try {
+              const checkRe = new RegExp(rx.pattern, rx.flags.replace(/g/g, ''));
+              if (!checkRe.test(refContent)) {
+                testTargetNotes.push(
+                  `  ! MISSING_REQUIRED_PATTERN in ${refRel}: expected to match /${rx.pattern}/${rx.flags}`
+                );
+              }
+            } catch {
+              // Skip invalid regex literal
+            }
+          }
+        }
+        if (testTargetNotes.length > 0) {
+          snippet.push('Auto-Inspected Target File Evidence (Read + Regex Match):', ...testTargetNotes);
+        }
       }
 
       // Inspect local relative imports in this fault file against actual exported symbols of target modules
@@ -267,8 +413,8 @@ export function diagnoseCausalFaultContext(
     }
   }
 
-  // 3. Link failing AC-N requirement contracts from .pipeline/02-spec.md if referenced in failure output
-  const acIds = [...new Set(errorOutput.match(/\bAC-\d+\b/gi)?.map((x) => x.toUpperCase()) ?? [])];
+  // 3. Link failing AC-N requirement contracts from .pipeline/02-spec.md if referenced in FAILING output
+  const acIds = [...new Set(focusedError.match(/\bAC-\d+\b/gi)?.map((x) => x.toUpperCase()) ?? [])];
   const specPath = path.join(workspacePath, '.pipeline/02-spec.md');
   if (acIds.length > 0 && fs.existsSync(specPath)) {
     try {
@@ -358,10 +504,13 @@ export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): st
 
 /**
  * Normalizes volatile runtime details (timestamps, temp file paths, UUIDs, ports, PIDs, durations)
- * so the same underlying bug hashes to a stable fingerprint across repair rounds.
+ * AFTER stripping passing TAP `ok` subtests so the fingerprint hashes ONLY the active failing assertions.
+ * That guarantees fixing AC-2 while AC-5 still fails yields a distinct fingerprint (forward progress),
+ * while repeating the exact same failing test yields an identical fingerprint (loop detected).
  */
 export function normalizeErrorFingerprint(layer: GateLayer, rawError: string): string {
-  const normalized = rawError
+  const focused = extractFocusedFailureLog(rawError, 2400);
+  const normalized = focused
     .replace(/\(node:\d+\)\s*ExperimentalWarning:[^\n]*/g, '')
     .replace(/\(Use `node --trace-warnings[^\n]*/g, '')
     .replace(/\(node:\d+\)/g, '(node:<PID>)')
@@ -377,7 +526,7 @@ export function normalizeErrorFingerprint(layer: GateLayer, rawError: string): s
     .replace(/\bpid\s*=?\s*\d+/gi, 'pid=<PID>')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 800);
+    .slice(0, 1200);
 
   return crypto
     .createHash('sha256')

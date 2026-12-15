@@ -1387,4 +1387,102 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(glslCheck.violations.some((v) => v.includes('createShader'))).toBe(true);
     expect(glslCheck.violations.some((v) => v.includes('.innerHTML'))).toBe(true);
   });
+
+  it('strips CORP same-site on sandboxed LivePreviewManager assets and promotes S2 design 1:1 for mobile-expo', async () => {
+    const { mobileExpoProfile } = await import('../src/core/profiles/mobile-expo.js');
+    const ws = createTempDir('ff-mobile-preview-');
+    mobileExpoProfile.scaffold(ws, {
+      projectName: 'Obsidian Wallet',
+      slug: 'obsidian-wallet',
+      requirement: '构建移动端非托管加密钱包 App',
+    });
+
+    // 1. Mobile scaffold includes built-in UI/Motion kits & promoteDesignPrototypeToPublic embeds design-tokens.css
+    expect(fs.existsSync(path.join(ws, 'public/motion-kit.css'))).toBe(true);
+    expect(fs.existsSync(path.join(ws, 'public/ui-kit.css'))).toBe(true);
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-tokens.css'),
+      ':root { --bg: #0b0a09; --primary: #ff4d1c; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-prototype.html'),
+      '<!doctype html><html><head><link rel="stylesheet" href="./design-tokens.css"><style>body{background:var(--bg);color:#f4efe9}</style></head><body><main><h1>Obsidian Forge</h1></main></body></html>',
+      'utf8'
+    );
+    const promoted = promoteDesignPrototypeToPublic(ws);
+    expect(promoted.promoted).toBe(true);
+    const promotedCss = fs.readFileSync(path.join(ws, 'public/styles.css'), 'utf8');
+    expect(promotedCss).toContain('--bg: #0b0a09');
+    expect(promotedCss).toContain('background:var(--bg)');
+
+    // 2. LivePreviewManager strips upstream CORP: same-site & X-Frame-Options: DENY so sandboxed preview loads CSS/JS cleanly
+    const http = await import('node:http');
+    const upstream = http.createServer((req, res) => {
+      const headers = {
+        'cross-origin-resource-policy': 'same-site',
+        'cross-origin-opener-policy': 'same-origin',
+        'x-frame-options': 'DENY',
+      };
+      if (req.url === '/styles.css') {
+        res.writeHead(200, { ...headers, 'content-type': 'text/css; charset=utf-8' });
+        res.end('body { background: #0b0a09; }');
+        return;
+      }
+      if (req.url === '/app.js') {
+        res.writeHead(200, { ...headers, 'content-type': 'text/javascript; charset=utf-8' });
+        res.end("import '/motion-kit.js'; console.log('ok');");
+        return;
+      }
+      res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><link rel="stylesheet" href="/styles.css"></head><body><h1>Obsidian</h1><script type="module" src="/app.js"></script></body></html>');
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const preview = new LivePreviewManager();
+    const proxyServer = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const subPath = url.pathname.replace(/^\/preview\/run-corp/, '') || '/';
+      preview.proxyHttpRequest('run-corp', subPath, req, res);
+    });
+    (preview as unknown as { active: Map<string, unknown> }).active.set('run-corp', {
+      info: {
+        runId: 'run-corp',
+        active: true,
+        previewUrl: '/preview/run-corp/',
+        port: upstreamPort,
+        startedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      app: { port: upstreamPort, close: async () => {} },
+      accessKey: 'test-key',
+      expireTimer: setTimeout(() => {}, 60_000).unref(),
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const cssRes = await fetch(`http://127.0.0.1:${proxyPort}/preview/run-corp/styles.css`, {
+        headers: { origin: 'null' },
+      });
+      expect(cssRes.status).toBe(200);
+      expect(cssRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+      expect(cssRes.headers.get('access-control-allow-origin')).toBe('null');
+      expect(cssRes.headers.get('x-frame-options')).toBeNull();
+
+      const jsRes = await fetch(`http://127.0.0.1:${proxyPort}/preview/run-corp/app.js`, {
+        headers: { origin: 'null' },
+      });
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+      expect(jsRes.headers.get('access-control-allow-origin')).toBe('null');
+      expect(await jsRes.text()).toContain("import '/preview/run-corp/motion-kit.js'");
+    } finally {
+      await preview.stopAll();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
 });

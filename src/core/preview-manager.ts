@@ -29,13 +29,24 @@ const MAX_PREVIEW_HTML_BYTES = 2 * 1024 * 1024;
 const PREVIEW_SANDBOX_CSP = [
   'sandbox allow-scripts allow-forms',
   "default-src 'self' 'unsafe-inline' data: blob:",
+  "script-src 'self' 'unsafe-inline' blob:",
   "img-src 'self' data: blob:",
+  "font-src 'self' data: blob:",
   "style-src 'self' 'unsafe-inline'",
   "connect-src 'self' http: https:",
   "object-src 'none'",
   "base-uri 'none'",
   "frame-ancestors 'self'",
 ].join('; ');
+
+const STRIPPED_UPSTREAM_HEADERS = new Set([
+  'set-cookie',
+  'content-security-policy',
+  'cross-origin-resource-policy',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'x-frame-options',
+]);
 
 /**
  * Vercel-Preview / Uffizzi inspired Ephemeral Live Preview Manager:
@@ -172,20 +183,17 @@ export class LivePreviewManager {
           const outHeaders: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
             const lower = k.toLowerCase();
-            if (
-              v !== undefined &&
-              lower !== 'set-cookie' &&
-              lower !== 'content-security-policy'
-            ) {
+            if (v !== undefined && !STRIPPED_UPSTREAM_HEADERS.has(lower)) {
               outHeaders[k] = v;
             }
           }
           outHeaders['x-content-type-options'] = 'nosniff';
           outHeaders['referrer-policy'] = 'same-origin';
           outHeaders['content-security-policy'] = PREVIEW_SANDBOX_CSP;
-          if (req.headers.origin === 'null') {
-            outHeaders['access-control-allow-origin'] = 'null';
-          }
+          // Sandboxed preview HTML runs in an opaque `origin: null` context; allow subresources & API fetches
+          // from this preview route instead of letting upstream `CORP: same-site` / `same-origin` kill assets.
+          outHeaders['cross-origin-resource-policy'] = 'cross-origin';
+          outHeaders['access-control-allow-origin'] = req.headers.origin === 'null' ? 'null' : '*';
           res.writeHead(statusCode, outHeaders);
           if (isBodylessStatus) {
             upstreamRes.resume();
@@ -233,9 +241,10 @@ export class LivePreviewManager {
               ? rewritten.replace('</head>', `${previewRuntimeShim}</head>`)
               : `${previewRuntimeShim}${rewritten}`;
           } else if (isJs) {
-            // Rewrite root-relative ES module imports (`import ... from '/...'` / `import('/...')`) inside proxied JS modules
+            // Rewrite root-relative ES module imports (`import ... from '/...'`, `import '/...'`, `import('/...')`) inside proxied JS modules
             bodyOut = rawText
               .replace(/(\bfrom\s*['"])\/(?!\/)/g, `$1${prefix}/`)
+              .replace(/(\bimport\s+['"])\/(?!\/)/g, `$1${prefix}/`)
               .replace(/(\bimport\s*\(\s*['"])\/(?!\/)/g, `$1${prefix}/`);
           } else if (isCss) {
             bodyOut = rawText.replace(/url\(\s*(['"]?)\/(?!\/)/gi, `url($1${prefix}/`);
@@ -248,8 +257,7 @@ export class LivePreviewManager {
               v !== undefined &&
               lower !== 'content-length' &&
               lower !== 'content-encoding' &&
-              lower !== 'set-cookie' &&
-              lower !== 'content-security-policy'
+              !STRIPPED_UPSTREAM_HEADERS.has(lower)
             ) {
               outHeaders[k] = v;
             }
@@ -257,10 +265,15 @@ export class LivePreviewManager {
           outHeaders['x-content-type-options'] = 'nosniff';
           if (isHtml) {
             outHeaders['x-frame-options'] = 'SAMEORIGIN';
+          } else {
+            // Non-HTML subresources (CSS / ES module JS) fetched by opaque-origin sandboxed preview HTML
+            // must explicitly permit cross-origin/null-origin loading so Chrome never blocks styles/scripts via CORP/CORS.
+            outHeaders['cross-origin-resource-policy'] = 'cross-origin';
+            outHeaders['access-control-allow-origin'] = req.headers.origin === 'null' ? 'null' : '*';
           }
           outHeaders['referrer-policy'] = 'same-origin';
           outHeaders['content-security-policy'] = PREVIEW_SANDBOX_CSP;
-          if (req.headers.origin === 'null') {
+          if (isHtml && req.headers.origin === 'null') {
             outHeaders['access-control-allow-origin'] = 'null';
           }
           res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);

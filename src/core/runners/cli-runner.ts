@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { StageId, TargetType } from '../types.js';
 import type { AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, RunnerInfo } from './types.js';
 import { buildAdversarialReviewPrompt } from '../code-reviewer.js';
-import { diagnoseCausalFaultContext } from '../anti-loop.js';
+import { diagnoseCausalFaultContext, extractFocusedFailureLog } from '../anti-loop.js';
 import {
   formatReferenceReplicaPromptBlock,
   resolveDynamicAestheticBlueprint,
@@ -664,6 +664,7 @@ export function buildStagePrompt(
       frontendStageStandard
     );
   } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
+    const focusedFailure = extractFocusedFailureLog(ctx.repairContext.errorOutput, 5000);
     const causalTrace = diagnoseCausalFaultContext(
       ctx.workspacePath,
       ctx.repairContext.gateLayer,
@@ -674,7 +675,7 @@ export function buildStagePrompt(
       ctx.repairContext.strategyInstruction ?? '',
       `LOCKED TEST FILES (DO NOT EDIT): ${ctx.repairContext.lockedTestFiles.join(', ')}`,
       causalTrace ? `\n${causalTrace}\n` : '',
-      `Raw Gate Error Output:\n${ctx.repairContext.errorOutput}`,
+      `Focused Gate Failure Output (passing tests stripped):\n${focusedFailure || ctx.repairContext.errorOutput}`,
       ctx.repairContext.previousAttemptsDigest ? `\n${ctx.repairContext.previousAttemptsDigest}` : '',
       '\nMANDATORY 4-Step Root-Cause Engineering Protocol (NO Band-Aid Patching):',
       '1. Separate Upstream Origin from Downstream Symptom: Trace where the bad state, missing export, schema mismatch, or invariant violation ORIGINATES. Never slap `|| {}`, optional-chaining masks, or hardcoded test strings onto a downstream consumer when an upstream repository/domain/route contract is wrong.',
