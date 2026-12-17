@@ -486,6 +486,12 @@ import { mountInteractiveGlobe } from './globe-3d.js';
 import { mountWebglStage } from './webgl-stage.js';
 export { mountInteractiveGlobe, mountWebglStage };
 
+export function pulseStage(detail = {}) {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('ff:stage-pulse', { detail }));
+}
+
+let stageCausalityBound = false;
 export function mountDeclarativeStages(root = document) {
   for (const cv of root.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe], canvas[data-webgl], canvas[data-globe]')) {
     if (cv.dataset.ffStageBound === '1') continue;
@@ -493,13 +499,34 @@ export function mountDeclarativeStages(root = document) {
     const opts = {
       primaryColor: cv.dataset.ffPrimary || cv.dataset.primary || undefined,
       accentColor: cv.dataset.ffAccent || cv.dataset.accent || undefined,
+      bgColor: cv.dataset.ffBg || undefined,
+      mode: cv.dataset.ffMode || undefined,
+      intensity: cv.dataset.ffIntensity !== undefined ? Number(cv.dataset.ffIntensity) : undefined,
+      speed: cv.dataset.ffSpeed !== undefined ? Number(cv.dataset.ffSpeed) : undefined,
+      scale: cv.dataset.ffScale !== undefined ? Number(cv.dataset.ffScale) : undefined,
+      offsetX: cv.dataset.ffOffsetX !== undefined ? Number(cv.dataset.ffOffsetX) : undefined,
+      offsetY: cv.dataset.ffOffsetY !== undefined ? Number(cv.dataset.ffOffsetY) : undefined,
     };
     if (cv.hasAttribute('data-ff-webgl') || cv.hasAttribute('data-webgl')) {
-      const preset = (cv.dataset.ffWebgl || cv.dataset.webgl || 'prism').trim().toLowerCase();
+      const preset = (cv.dataset.ffWebgl || cv.dataset.webgl || 'beams').trim().toLowerCase();
       mountWebglStage(cv, { preset, ...opts });
     } else {
       mountInteractiveGlobe(cv, opts);
     }
+  }
+  // Causal Choreography Bridge: subtle optical response when users switch tabs, chapters, or stage triggers
+  if (!stageCausalityBound && typeof document !== 'undefined') {
+    stageCausalityBound = true;
+    document.addEventListener('click', (e) => {
+      const trigger = e.target?.closest?.('[data-ff-stage-trigger], [data-ff-tabs] > button, [data-ff-story-step]');
+      if (!trigger) return;
+      pulseStage({
+        intensity: trigger.hasAttribute('data-ff-stage-trigger') ? 0.78 : 0.42,
+        spin: trigger.hasAttribute('data-ff-stage-trigger') ? 0.032 : 0.014,
+        primaryColor: trigger.dataset.ffStagePrimary || undefined,
+        accentColor: trigger.dataset.ffStageAccent || undefined,
+      });
+    }, { passive: true });
   }
 }
 
@@ -553,9 +580,21 @@ export function mountScrollStory(root = document) {
     if (steps.length === 0) continue;
 
     const activate = (key) => {
-      for (const s of steps) s.classList.toggle('is-active', s.dataset.ffStoryStep === key);
+      let activeStep = null;
+      for (const s of steps) {
+        const isOn = s.dataset.ffStoryStep === key;
+        s.classList.toggle('is-active', isOn);
+        if (isOn) activeStep = s;
+      }
       for (const p of panels) p.classList.toggle('is-active', p.dataset.ffStoryPanel === key);
       story.dispatchEvent(new CustomEvent('ff:story-change', { detail: { step: key } }));
+      if (activeStep && (activeStep.dataset.ffStagePrimary || activeStep.dataset.ffStageAccent)) {
+        pulseStage({
+          intensity: 0.48,
+          primaryColor: activeStep.dataset.ffStagePrimary || undefined,
+          accentColor: activeStep.dataset.ffStageAccent || undefined,
+        });
+      }
     };
 
     for (const step of steps) {
@@ -738,6 +777,79 @@ export function mountEditorialChoreography(root = document) {
   }
 }
 
+export function mountSpatialDepthPrimitives(root = document) {
+  if (prefersReducedMotion() || isLowPowerDevice()) return;
+
+  // 1. Linear / Vercel Scroll-Flattening Isometric Product Window ([data-ff-3d-stage])
+  const stages = Array.from(root.querySelectorAll('[data-ff-3d-stage]')).filter((el) => el.dataset.ff3dStageBound !== '1');
+  if (stages.length > 0) {
+    for (const s of stages) s.dataset.ff3dStageBound = '1';
+    let rafPending = false;
+    const syncStages = () => {
+      rafPending = false;
+      const vh = window.innerHeight || 800;
+      for (const el of stages) {
+        const rect = el.getBoundingClientRect();
+        // Flatten cleanly from 8.5deg tilt -> 0deg as the product window settles into the upper-middle viewport
+        const progress = Math.max(0, Math.min(1, (vh * 0.92 - rect.top) / (vh * 0.62)));
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const rx = (1 - eased) * 8.5;
+        const sc = 0.965 + 0.035 * eased;
+        el.style.setProperty('--ff-p3d-rx', rx.toFixed(2) + 'deg');
+        el.style.setProperty('--ff-p3d-s', sc.toFixed(4));
+      }
+    };
+    const onScroll = () => {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(syncStages);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    syncStages();
+  }
+
+  // 2. Apple / Stripe Physical Layered 3D Card ([data-ff-3d-card]) — smooth damped tilt + foil specular angle
+  for (const card of root.querySelectorAll('[data-ff-3d-card]')) {
+    if (card.dataset.ff3dCardBound === '1' || card.matches('form, table, input, textarea, select')) continue;
+    card.dataset.ff3dCardBound = '1';
+    let rect = null;
+    let rafId = 0;
+    let lastEvt = null;
+    const flushCard = () => {
+      rafId = 0;
+      const e = lastEvt;
+      lastEvt = null;
+      if (!e || prefersReducedMotion()) return;
+      const focused = document.activeElement;
+      if (focused && card.contains(focused) && focused.matches('input, textarea, select')) return;
+      const r = rect || (rect = card.getBoundingClientRect());
+      if (r.width <= 0 || r.height <= 0) return;
+      const nx = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width - 0.5) * 2));
+      const ny = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height - 0.5) * 2));
+      const rx = (-ny * 6.5).toFixed(2);
+      const ry = (nx * 6.5).toFixed(2);
+      const angle = Math.round(125 + nx * 35 - ny * 25);
+      card.style.setProperty('--ff-c3d-rx', rx + 'deg');
+      card.style.setProperty('--ff-c3d-ry', ry + 'deg');
+      card.style.setProperty('--ff-c3d-angle', angle + 'deg');
+      card.style.setProperty('--ff-c3d-glare', '0.85');
+    };
+    card.addEventListener('pointerenter', () => { rect = card.getBoundingClientRect(); }, { passive: true });
+    card.addEventListener('pointermove', (e) => {
+      lastEvt = e;
+      if (!rafId) rafId = requestAnimationFrame(flushCard);
+    }, { passive: true });
+    card.addEventListener('pointerleave', () => {
+      rect = null;
+      lastEvt = null;
+      card.style.setProperty('--ff-c3d-rx', '0deg');
+      card.style.setProperty('--ff-c3d-ry', '0deg');
+      card.style.setProperty('--ff-c3d-glare', '0');
+    }, { passive: true });
+  }
+}
+
 let motionKitMounted = false;
 export function initMotionKit(root = document) {
   if (!prefersReducedMotion()) document.documentElement.classList.add('ff-motion-ready');
@@ -745,6 +857,7 @@ export function initMotionKit(root = document) {
   mountKineticText(root);
   mountScrollStory(root);
   mountEditorialChoreography(root);
+  mountSpatialDepthPrimitives(root);
   mountMagneticControls(root);
   mountNumberTickers(root);
   mountSlidingTabs(root);
@@ -773,9 +886,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mountKineticText,
       mountScrollStory,
       mountEditorialChoreography,
+      mountSpatialDepthPrimitives,
       mountSlidingTabs,
       mountScrollEffects,
       mountDeclarativeStages,
+      pulseStage,
       mountInteractiveGlobe,
       mountWebglStage,
       initMotionKit,

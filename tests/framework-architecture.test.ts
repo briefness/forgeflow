@@ -31,6 +31,11 @@ import {
   compileBespokeDesignBrief,
 } from '../src/core/design-brief.js';
 import {
+  computeContrastRatio,
+  hueDistanceDeg,
+  synthesizeDynamicAestheticDirection,
+} from '../src/core/design/aesthetic-director.js';
+import {
   CURATED_EDITORIAL_PALETTES,
   DESIGN_INSPIRATION_BENCHMARKS,
   buildCreativeExemplarPromptBlock,
@@ -734,6 +739,7 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     // 1. Taxonomy curates 8 GitHub-grounded motion/3D libraries & 7 stage presets (6 WebGL + globe)
     expect(MOTION_3D_LIBRARY.length).toBeGreaterThanOrEqual(8);
     expect(WEBGL_STAGE_PRESETS.map((p) => p.id)).toEqual([
+      'beams',
       'prism',
       'aurora',
       'mesh',
@@ -784,10 +790,12 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(js).toContain('[data-ff-glow-border]');
 
     const webgl = buildWebglStageJs();
-    for (const preset of ['prism', 'aurora', 'mesh', 'cosmos', 'ribbon', 'rings', 'liquid', 'vortex', 'silk']) {
+    for (const preset of ['beams', 'prism', 'aurora', 'mesh', 'cosmos', 'ribbon', 'rings', 'liquid', 'vortex', 'silk']) {
       expect(webgl).toContain(`'${preset}'`);
     }
-    expect(webgl).toContain('gl_PointCoord');
+    expect(webgl).toContain('snoise2');
+    expect(webgl).toContain('studioEnvDispersed');
+    expect(webgl).toContain('minCone');
     expect(webgl).toContain('float smin(');
 
     const inlineBundle = buildInlineMotionKitBundleJs();
@@ -824,6 +832,7 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       };
       expect(meta.designCatalog?.motion3dLibrary?.length).toBeGreaterThanOrEqual(8);
       expect(meta.designCatalog?.webglPresets?.map((p) => p.id)).toEqual([
+        'beams',
         'prism',
         'aurora',
         'mesh',
@@ -1114,10 +1123,12 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(indexHtml.indexOf('/ui-kit.css')).toBeLessThan(indexHtml.indexOf('/styles.css'));
     expect(indexHtml.indexOf('/motion-kit.css')).toBeLessThan(indexHtml.indexOf('/styles.css'));
 
-    // 3. Upgraded 3D Globe includes tilted graticule, illuminated sphere & elevated comet arcs and compiles cleanly
+    // 3. Upgraded WebGL Cobe 3D Globe includes real continent polygons, Fibonacci lattice, graticule & elevated arcs and compiles cleanly
     const globeJs = buildGlobe3dJs();
-    expect(globeJs).toContain('drawGlobeGraticule');
-    expect(globeJs).toContain('sampleElevatedArcPoint');
+    expect(globeJs).toContain('WORLD_POLYGONS');
+    expect(globeJs).toContain('nearestFibonacci');
+    expect(globeJs).toContain('buildArcBuffers');
+    expect(globeJs).toContain('latGrid');
     expect(() => new vm.Script(buildInlineMotionKitBundleJs())).not.toThrow();
 
     // 4. Designer-Mindset Editorial Palettes (zero generic #38bdf8 sky-cyan cliché), Awwwards layouts, kinetic text & aligned toolbar/search primitives
@@ -1904,5 +1915,168 @@ describe('Dynamic Framework & Modular Architecture System', () => {
     expect(prepared).toContain('mountEditorialChoreography');
     expect(prepared).toContain('SPRING_PRESETS');
     expect(prepared).toContain('[data-ff-scroll-scale]');
+  });
+
+  it('synthesizes bespoke 6D aesthetics when unspecified, flips polarity/hue/hero on [AESTHETIC_PIVOT], and enforces WCAG AA contrast', async () => {
+    const parent = createTempDir('ff-dynamic-aesthetic-');
+    const wsA = path.join(parent, 'proj-a');
+    const wsB = path.join(parent, 'proj-b');
+    fs.mkdirSync(path.join(wsA, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(wsB, '.pipeline'), { recursive: true });
+
+    // Seed wsA as a dark cobalt Apple-centered prototype
+    fs.writeFileSync(
+      path.join(wsA, '.pipeline/design-tokens.css'),
+      ':root { --ff-color-bg: #090a0d; --ff-color-text: #f3f5f9; --ff-color-primary: #2563eb; }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(wsA, '.pipeline/design-prototype.html'),
+      '<!doctype html><html><body><section data-ff-scroll-scale><h1>Demo</h1></section></body></html>',
+      'utf8'
+    );
+
+    // 1. [AESTHETIC_PIVOT] on wsA flips polarity dark -> light, avoids cobalt hue, and changes hero silhouette
+    const pivoted = synthesizeDynamicAestheticDirection({
+      projectName: '独立摄影画廊',
+      requirement: '做一个独立胶片摄影师作品集与冲印预约网站',
+      designNotes: '[AESTHETIC_PIVOT] 请换一套截然不同的世界级审美方向',
+      workspacePath: wsA,
+      isMobileTerminal: false,
+      motionBudgetTier: 'showcase-3d',
+    });
+    expect(pivoted.constraints.isAestheticPivot).toBe(true);
+    expect(pivoted.preferredPolarity).toBe('light');
+    expect(pivoted.heroComposition).not.toBe('apple-centered-stage');
+    expect(pivoted.avoidHueRangesLabel).toContain('221°');
+    expect(pivoted.motionLevel).not.toBe('spatial-3d');
+
+    // 2. Purposeful motion routing: audio/payment -> bespoke-2d-canvas (NOT 3D), explicit no-anim -> none
+    const audioDir = synthesizeDynamicAestheticDirection({
+      projectName: '深夜黑胶电台',
+      requirement: '做一个独立音乐人播客与实时声波试听电台',
+      workspacePath: wsB,
+      isMobileTerminal: false,
+      motionBudgetTier: 'showcase-3d',
+      siblingWorkspacePaths: [wsA],
+    });
+    expect(audioDir.motionLevel).toBe('bespoke-2d-canvas');
+    expect(audioDir.preferredPolarity).toBe('dark');
+
+    const staticDir = synthesizeDynamicAestheticDirection({
+      projectName: '极简文档库',
+      requirement: '做一个文档阅读站，不要动画，纯静态极速加载',
+      workspacePath: wsB,
+      isMobileTerminal: false,
+      motionBudgetTier: 'precision-minimal',
+    });
+    expect(staticDir.motionLevel).toBe('none');
+
+    // 3. Color math & deterministic WCAG AA contrast guard
+    expect(hueDistanceDeg(350, 10)).toBe(20);
+    expect(computeContrastRatio('#090a0d', '#f3f5f9')).toBeGreaterThan(15);
+    expect(computeContrastRatio('#1a1a1a', '#3a3a3a')).toBeLessThan(2);
+
+    const lowContrastReport = inspectPrototypeStaticIntegrity(
+      '<!doctype html><html><head><style>:root{--ff-color-bg:#1a1a1a;--ff-color-text:#3a3a3a;}</style></head><body><h1>Hello</h1></body></html>'
+    );
+    expect(lowContrastReport.valid).toBe(false);
+    expect(lowContrastReport.violations.some((v) => v.includes('WCAG_LOW_CONTRAST'))).toBe(true);
+
+    // 4. @layer ff-kit cascade safety + auto brand token aliasing (prevents ui-kit.css from hijacking author @layer buttons/badges)
+    const wsLayered = createTempDir('ff-layered-kit-');
+    fs.mkdirSync(path.join(wsLayered, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsLayered, '.pipeline/design-tokens.css'),
+      '@layer tokens { :root { --nova-color-bg: #f6f4ef; --nova-color-text: #101513; --nova-color-primary: #0b5e53; --nova-color-text-inverse: #ffffff; } }\n',
+      'utf8'
+    );
+    const preparedLayered = prepareSandboxedPrototypeHtml(
+      wsLayered,
+      '<!doctype html><html><head><style>@layer utilities { .ff-btn-primary { background: var(--nova-color-primary); color: #fff; } }</style></head><body><button class="ff-btn ff-btn-primary">CTA</button></body></html>'
+    );
+    expect(preparedLayered).toContain('@layer ff-kit;');
+    expect(preparedLayered).toContain('--ff-color-primary: #0b5e53;');
+    expect(preparedLayered).toContain('--ff-color-text: #101513;');
+
+    // 5. Crypto domain stays dark-harmonious by default (never randomly flipped to discordant light beige)
+    const cryptoDir = synthesizeDynamicAestheticDirection({
+      projectName: 'Nova 虚拟币官网',
+      requirement: '做一个虚拟币官网，展示行情与生态能力',
+      workspacePath: wsB,
+      isMobileTerminal: false,
+      motionBudgetTier: 'showcase-3d',
+    });
+    expect(cryptoDir.preferredPolarity).toBe('dark');
+
+    // 6. Semantic Aesthetic-to-3D Harmony Matcher + Polarity-Aware Studio PBR Shaders + Causal Bridge
+    const { selectHarmonious3dPreset } = await import('../src/core/design/aesthetic-director.js');
+    const { buildInlineMotionKitBundleJs, buildMotionKitCss } = await import('../src/core/profiles/motion-kit-template.js');
+    const hw3d = selectHarmonious3dPreset({
+      domainContext: 'AeroPod 旗舰无线耳机硬件发布页',
+      polarity: 'light',
+      typographyVoice: 'geometric-precision-sans',
+    });
+    expect(hw3d.preset).toBe('rings');
+    expect(hw3d.framing).toBe('seamless');
+    const hw3dRotated = selectHarmonious3dPreset({
+      domainContext: 'AeroPod 旗舰无线耳机硬件发布页',
+      polarity: 'light',
+      typographyVoice: 'geometric-precision-sans',
+      usedShaders: new Set(['rings']),
+    });
+    expect(hw3dRotated.preset).toBe('prism');
+
+    const wealth3d = selectHarmonious3dPreset({
+      domainContext: '黑金私行财富管理官网',
+      polarity: 'dark',
+      typographyVoice: 'editorial-serif-display',
+    });
+    expect(wealth3d.preset).toBe('silk');
+    expect(wealth3d.modality).toBe('ambient-backdrop');
+
+    // 7. Icing-on-the-cake 3D Modality Routing: ambient beams for AI/dev, corner Cobe globe accent for global networks, CSS 3D depth for SaaS
+    const aiDev3d = selectHarmonious3dPreset({
+      domainContext: 'AI 智能体开发者云平台官网',
+      polarity: 'dark',
+      typographyVoice: 'geometric-precision-sans',
+    });
+    expect(aiDev3d.preset).toBe('beams');
+    expect(aiDev3d.modality).toBe('ambient-backdrop');
+    expect(aiDev3d.placementGuide).toContain('.ff-3d-ambient-bg');
+
+    const edgeNet3d = selectHarmonious3dPreset({
+      domainContext: '全球边缘计算 CDN 跨境网络平台',
+      polarity: 'dark',
+      typographyVoice: 'geometric-precision-sans',
+    });
+    expect(edgeNet3d.preset).toBe('globe');
+    expect(edgeNet3d.modality).toBe('card-accent');
+    expect(edgeNet3d.placementGuide).toContain('.ff-3d-card-accent');
+
+    const linearDir = synthesizeDynamicAestheticDirection({
+      projectName: 'Linear 风格研发协同平台',
+      requirement: '做一个 Linear 风格的极简敏捷任务看板与研发协同产品官网',
+      workspacePath: wsB,
+      isMobileTerminal: false,
+      motionBudgetTier: 'functional-product',
+    });
+    expect(linearDir.spatial3dModality).toBe('css-3d-depth');
+    expect(buildMotionKitCss()).toContain('[data-ff-3d-stage]');
+    expect(buildMotionKitCss()).toContain('[data-ff-3d-card]');
+    expect(buildMotionKitCss()).toContain('.ff-3d-ambient-bg');
+    expect(buildMotionKitCss()).toContain('.ff-3d-card-accent');
+    expect(buildInlineMotionKitBundleJs()).toContain('mountSpatialDepthPrimitives');
+    expect(buildInlineMotionKitBundleJs()).toContain('snoise2');
+    expect(buildInlineMotionKitBundleJs()).toContain('studioEnvDispersed');
+
+    const bundleJs = buildInlineMotionKitBundleJs();
+    expect(bundleJs).toContain('acesToneMap');
+    expect(bundleJs).toContain('studioEnv');
+    expect(bundleJs).toContain('uLightMode');
+    expect(bundleJs).toContain('ff:stage-pulse');
+    expect(bundleJs).toContain('pulseStage');
+    expect(bundleJs).not.toContain('rgba(56, 189, 248, 0.14)');
+    expect(buildMotionKitCss()).toContain('.ff-3d-stage-seamless');
   });
 });

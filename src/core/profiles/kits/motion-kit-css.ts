@@ -6,7 +6,9 @@ export function buildMotionKitCss(): string {
   return `/**
  * ForgeFlow 120fps GPU-Composited Motion & Interactive Primitives Stylesheet.
  * Strictly animates transform and opacity only — ZERO layout reflow, ZERO per-frame gradient repaint.
+ * Wrapped in @layer ff-kit so bespoke author CSS (layered or unlayered) always takes cascade precedence.
  */
+@layer ff-kit {
 :root {
   --ff-spot-color: rgba(94, 234, 212, 0.16);
   --ff-spot-border: rgba(94, 234, 212, 0.44);
@@ -453,20 +455,138 @@ footer,
   isolation: isolate;
   overflow: hidden;
   border-radius: var(--ff-radius, 18px);
-  background: color-mix(in srgb, var(--ff-color-surface, #0e1420) 92%, #000000 8%);
-  border: 1px solid color-mix(in srgb, var(--ff-color-border, rgba(255, 255, 255, 0.1)) 88%, transparent);
+  background: var(--ff-color-surface, transparent);
+  border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16));
+  box-shadow: 0 18px 44px -26px rgba(0, 0, 0, 0.24);
+}
+.ff-3d-stage canvas[data-ff-webgl],
+.ff-3d-stage canvas[data-ff-globe],
+.ff-3d-stage-seamless canvas[data-ff-webgl],
+.ff-3d-stage-seamless canvas[data-ff-globe] {
+  cursor: grab;
+  touch-action: pan-y;
+}
+.ff-3d-stage canvas[data-ff-webgl]:active,
+.ff-3d-stage canvas[data-ff-globe]:active,
+.ff-3d-stage-seamless canvas[data-ff-webgl]:active,
+.ff-3d-stage-seamless canvas[data-ff-globe]:active {
+  cursor: grabbing;
+}
+/* Seamless Organic Stage (Stripe / Apple / Lusion style: zero heavy widget box, breathes out of page canvas) */
+.ff-3d-stage-seamless {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.ff-3d-stage-seamless canvas[data-ff-webgl],
+.ff-3d-stage-seamless canvas[data-ff-globe] {
+  -webkit-mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%);
+  mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%);
+}
+/* Whisper-Quiet Atmospheric Backdrop (Stripe / Linear / Raycast: melts behind Hero/CTA copy, 0 layout hijacking) */
+.ff-3d-ambient-bg {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  -webkit-mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%);
+  mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%);
+}
+.ff-3d-ambient-bg canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+/* Embedded Micro-3D Bento Card Accent (Vercel / GitHub style: cropped in card corner/bottom, never crowds copy) */
+.ff-3d-card-accent {
+  position: absolute;
+  right: -18px;
+  bottom: -26px;
+  width: min(290px, 66%);
+  height: 220px;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  -webkit-mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%);
+  mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%);
+}
+.ff-3d-card-accent canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.ff-3d-card-accent-interactive {
+  pointer-events: auto;
+  cursor: grab;
+}
+/* Zero-WebGL Tactile CSS 3D Perspective Product Stage (Linear / Vercel / v0 style: flattens smoothly on scroll) */
+[data-ff-3d-stage] {
+  perspective: 1800px;
+  transform-style: preserve-3d;
+}
+[data-ff-3d-stage] > .ff-3d-stage-plane,
+[data-ff-3d-stage] > .ff-window,
+[data-ff-3d-stage] > :first-child {
+  transform: rotateX(var(--ff-p3d-rx, 7deg)) rotateY(var(--ff-p3d-ry, 0deg)) scale(var(--ff-p3d-s, 0.975));
+  transform-origin: center top;
+  transition: transform 240ms var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 24px 56px -20px rgba(0, 0, 0, 0.55);
+    0 28px 68px -24px rgba(0, 0, 0, 0.38),
+    0 8px 20px -10px rgba(0, 0, 0, 0.18);
+}
+[data-ff-3d-stage]:hover > :first-child {
+  will-change: transform;
+}
+/* Apple / Stripe Physical Layered 3D Card / Pass ([data-ff-3d-card] + [data-ff-3d-layer="1|2|3"]) */
+[data-ff-3d-card] {
+  position: relative;
+  transform-style: preserve-3d;
+  transform: perspective(1100px) rotateX(var(--ff-c3d-rx, 0deg)) rotateY(var(--ff-c3d-ry, 0deg));
+  transition: transform 220ms var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+[data-ff-3d-card]:hover {
+  will-change: transform;
+}
+[data-ff-3d-card]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 4;
+  opacity: var(--ff-c3d-glare, 0);
+  transition: opacity 220ms var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  background: linear-gradient(
+    var(--ff-c3d-angle, 125deg),
+    rgba(255, 255, 255, 0.22) 0%,
+    rgba(255, 255, 255, 0.04) 36%,
+    transparent 62%
+  );
+}
+[data-ff-3d-card] [data-ff-3d-layer="1"] {
+  transform: translateZ(12px);
+}
+[data-ff-3d-card] [data-ff-3d-layer="2"] {
+  transform: translateZ(22px);
+}
+[data-ff-3d-card] [data-ff-3d-layer="3"] {
+  transform: translateZ(32px);
 }
 .ff-3d-hud {
   margin: 0 14px 14px;
-  padding: 12px 15px;
+  padding: 10px 14px;
   border-radius: var(--ff-radius-inner, 10px);
-  background: color-mix(in srgb, var(--ff-color-bg, #070b11) 76%, transparent);
+  background: color-mix(in srgb, var(--ff-color-surface, #0e1218) 82%, transparent);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16));
+  color: var(--ff-color-text, inherit);
   font-size: 13px;
 }
 .ff-bg-canvas {
@@ -734,6 +854,10 @@ html [data-ff-svg-draw].is-revealed [data-ff-draw-len] {
   }
   [data-ff-scroll-scale],
   [data-ff-scroll-scale] [data-ff-scroll-media],
+  [data-ff-3d-stage] > :first-child,
+  [data-ff-3d-card],
+  [data-ff-3d-card]::after,
+  [data-ff-3d-card] [data-ff-3d-layer],
   [data-ff-dock-item],
   [data-ff-spotlight],
   [data-ff-spotlight]::before,
@@ -754,6 +878,7 @@ html [data-ff-svg-draw].is-revealed [data-ff-draw-len] {
     -webkit-text-fill-color: currentColor !important;
     background: none !important;
   }
+}
 }
 `;
 }

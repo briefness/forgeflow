@@ -6,7 +6,10 @@ export function buildUiKitCss(): string {
   return `/**
  * ForgeFlow UI Component Primitives (public/ui-kit.css)
  * Inspired by shadcn/ui, Radix/Reka UI, Sonner, and Vaul — 100% CSS-token themed & accessible.
+ * Wrapped in @layer ff-kit so author styles (whether unlayered or inside @layer base/utilities/components)
+ * ALWAYS win the cascade and never get hijacked by kit fallback colors.
  */
+@layer ff-kit {
 :root {
   --ff-z-bg: -1;
   --ff-z-base: 1;
@@ -567,6 +570,7 @@ select:not([multiple]):not([size]) {
   .ff-modal-panel {
     transition: none !important;
   }
+}
 }
 `;
 }

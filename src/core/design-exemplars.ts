@@ -379,12 +379,12 @@ const COMPOSITION_EXEMPLARS: readonly CompositionExemplar[] = [
           <div><div class="ff-micro-label">UPTIME</div><div class="ff-kpi-value ff-tabular" data-ff-ticker="99.98" data-ff-suffix="%">99.98%</div></div>
         </div>
       </div>
-      <!-- Isolated 3D / GLSL Liquid Sculpture Stage (NEVER overlaps text!) -->
-      <div class="ff-3d-stage" data-ff-beam data-ff-glow-border style="border:0;border-radius:0;display:flex;flex-direction:column;justify-content:space-between">
-        <canvas ${shader === 'globe' ? 'data-ff-globe' : `data-ff-webgl="${shader}"`} data-ff-primary="${p.primary}" data-ff-accent="${p.accent}" style="width:100%;height:340px;display:block"></canvas>
+      <!-- Isolated Seamless Studio 3D Stage (NEVER overlaps text, NEVER wrapped in spinning laser borders!) -->
+      <div class="ff-3d-stage ff-3d-stage-seamless" style="display:flex;flex-direction:column;justify-content:space-between">
+        <canvas ${shader === 'globe' ? 'data-ff-globe' : `data-ff-webgl="${shader}"`} data-ff-primary="${p.primary}" data-ff-accent="${p.accent}" style="width:100%;height:360px;display:block"></canvas>
         <div class="ff-3d-hud ff-between">
           <span class="ff-row"><span class="ff-status-dot"></span><strong class="ff-tabular">64,280 TPS</strong></span>
-          <span class="ff-micro-label">GLSL · 120FPS</span>
+          <span class="ff-micro-label">STUDIO GPU · 120FPS</span>
         </div>
       </div>
     </div>
@@ -448,10 +448,10 @@ const COMPOSITION_EXEMPLARS: readonly CompositionExemplar[] = [
         <button type="button" class="ff-btn ff-btn-outline" data-ff-modal-open="cmdkModal"><i data-ff-icon="command"></i><span>快捷命令</span><kbd class="ff-kbd">⌘K</kbd></button>
       </div>
     </div>
-    <div class="ff-window" data-ff-beam data-ff-glow-border>
+    <div class="ff-window" data-ff-glow-border>
       <div class="ff-window-bar"><div class="ff-window-dots"><span></span><span></span><span></span></div><span class="ff-window-title">studio / live-canvas</span><span class="ff-micro-label">120FPS · GPU</span></div>
       <div class="ff-window-body ff-hero-split" style="padding:24px;align-items:stretch">
-        <div class="ff-3d-stage" style="min-height:300px"><canvas data-ff-webgl="${shader === 'none' || shader === 'globe' ? 'liquid' : shader}" data-ff-primary="${p.primary}" data-ff-accent="${p.accent}" style="width:100%;height:300px;display:block"></canvas></div>
+        <div class="ff-3d-stage ff-3d-stage-seamless" style="min-height:320px"><canvas data-ff-webgl="${shader === 'none' || shader === 'globe' ? 'liquid' : shader}" data-ff-primary="${p.primary}" data-ff-accent="${p.accent}" style="width:100%;height:320px;display:block"></canvas></div>
         <div class="ff-stack" style="justify-content:space-between"><!-- Live interactive controls + SVG chart + instant metrics --></div>
       </div>
     </div>

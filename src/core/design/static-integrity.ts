@@ -11,6 +11,7 @@
  *    and anti-slop meta-copy leakage.
  */
 import vm from 'node:vm';
+import { computeContrastRatio } from './aesthetic-director.js';
 
 export const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] = [
   {
@@ -28,8 +29,8 @@ export const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] 
   {
     rule: 'SLOP_PROMPT_META_LEAKAGE',
     regex:
-      /不是三张空泛概念卡|骨架屏、异常重试和空态|异常重试和空态全部可直接体验|领域真实币种|支持\s*Tab\s*聚焦、?\s*Enter\s*展开/,
-    detail: '检测到将内部 PRD/提示词工程术语（如“骨架屏/异常重试和空态/不是三张空泛概念卡/支持Tab聚焦Enter展开”）直接暴露为面向终端用户的界面文案，请改为真实自然的产品业务表达',
+      /不是三张空泛概念卡|骨架屏、异常重试和空态|异常重试和空态全部可直接体验|领域真实币种|支持\s*Tab\s*聚焦、?\s*Enter\s*展开|所有行情为本地\s*Mock\s*数据|为本地\s*Mock\s*数据|仅保留你的自选偏好/,
+    detail: '检测到将内部 PRD/工程术语（如“本地 Mock 数据 / 骨架屏 / 不是三张空泛概念卡”）直接暴露在面向用户的界面文案中，请改为真实自然的产品业务表达',
   },
   {
     rule: 'SLOP_EMOJI_UI_ICONS',
@@ -320,7 +321,19 @@ export function inspectPrototypeStaticIntegrity(
     );
   }
 
-  // 4. Anti-Slop & Prompt Meta-Copy Leakage rules
+  // 4. Deterministic WCAG AA Text/Background Contrast Guard on :root tokens
+  const bgHex = combinedCss.match(/--ff-color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  const textHex = combinedCss.match(/--ff-color-text\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  if (bgHex && textHex) {
+    const ratio = computeContrastRatio(bgHex, textHex);
+    if (ratio !== null && ratio < 4.5) {
+      violations.push(
+        `[WCAG_LOW_CONTRAST] 背景色 ${bgHex} 与正文色 ${textHex} 对比度仅为 ${ratio}:1（低于 WCAG AA 4.5:1 标准），请提高文字与背景明暗反差`
+      );
+    }
+  }
+
+  // 5. Anti-Slop & Prompt Meta-Copy Leakage rules
   for (const rule of ANTI_SLOP_RULES) {
     if (rule.regex.test(html)) {
       violations.push(`[${rule.rule}] ${rule.detail}`);

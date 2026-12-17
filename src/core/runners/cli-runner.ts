@@ -543,11 +543,16 @@ export function buildStagePrompt(
         // ignore malformed cache
       }
     }
+    const humanFeedbackPath = path.join(ctx.workspacePath, '.pipeline/human-feedback.md');
+    const latestHumanFeedback = fs.existsSync(humanFeedbackPath)
+      ? fs.readFileSync(humanFeedbackPath, 'utf8').slice(-2000)
+      : '';
+    const mergedDesignNotes = [existingDesign?.designNotes, latestHumanFeedback].filter(Boolean).join('\n') || undefined;
     const brief = compileBespokeDesignBrief({
       projectName: ctx.projectName,
       requirement: ctx.requirement,
       workspacePath: ctx.workspacePath,
-      designNotes: existingDesign?.designNotes,
+      designNotes: mergedDesignNotes,
       terminalFormFactor: fwPlan.terminalFormFactor,
       usesBuiltinUiKit: fwPlan.usesBuiltinUiKit,
       uiLibraryName: fwPlan.uiLibrary.name,

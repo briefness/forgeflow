@@ -448,8 +448,8 @@ export function deriveMotionBudgetGuide(requirement: string): MotionBudgetGuide 
           ? 'Tier A+ · 定制空间动效旗舰档 (Bespoke Spatial & Motion)'
           : 'Tier A · 品牌旗舰视觉动效档 (Flagship Visual Craft)',
         directive: isMarketDomain
-          ? 'Motion & Visual Craft [showcase-3d — Market/Spatial]: Combine ONE bespoke focal centerpiece (a domain-tailored 2D Canvas live chart/orderflow OR single <canvas data-ff-webgl|data-ff-globe> stage >=300px) with Apple/Linear optical restraint: crisp tabular-nums KPIs ([data-ff-ticker]), [data-ff-svg-draw] area/depth curves, [data-ff-tabs] sliding indicator, animateFlipLayout on filter/search, and <=1 subtle [data-ff-beam] max. NEVER spam tilt/magnetic on forms, tables, or every card.'
-          : 'Motion & Visual Craft [showcase-3d — Spatial/Creative]: Pair ONE intentional visual centerpiece (custom domain-native interactive 2D Canvas/SVG stage OR single <canvas data-ff-webgl="..."> matched to brand tokens — NEVER recycle the same globe/wireframe cliché!) with Apple/Awwwards editorial choreography: [data-ff-scroll-scale] expanding hero frame, [data-ff-curtain] mask unveils, [data-ff-kinetic-text] or [data-ff-text-scrub], [data-ff-svg-draw] line schematics, and animateFlipLayout. AVOID unrequested scrolling ticker marquees and gaudy spinning neon borders.',
+          ? 'Motion & Visual Craft [showcase-3d — Market/Spatial]: Treat 3D as subtle icing on the cake (锦上添花, NEVER a heavy decorative box competing with live charts!). Pair ONE integrated spatial touch (whisper-quiet `.ff-3d-ambient-bg` with `<canvas data-ff-webgl="beams" data-ff-mode="ambient">`, OR a corner `.ff-3d-card-accent` Cobe `<canvas data-ff-globe data-ff-mode="accent">` inside a Global Network Bento card, OR `[data-ff-3d-stage]` perspective framing on the live chart window) with Apple/Linear optical restraint: crisp tabular-nums KPIs ([data-ff-ticker]), [data-ff-svg-draw] depth curves, [data-ff-tabs] sliding indicator, and animateFlipLayout. NEVER wrap 3D in [data-ff-beam] or spam tilt/magnetic on forms or tables.'
+          : 'Motion & Visual Craft [showcase-3d — Spatial/Creative]: Integrate ONE intentional, high-craft 3D touch (`.ff-3d-ambient-bg` volumetric beams/Simplex mesh behind hero, `.ff-3d-card-accent` micro-3D inside a relevant Bento card, or `.ff-3d-stage-seamless` cone-AA studio sculpture ONLY when 3D is the focal subject — NEVER a rigid dark widget box!) paired with Apple/Awwwards editorial choreography: [data-ff-3d-stage], [data-ff-scroll-scale], [data-ff-curtain], [data-ff-kinetic-text] or [data-ff-text-scrub], [data-ff-svg-draw], and animateFlipLayout. AVOID unrequested scrolling ticker marquees and gaudy spinning neon borders.',
       };
     }
     const explicitNote = hasExplicitMotionAsk
@@ -1019,6 +1019,7 @@ if (document.readyState === 'loading') {
 export function stripSandboxedPrototypeInjections(rawHtml: string): string {
   return rawHtml
     .replace(/<style\b[^>]*\bid=["']ff-design-tokens-fallback["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-brand-token-aliases["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
     .replace(/<style\b[^>]*\bid=["']ff-design-tokens-inline["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
     .replace(/<style\b[^>]*\bid=["']ff-motion-kit-css["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
     .replace(/<style\b[^>]*\bid=["']ff-ui-kit-css["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
@@ -1163,6 +1164,52 @@ const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root {
  *  3) Injects an in-memory `localStorage` / `sessionStorage` fallback shim so mock transactions,
  *     cart/wallet persistence, and reset actions never throw `SecurityError` in sandboxed iframes.
  */
+function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
+  const combined = `${tokensCss}\n${baseHtml}`;
+  const findToken = (patterns: RegExp[]): string | null => {
+    for (const re of patterns) {
+      const m = combined.match(re);
+      if (m?.[1]) return m[1].trim();
+    }
+    return null;
+  };
+  const aliases: string[] = [];
+  if (!/--ff-color-bg\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-bg\s*:\s*([^;}\n]+)/i, /--color-bg\s*:\s*([^;}\n]+)/i, /--bg\s*:\s*(#[0-9a-f]{3,6})/i]);
+    if (v) aliases.push(`--ff-color-bg: ${v};`);
+  }
+  if (!/--ff-color-surface\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-surface\s*:\s*([^;}\n]+)/i, /--color-surface\s*:\s*([^;}\n]+)/i, /--surface\s*:\s*(#[0-9a-f]{3,6})/i]);
+    if (v) aliases.push(`--ff-color-surface: ${v};`);
+  }
+  if (!/--ff-color-text\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-text\s*:\s*([^;}\n]+)/i, /--color-text\s*:\s*([^;}\n]+)/i, /--text\s*:\s*(#[0-9a-f]{3,6})/i]);
+    if (v) aliases.push(`--ff-color-text: ${v};`);
+  }
+  if (!/--ff-color-text-muted\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-text-muted\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-muted\s*:\s*([^;}\n]+)/i]);
+    if (v) aliases.push(`--ff-color-text-muted: ${v};`);
+  }
+  if (!/--ff-color-primary\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-primary\s*:\s*([^;}\n]+)/i, /--color-primary\s*:\s*([^;}\n]+)/i, /--primary\s*:\s*(#[0-9a-f]{3,6})/i]);
+    if (v) aliases.push(`--ff-color-primary: ${v};`);
+  }
+  if (!/--ff-color-on-primary\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-on-primary\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-text-inverse\s*:\s*([^;}\n]+)/i]);
+    if (v) aliases.push(`--ff-color-on-primary: ${v};`);
+  }
+  if (!/--ff-color-accent\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-accent\s*:\s*([^;}\n]+)/i, /--color-accent\s*:\s*([^;}\n]+)/i]);
+    if (v) aliases.push(`--ff-color-accent: ${v};`);
+  }
+  if (!/--ff-color-border\s*:/i.test(combined)) {
+    const v = findToken([/--[a-z0-9-]+-color-border\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-hairline\s*:\s*([^;}\n]+)/i]);
+    if (v) aliases.push(`--ff-color-border: ${v};`);
+  }
+  if (aliases.length === 0) return '';
+  return `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>`;
+}
+
 export function prepareSandboxedPrototypeHtml(
   workspacePath: string,
   rawHtml: string,
@@ -1177,7 +1224,7 @@ export function prepareSandboxedPrototypeHtml(
       ? fs.readFileSync(tokensAbs, 'utf8').replace(/<\/style/gi, '<\\/style')
       : '';
   const usesMotionKit =
-    /\bdata-ff-(?:webgl|globe|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
+    /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(
       baseHtml
     );
   const usesUiKit =
@@ -1190,14 +1237,15 @@ export function prepareSandboxedPrototypeHtml(
   const uiKitCssBlock = usesUiKit
     ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>`
     : '';
-  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n</style>`;
+  const brandAliasBlock = buildBrandTokenAliasCss(tokensCss, baseHtml);
+  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n}\n</style>`;
   const headStartInject =
     options?.includeStorageShim === false
       ? fallbackBlock
       : `${fallbackBlock}\n${SANDBOX_STORAGE_SHIM_SCRIPT}`;
   const tokensBlock = tokensCss
-    ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>${uiKitCssBlock}${motionKitCssBlock}`
-    : `${uiKitCssBlock}${motionKitCssBlock}`;
+    ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>${brandAliasBlock}${uiKitCssBlock}${motionKitCssBlock}`
+    : `${brandAliasBlock}${uiKitCssBlock}${motionKitCssBlock}`;
   // CRITICAL CASCADE ORDER: Inject base tokens + ui-kit + motion-kit AT THE START OF <head> (BEFORE
   // the author's <style>) so bespoke author styles (.ff-nav-frosted fixed header, custom button gradients,
   // container widths) naturally win the CSS cascade instead of being clobbered by base kit defaults!
@@ -2282,26 +2330,57 @@ export function buildInteractivePrototypeHtml(params: {
 
   const isCryptoOrGlobal = /虚拟币|加密|行情|链上|全球|跨境|web3|crypto|defi|globe/i.test(combinedDomainText);
   const stageCanvasTag = isCryptoOrGlobal
-    ? `<canvas data-ff-globe data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:300px;display:block"></canvas>`
-    : `<canvas data-ff-webgl="prism" data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:300px;display:block"></canvas>`;
+    ? `<canvas data-ff-globe data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:320px;display:block"></canvas>`
+    : `<canvas data-ff-webgl="beams" data-ff-mode="ambient" data-ff-intensity="0.78" data-ff-primary="${primary}" data-ff-accent="${accent}" style="width:100%;height:100%;display:block"></canvas>`;
 
-  const showcaseStageHtml = `<section class="ff-hero-split">
+  const showcaseStageHtml = isCryptoOrGlobal
+    ? `<section class="ff-hero-split">
       <div class="ff-stack" style="--ff-gap:16px">
         <div class="showcase-eyebrow"><i data-ff-icon="sparkles"></i> ${safeDirName}</div>
         <h1 class="showcase-headline" style="margin:0;text-align:left">${safeName}</h1>
         <p class="showcase-sub" style="margin:0;text-align:left">${safeReq}</p>
         <div class="lens-switcher" data-ff-tabs role="tablist" aria-label="交互视角切换" style="width:max-content;margin:4px 0">
-          <button type="button" class="pill active" data-lens="0">核心资产</button>
-          <button type="button" class="pill" data-lens="1">安全架构</button>
-          <button type="button" class="pill" data-lens="2">实时遥测</button>
+          <button type="button" class="pill active" data-lens="0" data-ff-stage-trigger>全球节点</button>
+          <button type="button" class="pill" data-lens="1" data-ff-stage-trigger>安全架构</button>
+          <button type="button" class="pill" data-lens="2" data-ff-stage-trigger>实时遥测</button>
         </div>
-        <div id="lens-caption" class="meta-note">移动光标交互体验实时 3D 视差舞台 · 点击下方条目打开详情抽屉</div>
+        <div id="lens-caption" class="meta-note">拖拽体验交互式全球网络视图 · 点击下方条目打开详情抽屉</div>
       </div>
-      <div id="kinetic-stage" class="ff-3d-stage" data-ff-beam data-ff-glow-border>
+      <div id="kinetic-stage" class="ff-3d-stage-seamless">
         ${stageCanvasTag}
-        <div class="ff-3d-hud ff-between">
-          <span class="ff-row"><span class="ff-status-dot"></span><strong class="ff-tabular">99.98% 实时在线</strong></span>
-          <svg width="104" height="26" viewBox="0 0 104 26" aria-hidden="true"><path d="M2 21 L18 17 L36 19 L54 10 L72 12 L88 5 L102 7" fill="none" stroke="var(--ff-color-primary)" stroke-width="1.8"/></svg>
+      </div>
+    </section>
+    <section class="card" style="margin-top:18px;" data-ff-spotlight data-ff-glow-border>
+      <div class="ff-between" style="margin-bottom:10px">
+        <h3 class="section-title" style="margin:0"><i data-ff-icon="chart"></i> 核心动态列表（点击任意条目滑出详情抽屉）</h3>
+        ${filterBarHtml}
+      </div>
+      <div id="state-container"></div>
+    </section>
+    <form id="proto-form" style="display:none"><input id="title-input" /></form>`
+    : `<section class="ff-hero-split" style="position:relative;isolation:isolate;overflow:hidden">
+      <div class="ff-3d-ambient-bg" aria-hidden="true">${stageCanvasTag}</div>
+      <div class="ff-stack ff-content-layer" style="--ff-gap:16px">
+        <div class="showcase-eyebrow"><i data-ff-icon="sparkles"></i> ${safeDirName}</div>
+        <h1 class="showcase-headline" style="margin:0;text-align:left">${safeName}</h1>
+        <p class="showcase-sub" style="margin:0;text-align:left">${safeReq}</p>
+        <div class="lens-switcher" data-ff-tabs role="tablist" aria-label="交互视角切换" style="width:max-content;margin:4px 0">
+          <button type="button" class="pill active" data-lens="0" data-ff-stage-trigger>核心能力</button>
+          <button type="button" class="pill" data-lens="1" data-ff-stage-trigger>架构设计</button>
+          <button type="button" class="pill" data-lens="2" data-ff-stage-trigger>性能指标</button>
+        </div>
+        <div id="lens-caption" class="meta-note">点击上方维度切换视角 · 点击下方条目打开详情抽屉</div>
+      </div>
+      <div id="kinetic-stage" class="ff-content-layer" data-ff-3d-stage>
+        <div class="card" style="margin:0">
+          <div class="ff-between" style="margin-bottom:12px">
+            <span class="ff-micro-label"><span class="ff-status-dot"></span> LIVE WORKSPACE</span>
+            <span class="ff-micro-label ff-tabular">${primary}</span>
+          </div>
+          <svg width="100%" height="148" viewBox="0 0 320 148" aria-hidden="true" data-ff-svg-draw>
+            <path d="M8 124 C56 116, 82 88, 128 92 C174 96, 206 44, 254 52 C282 56, 300 28, 314 22" fill="none" stroke="var(--ff-color-primary)" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M8 134 C68 128, 118 112, 164 114 C210 116, 256 78, 314 66" fill="none" stroke="var(--ff-color-accent)" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.65"/>
+          </svg>
         </div>
       </div>
     </section>

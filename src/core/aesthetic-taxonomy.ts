@@ -30,6 +30,7 @@ export type SurfaceMaterialId =
   | 'swiss-hairline';
 
 export type WebglStagePresetId =
+  | 'beams'
   | 'prism'
   | 'aurora'
   | 'mesh'
@@ -244,82 +245,95 @@ export const EFFECT_PRIMITIVES: readonly EffectPrimitiveSpec[] = [
     restraintRule: 'blur-in 仅用于首屏标题/亮点卡片一次性入场；glow-border 全页 <= 6 张核心卡片；stagger-group 子项 <= 8 个',
   },
   {
-    hook: 'canvas[data-ff-webgl] / canvas[data-ff-globe]',
+    hook: '[data-ff-3d-stage] / [data-ff-3d-card]',
     category: '3d',
-    purpose: '内置 6 大 120fps WebGL 舞台预设（prism 双晶 | aurora 极光丝绸 | mesh 4极流体渐变 | cosmos 景深星云 | ribbon 3D波浪拓扑 | rings 陀螺仪光环）与 Cobe 级 3D 飞线地球仪',
-    restraintRule: '仅高动效展示页首屏使用 1 处（遵守单渲染器法则，禁止同 canvas 混用 2D）；后台/表格/画册页严禁强行挂载 3D',
+    purpose: '零 WebGL 开销的轻量 CSS 3D 空间深度：Linear 滚动展平透视产品窗（8.5°→0°）与 Apple/Stripe 分层金属光泽实体卡（[data-ff-3d-layer="1|2|3"]）',
+    restraintRule: '锦上添花首选方式；严禁在表单、输入框、数据表格或危险按钮上使用 3D 倾斜',
+  },
+  {
+    hook: 'canvas[data-ff-webgl] / canvas[data-ff-globe] (.ff-3d-ambient-bg / .ff-3d-card-accent)',
+    category: '3d',
+    purpose: '11 套 120fps 工作室级 WebGL 预设（beams 建筑体积光 | mesh Stripe Simplex 波浪 | liquid 液态水银 | prism 折射晶体 | rings 拉丝钛环 | ribbon 3D 点阵波浪 | silk 液态丝绸 | aurora 光学极光 | cosmos 真 3D 景深星云 | vortex 螺旋环面 | globe 真大洲 Cobe 地球仪），支持 ambient/accent/focal 三档融入模式',
+    restraintRule: '锦上添花原则：单页最多 1 个 WebGL 画布，优先使用 .ff-3d-ambient-bg 背景光影或 .ff-3d-card-accent 卡片局部微舞台，严禁生硬堆砌独立 3D 方框与旋转激光边框 [data-ff-beam]',
   },
 ];
 
 export const WEBGL_STAGE_PRESETS: readonly WebglStagePresetSpec[] = [
   {
+    id: 'beams',
+    name: '建筑级体积光束 (Architectural Volumetric Beams)',
+    inspiration: 'Linear · Vercel · Raycast · Unicorn Studio',
+    visualSignature: 'Simplex 噪声体积光柱 + 极细微漂浮光尘 + 顶部镜面光晕，极适合 data-ff-mode="ambient" 轻盈融于首屏或 CTA 背景',
+    bestDomains: '现代 SaaS、AI 基础设施、开发者工具、旗舰品牌首屏与号召区氛围光影',
+  },
+  {
     id: 'prism',
-    name: '双晶多面体与轨道环 (Dual-Crystal Prism)',
-    inspiration: 'Three.js / Linear / OKX 3D Core',
-    visualSignature: '线框二十面体外壳 + 悬浮八面体内核 + 双倾角自旋轨道环，带深度透视衰减与光标阻尼跟随',
-    bestDomains: 'Web3 金融协议、安全引擎、AI 基础架构、旗舰硬核科技',
+    name: '光线步进折射晶体与轨道环 (Raymarched Refractive Crystal)',
+    inspiration: 'Apple · Spline · MeshPhysicalMaterial Studio',
+    visualSignature: '真实 SDF 光线步进多面体折射晶体 + 色散边光 + 精密倒角轨道环，支持拖拽惯性旋转与明暗双极自适应',
+    bestDomains: '加密金库、零知识安全协议、高端数字资产、前沿科技品牌',
   },
   {
     id: 'aurora',
-    name: '域扭曲极光丝绸 (Domain-Warped Aurora)',
-    inspiration: 'OGL / Stripe / Apple Atmospheric Backdrop',
-    visualSignature: '双倍频 fBM 域扭曲流体极光 + 防 8-bit 色带微颗粒抖动 + 光标柔光牵引',
-    bestDomains: '消费级品牌发布、灵动健康/创意应用、沉浸式专题背景',
+    name: '体积极光光学幕帘 (Volumetric Polar Silk Curtains)',
+    inspiration: 'Apple Pro Display · OGL Atmospheric Shaders',
+    visualSignature: '多层体积垂直极光丝绸幕帘 + fBM 域流动 + 光标风动视差 + 防色带颗粒抖动，明暗双极自然融于画布',
+    bestDomains: '音频/音乐产品、沉浸式品牌发布、健康与创意叙事',
   },
   {
     id: 'mesh',
-    name: '四极有机流体渐变 (Stripe 4-Pole Mesh)',
-    inspiration: 'Stripe WebGL Gradient / Apple Sequoia Mesh',
-    visualSignature: '4 极动态色球有机融合 + 高光丝绸光泽 + 低对比呼吸韵律，文字叠放清晰可读',
+    name: '四极流体工作室渐变 (Stripe 4-Pole Studio Mesh)',
+    inspiration: 'Stripe WebGL Gradient · Apple Sequoia Mesh',
+    visualSignature: '域扭曲 4 极有机流体色彩场 + ACES 电影色调映射 + 自动贴合页面明暗底色，文字叠放清晰克制',
     bestDomains: '金融科技、企业支付、跨境结算、现代高信誉 B2B 官网',
   },
   {
     id: 'cosmos',
-    name: '圆形景深散景星云 (Bokeh 3D Cosmos)',
-    inspiration: 'Three.js Points Shader / Space Telemetry',
-    visualSignature: '黄金螺线分布的 3D 球面星云，片元着色器 smoothstep 圆形柔和散景光斑，零锯齿方块点',
+    name: '多层景深散景星云 (Volumetric Bokeh Constellation)',
+    inspiration: 'Three.js · Linear Spatial Telemetry',
+    visualSignature: '三层视差圆形柔光散景粒子 + 中心体积星云光晕 + 滚动与光标景深联动，浅色模式自动转为精密建筑星点',
     bestDomains: 'AI 智能体网络、分布式算力、空间计算、航天/科研产品',
   },
   {
     id: 'ribbon',
-    name: '3D 参数化波浪拓扑网 (Parametric Wave Ribbon)',
-    inspiration: 'Vercel / Linear / OGL Topographic Mesh',
-    visualSignature: '顶点着色器实时驱动的 3D 谐波起伏拓扑网格，带远景雾化衰减与克制科技质感',
-    bestDomains: '开发者工具、云基础设施、编译器/工作流引擎、实时流处理平台',
+    name: '体积微光地形等高波浪 (Illuminated Topographic Ribbon)',
+    inspiration: 'Linear · Vercel · Active Theory Wave Field',
+    visualSignature: '3D 透视起伏地形场 + 抗锯齿发光等高线 + 水平扫描脉冲与远景雾化衰减，建筑感与克制科技感兼具',
+    bestDomains: '开发者工具、AI 基础设施、云平台、编译器与实时流引擎',
   },
   {
     id: 'rings',
-    name: '精密陀螺仪雷达光环 (Gyroscopic Telemetry Rings)',
-    inspiration: 'Apple Hardware / Teenage Engineering / Instrument Radar',
-    visualSignature: '多轴反旋精密同心光环 + 刻度标线 + 呼吸中心核，极强机械与工业仪表秩序感',
-    bestDomains: '旗舰硬件/智能穿戴/新能源、声学/机器人、实时遥测大屏',
+    name: '精工阳极氧化 3D 陀螺环 (Machined Anodized Gyroscope)',
+    inspiration: 'Apple Watch Ultra · Braun · Teenage Engineering',
+    visualSignature: '光线步进三轴倒角金属实体圆环 + 环境光遮蔽接触影 + 悬浮光学内核，明暗双极呈现拉丝钛铝/黑曜质感',
+    bestDomains: '旗舰硬件、智能穿戴、新能源出行、声学/机器人与精密仪表',
   },
   {
     id: 'liquid',
-    name: '光线步进液态金属雕塑 (Raymarched Liquid Metal)',
-    inspiration: 'Lusion · Codrops · Awwwards SOTD GLSL',
-    visualSignature: '真实 GLSL 3D 光线步进平滑融合液态金属球 + 菲涅尔虹彩边光 + 光标实时光源反射',
-    bestDomains: '创意科技、AI 旗舰发布、Web3 协议、高端数字品牌与视觉展厅',
+    name: '工作室光棚液态琉璃雕塑 (Studio PBR Liquid Glass-Metal)',
+    inspiration: 'Lusion · Apple Vision Pro · Awwwards SOTD',
+    visualSignature: '42 步 SDF 光线步进液态融合雕塑 + 柔光箱 HDR 反射 + Schlick 菲涅尔 + 点击波纹与光标磁吸形变',
+    bestDomains: '先锋数字品牌、AI 旗舰发布、空间计算与高端交互官网',
   },
   {
     id: 'vortex',
-    name: '3D 环面结发光粒子漩涡 (Torus-Knot Particle Vortex)',
+    name: '螺旋光学能量环面雕塑 (Raymarched Helical Optical Torus)',
     inspiration: 'Active Theory · Three.js Creative Demos',
-    visualSignature: '3D 参数化 (3,5) 环面结散景发光粒子流 + 旋涡自转景深 + 光标透视倾斜',
-    bestDomains: '高动效品牌官网、流动性网络、分布式算力、先锋互动产品',
+    visualSignature: '光线步进三折螺旋扭转环面实体 + 流动光丝纹理 + 菲涅尔边光 + 阻尼惯性拖拽，克制而震撼',
+    bestDomains: '流动性协议、高性能交易网络、先锋互动科技产品',
   },
   {
     id: 'silk',
-    name: '流光焦散丝绸波纹 (Caustic Fluid Silk)',
-    inspiration: 'PavelDoGreat · OGL Fluid Shaders',
-    visualSignature: '高对比焦散金属丝绸波脊 + 流体域扭曲 + 防色带颗粒与光标牵引',
-    bestDomains: '黑金私行金融、时尚科技、沉浸式品牌叙事与多媒体产品',
+    name: '各向异性拉丝金属丝绸 (Anisotropic Brushed Metallic Satin)',
+    inspiration: 'Bottega · Private Wealth · Studio Satin Shader',
+    visualSignature: '法线贴图实时光照流体丝绸褶皱 + 掠射高光与拉丝金属光泽，自动匹配香槟金/赤陶/黑曜等品牌色',
+    bestDomains: '黑金私行金融、主权财富、高奢品牌、时尚科技与高端叙事',
   },
   {
     id: 'globe',
-    name: '3D 正交点阵飞线地球仪 (Cobe Orthographic Globe)',
-    inspiration: 'shuding/cobe + Stripe Global Network',
-    visualSignature: 'Fibonacci 球面点阵 + 菲涅尔大气辉光边缘 + 脉冲跨洲弧线 + 鼠标拖拽惯性阻尼',
+    name: '明暗自适应建筑级 3D 地球仪 (Polarity-Aware Cobe Globe)',
+    inspiration: 'shuding/cobe · Stripe Global · Apple Maps',
+    visualSignature: '真实大洲点阵分布 + 自动匹配浅色瓷白/深色黑曜质感 + 跨洲彗星飞线 + 拖拽惯性与事件联动脉冲',
     bestDomains: '全球交易所、跨境支付、CDN 边缘节点、全球物流与多区域云服务',
   },
 ];
@@ -765,6 +779,7 @@ function resolveRecommendedWebglPreset(
   motionDial: number
 ): WebglStagePresetId {
   if (motionDial <= 3) return 'none';
+  if (/光束|体积光|光柱|beams|light\s*beam|volumetric\s*light/i.test(lower)) return 'beams';
   if (/液态|金属|水银|流体球|liquid|metaball|chrome/i.test(lower)) return 'liquid';
   if (/漩涡|涡流|粒子流|环面|vortex|torus/i.test(lower)) return 'vortex';
   if (/焦散|绸缎|丝绸波|silk|caustic/i.test(lower)) return 'silk';
@@ -864,7 +879,7 @@ export function resolveDynamicAestheticBlueprint(
   const surfaceMaterial = SURFACE_MATERIALS[matched.surfaceMaterialId];
   const basePreset: WebglStagePresetId =
     explicitMotionRequest && matched.recommendedWebglPreset === 'none'
-      ? 'prism'
+      ? 'beams'
       : matched.recommendedWebglPreset;
   const recommendedWebglPreset = resolveRecommendedWebglPreset(lower, basePreset, dials.motion);
   const recommendedIconStyle = ICON_AESTHETIC_MAP.get(matched.recommendedIconStyleId) ?? ICON_AESTHETIC_LIBRARY[0]!;
@@ -884,14 +899,13 @@ export function resolveDynamicAestheticBlueprint(
       : matched.recommendedEffects;
   const richEffectsBoost = explicitMotionRequest
     ? [
+        '[data-ff-3d-stage]',
+        '[data-ff-scroll-scale]',
+        '[data-ff-curtain]',
         '[data-ff-blur-in]',
-        '[data-ff-shimmer]',
         '[data-ff-glow-border]',
         '[data-ff-spotlight]',
-        '[data-ff-tilt]',
         '[data-ff-stagger-group]',
-        '[data-ff-beam]',
-        '[data-ff-magnetic]',
         '[data-ff-tabs]',
         '[data-ff-ticker]',
         '[data-ff-scroll-progress]',
@@ -901,10 +915,10 @@ export function resolveDynamicAestheticBlueprint(
 
   const webglStageGuide =
     recommendedWebglPreset === 'none'
-      ? 'NONE (Calm/Precision Domain — keep 0 WebGL/3D canvases; rely on crisp typography, 1px hairlines, and 140ms micro-transitions).'
+      ? 'NONE (Calm/Precision Domain — keep 0 WebGL canvases; optionally use zero-WebGL `[data-ff-3d-stage]` perspective window or crisp 140ms micro-transitions).'
       : recommendedWebglPreset === 'globe'
-        ? '`canvas[data-ff-globe]` (Cobe-style 3D orthographic lattice globe with flight arcs; single-renderer law)'
-        : `\`canvas[data-ff-webgl="${recommendedWebglPreset}"]\` (Built-in 120fps WebGL preset "${recommendedWebglPreset}"; available presets: prism | aurora | mesh | cosmos | ribbon | rings; single-renderer law)`;
+        ? '`canvas[data-ff-globe]` (WebGL Cobe 3D globe with real world continents & arcs — prefer `.ff-3d-card-accent` corner Bento accent or `.ff-3d-stage-seamless`; single-renderer law)'
+        : `\`canvas[data-ff-webgl="${recommendedWebglPreset}"]\` (Built-in 120fps studio WebGL preset "${recommendedWebglPreset}"; available presets: beams | mesh | liquid | prism | rings | ribbon | silk | aurora | cosmos | vortex; integrate organically via .ff-3d-ambient-bg [data-ff-mode="ambient"], .ff-3d-card-accent [data-ff-mode="accent"], or .ff-3d-stage-seamless; single-renderer law)`;
 
   const motionLibrarySummary = matchedMotionLibraries
     .map((lib) => `${lib.name} (${lib.githubRepo} -> ${lib.forgeflowPrimitives.slice(0, 3).join(', ')})`)
@@ -931,7 +945,7 @@ export function resolveDynamicAestheticBlueprint(
 
   if (explicitMotionRequest) {
     promptLines.push(
-      `- EXPLICIT RICH ANIMATION & FX ESCALATION (User explicitly asked for animations/effects!): Proactively enrich the design prototype AND production app with a cohesive multi-layer 120fps choreography: (1) prominent Hero 3D/Shader centerpiece (${webglStageGuide}, >=320px tall), (2) [data-ff-blur-in] headline + [data-ff-shimmer] eyebrow badge, (3) Bento & feature cards combining [data-ff-glow-border] + [data-ff-spotlight] + [data-ff-tilt] + [data-ff-stagger-group] cascade reveals, (4) <=2 [data-ff-beam] laser-rim hero/console panels + [data-ff-magnetic] primary CTA, (5) [data-ff-tabs] GPU sliding pill + [data-ff-ticker] KPI counters + [data-ff-scroll-progress] reading bar + animateFlipLayout() & SPRING_PRESETS.snappy micro-feedback — rich, cinematic, and cohesive while keeping 120fps GPU budget and full text readability.`
+      `- EXPLICIT RICH ANIMATION & FX ESCALATION (User asked for rich motion — elevate with taste, NEVER gimmick soup!): (1) Use subtle spatial craft where earned (${webglStageGuide}; prefer whisper-quiet \`.ff-3d-ambient-bg\` [data-ff-mode="ambient"], corner \`.ff-3d-card-accent\`, or zero-WebGL \`[data-ff-3d-stage]\` scroll-flattening product window over rigid standalone 3D boxes), (2) [data-ff-scroll-scale] / [data-ff-curtain] / [data-ff-blur-in] restrained headline & visual unveils, (3) selective [data-ff-glow-border] + [data-ff-spotlight] + [data-ff-stagger-group] cascade on key cards, (4) [data-ff-tabs] GPU sliding pill + [data-ff-ticker] KPI counters + [data-ff-scroll-progress] + animateFlipLayout() & SPRING_PRESETS.apple tactile feedback — NEVER stack [data-ff-beam] laser borders onto 3D canvases or spam tilt/shimmer everywhere.`
     );
   }
 

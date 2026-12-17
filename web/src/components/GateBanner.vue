@@ -271,6 +271,16 @@ function notePlaceholder(gateKey: string): string {
   return '输入视觉/交互/表结构修改意见，按 ⌘↵ 立即重塑…';
 }
 
+function triggerAestheticPivot(gateId: string) {
+  if (props.busy) return;
+  const pivotInstruction =
+    '[AESTHETIC_PIVOT] 请彻底换一套截然不同的世界级审美方向（主动翻转明暗极性或将品牌主色色相错开 ≥45°，更换首屏版式骨架与克制合理的动效编排，保持完整业务功能与 90-8-2 极简高级感）。';
+  const merged = note.value.trim() ? `${pivotInstruction} 补充要求：${note.value.trim()}` : pivotInstruction;
+  noteValidationMsg.value = null;
+  emit('resolve', gateId, 'changes_requested', merged);
+  note.value = '';
+}
+
 function trigger(gateId: string, action: GateAction) {
   const trimmed = note.value.trim();
   noteValidationMsg.value = null;
@@ -588,8 +598,17 @@ function trigger(gateId: string, action: GateAction) {
             <button
               type="button"
               :disabled="busy"
+              title="自动避开当前色相、极性与版式骨架，一键重塑一套截然不同的世界级审美方向"
+              class="h-9 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press shrink-0"
+              @click="triggerAestheticPivot(gate.id)"
+            >
+              换一套审美
+            </button>
+            <button
+              type="button"
+              :disabled="busy"
               title="快捷键 ⌘↵ / Ctrl↵"
-              class="h-9 px-3 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press shrink-0"
+              class="h-9 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press shrink-0"
               @click="trigger(gate.id, 'changes_requested')"
             >
               {{ note.trim() ? '按批注重塑' : '打回重塑' }}

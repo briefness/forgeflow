@@ -1592,8 +1592,107 @@ export async function auditInteractiveDesignPrototype(
           }
         }
 
+        // 5n. Real Rendered Button & Badge Contrast Audit (catches invisible white-on-white or dark-on-dark controls)
+        const ffParseRgba = (str) => {
+          const m = String(str || '').match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[\\s,/]+([\\d.]+))?\\s*\\)/i);
+          if (!m) return null;
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+        };
+        const ffCompositeOver = (fg, bg) => {
+          const a = Math.max(0, Math.min(1, fg.a));
+          return {
+            r: fg.r * a + bg.r * (1 - a),
+            g: fg.g * a + bg.g * (1 - a),
+            b: fg.b * a + bg.b * (1 - a),
+            a: 1,
+          };
+        };
+        const ffEffectiveBgOf = (el) => {
+          const chain = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            const bg = ffParseRgba(getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a > 0.01) chain.push(bg);
+            cur = cur.parentElement;
+          }
+          let out = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = chain.length - 1; i >= 0; i--) out = ffCompositeOver(chain[i], out);
+          return out;
+        };
+        const ffRgbLum = (c) => {
+          const toLin = (v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * toLin(c.r) + 0.7152 * toLin(c.g) + 0.0722 * toLin(c.b);
+        };
+        const ffRgbContrast = (a, b) => {
+          const l1 = ffRgbLum(a);
+          const l2 = ffRgbLum(b);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const contrastTargets = Array.from(document.querySelectorAll('button, a.ff-btn, [class*="btn"], .ff-badge')).filter((el) => {
+          if (!isVisible(el)) return false;
+          const t = (el.textContent || '').trim();
+          return t.length >= 2 && t.length <= 28;
+        }).slice(0, 36);
+        for (const ct of contrastTargets) {
+          const st = getComputedStyle(ct);
+          if (st.backgroundImage && st.backgroundImage !== 'none' && /gradient/i.test(st.backgroundImage)) continue;
+          const fg = ffParseRgba(st.color);
+          if (!fg || fg.a < 0.2) continue;
+          const bg = ffEffectiveBgOf(ct);
+          const ratio = ffRgbContrast(fg, bg);
+          if (ratio < 2.8) {
+            const label = (ct.textContent || '').trim().slice(0, 18);
+            pushUnique(
+              layoutViolations,
+              \`控件 "\${label}" 文字与背景实测对比度仅 \${ratio.toFixed(2)}:1（近乎不可见！请使用标准 --ff-color-* Token 并确保浅色/深色模式下按钮文字对比度 >= 4.5:1）\`
+            );
+            break;
+          }
+        }
+
+        // 5o. Cramped CJK Display H1 Line-Height Check
+        for (const h1 of Array.from(document.querySelectorAll('h1')).filter(isVisible).slice(0, 2)) {
+          const h1Text = (h1.textContent || '').trim();
+          if (!/[\\u4e00-\\u9fff]/.test(h1Text)) continue;
+          const st = getComputedStyle(h1);
+          const fs = parseFloat(st.fontSize) || 36;
+          const lh = parseFloat(st.lineHeight) || fs * 1.2;
+          const rect = h1.getBoundingClientRect();
+          if (rect.height > lh * 1.45 && lh / fs < 1.14) {
+            pushUnique(
+              layoutViolations,
+              \`中文主标题 H1 行高过紧（line-height/font-size=\${(lh / fs).toFixed(2)}，行间字符贴死；中文多行大标题请设 line-height: 1.2–1.28）\`
+            );
+            break;
+          }
+        }
+
+        // 5p. Multi-Line Wrapped Marquee Ticker Item Check
+        const marqueeItems = Array.from(document.querySelectorAll('[data-ff-marquee] [data-ff-marquee-track] > *')).filter(isVisible).slice(0, 12);
+        for (const mi of marqueeItems) {
+          const mr = mi.getBoundingClientRect();
+          if (mr.height > 46 && (mi.textContent || '').trim().length < 48) {
+            pushUnique(
+              layoutViolations,
+              \`跑马灯行情条目高度达 \${Math.round(mr.height)}px（内部价格与涨跌幅发生折行，请为条目加 white-space: nowrap; flex-shrink: 0 保持单行精密对齐）\`
+            );
+            break;
+          }
+        }
+
         // 6. Live Mock Demo Interactivity, Motion Kit & 3D Stage Verification
         const ffStages = Array.from(document.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe]')).filter(isVisible);
+        if (ffStages.length > 1) {
+          pushUnique(
+            layoutViolations,
+            \`页面同时挂载了 \${ffStages.length} 个 3D/WebGL 画布，动效堆砌浮于表面（单页最多保留 1 个高质感焦点 3D 舞台）\`
+          );
+        }
+        const pageBgRgb = ffEffectiveBgOf(document.body);
+        const pageIsLight = ffRgbLum(pageBgRgb) > 0.5;
         for (const stage of ffStages) {
           const renderer = stage.dataset && stage.dataset.ffRenderer;
           if (renderer === 'webgl' || renderer === 'canvas2d-fallback') {
@@ -1603,6 +1702,22 @@ export async function auditInteractiveDesignPrototype(
               interactionViolations,
               \`3D/WebGL 画布 (\${stage.getAttribute('data-ff-webgl') || 'globe'}) 未完成渲染挂载，请确保使用标准 data-ff-webgl/data-ff-globe 属性且无前置脚本报错\`
             );
+          }
+          if (stage.closest('[data-ff-beam]')) {
+            pushUnique(
+              layoutViolations,
+              '3D 舞台外层叠加了旋转激光边框 [data-ff-beam]，动效浮于表面且喧宾夺主（请移除 data-ff-beam，改用 .ff-3d-stage-seamless 让 3D 自然融于画布）'
+            );
+          }
+          const stageBox = stage.closest('.ff-3d-stage');
+          if (pageIsLight && stageBox && !stageBox.classList.contains('ff-3d-stage-seamless')) {
+            const boxBg = ffEffectiveBgOf(stageBox);
+            if (ffRgbLum(boxBg) < 0.1) {
+              pushUnique(
+                layoutViolations,
+                '浅色页面中的 .ff-3d-stage 舞台使用了突兀的深黑方框背景，与整体浅色审美严重割裂（请改用 .ff-3d-stage-seamless 或同极性浅色表面）'
+              );
+            }
           }
         }
         const hasFfPrimitives = Boolean(
@@ -1953,7 +2068,7 @@ export async function captureAndCritiqueDesignPrototype(
         : '',
       'Evaluate ruthlessly as a Principal Design Director (Apple.com / Linear / Aesop / Stripe / Pentagram caliber) across 4 axes:',
       '1) Taste, Restraint & Originality (90-8-2 Principle): PENALIZE (< 74) generic AI-slop templates — dark-navy+cyan neon soup, competing rainbow buttons, card-in-card box clutter, or a pointless generic spinning 3D orb/globe slapped onto a non-3D domain! REWARD museum-grade neutral restraint (Apple Studio Porcelain/OLED, Linear Monochrome Graphite, Archival Linen, Pentagram Swiss Editorial), generous breathing room, crisp 1px hairlines, and a domain-authentic focal visual (product mockup, bespoke SVG illustration/chart, interactive configurator, or tailored 2D Canvas).',
-      '2) Purposeful Choreography & Layering Discipline: Verify clean figure-ground separation (NEVER let `<canvas>`, HUD bars, or `mask-image` obscure/black-out text or buttons), zero protruding icon boxes, and purposeful visual rhythm (scroll-scale framing, editorial curtain framing, or clean product window — NEVER demand generic 3D blobs when Apple/Linear/Editorial clarity fits better!).',
+      '2) Purposeful Choreography, Icing-on-the-Cake 3D Craft & Integration (锦上添花 vs 多此一举): Verify clean figure-ground separation (NEVER let `<canvas>`, HUD bars, or `mask-image` obscure text/buttons). REWARD subtle, organic 3D craft: Linear-style CSS 3D perspective product windows (`[data-ff-3d-stage]`), whisper-quiet ambient light beams/Simplex mesh backdrops (`.ff-3d-ambient-bg`), corner-cropped Cobe globe inside a relevant Global Network Bento card (`.ff-3d-card-accent`), or seamless cone-AA studio sculptures when 3D is genuinely the hero subject. PENALIZE (< 72) if 3D feels rigid, tacked-on, or gratuitous (e.g., an unrelated standalone dark 3D widget box slapped next to text, pixelated/jagged low-craft shapes, DIY fake CSS 3D coins, or stacked spinning laser borders + marquees)!',
       '3) Balanced Web UI Typography & Above-the-Fold Proportions: Are H1 (32–54px, tight `-0.03em` tracking, `text-wrap: balance`) and H2 (22–34px) crisp and proportional (REJECT giant >68px billboard fonts, crushed CJK tracking, or 1-char orphan wraps)?',
       '4) Zero Obvious CSS/Positioning Defects: Verify >=20px card padding, aligned single-row toolbars, >=48px section spacing on desktop, clean mobile proportions, and zero empty icon boxes or unrendered placeholders.',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,

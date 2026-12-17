@@ -25,6 +25,11 @@ import {
   isMobileLikeTerminal,
   type TerminalFormFactor,
 } from './profiles/terminal-standards.js';
+import {
+  selectHarmonious3dPreset,
+  synthesizeDynamicAestheticDirection,
+  type SynthesizedAestheticDirection,
+} from './design/aesthetic-director.js';
 
 export type ChoreographySignature =
   | 'apple-keynote'
@@ -65,6 +70,7 @@ export interface CompiledDesignBrief {
   recentFingerprints: DesignFingerprint[];
   recommendedShader: string;
   choreographySignature: ChoreographySignature;
+  dynamicDirection: SynthesizedAestheticDirection;
   dials: { variance: number; motion: number; density: number };
 }
 
@@ -284,9 +290,9 @@ const CHOREOGRAPHY_RECIPES: Readonly<Record<ChoreographySignature, { label: stri
       'Build a 100% DOMAIN-NATIVE interactive visualization — write a clean, lightweight custom 2D `<canvas>` animation (DPR <= 2, off-screen IntersectionObserver pause) OR animated `[data-ff-svg-draw]` diagram tailored specifically to THIS business (e.g., live payment bezier pulses, coffee extraction curve, audio spectrum, route map, or live telemetry wave), paired with `[data-ff-scroll-story]` sticky chapter narration and `animateFlipLayout`. Do NOT recycle generic abstract WebGL blobs!',
   },
   'spatial-webgl-sculpt': {
-    label: 'Awwwards / Codrops Spatial WebGL (Explicit 3D Showcase)',
+    label: 'Stripe / Linear / Paper Shaders Spatial Craft (Icing-on-the-Cake 3D)',
     directive:
-      'Mount ONE intentional 3D centerpiece (`<canvas data-ff-webgl="...">` or `<canvas data-ff-globe>` inside a 300–420px `.ff-3d-stage` with brand `data-ff-primary`/`data-ff-accent`), paired with `[data-ff-kinetic-text]`, `[data-ff-curtain]`, `[data-ff-scroll-story]`, and `[data-ff-glare-card]`. Keep colors restrained (90-8-2) and avoid spamming marquees or spinning laser borders unless the domain truly requires a live market ticker.',
+      'Treat 3D as subtle elevation (锦上添花, NEVER a rigid box!): prefer `.ff-3d-ambient-bg` (`data-ff-mode="ambient"` behind Hero/CTA) or `.ff-3d-card-accent` (`data-ff-mode="accent"` inside ONE matching Bento card), reserving `.ff-3d-stage-seamless` ONLY for genuine 3D hero subjects. Wire `data-ff-stage-trigger` on controls; BAN `[data-ff-beam]` borders & boilerplate HUD bars.',
   },
 };
 
@@ -376,6 +382,21 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
   const terminalSpec = getTerminalProfileSpec(terminalFormFactor);
   const isMobileTerminal = isMobileLikeTerminal(terminalFormFactor);
 
+  const parentDir = input.workspacePath ? path.dirname(input.workspacePath) : '';
+  const siblingWorkspacePaths = recentFingerprints
+    .map((fp) => (parentDir ? path.join(parentDir, fp.workspaceName) : ''))
+    .filter(Boolean);
+
+  const dynamicDirection = synthesizeDynamicAestheticDirection({
+    projectName: input.projectName,
+    requirement: input.requirement,
+    designNotes: input.designNotes,
+    workspacePath: input.workspacePath,
+    isMobileTerminal,
+    motionBudgetTier: motionBudget.tier,
+    siblingWorkspacePaths,
+  });
+
   const choreographySignature = selectChoreographySignature({
     domainContext,
     designNotes: input.designNotes,
@@ -386,22 +407,19 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
   });
   const choreographySpec = CHOREOGRAPHY_RECIPES[choreographySignature];
 
-  // Only suggest a WebGL shader when choreography actually calls for spatial 3D; otherwise 'none' to cure repetitive 3D!
-  const allShaders = ['liquid', 'vortex', 'silk', 'mesh', 'aurora', 'ribbon', 'rings', 'prism', 'cosmos', 'globe'];
-  let recommendedShader: string =
+  // Semantic Aesthetic-to-3D Harmony Selection: ONLY when spatial-webgl-sculpt is earned,
+  // and cross-project rotation stays strictly within the domain-harmonious shortlist!
+  const harmonious3d = selectHarmonious3dPreset({
+    domainContext,
+    designNotes: input.designNotes,
+    polarity: dynamicDirection.preferredPolarity,
+    typographyVoice: dynamicDirection.typographyVoice,
+    usedShaders,
+  });
+  const recommendedShader: string =
     choreographySignature !== 'spatial-webgl-sculpt' || bp.recommendedWebglPreset === 'none'
       ? 'none'
-      : /地球|globe|全球/i.test(`${domainContext}\n${input.designNotes ?? ''}`)
-        ? 'globe'
-        : bp.explicitMotionRequest && (bp.recommendedWebglPreset === 'prism' || bp.recommendedWebglPreset === 'globe')
-          ? inspirationSeed.recommendedShader === 'none'
-            ? 'liquid'
-            : inspirationSeed.recommendedShader
-          : bp.recommendedWebglPreset;
-  if (recommendedShader !== 'none' && usedShaders.has(recommendedShader) && !/地球|globe/i.test(domainContext)) {
-    const freshShader = allShaders.find((s) => !usedShaders.has(s) && s !== 'globe');
-    if (freshShader) recommendedShader = freshShader;
-  }
+      : harmonious3d.preset;
 
   const antiRepetitionBlock = formatAntiRepetitionDirective(recentFingerprints);
   const spacingScale =
@@ -426,13 +444,9 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
   lines.push(
     `\n1. BESPOKE ART DIRECTION, TERMINAL (${terminalSpec.shortBadge}) & ANTI-CLICHÉ TASTE LAWS:`,
     `   - **TARGET TERMINAL**: ${terminalSpec.designFormContract}`,
-    '   - **90-8-2 Aesthetic Restraint (Apple / Linear / Pentagram Law)**: Keep 90% of the canvas calm neutral surface, 8% razor-sharp typography & 1px hairlines (NO 4-layer card-in-card box nesting!), and 2% ONE intentional brand accent. Eliminate competing rainbow buttons, generic dark-navy+sky-cyan (#38bdf8), indigo/purple (#6366f1/#8b5cf6) gradients, blur-3xl blobs, and AI cliché templates.',
-    `   - **Bespoke Palette Seed (WCAG AA >= 4.5)**: Invent cohesive custom tokens (bg/surface/border/primary/onPrimary/accent/text/muted). Suggested mood seed: ${inspirationSeed.name} (${inspirationSeed.polarity}; primary=${inspirationSeed.primary}, bg=${inspirationSeed.bg}, accent=${inspirationSeed.accent}).`,
-    isMobileTerminal
-      ? `   - **Mobile/Mini-Program Spatial Grammar (${terminalSpec.shortBadge})**: Centered \`max-width: 430px\` native phone shell, clean 1–2 col layout, sticky bottom TabBar + bottom-sheet drawers, >=44px tap targets; NEVER desktop sidebars or wide hero splits!`
-      : `   - **Spatial Grammar (${bp.family.shortName} · ${benchmarksInline})**: Choose ONE coherent composition — Apple Scroll-Scrubbed Studio Stage, Linear Product Window (.ff-window), Editorial Monograph with 1px hairlines, Asymmetric Bento 2.0 (.ff-bento-row-2), or Sticky Scrollytelling ([data-ff-scroll-story]). NEVER stamp "centered H1 + 3 identical grey cards".`,
-    `   - **Domain-Authentic Focal Centerpiece (${bp.surfaceMaterial.name})**: Build a visual centerpiece native to THIS product (interactive product/colorway configurator, bespoke animated \`[data-ff-svg-draw]\` diagram/illustration, live \`.ff-window\` simulator, or custom domain 2D \`<canvas>\`). ${bp.surfaceMaterial.lightingPhysics} | ${bp.surfaceMaterial.radiusMath} | ${bp.surfaceMaterial.imageOutlineRule}.`,
-    '   - **Mandatory Engine Delegation**: (a) If (and ONLY if) using 3D/WebGL, delegate to `<canvas data-ff-webgl="...">` or `<canvas data-ff-globe>` (NEVER raw `gl.createShader`/`shaderSource` GLSL!); (b) For domain-specific 2D animations (charts, waves, coffee/audio/route visuals), you MAY write clean 2D `<canvas>` (`ctx = canvas.getContext("2d")`, DPR<=2, IntersectionObserver pause) or animated `<svg data-ff-svg-draw>`; (c) Icons MUST use `<i data-ff-icon="..."></i>` or crisp inline `<svg>` (NEVER `innerHTML="<svg..."`); (d) Reveals MUST use `[data-ff-curtain]` / `[data-ff-reveal]` / `[data-ff-stagger-group]` / `[data-ff-kinetic-text]`.'
+    `   - ${dynamicDirection.promptBlock}`,
+    `   - **Optional Palette Reference Seed** (non-binding — prefer inventing an original 90-8-2 palette matching polarity=\`${dynamicDirection.preferredPolarity}\` & WCAG AA >= 4.5): ${inspirationSeed.name} (${inspirationSeed.polarity}; primary=${inspirationSeed.primary}, bg=${inspirationSeed.bg}, accent=${inspirationSeed.accent}). BAN generic dark-navy+sky-cyan (#38bdf8), indigo/purple (#6366f1/#8b5cf6) gradients, blur-3xl blobs, and 4-layer card-in-card nesting.`,
+    `   - **Mandatory Engine Delegation**: (a) If (and ONLY if) using 3D/WebGL, delegate to \`<canvas data-ff-webgl="...">\` or \`<canvas data-ff-globe>\` (NEVER raw \`gl.createShader\`/\`shaderSource\` GLSL!); (b) For domain-specific 2D visuals (waves, charts, coffee/audio/route animations), you MAY write clean 2D \`<canvas>\` (\`DPR<=2\`, IntersectionObserver pause) or animated \`<svg data-ff-svg-draw>\`; (c) Icons MUST use \`<i data-ff-icon="..."></i>\` or crisp inline \`<svg>\` (NEVER \`innerHTML="<svg..."\`); (d) Reveals MUST use \`[data-ff-curtain]\` / \`[data-ff-reveal]\` / \`[data-ff-stagger-group]\` / \`[data-ff-kinetic-text]\`. Benchmarks: ${benchmarksInline}.`
   );
 
   if (antiRepetitionBlock) {
@@ -443,9 +457,11 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
     `\n2. CHOREOGRAPHY SIGNATURE — ${choreographySpec.label} (Variance=${bp.dials.variance}/10 | Motion=${bp.dials.motion}/10 | Density=${bp.dials.density}/10 -> ${spacingScale}):`,
     `   - **Signature Choreography Directive**: ${choreographySpec.directive}`,
     recommendedShader === 'none'
-      ? '   - **ANTI-CLICHÉ 3D GUARD**: ZERO `<canvas data-ff-webgl>` or `<canvas data-ff-globe>` for this project! Rely on Apple/Editorial/Linear choreography (`[data-ff-scroll-scale]`, `[data-ff-text-scrub]`, `[data-ff-curtain]`, `[data-ff-svg-draw]`, `[data-ff-dock]`, `animateFlipLayout`, `SPRING_PRESETS.apple`) + bespoke domain SVG/2D visual craft so this design feels genuinely original and high-taste.'
-      : `   - **3D Stage (SINGLE-OWNER: max 1/page, 300–420px inside .ff-3d-stage; NEVER call canvas.getContext() on [data-ff-webgl]/[data-ff-globe]!)**: suggested \`${recommendedShader === 'globe' ? '<canvas data-ff-globe ...>' : `<canvas data-ff-webgl="${recommendedShader}" ...>`}\` (presets: liquid|vortex|silk|mesh|aurora|ribbon|rings|prism|cosmos, or globe; pass brand data-ff-primary & data-ff-accent).`,
-    '   - **Pre-Inlined Motion Primitives**: [data-ff-scroll-scale] (+ [data-ff-scroll-media]), [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], [data-ff-dock] (+ [data-ff-dock-item]), [data-ff-scroll-story], [data-ff-kinetic-text], [data-ff-blur-in], [data-ff-tabs], [data-ff-stagger-group], [data-ff-ticker], [data-ff-scroll-progress], [data-ff-parallax], animateFlipLayout(), SPRING_PRESETS.apple, .ff-window, .ff-bento/.ff-bento-row-2, .ff-blueprint-grid, .ff-grain-overlay, .ff-pressable.',
+      ? dynamicDirection.spatial3dModality === 'css-3d-depth'
+        ? '   - **ANTI-CLICHÉ 3D GUARD (Zero-WebGL CSS Depth Only)**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Optionally wrap the live `.ff-window` in `[data-ff-3d-stage]` (Linear scroll-flattening perspective) or give ONE physical pass `[data-ff-3d-card]` + `[data-ff-3d-layer="1|2"]`.'
+        : '   - **ANTI-CLICHÉ 3D GUARD**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Rely on Apple/Editorial/Linear choreography (`[data-ff-scroll-scale]`, `[data-ff-text-scrub]`, `[data-ff-curtain]`, `[data-ff-svg-draw]`, `[data-ff-dock]`, `animateFlipLayout`) + domain SVG/2D craft.'
+      : `   - **Purposeful 3D (\`${harmonious3d.modality}\`, max 1 WebGL/page, NEVER getContext()/[data-ff-beam]!)**: \`${recommendedShader === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${recommendedShader}">`}\` (options: ${harmonious3d.shortlist.join('|')}). ${harmonious3d.placementGuide}`,
+    '   - **Motion & Spatial Primitives**: [data-ff-3d-stage], [data-ff-3d-card]+[data-ff-3d-layer], .ff-3d-ambient-bg, .ff-3d-card-accent, .ff-3d-stage-seamless, [data-ff-scroll-scale], [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], [data-ff-dock], [data-ff-scroll-story], [data-ff-kinetic-text], [data-ff-blur-in], [data-ff-tabs], [data-ff-stagger-group], [data-ff-ticker], [data-ff-scroll-progress], animateFlipLayout(), SPRING_PRESETS.apple, .ff-window, .ff-bento, .ff-blueprint-grid, .ff-pressable.',
     input.usesBuiltinUiKit
       ? `   - UI & 78-Icon Kit (${input.uiLibraryName} + ${input.cssLibraryShortName}): .ff-btn/.ff-btn-primary/.ff-btn-outline/.ff-btn-ghost, .ff-card, .ff-badge, .ff-input, .ff-table-wrap+.ff-table, .ff-kpi, .ff-kbd, .ff-icon-box, .ff-stack/.ff-row/.ff-between/.ff-grid-2/.ff-grid-3; icons \`<i data-ff-icon="shield-check"></i>\` (ZERO empty boxes/Emoji); [data-ff-cmdk], [data-ff-copy], [data-ff-accordion], [data-ff-modal-open]/[data-ff-drawer-open]/[data-ff-close], ForgeFlowUI.toast()/.el(). Patterns: ${interactionInline}.`
       : `   - UI & CSS Mode (${input.uiLibraryName} + ${input.cssLibraryName}): Built-in UI kit opted out — follow ${input.cssLibraryShortName} with crisp inline SVGs (ZERO empty icon boxes/Emoji), without referencing /ui-kit.css. Patterns: ${interactionInline}.`,
@@ -468,6 +484,7 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
     recentFingerprints,
     recommendedShader,
     choreographySignature,
+    dynamicDirection,
     dials: bp.dials,
   };
 }
