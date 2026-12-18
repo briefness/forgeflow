@@ -440,38 +440,7 @@ export interface CreateProjectInput {
   requireGate2?: boolean;
 }
 
-export interface UpdateProjectInput {
-  name?: string;
-  requirement?: string;
-  stackPreferences?: StackPreferences | null;
-  runnerId?: string;
-  sandboxMode?: SandboxMode;
-  sandboxImage?: string | null;
-  customCommands?: ProjectCustomCommands | null;
-  designMode?: DesignMode;
-  designImport?: DesignUploadInput | null;
-  webhookUrl?: string | null;
-  repoUrl?: string | null;
-  gitDeliveryMode?: GitDeliveryMode;
-  canaryEnabled?: boolean;
-  freezeWindows?: string | null;
-  mobileTestTarget?: MobileTestTarget;
-  mobileDeviceEndpoint?: string | null;
-  mobileStrictRealDevice?: boolean;
-  deployTarget?: DeployTarget;
-  deployEndpoint?: string | null;
-  appStartCommand?: string | null;
-  appHealthPath?: string | null;
-  productionUrl?: string | null;
-  autoRollbackOnIncident?: boolean;
-  autoHotfixOnIncident?: boolean;
-  maxRepairAttempts?: number;
-  maxBudgetUsd?: number;
-  requirePrdGate?: boolean;
-  requireGate1?: boolean;
-  requireTestGate?: boolean;
-  requireGate2?: boolean;
-}
+export type UpdateProjectInput = Partial<Omit<CreateProjectInput, 'requestedProfileId' | 'createdBy'>>;
 
 export interface GateReviewDigest {
   prdExcerpt: string | null;
