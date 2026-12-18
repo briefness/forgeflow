@@ -1,0 +1,279 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildInlineMotionKitBundleJs, buildMotionKitCss } from '../profiles/motion-kit-template.js';
+import { buildInlineUiKitBundleJs, buildUiKitCss } from '../profiles/ui-kit-template.js';
+import { MAX_DESIGN_TEXT_BYTES } from './catalog.js';
+import { liftInlineStylesToClasses } from './static-integrity.js';
+import { readDesignPrototypeHtml, readDesignTokensCss } from './storage.js';
+
+export const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root { --ff-space-section: clamp(56px, 7vw, 88px); --ff-space-card: 24px; --ff-radius: 14px; --ff-radius-inner: 8px; --ff-duration-fast: 140ms; --ff-duration-base: 220ms; --ff-duration-slow: 420ms; --ff-ease: cubic-bezier(0.22, 1, 0.36, 1); --ff-press-scale: 0.97; }`;
+
+const SANDBOX_STORAGE_SHIM_SCRIPT = `<script id="ff-sandbox-storage-shim">(function(){function mk(){var m=Object.create(null);return{get length(){return Object.keys(m).length},key:function(i){return Object.keys(m)[i]||null},getItem:function(k){return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null},setItem:function(k,v){m[String(k)]=String(v)},removeItem:function(k){delete m[String(k)]},clear:function(){m=Object.create(null)}}}try{localStorage.setItem('__ff_sbx__','1');localStorage.removeItem('__ff_sbx__')}catch(_){var l=mk(),s=mk();try{Object.defineProperty(window,'localStorage',{configurable:true,get:function(){return l}})}catch(_2){}try{Object.defineProperty(window,'sessionStorage',{configurable:true,get:function(){return s}})}catch(_3){}}})();</script>`;
+
+function normalizeDeclarativeCanvasAttrs(html: string): string {
+  return html.replace(/<canvas\b([^>]*)>/gi, (full, attrs: string) =>
+    /\bdata-(?:ff-)?(?:webgl|globe)\b/i.test(attrs)
+      ? `<canvas${attrs
+          .replace(/\bdata-webgl(?=\s*=|\s|$)/gi, 'data-ff-webgl')
+          .replace(/\bdata-globe(?=\s*=|\s|$)/gi, 'data-ff-globe')
+          .replace(/\bdata-primary(?=\s*=)/gi, 'data-ff-primary')
+          .replace(/\bdata-accent(?=\s*=)/gi, 'data-ff-accent')}>`
+      : full
+  );
+}
+
+export function stripSandboxedPrototypeInjections(rawHtml: string): string {
+  return rawHtml
+    .replace(/<style\b[^>]*\bid=["']ff-(?:design-tokens-fallback|brand-token-aliases|design-tokens-inline|motion-kit-css|ui-kit-css)["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<script\b[^>]*\bid=["']ff-(?:sandbox-storage-shim|motion-kit-runtime|ui-kit-runtime)["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
+    .replace(/<!--\s*external stylesheet link omitted under sandbox CSP\s*-->\s*/gi, '');
+}
+
+export function surgicallyHealAgentPrototype(rawHtml: string): { html: string; healedRules: string[] } {
+  let html = rawHtml;
+  const healedRules: string[] = [];
+  const heal = (rule: string, next: string) => {
+    if (next !== html) { html = next; if (!healedRules.includes(rule)) healedRules.push(rule); }
+  };
+
+  heal('CSS_TRAILING_COMMA', html.replace(/,\s*;/g, ';'));
+  heal('SLOP_TRANSITION_ALL', html
+    .replace(/\btransition\s*:\s*all\b[^;}\n]*/gi, 'transition: transform var(--ff-duration-base, 200ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)), opacity var(--ff-duration-base, 200ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1))')
+    .replace(/\btransition-all\b/g, 'transition-transform'));
+  heal('PERF_WILL_CHANGE_ABUSE', html.replace(/\bwill-change\s*:\s*all\b/gi, 'will-change: transform, opacity').replace(/(\*\s*\{[^}]*?)\bwill-change\s*:[^;}\n]+;?/gi, '$1'));
+  heal('PERF_NON_COMPOSITED_ANIMATION', html.replace(/\btransition\s*:\s*([^;}\n]+)/gi, (full, list: string) =>
+    /\b(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d/i.test(list)
+      ? `transition: ${list.split(',').map((p) => p.replace(/\b(?:width|height|top|left|right|bottom|margin|padding|filter)(?=\s+\d)/gi, 'transform')).join(',')}`
+      : full));
+  heal('SLOP_OVERSIZED_BILLBOARD_FONT', html.replace(/font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]\d|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi, 'font-size: clamp(2rem, 3.6vw, 3.25rem)'));
+  heal('SLOP_PROMPT_META_LEAKAGE', html
+    .replace(/不是三张空泛概念卡[，,。；;\s]*/g, '')
+    .replace(/骨架屏、异常重试和空态(?:全部可直接体验)?/g, '全状态实时反馈')
+    .replace(/异常重试和空态全部可直接体验/g, '全状态实时交互')
+    .replace(/领域真实币种/g, '主流核心资产')
+    .replace(/支持\s*Tab\s*聚焦、?\s*Enter\s*展开/g, '支持快捷键盘交互'));
+  heal('SLOP_GENERIC_AI_COPY', html
+    .replace(/\bLorem ipsum(?:\s+dolor\s+sit\s+amet[^<"]*)?/gi, '高并发低延迟架构与全链路可验证数据闭环')
+    .replace(/一站式智能赋能|颠覆传统工作流/g, '毫秒级响应与可验证安全底座'));
+  heal('LAYOUT_CONTAINER_MASK_BLACKOUT', html.replace(/([^{}]+)\{([^{}]*?(?:-webkit-)?mask-image\s*:[^;{}]+;[^{}]*)\}/gi, (full, rawSel: string, body: string) =>
+    /::(?:before|after)|shimmer|glow-border|beam/i.test(rawSel.trim()) ? full : `${rawSel}{${body.replace(/(?:-webkit-)?mask-image\s*:[^;{}]+;?/gi, '')}}`));
+  heal('ICON_PSEUDO_FALLBACK_BOX', html.replace(/([^{}]*data-(?:ff-)?icon[^{}]*?)::(before|after)\s*\{([^{}]*)\}/gi, (full, pre: string, pseudo: string, body: string) =>
+    /:empty/i.test(pre) ? full : `${pre.trim()}:empty::${pseudo} {${body}}`));
+  heal('REVEAL_TOGGLE_REHIDE_BUG', html.replace(/([A-Za-z_$][\w$.]*)\.classList\.toggle\(\s*(['"])(in|is-revealed|is-visible|visible|revealed)\2\s*,\s*([A-Za-z_$][\w$.]*\.isIntersecting)\s*\)/g, '($4 && $1.classList.add($2$3$2))'));
+  heal('ORPHAN_STAGGER_CONTAINER', html.replace(/<([a-z][a-z0-9-]*)(\b[^>]*\bclass\s*=\s*["'][^"']*\bstagger\b[^"']*["'][^>]*)>/gi, (full, tag: string, attrs: string) =>
+    /\bdata-ff-stagger-group\b/i.test(attrs) ? full : `<${tag}${attrs} data-ff-stagger-group>`));
+  return { html, healedRules };
+}
+
+function parseCssCustomPropMap(cssText: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const m of cssText.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;\n}]+)/g)) {
+    if (m[1] && m[2]?.trim()) map[m[1].toLowerCase()] = m[2].trim();
+  }
+  return map;
+}
+
+export function extractEditedCssVarsFromPrototypeHtml(rawHtml: string, existingTokensCss?: string | null): string | null {
+  const baseline = existingTokensCss ? parseCssCustomPropMap(existingTokensCss) : {};
+  const inlineVars: Record<string, string> = {};
+  const authorVars: Record<string, string> = {};
+  for (const m of rawHtml.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi)) {
+    if (/\bid=["'](?:ff-design-tokens-fallback|ff-motion-kit-css)["']/i.test(m[1] ?? '')) continue;
+    Object.assign(/\bid=["']ff-design-tokens-inline["']/i.test(m[1] ?? '') ? inlineVars : authorVars, parseCssCustomPropMap(m[2] ?? ''));
+  }
+  const resolved: string[] = [];
+  for (const key of new Set([...Object.keys(inlineVars), ...Object.keys(authorVars)])) {
+    const prev = baseline[key], a = authorVars[key], i = inlineVars[key];
+    const chosen = a && prev && a !== prev ? a : i && prev && i !== prev ? i : (a ?? i);
+    if (chosen) resolved.push(`  ${key}: ${chosen};`);
+  }
+  return resolved.length ? `:root {\n${resolved.join('\n')}\n}` : null;
+}
+
+export function sanitizeImportedFigmaSvg(rawSvg: string): string {
+  const trimmed = rawSvg.trim();
+  if (!trimmed) throw new Error('导入的 Figma SVG 内容为空');
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_DESIGN_TEXT_BYTES) throw new Error('导入的 Figma SVG 体积超过 4MB 上限');
+  const lower = trimmed.toLowerCase();
+  const openIdx = lower.indexOf('<svg'), closeIdx = lower.lastIndexOf('</svg>');
+  if (openIdx === -1 || closeIdx === -1 || closeIdx <= openIdx) throw new Error('仅支持有效的 SVG 矢量文件（须包含完整的 <svg>…</svg> 标签）');
+  return `${trimmed
+    .replace(/<(script|foreignObject|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(?:iframe|object|embed|script|foreignObject)\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(?:href|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '')
+    .replace(/@import\b[^;]*;?/gi, '')
+    .replace(/url\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^)]*\)/gi, 'none')}\n`;
+}
+
+function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
+  const combined = `${tokensCss}\n${baseHtml}`;
+  const aliasSpecs: [string, RegExp[]][] = [
+    ['--ff-color-bg', [/--[a-z0-9-]+-color-bg\s*:\s*([^;}\n]+)/i, /--color-bg\s*:\s*([^;}\n]+)/i, /--bg\s*:\s*(#[0-9a-f]{3,6})/i]],
+    ['--ff-color-surface', [/--[a-z0-9-]+-color-surface\s*:\s*([^;}\n]+)/i, /--color-surface\s*:\s*([^;}\n]+)/i, /--surface\s*:\s*(#[0-9a-f]{3,6})/i]],
+    ['--ff-color-text', [/--[a-z0-9-]+-color-text\s*:\s*([^;}\n]+)/i, /--color-text\s*:\s*([^;}\n]+)/i, /--text\s*:\s*(#[0-9a-f]{3,6})/i]],
+    ['--ff-color-text-muted', [/--[a-z0-9-]+-color-text-muted\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-muted\s*:\s*([^;}\n]+)/i]],
+    ['--ff-color-primary', [/--[a-z0-9-]+-color-primary\s*:\s*([^;}\n]+)/i, /--color-primary\s*:\s*([^;}\n]+)/i, /--primary\s*:\s*(#[0-9a-f]{3,6})/i]],
+    ['--ff-color-on-primary', [/--[a-z0-9-]+-color-on-primary\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-text-inverse\s*:\s*([^;}\n]+)/i]],
+    ['--ff-color-accent', [/--[a-z0-9-]+-color-accent\s*:\s*([^;}\n]+)/i, /--color-accent\s*:\s*([^;}\n]+)/i]],
+    ['--ff-color-border', [/--[a-z0-9-]+-color-border\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-hairline\s*:\s*([^;}\n]+)/i]],
+  ];
+  const aliases: string[] = [];
+  for (const [target, patterns] of aliasSpecs) {
+    if (new RegExp(`${target}\\s*:`, 'i').test(combined)) continue;
+    for (const re of patterns) {
+      const m = combined.match(re);
+      if (m?.[1]) { aliases.push(`${target}: ${m[1].trim()};`); break; }
+    }
+  }
+  return aliases.length ? `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>` : '';
+}
+
+export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean }): string {
+  const baseHtml = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))).html;
+  const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
+  const usesMotionKit = /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(baseHtml);
+  const usesUiKit = /\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/.test(baseHtml);
+
+  const kitCss = [
+    tokensCss ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>` : '',
+    buildBrandTokenAliasCss(tokensCss, baseHtml),
+    usesUiKit ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
+    usesMotionKit ? `\n<style id="ff-motion-kit-css">\n${buildMotionKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
+  ].join('');
+  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n}\n</style>`;
+  const headStart = [fallbackBlock, options?.includeStorageShim === false ? '' : SANDBOX_STORAGE_SHIM_SCRIPT, kitCss].filter(Boolean).join('\n');
+
+  const lifted = liftInlineStylesToClasses(
+    baseHtml
+      .replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi, '<!-- external stylesheet link omitted under sandbox CSP -->')
+      .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>\s*/gi, '<!-- prototype meta CSP omitted; sandbox HTTP header is authoritative -->')
+  );
+  let cleanedHtml = lifted.html;
+  if (lifted.liftedCss) {
+    const tag = `\n<style id="ff-lifted-inline-styles">\n${lifted.liftedCss.replace(/<\/style/gi, '<\\/style')}\n</style>`;
+    cleanedHtml = /<\/head>/i.test(cleanedHtml) ? cleanedHtml.replace(/<\/head>/i, `${tag}\n</head>`) : `${cleanedHtml}${tag}`;
+  }
+
+  let outputHtml = /<head(?:\s[^>]*)?>/i.test(cleanedHtml)
+    ? cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${headStart}`)
+    : /<html(?:\s[^>]*)?>/i.test(cleanedHtml)
+      ? cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${headStart}</head>`)
+      : `${headStart}\n${cleanedHtml}`;
+
+  const runtimeScripts = [
+    ...(usesUiKit ? [`<script id="ff-ui-kit-runtime">\n${buildInlineUiKitBundleJs().replace(/<\/script/gi, '<\\/script')}\n</script>`] : []),
+    ...(usesMotionKit ? [`<script id="ff-motion-kit-runtime">\n${buildInlineMotionKitBundleJs().replace(/<\/script/gi, '<\\/script')}\n</script>`] : []),
+  ];
+  if (runtimeScripts.length) {
+    const blk = runtimeScripts.join('\n');
+    const bodyMatch = outputHtml.match(/<body\b[^>]*>/i);
+    const bodyStart = bodyMatch?.index !== undefined ? bodyMatch.index + bodyMatch[0].length : -1;
+    const firstScriptRel = bodyStart >= 0 ? outputHtml.slice(bodyStart).search(/<script\b/i) : -1;
+    if (bodyStart >= 0 && firstScriptRel >= 0) {
+      outputHtml = `${outputHtml.slice(0, bodyStart + firstScriptRel)}${blk}\n${outputHtml.slice(bodyStart + firstScriptRel)}`;
+    } else if (/<\/body>/i.test(outputHtml)) {
+      outputHtml = outputHtml.replace(/<\/body>/i, `${blk}\n</body>`);
+    } else {
+      outputHtml = `${outputHtml}\n${blk}`;
+    }
+  }
+  return outputHtml;
+}
+
+export function promoteDesignPrototypeToPublic(workspacePath: string): { promoted: boolean; filesWritten: string[] } {
+  const rawProto = readDesignPrototypeHtml(workspacePath);
+  if (!rawProto?.trim()) return { promoted: false, filesWritten: [] };
+
+  let html = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawProto))).html;
+  const styleBlocks: string[] = [];
+  html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>\s*/gi, (_m, css: string) => {
+    if (css.trim()) styleBlocks.push(css.trim());
+    return '';
+  });
+  html = html.replace(/<link\b[^>]*href=["'](?:\.\/|\/)?(?:\.pipeline\/)?design-tokens\.css["'][^>]*>\s*/gi, '');
+
+  const classicScriptBlocks: string[] = [];
+  const moduleScriptBlocks: string[] = [];
+  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>\s*/gi, (full, attrs: string, body: string) => {
+    if (/\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|speculationrules)["']/i.test(attrs) || /\bsrc\s*=\s*["'][^"']+["']/i.test(attrs)) return full;
+    const trimmed = body.trim();
+    if (!trimmed) return '';
+    (/\btype\s*=\s*["']module["']/i.test(attrs) ? moduleScriptBlocks : classicScriptBlocks).push(trimmed);
+    return '';
+  });
+
+  const lifted = liftInlineStylesToClasses(html);
+  html = lifted.html
+    .replace(/<base\b[^>]*>\s*/gi, '')
+    .replace(/<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>\s*/gi, '');
+  if (lifted.liftedCss) styleBlocks.push(lifted.liftedCss);
+
+  const hasUiKit = fs.existsSync(path.join(workspacePath, 'public/ui-kit.css')) ||
+    /\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/.test(html);
+
+  const headLinks = [
+    ...(hasUiKit && !/href=["']\/ui-kit\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/ui-kit.css">'] : []),
+    ...(!/href=["']\/motion-kit\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/motion-kit.css">'] : []),
+    ...(!/href=["']\/styles\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/styles.css">'] : []),
+  ];
+  if (headLinks.length) {
+    const blk = `${headLinks.join('\n')}\n`;
+    html = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${blk}</head>`) : /<head(?:\s[^>]*)?>/i.test(html) ? html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${blk}`) : `${blk}${html}`;
+  }
+
+  const bodyScripts = [
+    ...(hasUiKit && !/src=["']\/ui-kit\.js["']/i.test(html) ? ['  <script type="module" src="/ui-kit.js"></script>'] : []),
+    ...(!/src=["']\/motion-kit\.js["']/i.test(html) ? ['  <script type="module" src="/motion-kit.js"></script>'] : []),
+    ...(!/src=["']\/app\.js["']/i.test(html) ? ['  <script type="module" src="/app.js"></script>'] : []),
+    ...(classicScriptBlocks.length && !/src=["']\/prototype-runtime\.js["']/i.test(html) ? ['  <script defer src="/prototype-runtime.js"></script>'] : []),
+    ...(moduleScriptBlocks.length && !/src=["']\/prototype-module\.js["']/i.test(html) ? ['  <script type="module" src="/prototype-module.js"></script>'] : []),
+  ];
+  if (bodyScripts.length) {
+    const blk = `${bodyScripts.join('\n')}\n`;
+    html = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, `${blk}</body>`) : `${html}\n${blk}`;
+  }
+
+  const publicDir = path.join(workspacePath, 'public');
+  fs.mkdirSync(publicDir, { recursive: true });
+  const filesWritten: string[] = [];
+  const writePub = (name: string, content: string) => {
+    fs.writeFileSync(path.join(publicDir, name), content, 'utf8');
+    filesWritten.push(`public/${name}`);
+  };
+
+  writePub('index.html', `${html.trim()}\n`);
+
+  const tokensCss = (readDesignTokensCss(workspacePath) ?? '').trim();
+  const cssParts = [
+    ...(tokensCss ? [`/* Embedded single-source design tokens (.pipeline/design-tokens.css) */\n${tokensCss}`] : []),
+    ...(styleBlocks.length ? [`/* Promoted 1:1 from approved .pipeline/design-prototype.html */\n${styleBlocks.join('\n\n')}`] : []),
+  ];
+  const mergedCss = (cssParts.length ? `${cssParts.join('\n\n')}\n` : '/* Promoted from approved .pipeline/design-prototype.html */\n')
+    .replace(/(^|[\n}])\s*\[data-ff-reveal\]\s*(\{[^}]*opacity\s*:\s*0(?:\.0+)?[^}]*\})/gi, '$1html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible)$2')
+    .replace(/\[data-ff-reveal\]:not\(\.in\)(?!:not\(\.is-revealed\))/gi, '[data-ff-reveal]:not(.in):not(.is-revealed)');
+  writePub('styles.css', mergedCss);
+
+  writePub('app.js', `import * as MotionKit from './motion-kit.js';
+import { mountWebglStage } from './webgl-stage.js';
+import { mountInteractiveGlobe } from './globe-3d.js';
+
+if (typeof window !== 'undefined' && !window.ForgeFlowMotion) {
+  window.ForgeFlowMotion = { ...MotionKit, mountWebglStage, mountInteractiveGlobe };
+}
+const bootMotion = () => MotionKit.initMotionKit(document);
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootMotion, { once: true });
+else bootMotion();
+`);
+
+  const fixEmptyCatch = (src: string) =>
+    src.replace(/\bcatch\s*(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\))?\s*\{\s*\}/g, (_m, v?: string) => `catch (${v || '_err'}) { console.warn('[prototype]', ${v || '_err'}); }`);
+
+  if (classicScriptBlocks.length) {
+    writePub('prototype-runtime.js', `/* Extracted from approved .pipeline/design-prototype.html (CSP compliant) */\n${classicScriptBlocks.map((b) => `(function(){\n${fixEmptyCatch(b)}\n})();`).join('\n\n')}\n`);
+  }
+  if (moduleScriptBlocks.length) {
+    writePub('prototype-module.js', `/* Extracted ESM scripts from approved .pipeline/design-prototype.html */\n${moduleScriptBlocks.map(fixEmptyCatch).join('\n\n')}\n`);
+  }
+  return { promoted: true, filesWritten };
+}
