@@ -483,7 +483,7 @@ export async function auditInteractiveDesignPrototype(
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(80);
-      const mob = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
+      const mob = await page.evaluate('({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })') as { sw: number; iw: number };
       if (mob.sw > mob.iw + 4) layoutViolations.push(`390px 移动视口存在横向溢出截断 (scrollWidth=${mob.sw}px > ${mob.iw}px)`);
 
       await page.setViewportSize(primaryVp);

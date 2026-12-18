@@ -236,7 +236,7 @@ async function readSseDataLines(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => { void reader.cancel().catch(() => {}); };
     options?.signal?.addEventListener('abort', onAbort, { once: true });
-    let chunk: ReadableStreamReadResult<Uint8Array>;
+    let chunk: { done: boolean; value?: Uint8Array };
     try {
       chunk = await Promise.race([
         reader.read(),

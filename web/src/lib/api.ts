@@ -1,41 +1,11 @@
 import type {
-  CreateProjectInput,
-  DeployTarget,
-  GateAction,
-  GateRecord,
-  IncidentRecord,
-  IncidentSeverity,
-  LiveLogEntry,
-  MobileTestTarget,
-  PipelineStreamEvent,
-  ProjectRecord,
-  RunDetail,
-  RunRecord,
-  StageId,
-  UpdateProjectInput,
-  WatchdogProjectStatus,
+  CreateProjectInput, DeployTarget, GateAction, GateRecord, IncidentRecord, IncidentSeverity,
+  LiveLogEntry, MobileTestTarget, PipelineStreamEvent, ProjectRecord, RunDetail, RunRecord,
+  StageId, UpdateProjectInput, WatchdogProjectStatus,
 } from '../../../src/core/types.js';
-import type {
-  ApiTokenSummary,
-  AuthenticatedActor,
-  UserRecord,
-  UserRole,
-} from '../../../src/core/auth.js';
-import type {
-  IconAestheticEntry,
-  InteractionDesignEntry,
-  Motion3dLibraryEntry,
-  WebglStagePresetSpec,
-} from '../../../src/core/aesthetic-taxonomy.js';
-import type {
-  AestheticElement,
-  DesignMode,
-  DesignReferenceAsset,
-  DesignSpec,
-  DesignUploadInput,
-  InteractionTopologyMeta,
-  MotionProfile,
-} from '../../../src/core/design-system.js';
+import type { ApiTokenSummary, AuthenticatedActor, UserRecord, UserRole } from '../../../src/core/auth.js';
+import type { IconAestheticEntry, InteractionDesignEntry, Motion3dLibraryEntry, WebglStagePresetSpec } from '../../../src/core/aesthetic-taxonomy.js';
+import type { AestheticElement, DesignMode, DesignReferenceAsset, DesignSpec, DesignUploadInput, InteractionTopologyMeta, MotionProfile } from '../../../src/core/design-system.js';
 import type { MobileToolchainStatus } from '../../../src/core/mobile-verifier.js';
 import type { LessonCategory, LessonRecord } from '../../../src/core/lessons-memory.js';
 import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
@@ -45,29 +15,11 @@ import type { FeatureFlagRecord } from '../../../src/core/release-policy.js';
 import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
 import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
 
-export interface MobileTestTargetMeta {
-  id: MobileTestTarget;
-  label: string;
-  description: string;
-  needsEndpoint: boolean;
-  endpointPlaceholder?: string;
-}
-
-export interface DeployTargetMeta {
-  id: DeployTarget;
-  label: string;
-  description: string;
-  needsEndpoint: boolean;
-  endpointPlaceholder?: string;
-}
+export interface MobileTestTargetMeta { id: MobileTestTarget; label: string; description: string; needsEndpoint: boolean; endpointPlaceholder?: string; }
+export interface DeployTargetMeta { id: DeployTarget; label: string; description: string; needsEndpoint: boolean; endpointPlaceholder?: string; }
 
 export interface MetaPayload {
-  stages: {
-    id: StageId;
-    order: number;
-    label: string;
-    description: string;
-  }[];
+  stages: { id: StageId; order: number; label: string; description: string }[];
   profiles: ProfileMeta[];
   runners: RunnerInfo[];
   dockerAvailable: boolean;
@@ -85,45 +37,11 @@ export interface MetaPayload {
     interactionPatterns?: readonly InteractionDesignEntry[];
   };
   frameworkCatalog?: {
-    frontend: {
-      id: string;
-      name: string;
-      shortName: string;
-      tagline: string;
-      bestFor: string;
-      moduleLayout: string;
-    }[];
-    backend: {
-      id: string;
-      name: string;
-      shortName: string;
-      tagline: string;
-      bestFor: string;
-      moduleLayout: string;
-    }[];
-    database: {
-      id: string;
-      name: string;
-      shortName: string;
-      tagline: string;
-    }[];
-    uiLibraries?: {
-      id: string;
-      name: string;
-      shortName: string;
-      tagline: string;
-      bestFor: string;
-      usesBuiltinUiKit: boolean;
-    }[];
-    cssLibraries?: {
-      id: string;
-      name: string;
-      shortName: string;
-      githubRepo: string;
-      tagline: string;
-      bestFor: string;
-      requiresBuild: boolean;
-    }[];
+    frontend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string }[];
+    backend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string }[];
+    database: { id: string; name: string; shortName: string; tagline: string }[];
+    uiLibraries?: { id: string; name: string; shortName: string; tagline: string; bestFor: string; usesBuiltinUiKit: boolean }[];
+    cssLibraries?: { id: string; name: string; shortName: string; githubRepo: string; tagline: string; bestFor: string; requiresBuild: boolean }[];
   };
   queue: QueueStatus;
   teamAuthActive: boolean;
@@ -137,589 +55,146 @@ export interface AuthStatePayload {
   user: AuthenticatedActor | null;
 }
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+type RunnerSettingsResp = { configs: RunnerConfigSummary[]; runners: RunnerInfo[]; detectedOllamaModels: string[] };
+type DesignKind = 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md';
+type ProjectDesignResp<S = DesignSpec | null> = {
+  designMode: DesignMode; designSpec: S; hasDesignPrototype: boolean; hasFigmaSvg: boolean;
+  hasFigmaTokens: boolean; hasDesignTokensCss: boolean; designRefs: DesignReferenceAsset[];
+};
+
+const enc = encodeURIComponent;
+const withQs = (base: string, entries: Record<string, string | number | boolean | null | undefined>) => {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(entries)) {
+    if (v === undefined || v === null || v === false || v === '') continue;
+    qs.set(k, v === true ? '1' : String(v));
+  }
+  const s = qs.toString();
+  return s ? `${base}?${s}` : base;
+};
 
 async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('当前处于离线断网状态，请恢复网络连接后重试');
-  }
-
-  const timeoutMs = init?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('当前处于离线断网状态，请恢复网络连接后重试');
+  const timeoutMs = init?.timeoutMs ?? 15_000;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = init?.signal
-    ? AbortSignal.any([init.signal, timeoutSignal])
-    : timeoutSignal;
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
 
   let res: Response;
   try {
     res = await fetch(path, {
-      credentials: 'same-origin',
-      ...init,
-      headers: {
-        'content-type': 'application/json',
-        'x-forgeflow-request': '1',
-        ...(init?.headers ?? {}),
-      },
-      signal,
+      credentials: 'same-origin', ...init, signal,
+      headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1', ...(init?.headers ?? {}) },
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'TimeoutError') {
-      throw new Error(`网络请求超时（>${Math.round(timeoutMs / 1000)}s），弱网环境下请稍后重试`, {
-        cause: err,
-      });
-    }
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      throw new Error('网络连接已中断，请检查网络后重试', { cause: err });
-    }
-    throw new Error(
-      err instanceof Error ? `网络异常：${err.message}` : '网络请求失败，请检查服务连接',
-      { cause: err }
-    );
+    if (err instanceof DOMException && err.name === 'TimeoutError') throw new Error(`网络请求超时（>${Math.round(timeoutMs / 1000)}s），弱网环境下请稍后重试`, { cause: err });
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('网络连接已中断，请检查网络后重试', { cause: err });
+    throw new Error(err instanceof Error ? `网络异常：${err.message}` : '网络请求失败，请检查服务连接', { cause: err });
   }
 
   let data: (T & { error?: string }) | null = null;
-  try {
-    data = (await res.json()) as T & { error?: string };
-  } catch {
-    if (!res.ok) {
-      throw new Error(`服务响应异常 (${res.status})`);
-    }
-    return {} as T;
-  }
-
-  if (!res.ok) {
-    throw new Error(data.error ?? `请求失败 (${res.status})`);
-  }
+  try { data = (await res.json()) as T & { error?: string }; }
+  catch { if (!res.ok) throw new Error(`服务响应异常 (${res.status})`); return {} as T; }
+  if (!res.ok) throw new Error(data.error ?? `请求失败 (${res.status})`);
   return data;
 }
 
+const post = <T>(p: string, body?: unknown, timeoutMs?: number) =>
+  request<T>(p, { method: 'POST', ...(body !== undefined ? { body: JSON.stringify(body) } : {}), timeoutMs });
+const put = <T>(p: string, body: unknown) => request<T>(p, { method: 'PUT', body: JSON.stringify(body) });
+const patch = <T>(p: string, body: unknown) => request<T>(p, { method: 'PATCH', body: JSON.stringify(body) });
+const del = <T>(p: string) => request<T>(p, { method: 'DELETE' });
+async function fetchText(url: string, errPrefix: string): Promise<string> {
+  const res = await fetch(url, { credentials: 'same-origin', headers: { 'x-forgeflow-request': '1' } });
+  if (!res.ok) throw new Error(`${errPrefix} (${res.status})`);
+  return res.text();
+}
+
 export const api = {
-  getAuthMe(): Promise<AuthStatePayload> {
-    return request<AuthStatePayload>('/api/auth/me');
-  },
+  getAuthMe: () => request<AuthStatePayload>('/api/auth/me'),
+  bootstrapAdmin: (p: { username: string; displayName: string; password: string; bootstrapToken?: string }) => post<{ user: UserRecord; token: string }>('/api/auth/bootstrap', p),
+  login: (username: string, password: string) => post<{ user: UserRecord; token: string }>('/api/auth/login', { username, password }),
+  logout: () => post<{ ok: boolean }>('/api/auth/logout'),
+  listUsers: () => request<{ users: UserRecord[] }>('/api/users'),
+  createUser: (p: { username: string; displayName: string; password: string; role: UserRole }) => post<{ user: UserRecord }>('/api/users', p),
+  updateUser: (id: string, p: { role?: UserRole; password?: string }) => patch<{ user: UserRecord }>(`/api/users/${enc(id)}`, p),
+  deleteUser: (id: string) => del<{ deleted: boolean }>(`/api/users/${enc(id)}`),
+  listApiTokens: () => request<{ tokens: ApiTokenSummary[] }>('/api/auth/tokens'),
+  createApiToken: (name: string) => post<{ token: string; summary: ApiTokenSummary }>('/api/auth/tokens', { name }),
+  revokeApiToken: (id: string) => del<{ revoked: boolean }>(`/api/auth/tokens/${enc(id)}`),
 
-  bootstrapAdmin(payload: {
-    username: string;
-    displayName: string;
-    password: string;
-    bootstrapToken?: string;
-  }): Promise<{ user: UserRecord; token: string }> {
-    return request('/api/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) });
-  },
+  getMeta: () => request<MetaPayload>('/api/meta'),
+  getRunnerSettings: () => request<RunnerSettingsResp>('/api/settings/runners'),
+  saveRunnerSetting: (p: { runnerId: string; apiKey?: string | null; clearApiKey?: boolean; baseUrl?: string | null; model?: string | null; enabled?: boolean }) => put<RunnerSettingsResp>('/api/settings/runners', p),
+  resetRunnerSetting: (id: string) => del<RunnerSettingsResp>(`/api/settings/runners/${enc(id)}`),
+  probeOllama: (baseUrl?: string | null) => post<{ probe: { reachable: boolean; baseUrl: string; models: string[]; error?: string } } & RunnerSettingsResp>('/api/settings/runners/ollama-probe', { baseUrl }),
+  testRunnerConnection: (p: { runnerId: string; apiKey?: string | null; baseUrl?: string | null; model?: string | null }) =>
+    post<{ result: { ok: boolean; runnerId: string; vendor: string; protocol: string; endpointUrl: string; model: string; latencyMs: number; replySnippet?: string; error?: string } }>('/api/settings/runners/test', p, 30_000),
 
-  login(username: string, password: string): Promise<{ user: UserRecord; token: string }> {
-    return request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    });
-  },
+  listProjects: () => request<{ projects: ProjectRecord[] }>('/api/projects'),
+  createProject: (input: CreateProjectInput & { autoStart?: boolean }) => post<{ project: ProjectRecord; run: RunRecord | null }>('/api/projects', input, 30_000),
+  updateProject: (id: string, p: UpdateProjectInput) => patch<{ project: ProjectRecord }>(`/api/projects/${enc(id)}`, p),
+  deleteProject: (id: string) => del<{ deleted: boolean }>(`/api/projects/${enc(id)}`),
 
-  logout(): Promise<{ ok: boolean }> {
-    return request('/api/auth/logout', { method: 'POST' });
-  },
+  startRun: (projectId: string, changeRequest?: string) => post<{ run: RunRecord }>(`/api/projects/${enc(projectId)}/runs`, { changeRequest }),
+  resumeRun: (runId: string) => post<{ run: RunRecord }>(`/api/runs/${enc(runId)}/resume`),
+  cancelRun: (runId: string, reason?: string) => post<{ run: RunRecord }>(`/api/runs/${enc(runId)}/cancel`, { reason }),
+  getRunDetail: (runId: string) => request<RunDetail>(`/api/runs/${enc(runId)}`),
+  getRunLogs: (runId: string) => request<{ logs: LiveLogEntry[] }>(`/api/runs/${enc(runId)}/logs`),
+  getWorkspaceFile: (runId: string, relPath: string) => request<{ path: string; content: string }>(`/api/runs/${enc(runId)}/file?path=${enc(relPath)}`),
+  getLogsDownloadUrl: (runId: string) => `/api/runs/${enc(runId)}/logs/download`,
+  getExportUrl: (runId: string) => `/api/runs/${enc(runId)}/export`,
+  getDownloadUrl: (runId: string) => `/api/runs/${enc(runId)}/download`,
+  getTerminalExportUrl: (runId: string) => `/api/runs/${enc(runId)}/export-terminal`,
+  getScreenshotUrl: (runId: string, filename: string) => `/api/runs/${enc(runId)}/screenshots/${enc(filename)}`,
 
-  listUsers(): Promise<{ users: UserRecord[] }> {
-    return request('/api/users');
-  },
+  saveSecret: (projectId: string, key: string, value: string) => post<{ keys: string[] }>(`/api/projects/${enc(projectId)}/secrets`, { key, value }),
+  deleteSecret: (projectId: string, key: string) => del<{ keys: string[] }>(`/api/projects/${enc(projectId)}/secrets/${enc(key)}`),
+  resolveGate: (gateId: string, action: GateAction, note?: string) => post<{ gate: GateRecord }>(`/api/gates/${enc(gateId)}/resolve`, { action, note }),
 
-  createUser(payload: {
-    username: string;
-    displayName: string;
-    password: string;
-    role: UserRole;
-  }): Promise<{ user: UserRecord }> {
-    return request('/api/users', { method: 'POST', body: JSON.stringify(payload) });
-  },
+  rollbackProject: (projectId: string, p: { targetTag?: string; reason?: string; incidentId?: string }) =>
+    post<{ rolledBackTo: string; commitSha: string | null; pushed: boolean; redeployed: boolean; deployDetail: string }>(`/api/projects/${enc(projectId)}/rollback`, p),
+  probeProduction: (projectId: string) => post<{ watchdogStatus: WatchdogProjectStatus }>(`/api/projects/${enc(projectId)}/probe`),
+  reportIncident: (projectId: string, p: { title: string; errorDetail: string; severity: IncidentSeverity; autoRollback?: boolean; autoHotfix?: boolean }) =>
+    post<{ incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null }>(`/api/projects/${enc(projectId)}/incidents`, p),
+  startHotfix: (incidentId: string) => post<{ incident: IncidentRecord; run: RunRecord }>(`/api/incidents/${enc(incidentId)}/hotfix`),
+  resolveIncident: (incidentId: string, note?: string) => post<{ incident: IncidentRecord }>(`/api/incidents/${enc(incidentId)}/resolve`, { note }),
 
-  updateUser(
-    userId: string,
-    payload: { role?: UserRole; password?: string }
-  ): Promise<{ user: UserRecord }> {
-    return request(`/api/users/${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
-  },
+  startPreview: (runId: string) => post<{ preview: LivePreviewInfo }>(`/api/runs/${enc(runId)}/preview/start`),
+  stopPreview: (runId: string) => post<{ stopped: boolean }>(`/api/runs/${enc(runId)}/preview/stop`),
 
-  deleteUser(userId: string): Promise<{ deleted: boolean }> {
-    return request(`/api/users/${encodeURIComponent(userId)}`, {
-      method: 'DELETE',
-    });
-  },
+  addLesson: (projectId: string, p: { category?: LessonCategory; title: string; rule: string }) => post<{ lesson: LessonRecord; lessons: LessonRecord[] }>(`/api/projects/${enc(projectId)}/lessons`, p),
+  deleteLesson: (projectId: string, lessonId: string) => del<{ deleted: boolean; lessons: LessonRecord[] }>(`/api/projects/${enc(projectId)}/lessons/${enc(lessonId)}`),
+  upsertFlag: (projectId: string, p: { key: string; enabled: boolean; rolloutPercent?: number; description?: string }) => post<{ flags: FeatureFlagRecord[] }>(`/api/projects/${enc(projectId)}/flags`, p),
+  deleteFlag: (projectId: string, key: string) => del<{ flags: FeatureFlagRecord[] }>(`/api/projects/${enc(projectId)}/flags/${enc(key)}`),
 
-  listApiTokens(): Promise<{ tokens: ApiTokenSummary[] }> {
-    return request('/api/auth/tokens');
-  },
+  getProjectDesign: (projectId: string) => request<ProjectDesignResp>(`/api/projects/${enc(projectId)}/design`),
+  updateProjectDesign: (projectId: string, p: DesignUploadInput) => post<ProjectDesignResp<DesignSpec>>(`/api/projects/${enc(projectId)}/design`, p, 30_000),
+  projectDesignArtifactUrl: (projectId: string, kind: DesignKind, opts?: { rev?: string | number | null; download?: boolean; raw?: boolean }) =>
+    withQs(`/api/projects/${enc(projectId)}/design/artifacts/${enc(kind)}`, { v: opts?.rev, download: opts?.download, raw: opts?.raw }),
+  fetchProjectDesignArtifactText: (projectId: string, kind: DesignKind, opts?: { raw?: boolean }) =>
+    fetchText(api.projectDesignArtifactUrl(projectId, kind, { raw: opts?.raw, rev: Date.now() }), '读取设计稿产物失败'),
+  projectDesignRefUrl: (projectId: string, filename: string) => `/api/projects/${enc(projectId)}/design-refs/${enc(filename)}`,
 
-  createApiToken(name: string): Promise<{ token: string; summary: ApiTokenSummary }> {
-    return request('/api/auth/tokens', {
-      method: 'POST',
-      body: JSON.stringify({ name }),
-    });
-  },
+  designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean) =>
+    withQs(`/api/runs/${enc(runId)}/design-prototype`, { direction: directionId, v: rev, download }),
+  designFigmaSvgUrl: (runId: string, opts?: { directionId?: string | null; rev?: string | number | null; download?: boolean }) =>
+    withQs(`/api/runs/${enc(runId)}/design-figma.svg`, { direction: opts?.directionId, v: opts?.rev, download: opts?.download }),
+  designFigmaTokensUrl: (runId: string, download = true) => withQs(`/api/runs/${enc(runId)}/design-tokens.figma.json`, { download }),
+  fetchDesignFigmaSvgText: (runId: string, directionId?: string | null) =>
+    fetchText(api.designFigmaSvgUrl(runId, { directionId, rev: Date.now() }), '导出 Figma SVG 失败'),
+  selectDesignDirection: (runId: string, p: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }) =>
+    post<{ designSpec: DesignSpec }>(`/api/runs/${enc(runId)}/design-direction`, p),
+  designRefUrl: (runId: string, filename: string) => `/api/runs/${enc(runId)}/design-refs/${enc(filename)}`,
 
-  revokeApiToken(tokenId: string): Promise<{ revoked: boolean }> {
-    return request(`/api/auth/tokens/${encodeURIComponent(tokenId)}`, {
-      method: 'DELETE',
-    });
-  },
-
-  getMeta(): Promise<MetaPayload> {
-    return request<MetaPayload>('/api/meta');
-  },
-
-  getRunnerSettings(): Promise<{
-    configs: RunnerConfigSummary[];
-    runners: RunnerInfo[];
-    detectedOllamaModels: string[];
-  }> {
-    return request('/api/settings/runners');
-  },
-
-  saveRunnerSetting(payload: {
-    runnerId: string;
-    apiKey?: string | null;
-    clearApiKey?: boolean;
-    baseUrl?: string | null;
-    model?: string | null;
-    enabled?: boolean;
-  }): Promise<{
-    configs: RunnerConfigSummary[];
-    runners: RunnerInfo[];
-    detectedOllamaModels: string[];
-  }> {
-    return request('/api/settings/runners', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  resetRunnerSetting(runnerId: string): Promise<{
-    configs: RunnerConfigSummary[];
-    runners: RunnerInfo[];
-    detectedOllamaModels: string[];
-  }> {
-    return request(`/api/settings/runners/${encodeURIComponent(runnerId)}`, {
-      method: 'DELETE',
-    });
-  },
-
-  probeOllama(baseUrl?: string | null): Promise<{
-    probe: { reachable: boolean; baseUrl: string; models: string[]; error?: string };
-    configs: RunnerConfigSummary[];
-    runners: RunnerInfo[];
-    detectedOllamaModels: string[];
-  }> {
-    return request('/api/settings/runners/ollama-probe', {
-      method: 'POST',
-      body: JSON.stringify({ baseUrl }),
-    });
-  },
-
-  testRunnerConnection(payload: {
-    runnerId: string;
-    apiKey?: string | null;
-    baseUrl?: string | null;
-    model?: string | null;
-  }): Promise<{
-    result: {
-      ok: boolean;
-      runnerId: string;
-      vendor: string;
-      protocol: string;
-      endpointUrl: string;
-      model: string;
-      latencyMs: number;
-      replySnippet?: string;
-      error?: string;
-    };
-  }> {
-    return request('/api/settings/runners/test', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-      timeoutMs: 30_000,
-    });
-  },
-
-  listProjects(): Promise<{ projects: ProjectRecord[] }> {
-    return request<{ projects: ProjectRecord[] }>('/api/projects');
-  },
-
-  createProject(
-    input: CreateProjectInput & { autoStart?: boolean }
-  ): Promise<{ project: ProjectRecord; run: RunRecord | null }> {
-    return request('/api/projects', {
-      method: 'POST',
-      body: JSON.stringify(input),
-      timeoutMs: 30_000,
-    });
-  },
-
-  updateProject(
-    projectId: string,
-    patch: UpdateProjectInput
-  ): Promise<{ project: ProjectRecord }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
-  },
-
-  deleteProject(projectId: string): Promise<{ deleted: boolean }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}`, {
-      method: 'DELETE',
-    });
-  },
-
-  startRun(projectId: string, changeRequest?: string): Promise<{ run: RunRecord }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/runs`, {
-      method: 'POST',
-      body: JSON.stringify({ changeRequest }),
-    });
-  },
-
-  resumeRun(runId: string): Promise<{ run: RunRecord }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/resume`, {
-      method: 'POST',
-    });
-  },
-
-  cancelRun(runId: string, reason?: string): Promise<{ run: RunRecord }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
-      method: 'POST',
-      body: JSON.stringify({ reason }),
-    });
-  },
-
-  getRunDetail(runId: string): Promise<RunDetail> {
-    return request<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`);
-  },
-
-  getRunLogs(runId: string): Promise<{ logs: LiveLogEntry[] }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/logs`);
-  },
-
-  getLogsDownloadUrl(runId: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/logs/download`;
-  },
-
-  getWorkspaceFile(runId: string, relPath: string): Promise<{ path: string; content: string }> {
-    return request(
-      `/api/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(relPath)}`
-    );
-  },
-
-  getExportUrl(runId: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/export`;
-  },
-
-  getDownloadUrl(runId: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/download`;
-  },
-
-  getTerminalExportUrl(runId: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/export-terminal`;
-  },
-
-  getScreenshotUrl(runId: string, filename: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/screenshots/${encodeURIComponent(filename)}`;
-  },
-
-  saveSecret(projectId: string, key: string, value: string): Promise<{ keys: string[] }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/secrets`, {
-      method: 'POST',
-      body: JSON.stringify({ key, value }),
-    });
-  },
-
-  deleteSecret(projectId: string, key: string): Promise<{ keys: string[] }> {
-    return request(
-      `/api/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(key)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  resolveGate(
-    gateId: string,
-    action: GateAction,
-    note?: string
-  ): Promise<{ gate: GateRecord }> {
-    return request(`/api/gates/${encodeURIComponent(gateId)}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ action, note }),
-    });
-  },
-
-  rollbackProject(
-    projectId: string,
-    payload: { targetTag?: string; reason?: string; incidentId?: string }
-  ): Promise<{
-    rolledBackTo: string;
-    commitSha: string | null;
-    pushed: boolean;
-    redeployed: boolean;
-    deployDetail: string;
-  }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  probeProduction(projectId: string): Promise<{ watchdogStatus: WatchdogProjectStatus }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/probe`, {
-      method: 'POST',
-    });
-  },
-
-  reportIncident(
-    projectId: string,
-    payload: {
-      title: string;
-      errorDetail: string;
-      severity: IncidentSeverity;
-      autoRollback?: boolean;
-      autoHotfix?: boolean;
-    }
-  ): Promise<{ incident: IncidentRecord; rollbackTag: string | null; hotfixRun: RunRecord | null }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/incidents`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  startHotfix(incidentId: string): Promise<{ incident: IncidentRecord; run: RunRecord }> {
-    return request(`/api/incidents/${encodeURIComponent(incidentId)}/hotfix`, {
-      method: 'POST',
-    });
-  },
-
-  resolveIncident(incidentId: string, note?: string): Promise<{ incident: IncidentRecord }> {
-    return request(`/api/incidents/${encodeURIComponent(incidentId)}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ note }),
-    });
-  },
-
-  startPreview(runId: string): Promise<{ preview: LivePreviewInfo }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/preview/start`, {
-      method: 'POST',
-    });
-  },
-
-  stopPreview(runId: string): Promise<{ stopped: boolean }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/preview/stop`, {
-      method: 'POST',
-    });
-  },
-
-  addLesson(
-    projectId: string,
-    payload: { category?: LessonCategory; title: string; rule: string }
-  ): Promise<{ lesson: LessonRecord; lessons: LessonRecord[] }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/lessons`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  deleteLesson(
-    projectId: string,
-    lessonId: string
-  ): Promise<{ deleted: boolean; lessons: LessonRecord[] }> {
-    return request(
-      `/api/projects/${encodeURIComponent(projectId)}/lessons/${encodeURIComponent(lessonId)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  upsertFlag(
-    projectId: string,
-    payload: { key: string; enabled: boolean; rolloutPercent?: number; description?: string }
-  ): Promise<{ flags: FeatureFlagRecord[] }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/flags`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  deleteFlag(projectId: string, key: string): Promise<{ flags: FeatureFlagRecord[] }> {
-    return request(
-      `/api/projects/${encodeURIComponent(projectId)}/flags/${encodeURIComponent(key)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  getProjectDesign(projectId: string): Promise<{
-    designMode: DesignMode;
-    designSpec: DesignSpec | null;
-    hasDesignPrototype: boolean;
-    hasFigmaSvg: boolean;
-    hasFigmaTokens: boolean;
-    hasDesignTokensCss: boolean;
-    designRefs: DesignReferenceAsset[];
-  }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/design`);
-  },
-
-  updateProjectDesign(
-    projectId: string,
-    payload: DesignUploadInput
-  ): Promise<{
-    designMode: DesignMode;
-    designSpec: DesignSpec;
-    hasDesignPrototype: boolean;
-    hasFigmaSvg: boolean;
-    hasFigmaTokens: boolean;
-    hasDesignTokensCss: boolean;
-    designRefs: DesignReferenceAsset[];
-  }> {
-    return request(`/api/projects/${encodeURIComponent(projectId)}/design`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-      timeoutMs: 30_000,
-    });
-  },
-
-  projectDesignArtifactUrl(
-    projectId: string,
-    kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md',
-    options?: { rev?: string | number | null; download?: boolean; raw?: boolean }
-  ): string {
-    const base = `/api/projects/${encodeURIComponent(projectId)}/design/artifacts/${encodeURIComponent(kind)}`;
-    const params = new URLSearchParams();
-    if (options?.rev !== undefined && options?.rev !== null && options?.rev !== '') {
-      params.set('v', String(options.rev));
-    }
-    if (options?.download) params.set('download', '1');
-    if (options?.raw) params.set('raw', '1');
-    const qs = params.toString();
-    return qs ? `${base}?${qs}` : base;
-  },
-
-  async fetchProjectDesignArtifactText(
-    projectId: string,
-    kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md',
-    options?: { raw?: boolean }
-  ): Promise<string> {
-    const url = api.projectDesignArtifactUrl(projectId, kind, {
-      raw: options?.raw,
-      rev: Date.now(),
-    });
-    const res = await fetch(url, {
-      credentials: 'same-origin',
-      headers: { 'x-forgeflow-request': '1' },
-    });
-    if (!res.ok) {
-      throw new Error(`读取设计稿产物失败 (${res.status})`);
-    }
-    return res.text();
-  },
-
-  projectDesignRefUrl(projectId: string, filename: string): string {
-    return `/api/projects/${encodeURIComponent(projectId)}/design-refs/${encodeURIComponent(filename)}`;
-  },
-
-  designPrototypeUrl(
-    runId: string,
-    directionId?: string | null,
-    rev?: string | number | null,
-    download?: boolean
-  ): string {
-    const base = `/api/runs/${encodeURIComponent(runId)}/design-prototype`;
-    const params = new URLSearchParams();
-    if (directionId) params.set('direction', directionId);
-    if (rev !== undefined && rev !== null && rev !== '') params.set('v', String(rev));
-    if (download) params.set('download', '1');
-    const qs = params.toString();
-    return qs ? `${base}?${qs}` : base;
-  },
-
-  designFigmaSvgUrl(
-    runId: string,
-    options?: { directionId?: string | null; rev?: string | number | null; download?: boolean }
-  ): string {
-    const base = `/api/runs/${encodeURIComponent(runId)}/design-figma.svg`;
-    const params = new URLSearchParams();
-    if (options?.directionId) params.set('direction', options.directionId);
-    if (options?.rev !== undefined && options?.rev !== null && options?.rev !== '') {
-      params.set('v', String(options.rev));
-    }
-    if (options?.download) params.set('download', '1');
-    const qs = params.toString();
-    return qs ? `${base}?${qs}` : base;
-  },
-
-  designFigmaTokensUrl(runId: string, download = true): string {
-    const base = `/api/runs/${encodeURIComponent(runId)}/design-tokens.figma.json`;
-    return download ? `${base}?download=1` : base;
-  },
-
-  async fetchDesignFigmaSvgText(runId: string, directionId?: string | null): Promise<string> {
-    const url = api.designFigmaSvgUrl(runId, { directionId, rev: Date.now() });
-    const res = await fetch(url, {
-      credentials: 'same-origin',
-      headers: { 'x-forgeflow-request': '1' },
-    });
-    if (!res.ok) {
-      throw new Error(`导出 Figma SVG 失败 (${res.status})`);
-    }
-    return res.text();
-  },
-
-  selectDesignDirection(
-    runId: string,
-    payload: {
-      directionId?: string;
-      topology?: string;
-      aestheticElementIds?: string[];
-      motionPresetId?: string;
-    }
-  ): Promise<{ designSpec: DesignSpec }> {
-    return request(`/api/runs/${encodeURIComponent(runId)}/design-direction`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  designRefUrl(runId: string, filename: string): string {
-    return `/api/runs/${encodeURIComponent(runId)}/design-refs/${encodeURIComponent(filename)}`;
-  },
-
-  subscribeEvents(
-    onEvent: (event: PipelineStreamEvent) => void,
-    onConnectionChange?: (connected: boolean, reconnected: boolean) => void
-  ): () => void {
+  subscribeEvents(onEvent: (event: PipelineStreamEvent) => void, onConnectionChange?: (connected: boolean, reconnected: boolean) => void): () => void {
     const es = new EventSource('/api/events', { withCredentials: true });
     let hadDisconnect = false;
-
-    const pipelineListener = (ev: MessageEvent) => {
-      try {
-        onEvent(JSON.parse(ev.data) as PipelineStreamEvent);
-      } catch {
-        // Ignore malformed frame
-      }
-    };
-
-    const connectedListener = () => {
-      onConnectionChange?.(true, hadDisconnect);
-      hadDisconnect = false;
-    };
-
-    const errorListener = () => {
-      hadDisconnect = true;
-      onConnectionChange?.(false, false);
-    };
-
-    es.addEventListener('pipeline', pipelineListener);
-    es.addEventListener('connected', connectedListener);
-    es.addEventListener('error', errorListener);
-
-    return () => {
-      es.removeEventListener('pipeline', pipelineListener);
-      es.removeEventListener('connected', connectedListener);
-      es.removeEventListener('error', errorListener);
-      es.close();
-    };
+    const onPipeline = (ev: MessageEvent) => { try { onEvent(JSON.parse(ev.data) as PipelineStreamEvent); } catch { /* ignore */ } };
+    const onConnected = () => { onConnectionChange?.(true, hadDisconnect); hadDisconnect = false; };
+    const onError = () => { hadDisconnect = true; onConnectionChange?.(false, false); };
+    es.addEventListener('pipeline', onPipeline);
+    es.addEventListener('connected', onConnected);
+    es.addEventListener('error', onError);
+    return () => { es.removeEventListener('pipeline', onPipeline); es.removeEventListener('connected', onConnected); es.removeEventListener('error', onError); es.close(); };
   },
 };

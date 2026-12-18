@@ -396,19 +396,19 @@ export async function runRealWebBrowserChecks(
       const marker = 'RealChromeCDP-Verified-Item';
       let interactive = { mode: 'form' as 'form' | 'interactive-spa', submitted: false, renderedInDom: false };
       try {
-        interactive = await page.evaluate(async (m: string) => {
-          const vis = (el: Element | null) => {
-            if (!el || (el as HTMLElement).hidden || el.closest('[hidden]')) return false;
+        interactive = await page.evaluate(`(async (m) => {
+          const vis = (el) => {
+            if (!el || el.hidden || el.closest('[hidden]')) return false;
             const st = getComputedStyle(el); if (st.display === 'none' || st.visibility === 'hidden') return false;
             const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
           };
           const form = Array.from(document.querySelectorAll('form')).find(vis);
-          const input = form ? Array.from(form.querySelectorAll('input[type="text"],input[type="email"],input[type="search"],input[type="url"],input[type="tel"],input[type="number"],input:not([type]),textarea')).find(vis) as HTMLInputElement | undefined : undefined;
-          const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(vis) as HTMLElement | undefined : undefined;
+          const input = form ? Array.from(form.querySelectorAll('input[type="text"],input[type="email"],input[type="search"],input[type="url"],input[type="tel"],input[type="number"],input:not([type]),textarea')).find(vis) : undefined;
+          const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(vis) : undefined;
           if (!form || !input || !btn) {
             const ctrls = Array.from(document.querySelectorAll('button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),summary,[role="button"],[role="tab"]')).filter(vis);
             const ok = ctrls.length > 0 && ((document.querySelector('h1')?.textContent?.trim() || '').length > 0 || (document.body?.innerText || '').trim().length > 20);
-            return { mode: 'interactive-spa' as const, submitted: ok, renderedInDom: ok };
+            return { mode: 'interactive-spa', submitted: ok, renderedInDom: ok };
           }
           const t = (input.getAttribute('type') || 'text').toLowerCase();
           const val = t === 'email' ? 'verify-cdp@example.com' : t === 'number' ? '128' : t === 'url' ? 'https://example.com' : m;
@@ -420,12 +420,12 @@ export async function runRealWebBrowserChecks(
           while (Date.now() < end) {
             const body = document.body.innerText || '', liveNow = live(), lenNow = (document.querySelector('main') || document.body)?.innerText?.length || 0;
             if (body.includes(val) || (liveNow && liveNow !== live0) || (t === 'search' && lenNow !== len0)) {
-              return { mode: 'form' as const, submitted: true, renderedInDom: true };
+              return { mode: 'form', submitted: true, renderedInDom: true };
             }
             await new Promise((r) => setTimeout(r, 60));
           }
-          return { mode: 'form' as const, submitted: true, renderedInDom: false };
-        }, marker);
+          return { mode: 'form', submitted: true, renderedInDom: false };
+        })(${JSON.stringify(marker)})`) as { mode: 'form' | 'interactive-spa'; submitted: boolean; renderedInDom: boolean };
       } catch { /* non-SPA form reload */ }
 
       const pipeDir = path.join(workspacePath, '.pipeline');
@@ -434,7 +434,7 @@ export async function runRealWebBrowserChecks(
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(100);
-      const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 4);
+      const mobileOverflow = await page.evaluate('document.documentElement.scrollWidth > window.innerWidth + 4') as boolean;
       await page.screenshot({ path: path.join(pipeDir, 'web-mobile-screenshot.png') });
 
       const browserPassed = interactive.submitted && interactive.renderedInDom && consoleErrors.length === 0 && pageExceptions.length === 0 && !mobileOverflow;
@@ -451,16 +451,16 @@ export async function runRealWebBrowserChecks(
       const tOff = performance.now();
       offlinePhase = true;
       await context.setOffline(true);
-      const offlineState = await page.evaluate(async () => {
+      const offlineState = await page.evaluate(`(async () => {
         window.dispatchEvent(new Event('offline'));
-        const vis = (el: Element | null) => { if (!el || (el as HTMLElement).hidden || el.closest('[hidden]')) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; };
+        const vis = (el) => { if (!el || el.hidden || el.closest('[hidden]')) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; };
         const form = Array.from(document.querySelectorAll('form')).find(vis);
-        const input = form ? Array.from(form.querySelectorAll('input[type="text"],input[type="email"],input[type="search"],input[type="url"],input[type="tel"],input[type="number"],input:not([type]),textarea')).find(vis) as HTMLInputElement | undefined : undefined;
-        const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(vis) as HTMLButtonElement | undefined : undefined;
+        const input = form ? Array.from(form.querySelectorAll('input[type="text"],input[type="email"],input[type="search"],input[type="url"],input[type="tel"],input[type="number"],input:not([type]),textarea')).find(vis) : undefined;
+        const btn = form ? Array.from(form.querySelectorAll('button[type="submit"], button')).find(vis) : undefined;
         const notice = () => Array.from(document.querySelectorAll('[role="status"],[role="alert"],[aria-live],.toast')).map((n) => n.textContent?.trim() || '').filter(Boolean).join(' ');
         if (!form || !input || !btn) {
           await new Promise((r) => setTimeout(r, 80));
-          const locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => (b as HTMLButtonElement).disabled);
+          const locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => b.disabled);
           return { hasForm: false, statusText: notice() || '纯前端/本地状态在断网模式下保持可交互无锁死', buttonReenabled: !locked };
         }
         const t = (input.getAttribute('type') || 'text').toLowerCase();
@@ -473,7 +473,7 @@ export async function runRealWebBrowserChecks(
           await new Promise((r) => setTimeout(r, 60));
         }
         return { hasForm: true, statusText: notice(), buttonReenabled: !btn.disabled };
-      });
+      })()`) as { hasForm: boolean; statusText: string; buttonReenabled: boolean };
       await context.setOffline(false);
       offlinePhase = false;
 
