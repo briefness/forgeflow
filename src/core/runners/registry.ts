@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,9 +19,25 @@ function detectBinary(bin: string): string | null {
   } catch { return null; }
 }
 
-function readJsonSafe(p: string): Record<string, unknown> | null {
-  try { return fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>) : null; }
-  catch { return null; }
+const CLI_AUTH_CACHE_TTL_MS = 15_000;
+const claudeAuthCache = new Map<string, { loggedIn: boolean | null; checkedAt: number }>();
+
+function probeClaudeCliLoggedIn(binary: string): boolean | null {
+  const now = Date.now();
+  const cached = claudeAuthCache.get(binary);
+  if (cached && now - cached.checkedAt < CLI_AUTH_CACHE_TTL_MS) return cached.loggedIn;
+  let loggedIn: boolean | null = null;
+  try {
+    const proc = spawnSync(binary, ['auth', 'status'], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'pipe'] });
+    const raw = `${proc.stdout ?? ''}\n${proc.stderr ?? ''}`.trim();
+    const s = raw.indexOf('{'), e = raw.lastIndexOf('}');
+    if (s >= 0 && e > s) {
+      const parsed = JSON.parse(raw.slice(s, e + 1)) as { loggedIn?: unknown };
+      if (typeof parsed.loggedIn === 'boolean') loggedIn = parsed.loggedIn;
+    }
+  } catch { loggedIn = null; }
+  claudeAuthCache.set(binary, { loggedIn, checkedAt: now });
+  return loggedIn;
 }
 
 function buildCliReadiness(
@@ -29,33 +45,47 @@ function buildCliReadiness(
   bin: string | null,
   getRuntimeConfig?: (id: string) => RunnerRuntimeConfig | null
 ): CliRunnerReadiness {
-  if (!bin) return { available: false, detail: `未检测到 ${kind} CLI` };
-  const home = os.homedir();
+  if (!bin) return { available: false, detail: `未检测到本地命令：${kind}` };
   if (kind === 'claude') {
-    const apiCfg = getRuntimeConfig?.('api-anthropic');
-    const apiKey = apiCfg?.enabled && apiCfg.apiKey ? apiCfg.apiKey : process.env.ANTHROPIC_API_KEY;
-    const hasCreds = Boolean(apiKey || process.env.CLAUDE_CODE_OAUTH_TOKEN || fs.existsSync(path.join(home, '.claude/.credentials.json')) || fs.existsSync(path.join(home, '.claude.json')));
-    if (!hasCreds) return { available: false, detail: '已安装 claude CLI，但未登录（请运行 claude login 或配置 Anthropic API Key）' };
-    const settings = readJsonSafe(path.join(home, '.claude/settings.json'));
-    const hasHooks = Boolean(settings && typeof settings.hooks === 'object' && settings.hooks && Object.keys(settings.hooks as object).length > 0);
-    return {
-      available: true,
-      detail: hasHooks ? `已就绪 (${bin}) · 检测到用户级 hooks` : `已就绪 (${bin})`,
-      extraEnv: apiKey ? { ANTHROPIC_API_KEY: apiKey } : undefined,
-    };
+    if (process.env.ANTHROPIC_API_KEY?.trim()) return { available: true, detail: `已就绪（环境变量 ANTHROPIC_API_KEY · ${bin}）` };
+    const rt = getRuntimeConfig?.('api-anthropic');
+    if (rt?.enabled && rt.apiKey?.trim()) {
+      return {
+        available: true,
+        detail: `已就绪（复用控制台配置的 Anthropic API Key · ${bin}）`,
+        extraEnv: { ANTHROPIC_API_KEY: rt.apiKey.trim(), ...(rt.baseUrl?.trim() ? { ANTHROPIC_BASE_URL: rt.baseUrl.trim() } : {}) },
+      };
+    }
+    if (probeClaudeCliLoggedIn(bin) === false) {
+      return { available: false, detail: '检测到本机 claude 命令但尚未登录（请在终端运行 claude login，或在控制台配置 API Key / 本地 Ollama）' };
+    }
+    return { available: true, detail: `已登录就绪：${bin}` };
   }
   if (kind === 'codex') {
-    const apiCfg = getRuntimeConfig?.('api-openai');
-    const apiKey = apiCfg?.enabled && apiCfg.apiKey ? apiCfg.apiKey : process.env.OPENAI_API_KEY;
-    const hasCreds = Boolean(apiKey || readJsonSafe(path.join(home, '.codex/auth.json')));
-    if (!hasCreds) return { available: false, detail: '已安装 codex CLI，但未登录（请运行 codex login 或配置 OpenAI API Key）' };
-    return { available: true, detail: `已就绪 (${bin})`, extraEnv: apiKey ? { OPENAI_API_KEY: apiKey } : undefined };
+    if (process.env.OPENAI_API_KEY?.trim()) return { available: true, detail: `已就绪（环境变量 OPENAI_API_KEY · ${bin}）` };
+    const rt = getRuntimeConfig?.('api-openai');
+    if (rt?.enabled && rt.apiKey?.trim()) {
+      return {
+        available: true,
+        detail: `已就绪（复用控制台配置的 OpenAI 兼容 API Key · ${bin}）`,
+        extraEnv: { OPENAI_API_KEY: rt.apiKey.trim(), ...(rt.baseUrl?.trim() ? { OPENAI_BASE_URL: rt.baseUrl.trim() } : {}) },
+      };
+    }
+    if (!fs.existsSync(path.join(os.homedir(), '.codex', 'auth.json'))) {
+      return { available: false, detail: '检测到本机 codex 命令但尚未登录（请运行 codex login 或在控制台配置 OpenAI API Key）' };
+    }
+    return { available: true, detail: `已登录就绪：${bin}` };
   }
-  const apiCfg = getRuntimeConfig?.('api-gemini');
-  const apiKey = apiCfg?.enabled && apiCfg.apiKey ? apiCfg.apiKey : (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
-  const hasCreds = Boolean(apiKey || fs.existsSync(path.join(home, '.gemini/oauth_creds.json')));
-  if (!hasCreds) return { available: false, detail: '已安装 gemini CLI，但未登录（请运行 gemini 登录或配置 Gemini API Key）' };
-  return { available: true, detail: `已就绪 (${bin})`, extraEnv: apiKey ? { GEMINI_API_KEY: apiKey } : undefined };
+  if (process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()) return { available: true, detail: `已就绪（环境变量 GEMINI_API_KEY · ${bin}）` };
+  const rt = getRuntimeConfig?.('api-gemini');
+  if (rt?.enabled && rt.apiKey?.trim()) {
+    return { available: true, detail: `已就绪（复用控制台配置的 Gemini API Key · ${bin}）`, extraEnv: { GEMINI_API_KEY: rt.apiKey.trim() } };
+  }
+  const gemDir = path.join(os.homedir(), '.gemini');
+  if (!fs.existsSync(path.join(gemDir, 'oauth_creds.json')) && !fs.existsSync(path.join(gemDir, 'google_accounts.json'))) {
+    return { available: false, detail: '检测到本机 gemini 命令但尚未登录（请先在终端运行 gemini 登录，或在控制台配置 Gemini API Key）' };
+  }
+  return { available: true, detail: `已登录就绪：${bin}` };
 }
 
 const API_RUNNER_DEFS = [

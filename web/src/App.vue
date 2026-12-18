@@ -66,7 +66,8 @@ const designExportMenuRef = ref<HTMLElement | null>(null), artifactExportMenuRef
 const mobileSidebarOpen = ref(false), infoDrawerOpen = ref(false), showIterationBox = ref(false);
 const projectSearchQuery = ref(''), iterationChangeRequest = ref(''), newSecretKey = ref(''), newSecretValue = ref('');
 const submitting = ref(false), settingsSaving = ref(false), gateBusy = ref(false), actionBusy = ref(false), previewBusy = ref(false);
-const toastMessage = ref<string | null>(null), preferredRunnerId = ref<string | null>(null);
+const toastMessage = ref<string | null>(null);
+const preferredRunnerId = ref<string | null>(typeof localStorage !== 'undefined' ? localStorage.getItem('ff-preferred-runner') : null);
 const sseConnected = ref(false), sseDisconnected = ref(false);
 const browserOnline = ref(typeof navigator !== 'undefined' ? navigator.onLine : true);
 const liveClockMs = ref(Date.now());
@@ -277,9 +278,25 @@ function cycleThemePreference() {
   showToast(`外观已切换为「${next === 'dark' ? '暗黑' : next === 'light' ? '浅色' : '跟随系统'}」模式`);
 }
 
-function handleRunnersUpdated(nextRunners: MetaPayload['runners'], savedId?: string) {
+async function handleRunnersUpdated(nextRunners: MetaPayload['runners'], savedId?: string) {
   if (meta.value) meta.value = { ...meta.value, runners: nextRunners };
-  if (savedId) preferredRunnerId.value = savedId;
+  if (!savedId) return;
+  preferredRunnerId.value = savedId;
+  try { localStorage.setItem('ff-preferred-runner', savedId); } catch { /* ignore */ }
+  const savedMeta = nextRunners.find((r) => r.id === savedId);
+  const proj = selectedProject.value;
+  const curRunner = nextRunners.find((r) => r.id === proj?.runnerId);
+  const shouldAdopt = Boolean(
+    proj && canWrite.value && savedMeta?.available && proj.runnerId !== savedId && !canCancel.value
+    && (!curRunner?.available || proj.runnerId === 'builtin-sandbox' || runDetail.value?.run.status === 'failed')
+  );
+  if (shouldAdopt && proj) {
+    try {
+      await api.updateProject(proj.id, { runnerId: savedId });
+      await refreshProjectsAndRun();
+      showToast(`已将当前项目引擎切换为「${savedMeta!.name}」，点击「断点续跑 / 重试续跑」即可使用`);
+    } catch { /* keep manual switch fallback */ }
+  }
 }
 function openDesignStudio(tab: DesignStudioTab = 'prototype') {
   designExportMenuOpen.value = false; artifactExportMenuOpen.value = false;

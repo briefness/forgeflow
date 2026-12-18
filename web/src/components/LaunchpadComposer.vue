@@ -45,7 +45,11 @@ const dragOver = ref(false);
 
 const activeRunner = computed(() => {
   const pref = props.preferredRunnerId && props.runners.find((r) => r.id === props.preferredRunnerId && r.available);
-  return pref || props.runners.find((r) => r.kind !== 'builtin' && r.available) || props.runners.find((r) => r.id === 'builtin-sandbox') || props.runners[0] || null;
+  return pref
+    || props.runners.find((r) => r.kind === 'api' && r.configSource === 'web-ui' && r.available)
+    || props.runners.find((r) => r.kind !== 'builtin' && r.available)
+    || props.runners.find((r) => r.id === 'builtin-sandbox')
+    || props.runners[0] || null;
 });
 const canSubmit = computed(() => props.canWrite && !props.submitting && prompt.value.trim().length >= 4);
 

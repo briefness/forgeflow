@@ -98,7 +98,9 @@ const inferredTargetType = computed<TargetType>(() => {
 function pickSmartDefaultRunnerId(): string {
   const pref = props.preferredRunnerId && props.runners.find((r) => r.id === props.preferredRunnerId && r.available);
   if (pref) return pref.id;
-  return props.runners.find((r) => r.kind !== 'builtin' && r.available)?.id ?? props.runners.find((r) => r.available)?.id ?? 'builtin-sandbox';
+  return props.runners.find((r) => r.kind === 'api' && r.configSource === 'web-ui' && r.available)?.id
+    ?? props.runners.find((r) => r.kind !== 'builtin' && r.available)?.id
+    ?? props.runners.find((r) => r.available)?.id ?? 'builtin-sandbox';
 }
 
 let cleanupValidation: (() => void) | null = null;
