@@ -1,26 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import type { Locator, Page } from 'playwright-core';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { redactSecrets } from './security.js';
-import {
-  inferTerminalFormFactor,
-  isMobileLikeTerminal,
-  type TerminalFormFactor,
-} from './profiles/terminal-standards.js';
-import {
-  detectBrowserToolchain,
-  launchIsolatedHeadlessChrome,
-  MinimalCdpClient,
-  waitForDebuggablePageTarget,
-  withBrowserSlot,
-} from './web-browser-verifier.js';
+import { inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from './profiles/terminal-standards.js';
+import { detectBrowserToolchain, withPlaywrightPage } from './web-browser-verifier.js';
 
 export type AcceptanceStep =
   | { action: 'goto'; path: string; note?: string }
   | { action: 'fill'; selector: string; value: string; note?: string }
-  | { action: 'select'; selector: string; value: string; note?: string }
-  | { action: 'select_option'; selector: string; value: string; note?: string }
+  | { action: 'select' | 'select_option'; selector: string; value: string; note?: string }
   | { action: 'click'; selector: string; note?: string }
   | { action: 'wait_for'; selector?: string; text?: string; timeoutMs?: number; note?: string }
   | { action: 'reload'; note?: string }
@@ -45,1050 +35,350 @@ export type AcceptanceStep =
     }
   | { action: 'screenshot'; name: string; note?: string };
 
-export interface ScenarioViewport {
-  width?: number;
-  height?: number;
-  deviceScaleFactor?: number;
-  isMobile?: boolean;
-  mobile?: boolean;
-}
-
-export interface AcceptanceScenario {
-  id: string;
-  title: string;
-  kind: 'browser' | 'api';
-  allowHttpError?: boolean;
-  viewport?: ScenarioViewport;
-  steps: AcceptanceStep[];
-}
-
-export interface AcceptanceScenarioSuite {
-  version: 1;
-  scenarios: AcceptanceScenario[];
-}
-
-export interface ScenarioStepTrace {
-  index: number;
-  action: AcceptanceStep['action'];
-  summary: string;
-  passed: boolean;
-  durationMs: number;
-  error?: string;
-}
-
-export interface FailedNetworkRecord {
-  method: string;
-  url: string;
-  status: number;
-  requestBody?: string | null;
-  responseBody?: string | null;
-}
-
-/**
- * In-page Playwright-style locator resolver supporting:
- *  - testid=foo -> [data-testid="foo"]
- *  - role=button[name="标记完成"] / role=link[name="返回列表"] / role=textbox[name="标题"]
- *  - text=提交 -> visible leaf/interactive element containing text
- *  - Standard CSS selectors (#id, .cls, etc.)
- * Also provides isActionable(el) checking visibility & enabled state.
- */
-const PLAYWRIGHT_LOCATOR_JS = `
-function ffResolve(sel) {
-  if (!sel) return null;
-  if (sel.startsWith('testid=')) {
-    return document.querySelector('[data-testid="' + sel.slice(7).replace(/"/g, '\\\\"') + '"]');
-  }
-  if (sel.startsWith('role=')) {
-    const m = sel.match(/^role=([a-z]+)(?:\\[name=(?:"([^"]+)"|'([^']+)'|([^\\]]+))\\])?$/i);
-    if (m) {
-      const role = m[1].toLowerCase();
-      const wanted = (m[2] || m[3] || m[4] || '').trim();
-      const tagMap = {
-        button: 'button, [role="button"], input[type="submit"], input[type="button"]',
-        link: 'a[href], [role="link"]',
-        textbox: 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]), textarea, [role="textbox"]',
-        heading: 'h1, h2, h3, h4, h5, h6, [role="heading"]',
-        checkbox: 'input[type="checkbox"], [role="checkbox"]',
-        combobox: 'select, [role="combobox"]',
-      };
-      const nodes = Array.from(document.querySelectorAll(tagMap[role] || ('[role="' + role + '"]')));
-      for (const node of nodes) {
-        if (!wanted) return node;
-        let label = node.getAttribute('aria-label') || node.textContent || '';
-        if (!label.trim() && node.id) {
-          const lbl = document.querySelector('label[for="' + node.id.replace(/"/g, '\\\\"') + '"]');
-          if (lbl) label = lbl.textContent || '';
-        }
-        if (!label.trim() && 'placeholder' in node && node.placeholder) {
-          label = String(node.placeholder);
-        }
-        if (label.trim().includes(wanted)) return node;
-      }
-      return null;
-    }
-  }
-  if (sel.startsWith('text=')) {
-    const wanted = sel.slice(5).trim();
-    const candidates = Array.from(document.querySelectorAll('button, a, label, li, span, p, h1, h2, h3, div'));
-    for (const el of candidates) {
-      const txt = (el.innerText || el.textContent || '').trim();
-      if (txt.includes(wanted) && el.children.length === 0) return el;
-    }
-    for (const el of candidates) {
-      const txt = (el.innerText || el.textContent || '').trim();
-      if (txt.includes(wanted)) return el;
-    }
-    return null;
-  }
-  return document.querySelector(sel);
-}
-function ffIsActionable(el) {
-  if (!el) return false;
-  if ('disabled' in el && el.disabled) return false;
-  const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden') return false;
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}
-`;
-
-export interface ScenarioForensics {
-  failedStepIndex: number;
-  currentUrl: string | null;
-  consoleErrors: string[];
-  pageExceptions: string[];
-  failedNetworkRequests: FailedNetworkRecord[];
-  failureScreenshot: string | null;
-}
-
+export interface ScenarioViewport { width?: number; height?: number; deviceScaleFactor?: number; isMobile?: boolean; mobile?: boolean; }
+export interface AcceptanceScenario { id: string; title: string; kind: 'browser' | 'api'; allowHttpError?: boolean; viewport?: ScenarioViewport; steps: AcceptanceStep[]; }
+export interface AcceptanceScenarioSuite { version: 1; scenarios: AcceptanceScenario[]; }
+export interface ScenarioStepTrace { index: number; action: AcceptanceStep['action']; summary: string; passed: boolean; durationMs: number; error?: string; }
+export interface FailedNetworkRecord { method: string; url: string; status: number; requestBody?: string | null; responseBody?: string | null; }
+export interface ScenarioForensics { failedStepIndex: number; currentUrl: string | null; consoleErrors: string[]; pageExceptions: string[]; failedNetworkRequests: FailedNetworkRecord[]; failureScreenshot: string | null; }
 export interface ScenarioExecutionResult {
-  id: string;
-  title: string;
-  kind: 'browser' | 'api';
-  passed: boolean;
-  durationMs: number;
-  steps: ScenarioStepTrace[];
-  screenshots: string[];
-  beforeScreenshot?: string | null;
-  afterScreenshot?: string | null;
-  viewportLabel?: string;
-  forensics?: ScenarioForensics;
+  id: string; title: string; kind: 'browser' | 'api'; passed: boolean; durationMs: number;
+  steps: ScenarioStepTrace[]; screenshots: string[]; beforeScreenshot?: string | null;
+  afterScreenshot?: string | null; viewportLabel?: string; forensics?: ScenarioForensics;
 }
 
 export const ACCEPTANCE_SCENARIOS_FILE = '.pipeline/acceptance-scenarios.json';
 
-function sanitizeName(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 60) || 'shot';
-}
+const sanitize = (raw: string) => raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 60) || 'shot';
+const interp = (s: string, vars: Record<string, string>) => s.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, k: string) => vars[k] ?? '');
+const interpVal = (v: unknown, vars: Record<string, string>): unknown =>
+  typeof v === 'string' ? interp(v, vars)
+    : Array.isArray(v) ? v.map((x) => interpVal(x, vars))
+      : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, interpVal(x, vars)]))
+        : v;
 
-function interpolateString(input: string, vars: Record<string, string>): string {
-  return input.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_m, key: string) => vars[key] ?? '');
-}
+const readPath = (obj: unknown, p: string): unknown =>
+  p.split('.').filter(Boolean).reduce<unknown>((c, k) => (c && typeof c === 'object' ? (c as Record<string, unknown>)[k] : undefined), obj);
 
-function interpolateValue(val: unknown, vars: Record<string, string>): unknown {
-  if (typeof val === 'string') return interpolateString(val, vars);
-  if (Array.isArray(val)) return val.map((item) => interpolateValue(item, vars));
-  if (val && typeof val === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      out[k] = interpolateValue(v, vars);
-    }
-    return out;
-  }
-  return val;
-}
-
-function readJsonPath(obj: unknown, dotPath: string): unknown {
-  const parts = dotPath.split('.').filter(Boolean);
-  let cur: unknown = obj;
-  for (const part of parts) {
-    if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
-    cur = (cur as Record<string, unknown>)[part];
-  }
-  return cur;
-}
-
-function assertSubsetMatch(actual: unknown, expected: Record<string, unknown>, prefix = ''): string | null {
-  if (!actual || typeof actual !== 'object') {
-    return `期望返回 JSON 对象，但收到 ${typeof actual}`;
-  }
-  const actualObj = actual as Record<string, unknown>;
-  for (const [key, expVal] of Object.entries(expected)) {
-    const field = prefix ? `${prefix}.${key}` : key;
-    const actVal = key.includes('.') ? readJsonPath(actualObj, key) : actualObj[key];
-    if (expVal && typeof expVal === 'object' && !Array.isArray(expVal)) {
-      const nestedErr = assertSubsetMatch(actVal, expVal as Record<string, unknown>, field);
-      if (nestedErr) return nestedErr;
-    } else if (actVal !== expVal) {
-      return `字段 ${field} 断言失败：期望 ${JSON.stringify(expVal)}，实际 ${JSON.stringify(actVal)}`;
+function assertSubset(actual: unknown, expected: Record<string, unknown>, prefix = ''): string | null {
+  if (!actual || typeof actual !== 'object') return `期望返回 JSON 对象，但收到 ${typeof actual}`;
+  for (const [k, exp] of Object.entries(expected)) {
+    const field = prefix ? `${prefix}.${k}` : k;
+    const act = k.includes('.') ? readPath(actual, k) : (actual as Record<string, unknown>)[k];
+    if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
+      const err = assertSubset(act, exp as Record<string, unknown>, field);
+      if (err) return err;
+    } else if (act !== exp) {
+      return `字段 ${field} 断言失败：期望 ${JSON.stringify(exp)}，实际 ${JSON.stringify(act)}`;
     }
   }
   return null;
 }
 
+function resolveStatuses(step: Extract<AcceptanceStep, { action: 'api_assert' }>): number[] {
+  const raw = [
+    ...(Array.isArray(step.expectStatus) ? step.expectStatus : typeof step.expectStatus === 'number' ? [step.expectStatus] : []),
+    ...(step.expectStatusOneOf ?? []), ...(step.expectStatuses ?? []),
+  ];
+  const valid = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n >= 100 && n < 600))];
+  return valid.length ? valid : [200];
+}
+
 function describeStep(step: AcceptanceStep, vars: Record<string, string>): string {
-  if (step.note) return interpolateString(step.note, vars);
+  if (step.note) return interp(step.note, vars);
   switch (step.action) {
-    case 'goto':
-      return `跳转到 ${interpolateString(step.path, vars)}`;
-    case 'fill':
-      return `输入 ${step.selector} = "${interpolateString(step.value, vars).slice(0, 40)}"`;
-    case 'select':
-    case 'select_option':
-      return `选择 ${step.selector} = "${interpolateString(step.value, vars)}"`;
-    case 'click':
-      return `点击 ${interpolateString(step.selector, vars)}`;
-    case 'wait_for':
-      return `等待 ${step.selector ?? ''}${step.text ? ` 文本「${interpolateString(step.text, vars)}」` : ''}`.trim();
-    case 'reload':
-      return '强制刷新页面验证持久化';
-    case 'assert_url':
-      return `断言 URL 包含 "${interpolateString(step.includes, vars)}"`;
-    case 'assert_text':
-      return `断言页面包含文本 "${interpolateString(step.text, vars)}"`;
-    case 'assert_absent':
-      return `断言元素/文本不存在 (${step.selector ?? step.text ?? ''})`;
-    case 'assert_value':
-      return `断言输入值 ${step.selector} === "${interpolateString(step.equals, vars)}"`;
-    case 'api_assert': {
-      const allowed = resolveExpectedHttpStatuses(step);
-      return `业务接口 ${step.method} ${interpolateString(step.path, vars)} -> 期望 HTTP ${allowed.join('/')}`;
-    }
-    case 'screenshot':
-      return `截取关键节点图 ${step.name}`;
+    case 'goto': return `跳转到 ${interp(step.path, vars)}`;
+    case 'fill': return `输入 ${step.selector} = "${interp(step.value, vars).slice(0, 40)}"`;
+    case 'select': case 'select_option': return `选择 ${step.selector} = "${interp(step.value, vars)}"`;
+    case 'click': return `点击 ${interp(step.selector, vars)}`;
+    case 'wait_for': return `等待 ${step.selector ?? ''}${step.text ? ` 文本「${interp(step.text, vars)}」` : ''}`.trim();
+    case 'reload': return '强制刷新页面验证持久化';
+    case 'assert_url': return `断言 URL 包含 "${interp(step.includes, vars)}"`;
+    case 'assert_text': return `断言页面包含文本 "${interp(step.text, vars)}"`;
+    case 'assert_absent': return `断言元素/文本不存在 (${step.selector ?? step.text ?? ''})`;
+    case 'assert_value': return `断言输入值 ${step.selector} === "${interp(step.equals, vars)}"`;
+    case 'api_assert': return `业务接口 ${step.method} ${interp(step.path, vars)} -> 期望 HTTP ${resolveStatuses(step).join('/')}`;
+    case 'screenshot': return `截取关键节点图 ${step.name}`;
   }
 }
 
 export function loadAcceptanceScenarios(workspacePath: string): AcceptanceScenarioSuite | null {
-  const fullPath = path.join(workspacePath, ACCEPTANCE_SCENARIOS_FILE);
-  if (!fs.existsSync(fullPath)) return null;
+  const p = path.join(workspacePath, ACCEPTANCE_SCENARIOS_FILE);
+  if (!fs.existsSync(p)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as Partial<AcceptanceScenarioSuite>;
-    if (!Array.isArray(parsed.scenarios) || parsed.scenarios.length === 0) return null;
-    return {
-      version: 1,
-      scenarios: parsed.scenarios,
-    };
-  } catch {
-    return null;
-  }
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<AcceptanceScenarioSuite>;
+    return Array.isArray(parsed.scenarios) && parsed.scenarios.length ? { version: 1, scenarios: parsed.scenarios } : null;
+  } catch { return null; }
 }
 
-function resolveStagingOnlyUrl(rawPathOrUrl: string, baseUrl: string): string {
-  const baseOrigin = new URL(baseUrl).origin;
-  const trimmed = rawPathOrUrl.trim();
+function resolveStagingUrl(raw: string, baseUrl: string): string {
+  const baseOrigin = new URL(baseUrl).origin, trimmed = raw.trim();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
     let parsed: URL;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      throw new Error(`SSRF_BLOCKED: 验收剧本路径不合法 (${trimmed})`);
-    }
-    if (parsed.origin !== baseOrigin) {
-      throw new Error(
-        `SSRF_BLOCKED: 验收剧本禁止访问预发实例以外的外部或内网地址 (${parsed.origin})`
-      );
-    }
+    try { parsed = new URL(trimmed); } catch { throw new Error(`SSRF_BLOCKED: 验收剧本路径不合法 (${trimmed})`); }
+    if (parsed.origin !== baseOrigin) throw new Error(`SSRF_BLOCKED: 验收剧本禁止访问预发实例以外的外部或内网地址 (${parsed.origin})`);
     return parsed.href;
   }
   return `${baseUrl}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
 }
 
-function resolveExpectedHttpStatuses(
-  step: Extract<AcceptanceStep, { action: 'api_assert' }>
-): number[] {
-  const candidates: unknown[] = [];
-  if (Array.isArray(step.expectStatus)) candidates.push(...step.expectStatus);
-  else if (typeof step.expectStatus === 'number') candidates.push(step.expectStatus);
-  if (Array.isArray(step.expectStatusOneOf)) candidates.push(...step.expectStatusOneOf);
-  if (Array.isArray(step.expectStatuses)) candidates.push(...step.expectStatuses);
-  const valid = [
-    ...new Set(
-      candidates
-        .map((n) => Number(n))
-        .filter((n) => Number.isInteger(n) && n >= 100 && n < 600)
-    ),
-  ];
-  return valid.length > 0 ? valid : [200];
-}
-
-async function executeApiAssertStep(
-  step: Extract<AcceptanceStep, { action: 'api_assert' }>,
-  baseUrl: string,
-  vars: Record<string, string>
-): Promise<void> {
-  const targetPath = interpolateString(step.path, vars);
-  const fullUrl = resolveStagingOnlyUrl(targetPath, baseUrl);
+async function execApiStep(step: Extract<AcceptanceStep, { action: 'api_assert' }>, baseUrl: string, vars: Record<string, string>): Promise<void> {
+  const url = resolveStagingUrl(interp(step.path, vars), baseUrl);
   const headers: Record<string, string> = {};
-  if (step.headers) {
-    for (const [k, v] of Object.entries(step.headers)) {
-      headers[k] = interpolateString(v, vars);
-    }
-  }
-  const hasBody = step.body !== undefined;
-  if (hasBody && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
-    headers['content-type'] = 'application/json';
-  }
-  const body = hasBody ? JSON.stringify(interpolateValue(step.body, vars)) : undefined;
-
-  const res = await fetch(fullUrl, {
-    method: step.method,
-    headers,
-    body,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(8000),
+  for (const [k, v] of Object.entries(step.headers ?? {})) headers[k] = interp(v, vars);
+  if (step.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['content-type'] = 'application/json';
+  const res = await fetch(url, {
+    method: step.method, headers, redirect: 'manual', signal: AbortSignal.timeout(8000),
+    body: step.body !== undefined ? JSON.stringify(interpVal(step.body, vars)) : undefined,
   });
-
-  const rawText = await res.text();
-  const allowedStatuses = resolveExpectedHttpStatuses(step);
-  if (!allowedStatuses.includes(res.status)) {
-    throw new Error(
-      `期望 HTTP ${allowedStatuses.join(' / ')}，实际返回 ${res.status} (${rawText.slice(0, 220)})`
-    );
+  const text = await res.text(), allowed = resolveStatuses(step);
+  if (!allowed.includes(res.status)) throw new Error(`期望 HTTP ${allowed.join(' / ')}，实际返回 ${res.status} (${text.slice(0, 220)})`);
+  if (step.expectTextContains && !text.includes(interp(step.expectTextContains, vars))) {
+    throw new Error(`响应正文未包含期望内容 "${interp(step.expectTextContains, vars)}"`);
   }
-
-  if (step.expectTextContains) {
-    const wanted = interpolateString(step.expectTextContains, vars);
-    if (!rawText.includes(wanted)) {
-      throw new Error(`响应正文未包含期望内容 "${wanted}"`);
-    }
+  for (const [hk, hv] of Object.entries(step.expectHeaders ?? {})) {
+    const actual = res.headers.get(hk) ?? '', wanted = interp(hv, vars);
+    if (!actual.toLowerCase().includes(wanted.toLowerCase())) throw new Error(`响应头 ${hk} 期望包含 "${wanted}"，实际为 "${actual || '(missing)'}"`);
   }
-
-  if (step.expectHeaders) {
-    for (const [hdrKey, expectedVal] of Object.entries(step.expectHeaders)) {
-      const actual = res.headers.get(hdrKey) ?? '';
-      const wanted = interpolateString(expectedVal, vars);
-      if (!actual.toLowerCase().includes(wanted.toLowerCase())) {
-        throw new Error(`响应头 ${hdrKey} 期望包含 "${wanted}"，实际为 "${actual || '(missing)'}"`);
-      }
-    }
-  }
-
-  let parsedJson: unknown = null;
-  if (rawText.trim()) {
-    try {
-      parsedJson = JSON.parse(rawText);
-    } catch {
-      parsedJson = null;
-    }
-  }
-
+  let parsed: unknown = null;
+  if (text.trim()) { try { parsed = JSON.parse(text); } catch { parsed = null; } }
   if (step.expectJsonContains) {
-    const expected = interpolateValue(step.expectJsonContains, vars) as Record<string, unknown>;
-    const mismatch = assertSubsetMatch(parsedJson, expected);
-    if (mismatch) {
-      throw new Error(mismatch);
-    }
+    const err = assertSubset(parsed, interpVal(step.expectJsonContains, vars) as Record<string, unknown>);
+    if (err) throw new Error(err);
   }
-
   if (step.saveJsonPath) {
-    const extracted = readJsonPath(parsedJson, step.saveJsonPath.from);
-    if (extracted === undefined || extracted === null) {
-      throw new Error(`无法从响应 JSON 中提取变量路径 "${step.saveJsonPath.from}"`);
-    }
-    vars[step.saveJsonPath.as] = String(extracted);
+    const val = readPath(parsed, step.saveJsonPath.from);
+    if (val === undefined || val === null) throw new Error(`无法从响应 JSON 中提取变量路径 "${step.saveJsonPath.from}"`);
+    vars[step.saveJsonPath.as] = String(val);
   }
 }
 
-async function navigateCdpAndWait(cdp: MinimalCdpClient, targetUrl: string): Promise<void> {
-  const targetOrigin = new URL(targetUrl).origin;
-  let frameNavigated = false;
-  const loadDone = new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, 10_000);
-    cdp.on('Page.frameNavigated', (params) => {
-      const frame = params.frame as { url?: string; parentId?: string } | undefined;
-      if (!frame?.parentId && frame?.url?.startsWith(targetOrigin)) {
-        frameNavigated = true;
-      }
-    });
-    cdp.on('Page.loadEventFired', () => {
-      if (frameNavigated) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-  });
-
-  await cdp.send('Page.navigate', { url: targetUrl });
-  await loadDone;
-  await cdp.evaluate(`(async () => {
-    const deadline = Date.now() + 5000;
-    while (
-      (!window.location.href.startsWith(${JSON.stringify(targetOrigin)}) ||
-        document.readyState !== 'complete') &&
-      Date.now() < deadline
-    ) {
-      await new Promise((r) => setTimeout(r, 40));
+function resolveLocator(page: Page, sel: string): Locator {
+  if (sel.startsWith('testid=')) return page.getByTestId(sel.slice(7)).first();
+  if (sel.startsWith('role=')) {
+    const m = sel.match(/^role=([a-z]+)(?:\[name=(?:"([^"]+)"|'([^']+)'|([^\]]+))\])?$/i);
+    if (m) {
+      const role = m[1]!.toLowerCase() as Parameters<Page['getByRole']>[0];
+      const name = (m[2] || m[3] || m[4] || '').trim();
+      return (name ? page.getByRole(role, { name }) : page.getByRole(role)).first();
     }
-  })()`);
+  }
+  if (sel.startsWith('text=')) return page.getByText(sel.slice(5).trim()).first();
+  return page.locator(sel).first();
 }
 
-async function runApiOnlyScenario(
-  scenario: AcceptanceScenario,
-  baseUrl: string
-): Promise<ScenarioExecutionResult> {
-  const tStart = performance.now();
-  const vars: Record<string, string> = {
-    uid: Math.random().toString(36).slice(2, 8),
-  };
-  const steps: ScenarioStepTrace[] = [];
-
-  for (let i = 0; i < scenario.steps.length; i += 1) {
-    const step = scenario.steps[i]!;
-    const tStep = performance.now();
-    const summary = describeStep(step, vars);
+async function runApiScenario(s: AcceptanceScenario, baseUrl: string): Promise<ScenarioExecutionResult> {
+  const tStart = performance.now(), vars: Record<string, string> = { uid: Math.random().toString(36).slice(2, 8) }, steps: ScenarioStepTrace[] = [];
+  for (let i = 0; i < s.steps.length; i++) {
+    const step = s.steps[i]!, t0 = performance.now(), summary = describeStep(step, vars);
     try {
-      if (step.action !== 'api_assert') {
-        throw new Error(`API 剧本不支持浏览器动作 "${step.action}"`);
-      }
-      await executeApiAssertStep(step, baseUrl, vars);
-      steps.push({
-        index: i + 1,
-        action: step.action,
-        summary,
-        passed: true,
-        durationMs: Number((performance.now() - tStep).toFixed(2)),
-      });
+      if (step.action !== 'api_assert') throw new Error(`API 剧本不支持浏览器动作 "${step.action}"`);
+      await execApiStep(step, baseUrl, vars);
+      steps.push({ index: i + 1, action: step.action, summary, passed: true, durationMs: Number((performance.now() - t0).toFixed(2)) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      steps.push({
-        index: i + 1,
-        action: step.action,
-        summary,
-        passed: false,
-        durationMs: Number((performance.now() - tStep).toFixed(2)),
-        error: msg,
-      });
+      steps.push({ index: i + 1, action: step.action, summary, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), error: msg });
       return {
-        id: scenario.id,
-        title: scenario.title,
-        kind: 'api',
-        passed: false,
-        durationMs: Number((performance.now() - tStart).toFixed(2)),
-        steps,
-        screenshots: [],
-        forensics: {
-          failedStepIndex: i + 1,
-          currentUrl: `${baseUrl}${interpolateString(step.action === 'api_assert' ? step.path : '/', vars)}`,
-          consoleErrors: [],
-          pageExceptions: [],
-          failedNetworkRequests: [],
-          failureScreenshot: null,
-        },
+        id: s.id, title: s.title, kind: 'api', passed: false, durationMs: Number((performance.now() - tStart).toFixed(2)), steps, screenshots: [],
+        forensics: { failedStepIndex: i + 1, currentUrl: `${baseUrl}${interp(step.action === 'api_assert' ? step.path : '/', vars)}`, consoleErrors: [], pageExceptions: [], failedNetworkRequests: [], failureScreenshot: null },
       };
     }
   }
-
-  return {
-    id: scenario.id,
-    title: scenario.title,
-    kind: 'api',
-    passed: true,
-    durationMs: Number((performance.now() - tStart).toFixed(2)),
-    steps,
-    screenshots: [],
-  };
+  return { id: s.id, title: s.title, kind: 'api', passed: true, durationMs: Number((performance.now() - tStart).toFixed(2)), steps, screenshots: [] };
 }
 
 async function runBrowserScenario(
-  scenario: AcceptanceScenario,
-  workspacePath: string,
-  baseUrl: string,
-  cdp: MinimalCdpClient,
-  defaultMobileViewport = false
+  s: AcceptanceScenario, workspacePath: string, baseUrl: string, page: Page, defaultMobile: boolean
 ): Promise<ScenarioExecutionResult> {
-  const tStart = performance.now();
-  const vars: Record<string, string> = {
-    uid: Math.random().toString(36).slice(2, 8),
-  };
-  const steps: ScenarioStepTrace[] = [];
-  const screenshots: string[] = [];
-  const pipelineDir = path.join(workspacePath, '.pipeline');
-  fs.mkdirSync(pipelineDir, { recursive: true });
-
-  const consoleErrors: string[] = [];
-  const pageExceptions: string[] = [];
-  const pendingRequests = new Map<string, { method: string; url: string; postData?: string | null }>();
-  const failedNetworkRequests: FailedNetworkRecord[] = [];
-  const failedRequestMap = new Map<string, FailedNetworkRecord>();
-  const bodyFetchPromises: Promise<void>[] = [];
-  let active = true;
+  const tStart = performance.now(), vars: Record<string, string> = { uid: Math.random().toString(36).slice(2, 8) };
+  const steps: ScenarioStepTrace[] = [], screenshots: string[] = [];
+  const pipeDir = path.join(workspacePath, '.pipeline');
+  fs.mkdirSync(pipeDir, { recursive: true });
   const origin = new URL(baseUrl).origin;
+  const consoleErrors: string[] = [], pageExceptions: string[] = [], failedNet: FailedNetworkRecord[] = [];
+  const bodyPromises: Promise<void>[] = [];
 
-  cdp.on('Runtime.consoleAPICalled', (params) => {
-    if (!active) return;
-    if (params.type === 'error') {
-      const args = (params.args as { value?: unknown; description?: string }[] | undefined) ?? [];
-      consoleErrors.push(args.map((a) => String(a.value ?? a.description ?? '')).join(' '));
-    }
-  });
-  cdp.on('Runtime.exceptionThrown', (params) => {
-    if (!active) return;
-    const details = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
-    pageExceptions.push(details?.exception?.description ?? details?.text ?? 'Uncaught exception');
-  });
-  cdp.on('Network.requestWillBeSent', (params) => {
-    if (!active) return;
-    const reqId = String(params.requestId ?? '');
-    const req = params.request as { method?: string; url?: string; postData?: string } | undefined;
-    if (reqId && req?.url) {
-      pendingRequests.set(reqId, {
-        method: req.method ?? 'GET',
-        url: req.url,
-        postData: req.postData ? redactSecrets(req.postData).slice(0, 600) : null,
-      });
-    }
-  });
-  cdp.on('Network.responseReceived', (params) => {
-    if (!active) return;
-    const reqId = String(params.requestId ?? '');
-    const resp = params.response as { status?: number; url?: string } | undefined;
-    const status = Number(resp?.status ?? 0);
-    const meta = pendingRequests.get(reqId);
-    const url = resp?.url ?? meta?.url ?? '';
-    if (status >= 400 && url.startsWith(`${origin}/api/`)) {
-      const record: FailedNetworkRecord = {
-        method: meta?.method ?? 'GET',
-        url,
-        status,
-        requestBody: meta?.postData ?? null,
-        responseBody: null,
+  const onConsole = (m: { type(): string; text(): string; args(): unknown[] }) => { if (m.type() === 'error' && m.args().length > 0) consoleErrors.push(m.text()); };
+  const onError = (e: Error) => pageExceptions.push(e.message || String(e));
+  const onResp = (res: Awaited<ReturnType<Page['waitForResponse']>>) => {
+    if (res.status() >= 400 && res.url().startsWith(`${origin}/api/`)) {
+      const rec: FailedNetworkRecord = {
+        method: res.request().method(), url: res.url(), status: res.status(),
+        requestBody: res.request().postData() ? redactSecrets(res.request().postData()!).slice(0, 600) : null, responseBody: null,
       };
-      failedNetworkRequests.push(record);
-      failedRequestMap.set(reqId, record);
-    }
-  });
-  cdp.on('Network.loadingFinished', (params) => {
-    if (!active) return;
-    const reqId = String(params.requestId ?? '');
-    const record = failedRequestMap.get(reqId);
-    if (!record) return;
-    const p = cdp
-      .send('Network.getResponseBody', { requestId: reqId }, 1500)
-      .then((res) => {
-        const body = (res as { body?: string }).body;
-        if (typeof body === 'string') {
-          record.responseBody = redactSecrets(body).slice(0, 800);
-        }
-      })
-      .catch(() => {});
-    bodyFetchPromises.push(p);
-  });
-
-  const enrichFailedResponseBodies = async () => {
-    if (bodyFetchPromises.length > 0) {
-      await Promise.allSettled(bodyFetchPromises);
-    }
-    for (const [reqId, record] of failedRequestMap.entries()) {
-      if (record.responseBody !== null) continue;
-      try {
-        const res = (await cdp.send('Network.getResponseBody', { requestId: reqId }, 1500)) as {
-          body?: string;
-        };
-        if (typeof res.body === 'string') {
-          record.responseBody = redactSecrets(res.body).slice(0, 800);
-        }
-      } catch {
-        // Response body may already be evicted
-      }
+      failedNet.push(rec);
+      bodyPromises.push(res.text().then((t) => { rec.responseBody = redactSecrets(t).slice(0, 800); }).catch(() => {}));
     }
   };
+  page.on('console', onConsole); page.on('pageerror', onError); page.on('response', onResp);
 
-  const captureFailure = async (failedStepIndex: number): Promise<ScenarioForensics> => {
-    await enrichFailedResponseBodies();
-    let currentUrl: string | null = null;
+  const w = Math.min(2560, Math.max(280, Number(s.viewport?.width ?? (defaultMobile ? 390 : 1280))));
+  const h = Math.min(2000, Math.max(400, Number(s.viewport?.height ?? (defaultMobile ? 844 : 800))));
+  const isMob = Boolean(s.viewport?.isMobile ?? s.viewport?.mobile ?? (defaultMobile || w <= 640));
+  const viewportLabel = `${w}×${h}${isMob ? ' Mobile' : ' Desktop'}`;
+  await page.setViewportSize({ width: w, height: h });
+
+  const snap = async (fileName: string): Promise<string | null> => {
     try {
-      currentUrl = await cdp.evaluate<string>('window.location.href');
-    } catch {
-      currentUrl = null;
-    }
-    let failureScreenshot: string | null = null;
-    try {
-      const shot = (await cdp.send(
-        'Page.captureScreenshot',
-        { format: 'png', captureBeyondViewport: false },
-        15_000
-      )) as { data?: string };
-      if (shot.data) {
-        const fileName = `failure-${sanitizeName(scenario.id)}.png`;
-        fs.writeFileSync(path.join(pipelineDir, fileName), Buffer.from(shot.data, 'base64'));
-        failureScreenshot = fileName;
-        screenshots.push(fileName);
-      }
-    } catch {
-      // ignore screenshot failure
-    }
+      await page.screenshot({ path: path.join(pipeDir, fileName) });
+      if (!screenshots.includes(fileName)) screenshots.push(fileName);
+      return fileName;
+    } catch { return null; }
+  };
+  const forensicsOf = async (idx: number): Promise<ScenarioForensics> => {
+    await Promise.allSettled(bodyPromises);
     return {
-      failedStepIndex,
-      currentUrl,
-      consoleErrors: [...consoleErrors],
-      pageExceptions: [...pageExceptions],
-      failedNetworkRequests: [...failedNetworkRequests],
-      failureScreenshot,
+      failedStepIndex: idx, currentUrl: page.url() || null,
+      consoleErrors: [...consoleErrors], pageExceptions: [...pageExceptions],
+      failedNetworkRequests: [...failedNet], failureScreenshot: await snap(`failure-${sanitize(s.id)}.png`),
     };
   };
 
-  let beforeScreenshot: string | null = null;
-  let afterScreenshot: string | null = null;
-
+  let beforeShot: string | null = null, afterShot: string | null = null;
   try {
-    const defaultW = defaultMobileViewport ? 390 : 1280;
-    const defaultH = defaultMobileViewport ? 844 : 800;
-    const defaultDpr = defaultMobileViewport ? 2 : 1;
-    const vpWidth = Math.min(2560, Math.max(280, Number(scenario.viewport?.width ?? defaultW)));
-    const vpHeight = Math.min(2000, Math.max(400, Number(scenario.viewport?.height ?? defaultH)));
-    const vpDpr = Math.min(3, Math.max(1, Number(scenario.viewport?.deviceScaleFactor ?? defaultDpr)));
-    const vpMobile = Boolean(
-      scenario.viewport?.isMobile ?? scenario.viewport?.mobile ?? (defaultMobileViewport || vpWidth <= 640)
-    );
-    const viewportLabel = `${vpWidth}×${vpHeight}${vpMobile ? ' Mobile' : ' Desktop'}`;
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: vpWidth,
-      height: vpHeight,
-      deviceScaleFactor: vpDpr,
-      mobile: vpMobile,
-    });
-
-    const captureTracePng = async (suffix: 'before' | 'after'): Promise<string | null> => {
-      try {
-        const shot = (await cdp.send(
-          'Page.captureScreenshot',
-          { format: 'png', captureBeyondViewport: false },
-          10_000
-        )) as { data?: string };
-        if (shot.data) {
-          const fileName = `scenario-${sanitizeName(`${scenario.id}-${suffix}`)}.png`;
-          fs.writeFileSync(path.join(pipelineDir, fileName), Buffer.from(shot.data, 'base64'));
-          if (!screenshots.includes(fileName)) screenshots.push(fileName);
-          return fileName;
-        }
-      } catch {
-        // non-fatal trace screenshot failure
-      }
-      return null;
-    };
-
-    for (let i = 0; i < scenario.steps.length; i += 1) {
-      const step = scenario.steps[i]!;
-      const tStep = performance.now();
-      const summary = describeStep(step, vars);
-
+    for (let i = 0; i < s.steps.length; i++) {
+      const step = s.steps[i]!, t0 = performance.now(), summary = describeStep(step, vars);
       try {
         switch (step.action) {
-          case 'goto': {
-            const rel = interpolateString(step.path, vars);
-            const target = resolveStagingOnlyUrl(rel, baseUrl);
-            await navigateCdpAndWait(cdp, target);
-            break;
-          }
-          case 'reload': {
-            const currentHref = await cdp.evaluate<string>('window.location.href');
-            const target = resolveStagingOnlyUrl(currentHref, baseUrl);
-            await navigateCdpAndWait(cdp, target);
-            break;
-          }
-          case 'fill': {
-            const sel = interpolateString(step.selector, vars);
-            const val = interpolateString(step.value, vars);
-            const ok = await cdp.evaluate<boolean>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + 4000;
-              while (Date.now() < deadline) {
-                const el = ffResolve(${JSON.stringify(sel)});
-                if (el && ('value' in el) && ffIsActionable(el)) {
-                  el.focus();
-                  el.value = ${JSON.stringify(val)};
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                  return true;
-                }
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              return false;
-            })()`);
-            if (!ok) throw new Error(`未找到可见且可输入元素：${sel}`);
-            break;
-          }
-          case 'select':
-          case 'select_option': {
-            const sel = interpolateString(step.selector, vars);
-            const val = interpolateString(step.value, vars);
-            const ok = await cdp.evaluate<boolean>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + 4000;
-              while (Date.now() < deadline) {
-                const el = ffResolve(${JSON.stringify(sel)});
-                if (el && el.tagName === 'SELECT' && ffIsActionable(el)) {
-                  el.value = ${JSON.stringify(val)};
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                  return true;
-                }
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              return false;
-            })()`);
-            if (!ok) throw new Error(`未找到下拉选择元素：${sel}`);
-            break;
-          }
-          case 'click': {
-            const sel = interpolateString(step.selector, vars);
-            const ok = await cdp.evaluate<boolean>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + 5000;
-              while (Date.now() < deadline) {
-                const el = ffResolve(${JSON.stringify(sel)});
-                if (el && ffIsActionable(el)) {
-                  el.click();
-                  return true;
-                }
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              return false;
-            })()`);
-            if (!ok) throw new Error(`未找到可见且可点击元素：${sel}`);
-            break;
-          }
+          case 'goto': await page.goto(resolveStagingUrl(interp(step.path, vars), baseUrl), { waitUntil: 'load', timeout: 12_000 }); break;
+          case 'reload': await page.goto(resolveStagingUrl(page.url(), baseUrl), { waitUntil: 'load', timeout: 12_000 }); break;
+          case 'fill': await resolveLocator(page, interp(step.selector, vars)).fill(interp(step.value, vars), { timeout: 5000 }); break;
+          case 'select': case 'select_option': await resolveLocator(page, interp(step.selector, vars)).selectOption(interp(step.value, vars), { timeout: 5000 }); break;
+          case 'click': await resolveLocator(page, interp(step.selector, vars)).click({ timeout: 5000 }); break;
           case 'wait_for': {
-            const sel = step.selector ? interpolateString(step.selector, vars) : null;
-            const txt = step.text ? interpolateString(step.text, vars) : null;
-            const timeoutMs = Math.min(12_000, Math.max(500, step.timeoutMs ?? 5000));
-            const ok = await cdp.evaluate<boolean>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + ${timeoutMs};
-              const sel = ${JSON.stringify(sel)};
-              const txt = ${JSON.stringify(txt)};
-              while (Date.now() < deadline) {
-                const node = sel ? ffResolve(sel) : document.body;
-                if (node) {
-                  if (!txt || (node.innerText || node.textContent || '').includes(txt)) {
-                    return true;
-                  }
-                }
-                await new Promise((r) => setTimeout(r, 50));
+            const timeout = Math.min(12_000, Math.max(500, step.timeoutMs ?? 5000));
+            const loc = step.selector ? resolveLocator(page, interp(step.selector, vars)) : page.locator('body');
+            if (step.text) {
+              const wanted = interp(step.text, vars);
+              const end = Date.now() + timeout;
+              while (Date.now() < end) {
+                if ((await loc.innerText().catch(() => '')).includes(wanted)) break;
+                await page.waitForTimeout(50);
               }
-              return false;
-            })()`);
-            if (!ok) {
-              throw new Error(`等待超时 (${timeoutMs}ms)：selector=${sel ?? 'body'}, text=${txt ?? ''}`);
+              if (!(await loc.innerText().catch(() => '')).includes(wanted)) throw new Error(`等待超时 (${timeout}ms)：text=${wanted}`);
+            } else {
+              await loc.waitFor({ state: 'visible', timeout });
             }
             break;
           }
           case 'assert_url': {
-            const expected = interpolateString(step.includes, vars);
-            const actual = await cdp.evaluate<string>(`(async () => {
-              const deadline = Date.now() + 4000;
-              const exp = ${JSON.stringify(expected)};
-              while (Date.now() < deadline) {
-                if (window.location.href.includes(exp)) return window.location.href;
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              return window.location.href;
-            })()`);
-            if (!actual.includes(expected)) {
-              throw new Error(`URL 跳转断言失败：期望包含 "${expected}"，实际为 "${actual}"`);
-            }
+            const exp = interp(step.includes, vars), end = Date.now() + 4000;
+            while (Date.now() < end && !page.url().includes(exp)) await page.waitForTimeout(50);
+            if (!page.url().includes(exp)) throw new Error(`URL 跳转断言失败：期望包含 "${exp}"，实际为 "${page.url()}"`);
             break;
           }
           case 'assert_text': {
-            const sel = step.selector ? interpolateString(step.selector, vars) : null;
-            const expected = interpolateString(step.text, vars);
-            const res = await cdp.evaluate<{ ok: boolean; snippet: string }>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + 5000;
-              const sel = ${JSON.stringify(sel)};
-              const exp = ${JSON.stringify(expected)};
-              while (Date.now() < deadline) {
-                const node = sel ? ffResolve(sel) : document.body;
-                const txt = node ? (node.innerText || node.textContent || '') : '';
-                if (txt.includes(exp)) return { ok: true, snippet: txt.slice(0, 160) };
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              const node = sel ? ffResolve(sel) : document.body;
-              const txt = node ? (node.innerText || node.textContent || '') : '';
-              return { ok: false, snippet: txt.slice(0, 160) };
-            })()`);
-            if (!res.ok) {
-              throw new Error(`页面文本断言失败：未找到 "${expected}"（当前内容："${res.snippet}"）`);
+            const exp = interp(step.text, vars), loc = step.selector ? resolveLocator(page, interp(step.selector, vars)) : page.locator('body');
+            const end = Date.now() + 5000;
+            let txt = '';
+            while (Date.now() < end) {
+              txt = await loc.innerText().catch(() => '');
+              if (txt.includes(exp)) break;
+              await page.waitForTimeout(50);
             }
+            if (!txt.includes(exp)) throw new Error(`页面文本断言失败：未找到 "${exp}"（当前内容："${txt.slice(0, 160)}"）`);
             break;
           }
           case 'assert_absent': {
-            const sel = step.selector ? interpolateString(step.selector, vars) : null;
-            const txt = step.text ? interpolateString(step.text, vars) : null;
-            const absent = await cdp.evaluate<boolean>(`(async () => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const deadline = Date.now() + 3000;
-              const sel = ${JSON.stringify(sel)};
-              const txt = ${JSON.stringify(txt)};
-              while (Date.now() < deadline) {
-                const node = sel ? ffResolve(sel) : document.body;
-                if (sel && !txt && !node) return true;
-                if (txt && !(node?.innerText || node?.textContent || '').includes(txt)) return true;
-                await new Promise((r) => setTimeout(r, 50));
-              }
-              return false;
-            })()`);
-            if (!absent) {
-              throw new Error(`断言不存在失败：仍检测到 ${sel ?? ''} ${txt ?? ''}`.trim());
+            const sel = step.selector ? interp(step.selector, vars) : null, txt = step.text ? interp(step.text, vars) : null;
+            const end = Date.now() + 3000;
+            let absent = false;
+            while (Date.now() < end) {
+              const loc = sel ? resolveLocator(page, sel) : page.locator('body');
+              const cnt = await loc.count();
+              if (sel && !txt && cnt === 0) { absent = true; break; }
+              if (txt && (cnt === 0 || !(await loc.innerText().catch(() => '')).includes(txt))) { absent = true; break; }
+              await page.waitForTimeout(50);
             }
+            if (!absent) throw new Error(`断言不存在失败：仍检测到 ${sel ?? ''} ${txt ?? ''}`.trim());
             break;
           }
           case 'assert_value': {
-            const sel = interpolateString(step.selector, vars);
-            const expected = interpolateString(step.equals, vars);
-            const actual = await cdp.evaluate<string | null>(`(() => {
-              ${PLAYWRIGHT_LOCATOR_JS}
-              const el = ffResolve(${JSON.stringify(sel)});
-              return el && ('value' in el) ? String(el.value) : null;
-            })()`);
-            if (actual !== expected) {
-              throw new Error(`输入值断言失败 (${sel})：期望 "${expected}"，实际 "${actual}"`);
-            }
+            const sel = interp(step.selector, vars), exp = interp(step.equals, vars);
+            const actual = await resolveLocator(page, sel).inputValue({ timeout: 4000 });
+            if (actual !== exp) throw new Error(`输入值断言失败 (${sel})：期望 "${exp}"，实际 "${actual}"`);
             break;
           }
-          case 'api_assert': {
-            await executeApiAssertStep(step, baseUrl, vars);
-            break;
-          }
-          case 'screenshot': {
-            const shot = (await cdp.send(
-              'Page.captureScreenshot',
-              { format: 'png', captureBeyondViewport: false },
-              15_000
-            )) as {
-              data?: string;
-            };
-            if (shot.data) {
-              const fileName = `scenario-${sanitizeName(step.name)}.png`;
-              fs.writeFileSync(path.join(pipelineDir, fileName), Buffer.from(shot.data, 'base64'));
-              screenshots.push(fileName);
-            }
-            break;
-          }
+          case 'api_assert': await execApiStep(step, baseUrl, vars); break;
+          case 'screenshot': await snap(`scenario-${sanitize(step.name)}.png`); break;
         }
-
-        steps.push({
-          index: i + 1,
-          action: step.action,
-          summary,
-          passed: true,
-          durationMs: Number((performance.now() - tStep).toFixed(2)),
-        });
-        if (!beforeScreenshot && step.action === 'goto') {
-          beforeScreenshot = await captureTracePng('before');
-        }
+        steps.push({ index: i + 1, action: step.action, summary, passed: true, durationMs: Number((performance.now() - t0).toFixed(2)) });
+        if (!beforeShot && step.action === 'goto') beforeShot = await snap(`scenario-${sanitize(`${s.id}-before`)}.png`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        steps.push({
-          index: i + 1,
-          action: step.action,
-          summary,
-          passed: false,
-          durationMs: Number((performance.now() - tStep).toFixed(2)),
-          error: msg,
-        });
-        const forensics = await captureFailure(i + 1);
-        return {
-          id: scenario.id,
-          title: scenario.title,
-          kind: 'browser',
-          passed: false,
-          durationMs: Number((performance.now() - tStart).toFixed(2)),
-          steps,
-          screenshots,
-          beforeScreenshot,
-          afterScreenshot: forensics.failureScreenshot ?? afterScreenshot,
-          viewportLabel,
-          forensics,
-        };
+        steps.push({ index: i + 1, action: step.action, summary, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), error: msg });
+        const forensics = await forensicsOf(i + 1);
+        return { id: s.id, title: s.title, kind: 'browser', passed: false, durationMs: Number((performance.now() - tStart).toFixed(2)), steps, screenshots, beforeScreenshot: beforeShot, afterScreenshot: forensics.failureScreenshot ?? afterShot, viewportLabel, forensics };
       }
     }
 
-    if (scenario.steps.some((s) => s.action !== 'goto')) {
-      afterScreenshot = await captureTracePng('after');
+    if (s.steps.some((st) => st.action !== 'goto')) afterShot = await snap(`scenario-${sanitize(`${s.id}-after`)}.png`);
+    const badNet = s.allowHttpError ? [] : failedNet;
+    if (consoleErrors.length || pageExceptions.length || badNet.length) {
+      const forensics = await forensicsOf(s.steps.length);
+      const reasons = [
+        consoleErrors.length ? `console.error(${consoleErrors.length}): ${consoleErrors[0]}` : '',
+        pageExceptions.length ? `uncaught(${pageExceptions.length}): ${pageExceptions[0]}` : '',
+        badNet.length ? `API 错误(${badNet.length}): ${badNet.map((n) => `${n.method} ${n.url} -> ${n.status}`).join(', ')}` : '',
+      ].filter(Boolean);
+      steps.push({ index: s.steps.length + 1, action: 'assert_absent', summary: '交互全程零 Console 错误、零未捕获异常、零非预期 API 4xx/5xx', passed: false, durationMs: 0, error: reasons.join(' | ') });
+      return { id: s.id, title: s.title, kind: 'browser', passed: false, durationMs: Number((performance.now() - tStart).toFixed(2)), steps, screenshots, beforeScreenshot: beforeShot, afterScreenshot: forensics.failureScreenshot ?? afterShot, viewportLabel, forensics };
     }
-
-    // Post-scenario runtime cleanliness checks (console errors, uncaught exceptions, unexpected API 4xx/5xx)
-    const unexpectedNet = scenario.allowHttpError ? [] : failedNetworkRequests;
-    if (consoleErrors.length > 0 || pageExceptions.length > 0 || unexpectedNet.length > 0) {
-      const forensics = await captureFailure(scenario.steps.length);
-      const reasons: string[] = [];
-      if (consoleErrors.length > 0) reasons.push(`console.error(${consoleErrors.length}): ${consoleErrors[0]}`);
-      if (pageExceptions.length > 0) reasons.push(`uncaught(${pageExceptions.length}): ${pageExceptions[0]}`);
-      if (unexpectedNet.length > 0) {
-        reasons.push(
-          `API 错误(${unexpectedNet.length}): ${unexpectedNet.map((n) => `${n.method} ${n.url} -> ${n.status}`).join(', ')}`
-        );
-      }
-      steps.push({
-        index: scenario.steps.length + 1,
-        action: 'assert_absent',
-        summary: '交互全程零 Console 错误、零未捕获异常、零非预期 API 4xx/5xx',
-        passed: false,
-        durationMs: 0,
-        error: reasons.join(' | '),
-      });
-      return {
-        id: scenario.id,
-        title: scenario.title,
-        kind: 'browser',
-        passed: false,
-        durationMs: Number((performance.now() - tStart).toFixed(2)),
-        steps,
-        screenshots,
-        beforeScreenshot,
-        afterScreenshot: forensics.failureScreenshot ?? afterScreenshot,
-        viewportLabel,
-        forensics,
-      };
-    }
-
-    return {
-      id: scenario.id,
-      title: scenario.title,
-      kind: 'browser',
-      passed: true,
-      durationMs: Number((performance.now() - tStart).toFixed(2)),
-      steps,
-      screenshots,
-      beforeScreenshot,
-      afterScreenshot,
-      viewportLabel,
-    };
+    return { id: s.id, title: s.title, kind: 'browser', passed: true, durationMs: Number((performance.now() - tStart).toFixed(2)), steps, screenshots, beforeScreenshot: beforeShot, afterScreenshot: afterShot, viewportLabel };
   } finally {
-    active = false;
+    page.off('console', onConsole); page.off('pageerror', onError); page.off('response', onResp);
   }
 }
 
-/**
- * Executes all requirement-driven locked acceptance scenarios (.pipeline/acceptance-scenarios.json)
- * covering real clicks, route navigation, persistence across reload, business API rules, and network/console forensics.
- */
 export async function runAcceptanceScenarios(
-  workspacePath: string,
-  baseUrl: string,
-  options?: { terminalFormFactor?: TerminalFormFactor }
+  workspacePath: string, baseUrl: string, options?: { terminalFormFactor?: TerminalFormFactor }
 ): Promise<{ checks: VerificationCheckItem[]; results: ScenarioExecutionResult[] }> {
   const suite = loadAcceptanceScenarios(workspacePath);
-  if (!suite) {
-    return { checks: [], results: [] };
-  }
-  let terminalFormFactor = options?.terminalFormFactor;
-  if (!terminalFormFactor) {
-    const prdAbs = path.join(workspacePath, '.pipeline/01-prd.md');
-    const reqHint = fs.existsSync(prdAbs) ? fs.readFileSync(prdAbs, 'utf8').slice(0, 1200) : '';
-    terminalFormFactor = inferTerminalFormFactor({ requirement: reqHint });
-  }
-  const defaultMobileViewport = isMobileLikeTerminal(terminalFormFactor);
-
+  if (!suite) return { checks: [], results: [] };
+  const prdAbs = path.join(workspacePath, '.pipeline/01-prd.md');
+  const formFactor = options?.terminalFormFactor ?? inferTerminalFormFactor({ requirement: fs.existsSync(prdAbs) ? fs.readFileSync(prdAbs, 'utf8').slice(0, 1200) : '' });
+  const defaultMobile = isMobileLikeTerminal(formFactor);
   const results: ScenarioExecutionResult[] = [];
-  const apiScenarios = suite.scenarios.filter((s) => s.kind === 'api');
-  const browserScenarios = suite.scenarios.filter((s) => s.kind === 'browser');
 
-  for (const s of apiScenarios) {
-    results.push(await runApiOnlyScenario(s, baseUrl));
-  }
+  for (const s of suite.scenarios.filter((x) => x.kind === 'api')) results.push(await runApiScenario(s, baseUrl));
 
-  if (browserScenarios.length > 0) {
-    const disabled = process.env.FORGEFLOW_WEB_BROWSER_E2E === 'false';
-    const browser = disabled ? null : detectBrowserToolchain(true);
-
-    if (!browser || !browser.available || !browser.executablePath) {
+  const browserScenarios = suite.scenarios.filter((x) => x.kind === 'browser');
+  if (browserScenarios.length) {
+    const browser = process.env.FORGEFLOW_WEB_BROWSER_E2E === 'false' ? null : detectBrowserToolchain(true);
+    if (!browser?.available || !browser.executablePath) {
       for (const s of browserScenarios) {
-        results.push({
-          id: s.id,
-          title: s.title,
-          kind: 'browser',
-          passed: true,
-          durationMs: 0,
-          steps: [
-            {
-              index: 1,
-              action: 'goto',
-              summary: '当前环境未启用 Chrome/Chromium，浏览器交互剧本自动降级（API 业务剧本照常全量执行）',
-              passed: true,
-              durationMs: 0,
-            },
-          ],
-          screenshots: [],
-        });
+        results.push({ id: s.id, title: s.title, kind: 'browser', passed: true, durationMs: 0, steps: [{ index: 1, action: 'goto', summary: '当前环境未启用 Chrome/Chromium，浏览器交互剧本自动降级（API 业务剧本照常全量执行）', passed: true, durationMs: 0 }], screenshots: [] });
       }
     } else {
-      const exePath = browser.executablePath;
-      await withBrowserSlot(async () => {
-        let chrome: { port: number; close: () => Promise<void> } | null = null;
-        let cdp: MinimalCdpClient | null = null;
-        try {
-          chrome = await launchIsolatedHeadlessChrome(exePath);
-          const wsUrl = await waitForDebuggablePageTarget(chrome.port);
-          cdp = await MinimalCdpClient.connect(wsUrl);
-          await cdp.send('Page.enable');
-          await cdp.send('Runtime.enable');
-          await cdp.send('Network.enable');
-
-          for (const s of browserScenarios) {
-            results.push(await runBrowserScenario(s, workspacePath, baseUrl, cdp, defaultMobileViewport));
+      try {
+        await withPlaywrightPage({ executablePath: browser.executablePath }, async (page) => {
+          for (const s of browserScenarios) results.push(await runBrowserScenario(s, workspacePath, baseUrl, page, defaultMobile));
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        for (const s of browserScenarios) {
+          if (!results.some((r) => r.id === s.id)) {
+            results.push({ id: s.id, title: s.title, kind: 'browser', passed: false, durationMs: 0, steps: [{ index: 1, action: 'goto', summary: '启动真实无头浏览器执行业务验收剧本', passed: false, durationMs: 0, error: msg }], screenshots: [] });
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          for (const s of browserScenarios) {
-            if (!results.some((r) => r.id === s.id)) {
-              results.push({
-                id: s.id,
-                title: s.title,
-                kind: 'browser',
-                passed: false,
-                durationMs: 0,
-                steps: [
-                  {
-                    index: 1,
-                    action: 'goto',
-                    summary: '启动真实无头浏览器执行业务验收剧本',
-                    passed: false,
-                    durationMs: 0,
-                    error: msg,
-                  },
-                ],
-                screenshots: [],
-              });
-            }
-          }
-        } finally {
-          if (cdp) {
-            await cdp.send('Browser.close', {}, 1500).catch(() => {});
-            cdp.close();
-          }
-          await chrome?.close();
         }
-      });
+      }
     }
   }
 
   const checks: VerificationCheckItem[] = results.map((r) => {
-    const failedStep = r.steps.find((st) => !st.passed);
+    const failed = r.steps.find((st) => !st.passed);
     return {
-      dimension: 'ui_contract',
-      id: `SCENARIO_${sanitizeName(r.id).toUpperCase()}`,
-      title: `业务验收剧本：${r.title}`,
-      passed: r.passed,
-      durationMs: r.durationMs,
+      dimension: 'ui_contract', id: `SCENARIO_${sanitize(r.id).toUpperCase()}`, title: `业务验收剧本：${r.title}`, passed: r.passed, durationMs: r.durationMs,
       detail: r.passed
-        ? `全部 ${r.steps.length} 步真实${r.kind === 'browser' ? '浏览器点击/跳转/持久化' : '业务接口规则'}验收通过${r.screenshots.length > 0 ? `（留存 ${r.screenshots.length} 张节点截图）` : ''}`
-        : `第 ${failedStep?.index ?? '?'} 步失败（${failedStep?.summary ?? ''}）：${failedStep?.error ?? '未知错误'}${r.forensics?.currentUrl ? ` · URL=${r.forensics.currentUrl}` : ''}${r.forensics?.failureScreenshot ? ` · 现场截图=${r.forensics.failureScreenshot}` : ''}`,
+        ? `全部 ${r.steps.length} 步真实${r.kind === 'browser' ? '浏览器点击/跳转/持久化' : '业务接口规则'}验收通过${r.screenshots.length ? `（留存 ${r.screenshots.length} 张节点截图）` : ''}`
+        : `第 ${failed?.index ?? '?'} 步失败（${failed?.summary ?? ''}）：${failed?.error ?? '未知错误'}${r.forensics?.currentUrl ? ` · URL=${r.forensics.currentUrl}` : ''}${r.forensics?.failureScreenshot ? ` · 现场截图=${r.forensics.failureScreenshot}` : ''}`,
     };
   });
 
   try {
-    const traceDir = path.join(workspacePath, '.pipeline');
-    fs.mkdirSync(traceDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(traceDir, 'acceptance-trace.json'),
-      `${JSON.stringify({ generatedAt: new Date().toISOString(), results }, null, 2)}\n`,
-      'utf8'
-    );
-  } catch {
-    // non-fatal trace persistence error
-  }
+    fs.mkdirSync(path.join(workspacePath, '.pipeline'), { recursive: true });
+    fs.writeFileSync(path.join(workspacePath, '.pipeline/acceptance-trace.json'), `${JSON.stringify({ generatedAt: new Date().toISOString(), results }, null, 2)}\n`, 'utf8');
+  } catch { /* non-fatal */ }
 
   return { checks, results };
 }

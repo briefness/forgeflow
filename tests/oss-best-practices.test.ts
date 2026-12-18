@@ -1746,9 +1746,7 @@ try {
   it('scaffolds and executes built-in Motion & Interactive UI Kit (spring physics, FLIP, spotlight, magnetic, number ticker, and 3D globe) in real Chrome', async () => {
     const {
       runRealWebBrowserChecks,
-      launchIsolatedHeadlessChrome,
-      waitForDebuggablePageTarget,
-      MinimalCdpClient,
+      withPlaywrightPage,
     } = await import('../src/core/web-browser-verifier.js');
 
     const motionWs = makeTempDir('ff-motion-kit-');
@@ -1905,53 +1903,31 @@ try {
         const perfCheck = checks.find((c) => c.id === 'WEB_FRONTEND_PERF_BUDGET');
         expect(perfCheck?.passed).toBe(true);
 
-        const chrome = await launchIsolatedHeadlessChrome(browser.executablePath);
-        let cdp: Awaited<ReturnType<typeof MinimalCdpClient.connect>> | null = null;
-        try {
-          const wsUrl = await waitForDebuggablePageTarget(chrome.port);
-          cdp = await MinimalCdpClient.connect(wsUrl);
-          await cdp.send('Page.enable');
-          await cdp.send('Runtime.enable');
-          await cdp.send('Emulation.setDeviceMetricsOverride', {
-            width: 1280,
-            height: 800,
-            deviceScaleFactor: 1,
-            mobile: false,
-          });
-          await cdp.send('Page.navigate', { url: `${baseUrl}/` });
-          await new Promise((r) => setTimeout(r, 450));
+        const runtimeMotionState = await withPlaywrightPage(
+          { executablePath: browser.executablePath, viewport: { width: 1280, height: 800 } },
+          async (page) => {
+            await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 15_000 });
+            await page.waitForTimeout(450);
+            return page.evaluate(() => ({
+              motionReady: document.documentElement.classList.contains('ff-motion-ready'),
+              revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
+              globeRendered: ((document.getElementById('globe-canvas') as HTMLCanvasElement | null)?.width ?? 0) >= 260,
+              rendererMode: document.getElementById('globe-canvas')?.dataset?.ffRenderer ?? '',
+              springVal: Number((window as unknown as { __springSettled?: number }).__springSettled ?? 0),
+              tickerText: document.getElementById('price-ticker')?.textContent ?? '',
+              compactTickerText: document.getElementById('compact-ticker')?.textContent ?? '',
+              latencyTickerText: document.getElementById('latency-ticker')?.textContent ?? '',
+            }));
+          }
+        );
 
-          const runtimeMotionState = await cdp.evaluate<{
-            motionReady: boolean;
-            revealed: boolean;
-            globeRendered: boolean;
-            rendererMode: string;
-            springVal: number;
-            tickerText: string;
-            compactTickerText: string;
-            latencyTickerText: string;
-          }>(`({
-            motionReady: document.documentElement.classList.contains('ff-motion-ready'),
-            revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
-            globeRendered: (document.getElementById('globe-canvas')?.width ?? 0) >= 260,
-            rendererMode: document.getElementById('globe-canvas')?.dataset?.ffRenderer ?? '',
-            springVal: Number(window.__springSettled ?? 0),
-            tickerText: document.getElementById('price-ticker')?.textContent ?? '',
-            compactTickerText: document.getElementById('compact-ticker')?.textContent ?? '',
-            latencyTickerText: document.getElementById('latency-ticker')?.textContent ?? '',
-          })`);
-
-          expect(runtimeMotionState.globeRendered).toBe(true);
-          expect(['webgl', 'canvas2d-fallback']).toContain(runtimeMotionState.rendererMode);
-          expect(runtimeMotionState.revealed).toBe(true);
-          expect(runtimeMotionState.springVal).toBeGreaterThanOrEqual(80);
-          expect(runtimeMotionState.tickerText).toContain('$67,240.50');
-          expect(runtimeMotionState.compactTickerText).toBe('$28.4B');
-          expect(runtimeMotionState.latencyTickerText).toBe('86ms');
-        } finally {
-          cdp?.close();
-          await chrome.close();
-        }
+        expect(runtimeMotionState.globeRendered).toBe(true);
+        expect(['webgl', 'canvas2d-fallback']).toContain(runtimeMotionState.rendererMode);
+        expect(runtimeMotionState.revealed).toBe(true);
+        expect(runtimeMotionState.springVal).toBeGreaterThanOrEqual(80);
+        expect(runtimeMotionState.tickerText).toContain('$67,240.50');
+        expect(runtimeMotionState.compactTickerText).toBe('$28.4B');
+        expect(runtimeMotionState.latencyTickerText).toBe('86ms');
       }
     } finally {
       await booted.close();

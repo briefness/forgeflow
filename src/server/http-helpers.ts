@@ -1,11 +1,8 @@
-/**
- * Hardened HTTP Server Primitives, Security Headers & Rate Limiter (`src/server/http-helpers.ts`).
- * Extracted from `src/server/index.ts` for modular maintainability and direct unit testability.
- */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import type { Context } from 'hono';
 
 export class HttpError extends Error {
   constructor(
@@ -16,7 +13,7 @@ export class HttpError extends Error {
   }
 }
 
-export const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const LOGIN_WINDOW_MS = 5 * 60_000;
 export const LOGIN_MAX_ATTEMPTS = 10;
 export const LOGIN_MAX_IP_ATTEMPTS = 30;
@@ -27,15 +24,15 @@ export class LoginRateLimiter {
 
   private prune(now: number): void {
     if (this.buckets.size <= 500) return;
-    for (const [k, list] of this.buckets.entries()) {
+    for (const [k, list] of this.buckets) {
       const fresh = list.filter((ts) => now - ts < LOGIN_WINDOW_MS);
-      if (fresh.length === 0) this.buckets.delete(k);
-      else this.buckets.set(k, fresh);
+      if (fresh.length) this.buckets.set(k, fresh);
+      else this.buckets.delete(k);
     }
     while (this.buckets.size > 4000) {
-      const oldestKey = this.buckets.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.buckets.delete(oldestKey);
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
     }
   }
 
@@ -43,10 +40,8 @@ export class LoginRateLimiter {
     const now = Date.now();
     this.prune(now);
     const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
-    if (recent.length >= maxAttempts) {
-      throw new HttpError(429, '登录尝试过于频繁，请 5 分钟后再试');
-    }
-    if (recent.length > 0) this.buckets.set(key, recent);
+    if (recent.length >= maxAttempts) throw new HttpError(429, '登录尝试过于频繁，请 5 分钟后再试');
+    if (recent.length) this.buckets.set(key, recent);
     else this.buckets.delete(key);
   }
 
@@ -73,15 +68,9 @@ export const SECURITY_HEADERS: Record<string, string> = {
 };
 
 export const HTML_CSP_HEADER = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "frame-ancestors 'none'",
-  "form-action 'self'",
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:", "connect-src 'self'", "object-src 'none'",
+  "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
 ].join('; ');
 
 export const MIME_TYPES: Record<string, string> = {
@@ -93,94 +82,126 @@ export const MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
 };
 
-export function sanitizeDownloadFilename(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'download';
+export const sanitizeDownloadFilename = (name: string): string =>
+  name.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'download';
+
+export function sendJson(res: ServerResponse, status: number, body: unknown, extra?: Record<string, string>): void {
+  res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extra });
+  res.end(JSON.stringify(body));
 }
 
-export function sendCacheableBuffer(
-  req: IncomingMessage,
-  res: ServerResponse,
-  buf: Buffer,
-  headers: Record<string, string>
-): void {
+export function cacheableResponse(c: Context, buf: Buffer, headers: Record<string, string>): Response {
   const etag = `"${crypto.createHash('sha1').update(buf).digest('base64url')}"`;
   const finalHeaders: Record<string, string> = {
+    ...SECURITY_HEADERS,
     ...headers,
     etag,
     'cache-control': headers['cache-control'] ?? 'private, no-cache',
   };
-  const ifNoneMatch = req.headers['if-none-match'];
-  if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === etag) {
-    res.writeHead(304, finalHeaders);
-    res.end();
-    return;
+  if (c.req.header('if-none-match')?.trim() === etag) {
+    return new Response(null, { status: 304, headers: finalHeaders });
   }
   finalHeaders['content-length'] = String(buf.length);
-  res.writeHead(200, finalHeaders);
-  res.end(buf);
-}
-
-export function sendJson(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  extraHeaders?: Record<string, string>
-): void {
-  res.writeHead(status, {
-    ...SECURITY_HEADERS,
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-    ...(extraHeaders ?? {}),
-  });
-  res.end(JSON.stringify(body));
+  return new Response(new Uint8Array(buf), { status: 200, headers: finalHeaders });
 }
 
 export function buildSessionCookie(req: IncomingMessage, value: string, maxAgeSeconds: number): string {
-  const trustProxy = process.env.FORGEFLOW_TRUST_PROXY === 'true';
   const isHttps =
     process.env.FORGEFLOW_COOKIE_SECURE === 'true' ||
-    (trustProxy && String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https');
-  const securePart = isHttps ? '; Secure' : '';
-  return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${securePart}`;
+    (process.env.FORGEFLOW_TRUST_PROXY === 'true' && String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https');
+  return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${isHttps ? '; Secure' : ''}`;
 }
 
 export function getClientIp(req: IncomingMessage): string {
   if (process.env.FORGEFLOW_TRUST_PROXY === 'true') {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.trim()) {
-      return forwarded.split(',')[0]!.trim();
-    }
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0]!.trim();
   }
   return req.socket.remoteAddress ?? 'unknown';
 }
 
 export async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<T> {
   const chunks: Buffer[] = [];
-  let totalBytes = 0;
+  let total = 0;
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-    totalBytes += buf.length;
-    if (totalBytes > maxBytes) {
+    if ((total += buf.length) > maxBytes) {
       throw new HttpError(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {} as T;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new HttpError(400, '请求体不是合法的 JSON 格式');
+  try { return JSON.parse(raw) as T; } catch { throw new HttpError(400, '请求体不是合法的 JSON 格式'); }
+}
+
+export async function readContextJson<T>(c: Context, maxBytes = MAX_JSON_BODY_BYTES): Promise<T> {
+  const len = Number(c.req.header('content-length') ?? 0);
+  if (len > maxBytes) throw new HttpError(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
+  const stream = c.req.raw.body;
+  if (!stream) return {} as T;
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if ((total += value.byteLength) > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
+    }
+    chunks.push(value);
   }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  try { return JSON.parse(raw) as T; } catch { throw new HttpError(400, '请求体不是合法的 JSON 格式'); }
 }
 
 export function resolveRepoRootDir(): string {
-  if (process.env.FORGEFLOW_ROOT_DIR?.trim()) {
-    return path.resolve(process.env.FORGEFLOW_ROOT_DIR.trim());
-  }
+  if (process.env.FORGEFLOW_ROOT_DIR?.trim()) return path.resolve(process.env.FORGEFLOW_ROOT_DIR.trim());
   const twoUp = path.resolve(import.meta.dirname, '../..');
-  if (fs.existsSync(path.join(twoUp, 'package.json'))) {
-    return twoUp;
+  return fs.existsSync(path.join(twoUp, 'package.json')) ? twoUp : path.resolve(import.meta.dirname, '../../..');
+}
+
+export function checkPreviewIsolationAndCsrf(req: IncomingMessage, method: string, pathname: string): string | null {
+  const originHeader = String(req.headers.origin ?? '').trim();
+  if (originHeader.toLowerCase() === 'null') {
+    return 'PREVIEW_ISOLATION_BLOCKED: 实时预览沙箱禁止调用 ForgeFlow 平台管理 API';
   }
-  return path.resolve(import.meta.dirname, '../../..');
+  const referer = String(req.headers.referer ?? '').trim();
+  if (referer) {
+    try {
+      if (new URL(referer, 'http://127.0.0.1').pathname.startsWith('/preview/')) {
+        return 'PREVIEW_ISOLATION_BLOCKED: 实时预览沙箱禁止调用 ForgeFlow 平台管理 API';
+      }
+    } catch { /* ignore malformed referer */ }
+  }
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || pathname === '/api/chatops/webhook') {
+    return null;
+  }
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return 'CSRF_BLOCKED: 拒绝跨站状态修改请求';
+  }
+  if (!originHeader) return null;
+  let originHost = '__invalid__', originHostname = '';
+  try {
+    const parsed = new URL(originHeader);
+    originHost = parsed.host.toLowerCase();
+    originHostname = parsed.hostname.toLowerCase();
+  } catch { /* keep __invalid__ */ }
+  const fwdHost = process.env.FORGEFLOW_TRUST_PROXY === 'true'
+    ? String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim().toLowerCase() || ''
+    : '';
+  const expectedHost = fwdHost || String(req.headers.host ?? '').trim().toLowerCase();
+  const isLoop = (h: string) => h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+  const remote = req.socket.remoteAddress ?? '';
+  const isLocalProxy =
+    (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1') &&
+    req.headers['x-forgeflow-request'] === '1' &&
+    isLoop(originHostname) && isLoop(expectedHost.split(':')[0] ?? '');
+  if (expectedHost && originHost !== expectedHost && !isLocalProxy) {
+    return 'CSRF_BLOCKED: Origin 与当前服务 Host 不匹配';
+  }
+  return null;
 }
