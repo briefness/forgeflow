@@ -21,6 +21,7 @@ import {
   buildMotionKitJs,
 } from '../src/core/profiles/motion-kit-template.js';
 import { evaluateWorkspaceQuality } from '../src/core/quality-gate.js';
+import { auditInteractiveDesignPrototype } from '../src/core/visual-qa.js';
 import {
   DESIGN_PROTOTYPE_REL,
   DESIGN_SPEC_REL,
@@ -1768,5 +1769,60 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     const quality = evaluateWorkspaceQuality(ws, 'web');
     expect(quality.blockers.filter((f) => f.rule === 'NO_SWALLOWED_ERRORS' || f.rule === 'GOD_FILE_MONOLITH')).toHaveLength(0);
     expect([...quality.blockers, ...quality.warnings].some((f) => f.file === 'public/motion-kit.js')).toBe(false);
+  });
+
+  it('prevents .ff-3d-stage double-frame clipping on HTML cards and deterministically catches ancestor clipping + floating overlay occlusion in Headless Chrome', async () => {
+    const kitCss = buildMotionKitCss();
+    expect(kitCss).toContain('.ff-3d-stage:not(:has(canvas))');
+
+    const badWs = makeTempDir('ff-clip-overlap-bad-');
+    fs.mkdirSync(path.join(badWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(badWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; padding: 32px; background: #0a1410; color: #f0f5f2; font-family: sans-serif; }
+        .clip-box { position: relative; width: 340px; padding: 24px; border: 1px solid #31463a; border-radius: 18px; overflow: hidden; }
+        .status-row { display: flex; justify-content: space-between; margin-top: 24px; }
+        .float-badge { position: absolute; right: -22px; bottom: 16px; width: 200px; padding: 10px 14px; background: #0d1e16; border: 1px solid #3b5043; border-radius: 12px; }
+      </style></head><body>
+        <main><section><h1>Protocol Telemetry</h1>
+        <div class="clip-box">
+          <div>当前区块 #8,426,913</div>
+          <div class="status-row"><span>0x7ae4...91c2</span><span>FINALIZED · 128 已确认</span></div>
+          <div class="float-badge">模块化安全共识 ZK READY</div>
+        </div></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const badAudit = await auditInteractiveDesignPrototype(badWs, { requirement: '协议监控展示页' });
+    if (badAudit.screenshotCaptured) {
+      expect(badAudit.passed).toBe(false);
+      expect(badAudit.layoutViolations.some((v) => v.includes('overflow:hidden/clip 裁切溢出'))).toBe(true);
+      expect(badAudit.layoutViolations.some((v) => v.includes('重叠遮挡'))).toBe(true);
+    }
+
+    const cleanWs = makeTempDir('ff-clip-overlap-clean-');
+    fs.mkdirSync(path.join(cleanWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cleanWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; padding: 32px; background: #0a1410; color: #f0f5f2; font-family: sans-serif; }
+        .clean-card { width: 360px; padding: 24px; border: 1px solid #31463a; border-radius: 18px; display: flex; flex-direction: column; gap: 16px; }
+        .status-row { display: flex; justify-content: space-between; }
+        .flow-badge { padding: 10px 14px; background: #0d1e16; border: 1px solid #3b5043; border-radius: 12px; }
+      </style></head><body>
+        <main><section><h1>Protocol Telemetry</h1>
+        <div class="ff-3d-stage"><div class="clean-card">
+          <div>当前区块 #8,426,913</div>
+          <div class="status-row"><span>0x7ae4...91c2</span><span>FINALIZED · 128 已确认</span></div>
+          <div class="flow-badge">模块化安全共识 ZK READY</div>
+        </div></div></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const cleanAudit = await auditInteractiveDesignPrototype(cleanWs, { requirement: '协议监控展示页' });
+    if (cleanAudit.screenshotCaptured) {
+      expect(cleanAudit.layoutViolations.filter((v) => v.includes('裁切溢出') || v.includes('重叠遮挡'))).toHaveLength(0);
+    }
   });
 });

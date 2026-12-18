@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import { OVERLAP_AND_CLIP_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { buildSafeSubprocessEnv } from './security.js';
 
@@ -372,6 +373,8 @@ export async function runRealWebBrowserChecks(
 
       const tLayout = performance.now();
       const layoutAudit = await page.evaluate(LAYOUT_AUDIT_SCRIPT) as { violations: string[]; metricsSummary: string };
+      const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
+      if (geoIssues.length) layoutAudit.violations.push(...geoIssues);
       if (failedSubresources.length) layoutAudit.violations.unshift(`静态样式/脚本子资源加载失败 (${failedSubresources.slice(0, 4).join(', ')})`);
       checks.push({
         dimension: 'ui_contract', id: 'WEB_LAYOUT_TYPOGRAPHY_AUDIT', title: '真实浏览器排版字号、首屏构图、对比度与盒模型几何验收',

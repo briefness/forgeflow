@@ -145,6 +145,7 @@ body, main, section, article, header, footer, #app, #top { mask-image: none !imp
 .ff-hero-split { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr); gap: clamp(28px, 4.2vw, 56px); align-items: center; padding-block: clamp(44px, 6vw, 84px); }
 @media (max-width: 960px) { .ff-hero-split { grid-template-columns: minmax(0, 1fr); gap: 28px; } }
 .ff-3d-stage { position: relative; isolation: isolate; overflow: hidden; border-radius: var(--ff-radius, 18px); background: var(--ff-color-surface, transparent); border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16)); box-shadow: 0 18px 44px -26px rgba(0, 0, 0, 0.24); }
+.ff-3d-stage:not(:has(canvas)) { overflow: visible; background: transparent; border: 0; box-shadow: none; }
 .ff-3d-stage canvas[data-ff-webgl], .ff-3d-stage canvas[data-ff-globe], .ff-3d-stage-seamless canvas[data-ff-webgl], .ff-3d-stage-seamless canvas[data-ff-globe] { cursor: grab; touch-action: pan-y; }
 .ff-3d-stage canvas[data-ff-webgl]:active, .ff-3d-stage canvas[data-ff-globe]:active, .ff-3d-stage-seamless canvas[data-ff-webgl]:active, .ff-3d-stage-seamless canvas[data-ff-globe]:active { cursor: grabbing; }
 .ff-3d-stage-seamless { position: relative; isolation: isolate; overflow: visible; background: transparent; border: 0; box-shadow: none; }

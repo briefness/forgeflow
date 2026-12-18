@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { OVERLAP_AND_CLIP_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import { auditPrototypeToProductionParity, comparePrototypeToProductionPixels } from './qa/pixel-parity.js';
 import {
   DESIGN_PROTOTYPE_REL, DESIGN_TOKENS_CSS_REL, inspectPrototypeStaticIntegrity,
@@ -197,7 +198,7 @@ export async function runVisualQa(workspacePath: string): Promise<{ report: Visu
   const prdPath = path.join(pipeDir, '01-prd.md');
   const prdSnippet = fs.existsSync(prdPath) ? redactSecrets(fs.readFileSync(prdPath, 'utf8')).slice(0, 1200) : '(no PRD summary)';
   const prompt = [
-    'Inspect these real screenshots captured during staging verification. Check strictly for: (1) blank/crash screens or stuck opacity:0 gaps; (2) broken/oversized typography or crushed CJK text; (3) layout overlap, occluded buttons, or raw unstyled controls; (4) missing primary UI controls/sections.',
+    'Inspect these real screenshots captured during staging verification. Check strictly for: (1) blank/crash screens or stuck opacity:0 gaps; (2) broken/oversized typography or crushed CJK text; (3) layout overlap, floating badges covering underlying metrics/text, clipped card/badge edges inside overflow:hidden frames, misaligned double card borders, or occluded buttons; (4) missing primary UI controls/sections.',
     hasProtoShot ? 'STRICT 1:1 FIDELITY: Compare web-desktop-screenshot.png against [APPROVED_DESIGN_PROTOTYPE] for nav items, brand, hero KPIs, palette, and section structure; flag major divergence as category="design_mismatch".' : '',
     refAssets.length ? (designSpec?.referenceKind === 'style-moodboard' ? 'Compare against [DESIGN_REFERENCE] style moodboards for cohesive palette/typography/spacing.' : 'Compare against [DESIGN_REFERENCE] exact mockups for layout hierarchy, palette, and sections.') : '',
     designSpec?.mode === 'preserve-existing' ? 'BROWNFIELD LEGACY PROJECT: Preserve existing style; focus only on real regressions.' : '',
@@ -475,7 +476,8 @@ export async function auditInteractiveDesignPrototype(
       await page.waitForTimeout(450);
 
       const res = await page.evaluate(PROTO_DOM_AUDIT_SCRIPT) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
-      layoutViolations.push(...res.layoutViolations);
+      const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
+      layoutViolations.push(...res.layoutViolations, ...geoIssues);
       interactionViolations.push(...res.interactionViolations);
       verifiedInteractions = res.verifiedInteractions;
       if (consoleErrs.length) interactionViolations.push(`原型 console.error: ${consoleErrs[0]}`);
@@ -521,7 +523,7 @@ export async function captureAndCritiqueDesignPrototype(workspacePath: string, r
     const prompt = [
       'You are a Principal Creative Art Director reviewing an S2 UI prototype screenshot before client handoff.',
       fs.existsSync(refShot) ? 'Compare Image #1 directly against Image #2 (`reference-url-desktop.png` benchmark) on polarity, accent, nav bar, Hero split, and visual craft.' : '',
-      'Evaluate taste/restraint (90-8-2 neutral palette, zero AI slop), purposeful choreography/3D integration, balanced typography, and zero layout/padding defects.',
+      'Evaluate taste/restraint (90-8-2 neutral palette, zero AI slop), purposeful choreography/3D integration, balanced typography, and zero layout/padding/clipping/overlap defects (explicitly flag any floating badge/overlay covering underlying text or sliced by a parent overflow:hidden border, or misaligned double card frames).',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
       'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string" }.',
     ].filter(Boolean).join('\n');
