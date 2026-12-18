@@ -1,0 +1,488 @@
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
+import type {
+  AuditEventRecord, CreateProjectInput, GateAction, IncidentSeverity, LiveLogEntry,
+  ProjectRecord, RepairAttemptRecord, RunDetail, StageId, StageRunRecord, TargetType, UpdateProjectInput,
+} from '../../../src/core/types.js';
+import { resolveFrameworkPlan } from '../../../src/core/profiles/framework-catalog.js';
+import { getTerminalProfileSpec, isMobileLikeTerminal, type TerminalFormFactor } from '../../../src/core/profiles/terminal-standards.js';
+import { api, type AuthStatePayload, type MetaPayload } from '../lib/api.js';
+import { parseMarkdownBlocks } from '../lib/markdown.js';
+import { normalizeLogText, type ActiveTab, type MergedLogSection, type ThemePreference, type WorkspaceTabItem } from '../lib/workspace-helpers.js';
+
+export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
+  const authState = ref<AuthStatePayload | null>(null);
+  const loginError = ref<string | null>(null);
+  const meta = ref<MetaPayload | null>(null);
+  const projects = ref<ProjectRecord[]>([]);
+  const selectedProjectId = ref<string | null>(null);
+  const selectedRunId = ref<string | null>(null);
+  const runDetail = ref<RunDetail | null>(null);
+
+  const selectedFilePath = ref<string | null>(null);
+  const fileContent = ref('');
+  const fileLoading = ref(false);
+  const liveLogs = ref<LiveLogEntry[]>([]);
+  const replayStep = ref(0);
+
+  const submitting = ref(false);
+  const settingsSaving = ref(false);
+  const gateBusy = ref(false);
+  const actionBusy = ref(false);
+  const previewBusy = ref(false);
+  const toastMessage = ref<string | null>(null);
+  const preferredRunnerId = ref<string | null>(typeof localStorage !== 'undefined' ? localStorage.getItem('ff-preferred-runner') : null);
+  const sseConnected = ref(false);
+  const sseDisconnected = ref(false);
+  const browserOnline = ref(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const liveClockMs = ref(Date.now());
+
+  const confirmDialogState = ref<{ open: boolean; title: string; message: string; confirmLabel: string; danger: boolean; resolve: ((ok: boolean) => void) | null }>({
+    open: false, title: '', message: '', confirmLabel: '确认', danger: true, resolve: null,
+  });
+
+  const storedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('ff-theme') : null;
+  const themePreference = ref<ThemePreference>(storedTheme === 'dark' || storedTheme === 'light' || storedTheme === 'system' ? storedTheme : 'system');
+  const themeLabel = computed(() => themePreference.value === 'dark' ? '暗黑' : themePreference.value === 'light' ? '浅色' : '跟随系统');
+
+  let unsubscribeSse: (() => void) | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let sidebarRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let liveClockTimer: ReturnType<typeof setInterval> | undefined;
+  let colorSchemeMedia: MediaQueryList | null = null;
+  let loadedRunLogsId: string | null = null;
+  let loadedFileRunKey: string | null = null;
+
+  const requiresLogin = computed(() => Boolean(authState.value?.teamAuthActive && !authState.value?.user));
+  const currentRole = computed(() => meta.value?.currentUser.role ?? authState.value?.user?.role);
+  const canWrite = computed(() => currentRole.value === 'admin' || currentRole.value === 'developer');
+  const isAdmin = computed(() => currentRole.value === 'admin');
+  const selectedProject = computed(() => projects.value.find((p) => p.id === selectedProjectId.value) ?? null);
+  const selectedProjectRunnerInfo = computed(() => meta.value?.runners.find((r) => r.id === selectedProject.value?.runnerId) ?? null);
+  const selectedProjectStackPlan = computed(() => {
+    const p = selectedProject.value;
+    if (!p) return null;
+    const pid = p.resolvedProfileId ?? p.requestedProfileId;
+    const targetType: TargetType = pid === 'mobile-expo' ? 'mobile' : pid === 'api-service' ? 'api' : 'web';
+    return resolveFrameworkPlan({ requirement: p.requirement, targetType, preferences: p.stackPreferences ?? null });
+  });
+  const activeTerminalFormFactor = computed<TerminalFormFactor>(() => selectedProjectStackPlan.value?.terminalFormFactor ?? 'web');
+  const activeTerminalSpec = computed(() => getTerminalProfileSpec(activeTerminalFormFactor.value));
+  const isMobileTerminalPreview = computed(() => isMobileLikeTerminal(activeTerminalFormFactor.value));
+  const alternateReadyRealRunner = computed(() => {
+    const list = meta.value?.runners ?? [], curId = selectedProject.value?.runnerId;
+    return (preferredRunnerId.value && preferredRunnerId.value !== curId && list.find((r) => r.id === preferredRunnerId.value && r.kind !== 'builtin' && r.available))
+      || list.find((r) => r.kind !== 'builtin' && r.available && r.id !== curId) || null;
+  });
+  const pendingGate = computed(() => runDetail.value?.gates.find((g) => g.status === 'pending') ?? null);
+  const canResume = computed(() => ['interrupted', 'failed', 'cancelled'].includes(runDetail.value?.run.status ?? ''));
+  const canCancel = computed(() => ['running', 'queued'].includes(runDetail.value?.run.status ?? ''));
+  const isAppCodeBuiltForPreview = computed(() => Boolean(runDetail.value && (runDetail.value.run.iterationNo > 1 || runDetail.value.stages.some((s) => s.stageId === 'S4_BUILD_HEAL' && s.status === 'completed'))));
+  const currentRunningStageLabel = computed(() => {
+    const sid = runDetail.value?.run.currentStage;
+    if (!sid) return '队列调度中';
+    const m = meta.value?.stages.find((s) => s.id === sid);
+    return m ? `S${m.order} · ${m.label}` : sid;
+  });
+  const isMarkdownFile = computed(() => Boolean(selectedFilePath.value?.toLowerCase().endsWith('.md')));
+  const isDesignPrototypeFile = computed(() => selectedFilePath.value === '.pipeline/design-prototype.html');
+  const isDesignFigmaSvgFile = computed(() => selectedFilePath.value === '.pipeline/design-figma.svg');
+  const isDesignTokensFile = computed(() => selectedFilePath.value === '.pipeline/design-tokens.figma.json' || selectedFilePath.value === '.pipeline/design-tokens.css');
+  const canExportFigmaDesign = computed(() => Boolean(runDetail.value?.designSpec && (runDetail.value.designSpec.mode === 'generate' || runDetail.value.designSpec.mode === 'imported')));
+  const hasExportableDesign = computed(() => Boolean(runDetail.value && (runDetail.value.hasDesignPrototype || canExportFigmaDesign.value)));
+  const markdownBlocks = computed(() => isMarkdownFile.value && fileContent.value ? parseMarkdownBlocks(fileContent.value) : []);
+  const openIncidentCount = computed(() => (runDetail.value?.incidents ?? []).filter((i) => i.status !== 'resolved').length);
+
+  const getStageRecord = (stageId: StageId) => runDetail.value?.stages.find((s) => s.stageId === stageId);
+  const pipelineProgressRatio = computed(() => {
+    const stages = meta.value?.stages ?? [];
+    if (!stages.length) return 0;
+    return Math.min(1, stages.reduce((acc, s) => acc + (getStageRecord(s.id)?.status === 'completed' ? 1 : ['running', 'waiting_gate'].includes(getStageRecord(s.id)?.status ?? '') ? 0.5 : 0), 0) / stages.length);
+  });
+
+  const mergedLogSections = computed<MergedLogSection[]>(() => {
+    const out: MergedLogSection[] = [];
+    for (const item of liveLogs.value) {
+      const prev = out.at(-1);
+      if (prev && prev.stageId === item.stageId && prev.source === item.source && prev.stream === item.stream) prev.text += item.text;
+      else out.push({ ...item });
+    }
+    return out.map((s) => ({ ...s, text: normalizeLogText(s.text).trimEnd() }));
+  });
+
+  const latestLiveActivityLine = computed(() => {
+    if (!runDetail.value?.run.id) return '';
+    const lastLine = mergedLogSections.value.at(-1)?.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1);
+    if (lastLine) return lastLine.length > 150 ? `${lastLine.slice(0, 150)}…` : lastLine;
+    const ev = runDetail.value.events.at(-1)?.message?.trim();
+    if (ev) return ev.length > 150 ? `${ev.slice(0, 150)}…` : ev;
+    return runDetail.value.run.status === 'queued' ? '已在调度队列就绪，即将分配沙箱执行...' : 'AI 引擎与沙箱流水线正在执行当前阶段...';
+  });
+
+  const primaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => {
+    const qScore = runDetail.value?.verificationReport?.overallScore ?? runDetail.value?.qualityScorecard?.overallScore;
+    return [
+      ...(pendingGate.value && canWrite.value ? [{ id: 'gate' as const, label: '审阅放行', accent: 'gate' as const }] : []),
+      { id: 'files', label: '预览与源码', count: runDetail.value?.workspaceFiles.length ?? 0 },
+      { id: 'quality', label: '质量验收', count: qScore !== undefined ? `${qScore}` : undefined },
+      { id: 'logs', label: '实时日志', count: mergedLogSections.value.length || undefined },
+    ];
+  });
+
+  const secondaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => [
+    { id: 'ops', label: '上线运维与回滚', count: openIncidentCount.value > 0 ? openIncidentCount.value : undefined },
+    { id: 'repairs', label: '自愈修复轨迹', count: runDetail.value?.repairs.length ?? 0 },
+    { id: 'audit', label: '留痕与时间轴回放', count: runDetail.value?.events.length ?? 0 },
+    { id: 'secrets', label: '隔离环境变量与密钥', count: runDetail.value?.secretKeys.length ?? 0 },
+    { id: 'profiles', label: '技术栈模板规范', count: meta.value?.profiles.length ?? 0 },
+  ]);
+  const activeSecondaryTab = computed(() => secondaryWorkspaceTabs.value.find((t) => t.id === activeTab.value) ?? null);
+
+  const formatLogStageLabel = (sid: StageId) => { const f = meta.value?.stages.find((s) => s.id === sid); return f ? `S${f.order} ${f.label}` : sid; };
+  const formatSectionElapsed = (iso?: string | null) => {
+    if (!iso) return '1s';
+    const sec = Math.max(1, Math.floor((liveClockMs.value - new Date(iso).getTime()) / 1000));
+    return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, '0')}s`;
+  };
+
+  function showToast(msg: string) {
+    toastMessage.value = msg;
+    setTimeout(() => { if (toastMessage.value === msg) toastMessage.value = null; }, 3600);
+  }
+
+  async function runBusyAction(fn: () => Promise<string | void>, fallbackErr: string, busyRef = actionBusy) {
+    if (busyRef.value) return;
+    busyRef.value = true;
+    try { const msg = await fn(); if (msg) showToast(msg); }
+    catch (err) { showToast(err instanceof Error ? err.message : fallbackErr); }
+    finally { busyRef.value = false; }
+  }
+
+  function requestConfirm(opts: { title: string; message: string; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
+    return new Promise((resolve) => {
+      confirmDialogState.value = { open: true, title: opts.title, message: opts.message, confirmLabel: opts.confirmLabel ?? '确认', danger: opts.danger ?? true, resolve };
+    });
+  }
+  function settleConfirmDialog(accepted: boolean) {
+    const r = confirmDialogState.value.resolve;
+    confirmDialogState.value = { ...confirmDialogState.value, open: false, resolve: null };
+    r?.(accepted);
+  }
+
+  const resolveEffectiveTheme = (p: ThemePreference): 'dark' | 'light' =>
+    p === 'dark' || p === 'light' ? p : (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  function applyThemePreference(pref: ThemePreference) {
+    themePreference.value = pref;
+    try { localStorage.setItem('ff-theme', pref); } catch { /* ignore */ }
+    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(pref));
+  }
+  function handleSystemThemeChange() {
+    if (themePreference.value === 'system') document.documentElement.setAttribute('data-theme', resolveEffectiveTheme('system'));
+  }
+  function cycleThemePreference() {
+    const order: ThemePreference[] = ['system', 'dark', 'light'];
+    const next = order[(order.indexOf(themePreference.value) + 1) % 3]!;
+    applyThemePreference(next);
+    showToast(`外观已切换为「${next === 'dark' ? '暗黑' : next === 'light' ? '浅色' : '跟随系统'}」模式`);
+  }
+
+  async function bootApp() {
+    unsubscribeSse?.(); unsubscribeSse = null; sseDisconnected.value = false;
+    authState.value = await api.getAuthMe();
+    if (requiresLogin.value) { meta.value = null; projects.value = []; runDetail.value = null; return; }
+    const [m, p] = await Promise.all([api.getMeta(), api.listProjects()]);
+    meta.value = m; projects.value = p.projects;
+    if (!selectedProjectId.value && p.projects[0]) { selectedProjectId.value = p.projects[0].id; selectedRunId.value = p.projects[0].latestRunId; }
+    await refreshSelectedRun({ reloadLogs: true, reloadFile: true });
+
+    unsubscribeSse = api.subscribeEvents((event) => {
+      sseConnected.value = true; sseDisconnected.value = false;
+      const activeRunId = selectedRunId.value ?? runDetail.value?.run.id ?? null;
+      if (event.type === 'log_chunk') {
+        const entry = event.data.entry as LiveLogEntry | undefined;
+        if (entry && entry.runId === activeRunId) {
+          const last = liveLogs.value.at(-1);
+          if (last && last.stageId === entry.stageId && last.source === entry.source && last.stream === entry.stream && last.text.length + entry.text.length <= 24_000) last.text += entry.text;
+          else { liveLogs.value.push({ ...entry }); if (liveLogs.value.length > 300) liveLogs.value.splice(0, liveLogs.value.length - 300); }
+        }
+        return;
+      }
+      if (selectedProjectId.value && event.projectId !== selectedProjectId.value) {
+        clearTimeout(sidebarRefreshTimer); sidebarRefreshTimer = setTimeout(() => void refreshSidebarOnly(), 400); return;
+      }
+      if (event.type === 'audit_event' && runDetail.value && event.runId === activeRunId) {
+        const ev = event.data.event as AuditEventRecord | undefined;
+        if (ev && !runDetail.value.events.some((x) => x.id === ev.id)) {
+          const pinned = replayStep.value >= runDetail.value.events.length;
+          runDetail.value.events.push(ev);
+          if (pinned) replayStep.value = runDetail.value.events.length;
+        }
+        return;
+      }
+      if (event.type === 'repair_recorded' && runDetail.value && event.runId === activeRunId) {
+        const rep = event.data.repair as RepairAttemptRecord | undefined;
+        if (rep && !runDetail.value.repairs.some((x) => x.id === rep.id)) runDetail.value.repairs.push(rep);
+        return;
+      }
+      const sp = event.type === 'stage_updated' ? (event.data.stage as Partial<StageRunRecord> | undefined) : undefined;
+      if (sp?.stageId && runDetail.value && event.runId === activeRunId && sp.status === 'running') {
+        const idx = runDetail.value.stages.findIndex((s) => s.stageId === sp.stageId);
+        if (idx >= 0) { runDetail.value.stages[idx] = { ...runDetail.value.stages[idx]!, ...sp } as StageRunRecord; runDetail.value.run.currentStage = sp.stageId; return; }
+      }
+      const reloadFile = (event.type === 'stage_updated' && sp?.status === 'completed') || event.type === 'run_updated';
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => void refreshProjectsAndRun({ reloadFile, silentFile: true }), 160);
+    }, (connected, reconnected) => {
+      sseConnected.value = connected; sseDisconnected.value = !connected;
+      if (reconnected) { showToast('实时连接已恢复，已自动同步最新流水线状态'); void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true }); }
+    });
+    sseConnected.value = true;
+  }
+
+  async function handleTeamLogin(payload: { username: string; password: string }) {
+    loginError.value = null;
+    try { await api.login(payload.username, payload.password); await bootApp(); }
+    catch (err) { loginError.value = err instanceof Error ? err.message : '登录失败'; }
+  }
+
+  async function refreshSidebarOnly() {
+    if (requiresLogin.value) return;
+    const [m, p] = await Promise.all([api.getMeta(), api.listProjects()]);
+    meta.value = m; projects.value = p.projects;
+  }
+
+  async function refreshProjectsAndRun(options?: { reloadLogs?: boolean; reloadFile?: boolean; silentFile?: boolean }) {
+    if (requiresLogin.value) return;
+    await refreshSidebarOnly();
+    const proj = projects.value.find((item) => item.id === selectedProjectId.value);
+    if (proj && !selectedRunId.value) selectedRunId.value = proj.latestRunId;
+    await refreshSelectedRun(options);
+  }
+
+  async function refreshSelectedRun(options?: { reloadLogs?: boolean; reloadFile?: boolean; silentFile?: boolean }) {
+    const targetRunId = selectedRunId.value ?? selectedProject.value?.latestRunId ?? null;
+    if (!targetRunId) { runDetail.value = null; selectedFilePath.value = null; fileContent.value = ''; loadedRunLogsId = loadedFileRunKey = null; return; }
+    const needLogs = Boolean(options?.reloadLogs || loadedRunLogsId !== targetRunId);
+    const [detail, logsRes] = await Promise.all([api.getRunDetail(targetRunId), needLogs ? api.getRunLogs(targetRunId).catch(() => ({ logs: [] as LiveLogEntry[] })) : Promise.resolve(null)]);
+    const pinned = !runDetail.value || runDetail.value.run.id !== targetRunId || replayStep.value >= runDetail.value.events.length;
+    runDetail.value = detail;
+    if (logsRes) { liveLogs.value = logsRes.logs; loadedRunLogsId = targetRunId; }
+    if (pinned) replayStep.value = detail.events.length;
+    if (detail.workspaceFiles.length) {
+      const nextFile = detail.workspaceFiles.some((f) => f.path === selectedFilePath.value) ? selectedFilePath.value! : detail.workspaceFiles[0]!.path;
+      if (options?.reloadFile || loadedFileRunKey !== `${targetRunId}::${nextFile}`) await openWorkspaceFile(nextFile, { silent: options?.silentFile });
+    } else { selectedFilePath.value = null; fileContent.value = ''; loadedFileRunKey = null; }
+  }
+
+  async function openWorkspaceFile(relPath: string, options?: { silent?: boolean }) {
+    if (!runDetail.value) return;
+    const runId = runDetail.value.run.id;
+    selectedFilePath.value = relPath;
+    if (!options?.silent) fileLoading.value = true;
+    try { fileContent.value = (await api.getWorkspaceFile(runId, relPath)).content; loadedFileRunKey = `${runId}::${relPath}`; }
+    catch (err) { fileContent.value = err instanceof Error ? err.message : '读取失败'; }
+    finally { fileLoading.value = false; }
+  }
+
+  async function handleRunnersUpdated(nextRunners: MetaPayload['runners'], savedId?: string) {
+    if (meta.value) meta.value = { ...meta.value, runners: nextRunners };
+    if (!savedId) return;
+    preferredRunnerId.value = savedId;
+    try { localStorage.setItem('ff-preferred-runner', savedId); } catch { /* ignore */ }
+    const savedMeta = nextRunners.find((r) => r.id === savedId);
+    const proj = selectedProject.value;
+    const curRunner = nextRunners.find((r) => r.id === proj?.runnerId);
+    const shouldAdopt = Boolean(
+      proj && canWrite.value && savedMeta?.available && proj.runnerId !== savedId && !canCancel.value
+      && (!curRunner?.available || proj.runnerId === 'builtin-sandbox' || runDetail.value?.run.status === 'failed')
+    );
+    if (shouldAdopt && proj) {
+      try {
+        await api.updateProject(proj.id, { runnerId: savedId });
+        await refreshProjectsAndRun();
+        showToast(`已将当前项目引擎切换为「${savedMeta!.name}」，点击「断点续跑 / 重试续跑」即可使用`);
+      } catch { /* keep manual switch fallback */ }
+    }
+  }
+
+  const handleCreateProject = (payload: CreateProjectInput & { autoStart: boolean }, onCreated?: () => void) => runBusyAction(async () => {
+    const { designImport, ...base } = payload;
+    const hasAssets = Boolean(designImport && ((designImport.images?.length ?? 0) > 0 || designImport.designNotes || designImport.designTokensJson));
+    const created = await api.createProject({ ...base, autoStart: hasAssets ? false : base.autoStart });
+    let run = created.run;
+    if (hasAssets && designImport) {
+      await api.updateProjectDesign(created.project.id, designImport);
+      if (base.autoStart !== false) run = (await api.startRun(created.project.id)).run;
+    }
+    onCreated?.();
+    await refreshSidebarOnly();
+    selectedProjectId.value = created.project.id;
+    selectedRunId.value = run?.id ?? created.project.latestRunId;
+    if (base.autoStart !== false && base.runnerId && base.runnerId !== 'builtin-sandbox') activeTab.value = 'logs';
+    return `项目「${created.project.name}」已创建并进入调度队列`;
+  }, '创建失败', submitting);
+
+  const handleStartIteration = (changeText: string, onStarted?: () => void) => selectedProject.value && runBusyAction(async () => {
+    const { run } = await api.startRun(selectedProject.value!.id, changeText.trim() || undefined);
+    onStarted?.();
+    await refreshSidebarOnly(); selectedRunId.value = run.id;
+    return changeText.trim() ? `已启动迭代 v${run.iterationNo}（增量变更）` : `已启动第 v${run.iterationNo} 轮全量运行`;
+  }, '启动失败');
+
+  const handleResumeRun = () => runDetail.value && runBusyAction(async () => { await api.resumeRun(runDetail.value!.run.id); await refreshProjectsAndRun(); return `已从断点 ${runDetail.value!.run.currentStage} 恢复运行`; }, '续跑失败');
+  const handleCancelRun = () => runDetail.value && runBusyAction(async () => { await api.cancelRun(runDetail.value!.run.id, '用户在控制台手动中止'); await refreshProjectsAndRun(); return '已中止当前运行'; }, '中止失败');
+  const handleSwitchRunnerAndResume = (targetId: string) => selectedProject.value && runDetail.value && runBusyAction(async () => {
+    await api.updateProject(selectedProject.value!.id, { runnerId: targetId });
+    await api.resumeRun(runDetail.value!.run.id);
+    if (targetId !== 'builtin-sandbox') activeTab.value = 'logs';
+    await refreshProjectsAndRun();
+    return `已切换至「${meta.value?.runners.find((r) => r.id === targetId)?.name ?? targetId}」并从 ${runDetail.value!.run.currentStage} 恢复执行`;
+  }, '切换引擎续跑失败');
+
+  const handleResolveGate = (gateId: string, action: GateAction, note: string) => runBusyAction(async () => {
+    await api.resolveGate(gateId, action, note); await refreshProjectsAndRun();
+    return action === 'approve' ? '已放行，流水线继续推进' : action === 'changes_requested' ? '已写入修订批注并回退重跑' : '已终止当前运行';
+  }, '审批失败', gateBusy);
+
+  const handleSaveSecret = (p: { key: string; value: string }) => selectedProject.value && p.key.trim() && runBusyAction(async () => {
+    await api.saveSecret(selectedProject.value!.id, p.key, p.value);
+    await refreshSelectedRun();
+    return '已安全写入 gitignored .env.local';
+  }, '写入密钥失败');
+
+  async function handleDeleteSecret(key: string) {
+    if (!selectedProject.value || !(await requestConfirm({ title: '删除隔离密钥', message: `确认删除环境变量「${key}」？删除后下次构建与部署将不再生效。`, confirmLabel: '确认删除' }))) return;
+    await api.deleteSecret(selectedProject.value.id, key); await refreshSelectedRun(); showToast(`已删除环境变量 ${key}`);
+  }
+
+  const handleUpdateDesignComposition = (p: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }) =>
+    runDetail.value && runBusyAction(async () => {
+      const { designSpec } = await api.selectDesignDirection(runDetail.value!.run.id, p);
+      runDetail.value = { ...runDetail.value!, designSpec, hasDesignPrototype: Boolean(designSpec.prototypeFile) };
+      return designSpec.summary;
+    }, '更新设计组合失败', gateBusy);
+
+  async function handleDesignStudioSaved(updated: { designMode: ProjectRecord['designMode']; designSpec: NonNullable<RunDetail['designSpec']>; hasDesignPrototype: boolean; designRefs: RunDetail['designRefs'] }) {
+    if (runDetail.value) runDetail.value = { ...runDetail.value, designSpec: updated.designSpec, hasDesignPrototype: updated.hasDesignPrototype, designRefs: updated.designRefs };
+    const cur = selectedFilePath.value;
+    await refreshProjectsAndRun();
+    if (cur?.startsWith('.pipeline/design-')) await openWorkspaceFile(cur);
+    showToast(updated.designSpec.summary);
+  }
+
+  const handleSaveProjectSettings = (patch: UpdateProjectInput, onSaved?: () => void) => selectedProject.value && runBusyAction(async () => {
+    const { designImport, ...rest } = patch;
+    await api.updateProject(selectedProject.value!.id, rest);
+    if (designImport) await api.updateProjectDesign(selectedProject.value!.id, designImport);
+    onSaved?.(); await refreshProjectsAndRun();
+    return designImport ? '项目配置与设计稿基线已更新' : '项目运行策略已更新';
+  }, '保存配置失败', settingsSaving);
+
+  const handleProbeProduction = () => selectedProject.value && runBusyAction(async () => {
+    const { watchdogStatus: w } = await api.probeProduction(selectedProject.value!.id); await refreshProjectsAndRun();
+    return w.state === 'healthy' ? `线上探测健康 (${w.lastStatusCode} · ${w.lastLatencyMs}ms)` : `线上探测异常：${w.lastError ?? '请检查服务'}`;
+  }, '线上探测失败');
+
+  async function handleInstantRollback(p: { targetTag?: string; reason?: string; incidentId?: string }) {
+    if (!selectedProject.value || actionBusy.value) return;
+    if (!(await requestConfirm({ title: '确认紧急回滚', message: `将项目「${selectedProject.value.name}」立即回滚至 ${p.targetTag || '上一稳定版本'} 并触发生产重新部署？`, confirmLabel: '立即回滚' }))) return;
+    await runBusyAction(async () => {
+      const res = await api.rollbackProject(selectedProject.value!.id, p); await refreshProjectsAndRun();
+      return `已秒级止损回滚至稳定版本 ${res.rolledBackTo}${res.redeployed ? '，并已触发线上重新部署' : ''}`;
+    }, '回滚失败');
+  }
+
+  const handleReportIncident = (p: { title: string; errorDetail: string; severity: IncidentSeverity; autoRollback: boolean }) =>
+    selectedProject.value && p.title.trim() && runBusyAction(async () => {
+      const res = await api.reportIncident(selectedProject.value!.id, p); await refreshProjectsAndRun();
+      return res.rollbackTag ? `事故已建单并自动回滚止损至 ${res.rollbackTag}` : '线上事故已建单，可一键发起 AI 热修';
+    }, '上报事故失败');
+  const handleStartHotfix = (id: string) => runBusyAction(async () => { const res = await api.startHotfix(id); selectedRunId.value = res.run.id; await refreshProjectsAndRun(); return `已发起 AI 热修流水线 v${res.run.iterationNo}（含回归测试锁）`; }, '发起热修失败');
+  const handleResolveIncident = (id: string) => runBusyAction(async () => { await api.resolveIncident(id, '值班人员确认线上恢复'); await refreshProjectsAndRun(); return '事故已标记为闭环解决'; }, '关闭事故失败');
+  const handleStartPreview = () => runDetail.value && runBusyAction(async () => {
+    const { preview } = await api.startPreview(runDetail.value!.run.id); await refreshSelectedRun();
+    window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
+    return `临时实时预览已就绪：${preview.previewUrl}`;
+  }, '启动预览失败', previewBusy);
+  const handleStopPreview = () => runDetail.value && runBusyAction(async () => { await api.stopPreview(runDetail.value!.run.id); await refreshSelectedRun(); return '已回收临时预览进程'; }, '关闭预览失败', previewBusy);
+  const handleAddFlag = (p: { key: string; description: string }) => selectedProject.value && p.key.trim() && runBusyAction(async () => {
+    await api.upsertFlag(selectedProject.value!.id, { key: p.key.trim(), enabled: true, rolloutPercent: 100, description: p.description.trim() }); await refreshSelectedRun();
+    return '特性开关已保存（自动注入构建与发布环境）';
+  }, '保存特性开关失败');
+  const handleToggleFlag = (p: { key: string; enabled: boolean; description: string }) => selectedProject.value && runBusyAction(async () => {
+    await api.upsertFlag(selectedProject.value!.id, { key: p.key, enabled: p.enabled, rolloutPercent: p.enabled ? 100 : 0, description: p.description }); await refreshSelectedRun();
+    return `特性开关 ${p.key} 已${p.enabled ? '开启' : '秒级熔断关闭'}`;
+  }, '切换开关失败');
+  const handleDeleteFlag = (key: string) => selectedProject.value && runBusyAction(async () => { await api.deleteFlag(selectedProject.value!.id, key); await refreshSelectedRun(); return `已移除特性开关 ${key}`; }, '删除开关失败');
+  const handleAddLesson = (p: { title: string; rule: string }) => selectedProject.value && p.title.trim() && p.rule.trim() && runBusyAction(async () => {
+    await api.addLesson(selectedProject.value!.id, { category: 'manual', title: p.title.trim(), rule: p.rule.trim() }); await refreshSelectedRun();
+    return '已写入项目踩坑免疫记忆库，后续所有迭代自动注入 AI 提示词';
+  }, '写入经验失败');
+  const handleDeleteLesson = (id: string) => selectedProject.value && runBusyAction(async () => { await api.deleteLesson(selectedProject.value!.id, id); await refreshSelectedRun(); return '已移除该条免疫记忆'; }, '移除记忆失败');
+
+  async function handleDeleteProject(project: ProjectRecord) {
+    if (!(await requestConfirm({ title: '永久删除项目', message: `确认删除「${project.name}」及其所有运行记录与本地工作区文件？该操作不可恢复。`, confirmLabel: '永久删除' }))) return;
+    await runBusyAction(async () => {
+      await api.deleteProject(project.id);
+      if (selectedProjectId.value === project.id) { selectedProjectId.value = null; selectedRunId.value = null; }
+      await refreshProjectsAndRun();
+      if (!selectedProjectId.value && projects.value[0]) { selectedProjectId.value = projects.value[0].id; selectedRunId.value = projects.value[0].latestRunId; await refreshSelectedRun(); }
+      return `已移除项目记录「${project.name}」`;
+    }, '删除失败');
+  }
+
+  async function handleCopyDesignToFigma(runId: string) {
+    try { await navigator.clipboard.writeText(await api.fetchDesignFigmaSvgText(runId)); showToast('已复制分层矢量画板！打开 Figma 直接按 ⌘V / Ctrl+V 即可粘贴为可编辑图层'); }
+    catch (err) { showToast(err instanceof Error ? err.message : '复制失败，请直接点击下载 .svg 文件拖入 Figma'); }
+  }
+
+  function syncLiveClockTicker() {
+    const active = runDetail.value?.run.status === 'running' || runDetail.value?.run.status === 'queued';
+    if (active && !liveClockTimer) { liveClockMs.value = Date.now(); liveClockTimer = setInterval(() => { liveClockMs.value = Date.now(); }, 1000); }
+    else if (!active && liveClockTimer) { clearInterval(liveClockTimer); liveClockTimer = undefined; }
+  }
+  watch(() => runDetail.value?.run.status, syncLiveClockTicker, { immediate: true });
+  watch(() => pendingGate.value?.id ?? null, (next, prev) => {
+    if (next && canWrite.value && next !== prev) activeTab.value = 'gate';
+    else if (!next && activeTab.value === 'gate') activeTab.value = canCancel.value ? 'logs' : 'files';
+  }, { immediate: true });
+  watch([selectedProjectId, selectedRunId], () => { if (!requiresLogin.value) void refreshSelectedRun(); });
+
+  const onOnline = () => { browserOnline.value = true; showToast('网络已恢复，正在同步最新运行状态...'); void bootApp(); };
+  const onOffline = () => { browserOnline.value = false; sseConnected.value = false; };
+  onMounted(() => {
+    applyThemePreference(themePreference.value);
+    colorSchemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)') ?? null;
+    colorSchemeMedia?.addEventListener?.('change', handleSystemThemeChange);
+    window.addEventListener('online', onOnline); window.addEventListener('offline', onOffline);
+    syncLiveClockTicker(); void bootApp();
+  });
+  onBeforeUnmount(() => {
+    colorSchemeMedia?.removeEventListener?.('change', handleSystemThemeChange);
+    window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline);
+    unsubscribeSse?.(); clearTimeout(refreshTimer); clearTimeout(sidebarRefreshTimer);
+    if (liveClockTimer) clearInterval(liveClockTimer);
+  });
+
+  return {
+    authState, loginError, meta, projects, selectedProjectId, selectedRunId, runDetail,
+    selectedFilePath, fileContent, fileLoading, liveLogs, replayStep,
+    submitting, settingsSaving, gateBusy, actionBusy, previewBusy, toastMessage,
+    preferredRunnerId, sseConnected, sseDisconnected, browserOnline, confirmDialogState,
+    themePreference, themeLabel, requiresLogin, canWrite, isAdmin,
+    selectedProject, selectedProjectRunnerInfo, selectedProjectStackPlan,
+    activeTerminalFormFactor, activeTerminalSpec, isMobileTerminalPreview, alternateReadyRealRunner,
+    pendingGate, canResume, canCancel, isAppCodeBuiltForPreview, currentRunningStageLabel,
+    isMarkdownFile, isDesignPrototypeFile, isDesignFigmaSvgFile, isDesignTokensFile,
+    canExportFigmaDesign, hasExportableDesign, markdownBlocks,
+    getStageRecord, pipelineProgressRatio, mergedLogSections, latestLiveActivityLine,
+    primaryWorkspaceTabs, secondaryWorkspaceTabs, activeSecondaryTab,
+    formatLogStageLabel, formatSectionElapsed, settleConfirmDialog, cycleThemePreference,
+    bootApp, handleTeamLogin, openWorkspaceFile, handleRunnersUpdated, handleCreateProject,
+    handleStartIteration, handleResumeRun, handleCancelRun, handleSwitchRunnerAndResume,
+    handleResolveGate, handleSaveSecret, handleDeleteSecret, handleUpdateDesignComposition,
+    handleDesignStudioSaved, handleSaveProjectSettings, handleProbeProduction,
+    handleInstantRollback, handleReportIncident, handleStartHotfix, handleResolveIncident,
+    handleStartPreview, handleStopPreview, handleAddFlag, handleToggleFlag, handleDeleteFlag,
+    handleAddLesson, handleDeleteLesson, handleDeleteProject, handleCopyDesignToFigma,
+  };
+}
