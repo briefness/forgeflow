@@ -157,7 +157,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
 
   const schema = 'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.';
   return isStatic
-    ? ['You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (do NOT demand SQLite tables/MQ/Idempotency-Key).',
+    ? ['You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (do NOT fail or demand SQLite tables/MQ/Idempotency-Key).',
       'P0 MANDATE: Performance and Security are #1 — flag DOM XSS, eval, secrets, CSP breaks, stuck opacity:0 reveals, broken mock state, O(N^2) loops, layout thrashing, or >550L God files.',
       schema, `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prd || '(none)'}`, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n')
     : ['You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',

@@ -1,490 +1,153 @@
-/**
- * Unified Bespoke Art-Direction Brief Compiler & Cross-Project Anti-Repetition Engine (`src/core/design-brief.ts`).
- *
- * Architectural role:
- *  - Replaces the previous 4 overlapping/conflicting S2 prompt sources (`aesthetic-taxonomy`, `design-exemplars`,
- *    `deriveMotionBudgetGuide`, and duplicated `cli-runner` prose) with ONE cohesive, contradiction-free brief.
- *  - Treats ForgeFlow's design/motion/UI/icon kits as **composable primitives + optical principles**, NEVER fixed
- *    cookie-cutter page templates or mandatory hardcoded palettes.
- *  - Scans sibling workspaces' `.pipeline/design-spec.json` & `.pipeline/design-prototype.html` to extract recent
- *    visual fingerprints (polarity, primary hex, shader preset, layout motifs) and emits an automatic
- *    Anti-Repetition Directive so consecutive projects NEVER look like clones.
- */
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDynamicAestheticBlueprint } from './aesthetic-taxonomy.js';
-import {
-  DESIGN_INSPIRATION_BENCHMARKS,
-  selectEditorialPalette,
-  type EditorialColorStory,
-} from './design-exemplars.js';
+import { DESIGN_INSPIRATION_BENCHMARKS, selectEditorialPalette, type EditorialColorStory } from './design-exemplars.js';
 import { deriveMotionBudgetGuide } from './design-system.js';
-import {
-  getTerminalProfileSpec,
-  inferTerminalFormFactor,
-  isMobileLikeTerminal,
-  type TerminalFormFactor,
-} from './profiles/terminal-standards.js';
-import {
-  selectHarmonious3dPreset,
-  synthesizeDynamicAestheticDirection,
-  type SynthesizedAestheticDirection,
-} from './design/aesthetic-director.js';
+import { getTerminalProfileSpec, inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from './profiles/terminal-standards.js';
+import { relativeLuminance, selectHarmonious3dPreset, synthesizeDynamicAestheticDirection, type SynthesizedAestheticDirection } from './design/aesthetic-director.js';
 
-export type ChoreographySignature =
-  | 'apple-keynote'
-  | 'editorial-monograph'
-  | 'linear-precision-craft'
-  | 'tactile-spring-native'
-  | 'bespoke-canvas-story'
-  | 'spatial-webgl-sculpt';
+export type ChoreographySignature = 'apple-keynote' | 'editorial-monograph' | 'linear-precision-craft' | 'tactile-spring-native' | 'bespoke-canvas-story' | 'spatial-webgl-sculpt';
 
 export interface DesignFingerprint {
-  workspaceName: string;
-  polarity: 'dark' | 'light' | 'unknown';
-  primaryHex: string | null;
-  bgHex: string | null;
-  accentHex: string | null;
-  shaderPreset: string | null;
-  choreographySignature: ChoreographySignature | null;
-  layoutMotifs: string[];
+  workspaceName: string; polarity: 'dark' | 'light' | 'unknown'; primaryHex: string | null;
+  bgHex: string | null; accentHex: string | null; shaderPreset: string | null;
+  choreographySignature: ChoreographySignature | null; layoutMotifs: string[];
 }
 
 export interface BespokeDesignBriefInput {
-  projectName: string;
-  requirement: string;
-  workspacePath: string;
-  designNotes?: string | null;
-  terminalFormFactor?: TerminalFormFactor;
-  usesBuiltinUiKit: boolean;
-  uiLibraryName: string;
-  cssLibraryName: string;
-  cssLibraryShortName: string;
-  referenceUrlBlock?: string | null;
-  visualCritique?: string | null;
+  projectName: string; requirement: string; workspacePath: string; designNotes?: string | null;
+  terminalFormFactor?: TerminalFormFactor; usesBuiltinUiKit: boolean; uiLibraryName: string;
+  cssLibraryName: string; cssLibraryShortName: string; referenceUrlBlock?: string | null; visualCritique?: string | null;
 }
 
 export interface CompiledDesignBrief {
-  promptBlock: string;
-  inspirationSeed: EditorialColorStory;
-  recentFingerprints: DesignFingerprint[];
-  recommendedShader: string;
-  choreographySignature: ChoreographySignature;
-  dynamicDirection: SynthesizedAestheticDirection;
-  dials: { variance: number; motion: number; density: number };
+  promptBlock: string; inspirationSeed: EditorialColorStory; recentFingerprints: DesignFingerprint[];
+  recommendedShader: string; choreographySignature: ChoreographySignature;
+  dynamicDirection: SynthesizedAestheticDirection; dials: { variance: number; motion: number; density: number };
 }
 
-function parseHexLuminance(hex: string | null | undefined): number | null {
-  if (!hex) return null;
-  const clean = hex.trim().replace(/^#/, '');
-  const full =
-    clean.length === 3
-      ? `${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
-      : clean;
-  if (!/^[0-9a-f]{6}$/i.test(full)) return null;
-  const r = parseInt(full.slice(0, 2), 16) / 255;
-  const g = parseInt(full.slice(2, 4), 16) / 255;
-  const b = parseInt(full.slice(4, 6), 16) / 255;
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
+const MOTIF_PATTERNS: [RegExp, string][] = [
+  [/ff-blueprint-grid/i, 'blueprint-grid'], [/data-ff-scroll-story|ff-scroll-story/i, 'sticky-scroll-story'],
+  [/data-ff-scroll-scale/i, 'apple-scroll-scale'], [/data-ff-curtain/i, 'editorial-curtain'],
+  [/data-ff-svg-draw/i, 'svg-line-draw'], [/data-ff-dock/i, 'macos-dock'], [/ff-window\b/i, 'product-window'],
+  [/ff-hero-split/i, 'split-hero'], [/ff-bento-row-2/i, 'vertical-span-bento'], [/data-ff-marquee/i, 'kinetic-marquee'],
+];
 
-function readTokenHexFromCss(cssText: string, varName: string): string | null {
-  const re = new RegExp(`${varName}\\s*:\\s*(#[0-9a-f]{3,6})`, 'i');
-  const m = cssText.match(re);
-  return m?.[1]?.toLowerCase() ?? null;
-}
-
-function extractLayoutMotifsAndShader(htmlHead: string): {
-  shaderPreset: string | null;
-  choreographySignature: ChoreographySignature | null;
-  layoutMotifs: string[];
-} {
-  let shaderPreset: string | null = null;
-  const webglMatch = htmlHead.match(/data-ff-webgl=["']([a-z0-9-]+)["']/i);
-  if (webglMatch?.[1]) {
-    shaderPreset = webglMatch[1].toLowerCase();
-  } else if (/data-ff-globe\b/i.test(htmlHead)) {
-    shaderPreset = 'globe';
-  }
-
-  let choreographySignature: ChoreographySignature | null = null;
-  if (shaderPreset) choreographySignature = 'spatial-webgl-sculpt';
-  else if (/data-ff-scroll-scale|data-ff-text-scrub/i.test(htmlHead)) choreographySignature = 'apple-keynote';
-  else if (/data-ff-dock\b/i.test(htmlHead)) choreographySignature = 'tactile-spring-native';
-  else if (/data-ff-curtain\b/i.test(htmlHead)) choreographySignature = 'editorial-monograph';
-  else if (/data-ff-scroll-story|data-ff-svg-draw/i.test(htmlHead)) choreographySignature = 'bespoke-canvas-story';
-  else if (/ff-window\b/i.test(htmlHead)) choreographySignature = 'linear-precision-craft';
-
-  const motifs: string[] = [];
-  if (/ff-blueprint-grid/i.test(htmlHead)) motifs.push('blueprint-grid');
-  if (/data-ff-scroll-story|ff-scroll-story/i.test(htmlHead)) motifs.push('sticky-scroll-story');
-  if (/data-ff-scroll-scale/i.test(htmlHead)) motifs.push('apple-scroll-scale');
-  if (/data-ff-curtain/i.test(htmlHead)) motifs.push('editorial-curtain');
-  if (/data-ff-svg-draw/i.test(htmlHead)) motifs.push('svg-line-draw');
-  if (/data-ff-dock/i.test(htmlHead)) motifs.push('macos-dock');
-  if (/ff-window\b/i.test(htmlHead)) motifs.push('product-window');
-  if (/ff-hero-split/i.test(htmlHead)) motifs.push('split-hero');
-  if (/ff-bento-row-2/i.test(htmlHead)) motifs.push('vertical-span-bento');
-  if (/data-ff-marquee/i.test(htmlHead)) motifs.push('kinetic-marquee');
-
-  return { shaderPreset, choreographySignature, layoutMotifs: motifs };
-}
-
-/**
- * Scans up to `maxSiblings` recently modified sibling workspaces under the same root directory
- * to capture their visual fingerprints (polarity, primary hex, shader, layout motifs).
- * Never throws on unreadable or missing directories.
- */
-export function collectRecentDesignFingerprints(
-  currentWorkspacePath: string,
-  maxSiblings = 5
-): DesignFingerprint[] {
-  if (!currentWorkspacePath) return [];
-  const parentDir = path.dirname(currentWorkspacePath);
-  const currentName = path.basename(currentWorkspacePath);
-  if (!parentDir || !fs.existsSync(parentDir)) return [];
-
-  let entries: fs.Dirent[] = [];
-  try {
-    entries = fs.readdirSync(parentDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name === currentName || entry.name.startsWith('.')) continue;
-    const dir = path.join(parentDir, entry.name);
-    const specPath = path.join(dir, '.pipeline', 'design-spec.json');
-    const protoPath = path.join(dir, '.pipeline', 'design-prototype.html');
-    let mtimeMs = 0;
-    try {
-      if (fs.existsSync(protoPath)) {
-        mtimeMs = fs.statSync(protoPath).mtimeMs;
-      } else if (fs.existsSync(specPath)) {
-        mtimeMs = fs.statSync(specPath).mtimeMs;
-      }
-    } catch {
-      continue;
-    }
-    if (mtimeMs > 0) {
-      candidates.push({ name: entry.name, dir, mtimeMs });
-    }
-  }
-
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const fingerprints: DesignFingerprint[] = [];
-
-  for (const item of candidates.slice(0, maxSiblings)) {
-    let primaryHex: string | null = null;
-    let bgHex: string | null = null;
-    let accentHex: string | null = null;
-
-    const specPath = path.join(item.dir, '.pipeline', 'design-spec.json');
-    if (fs.existsSync(specPath)) {
-      try {
-        const spec = JSON.parse(fs.readFileSync(specPath, 'utf8')) as {
-          tokens?: { primaryColor?: string; bgColor?: string; accentColor?: string };
-        };
-        primaryHex = spec.tokens?.primaryColor?.toLowerCase() ?? null;
-        bgHex = spec.tokens?.bgColor?.toLowerCase() ?? null;
-        accentHex = spec.tokens?.accentColor?.toLowerCase() ?? null;
-      } catch {
-        // ignore malformed sibling spec
-      }
-    }
-
-    const tokensCssPath = path.join(item.dir, '.pipeline', 'design-tokens.css');
-    if ((!primaryHex || !bgHex) && fs.existsSync(tokensCssPath)) {
-      try {
-        const css = fs.readFileSync(tokensCssPath, 'utf8').slice(0, 8192);
-        primaryHex = primaryHex ?? readTokenHexFromCss(css, '--ff-color-primary');
-        bgHex = bgHex ?? readTokenHexFromCss(css, '--ff-color-bg');
-        accentHex = accentHex ?? readTokenHexFromCss(css, '--ff-color-accent');
-      } catch {
-        // ignore unreadable css
-      }
-    }
-
-    let shaderPreset: string | null = null;
-    let choreographySignature: ChoreographySignature | null = null;
-    let layoutMotifs: string[] = [];
-    const protoPath = path.join(item.dir, '.pipeline', 'design-prototype.html');
-    if (fs.existsSync(protoPath)) {
-      try {
-        const htmlSlice = fs.readFileSync(protoPath, 'utf8').slice(0, 65536);
-        const extracted = extractLayoutMotifsAndShader(htmlSlice);
-        shaderPreset = extracted.shaderPreset;
-        choreographySignature = extracted.choreographySignature;
-        layoutMotifs = extracted.layoutMotifs;
-      } catch {
-        // ignore unreadable html
-      }
-    }
-
-    const lum = parseHexLuminance(bgHex);
-    const polarity: DesignFingerprint['polarity'] =
-      lum === null ? 'unknown' : lum < 0.35 ? 'dark' : 'light';
-
-    if (primaryHex || bgHex || shaderPreset || choreographySignature || layoutMotifs.length > 0) {
-      fingerprints.push({
-        workspaceName: item.name,
-        polarity,
-        primaryHex,
-        bgHex,
-        accentHex,
-        shaderPreset,
-        choreographySignature,
-        layoutMotifs,
-      });
-    }
-  }
-
-  return fingerprints;
-}
-
-export function formatAntiRepetitionDirective(fingerprints: readonly DesignFingerprint[]): string {
-  if (fingerprints.length === 0) return '';
-  const summary = fingerprints
-    .map((fp) => {
-      const bits: string[] = [];
-      if (fp.polarity !== 'unknown') bits.push(fp.polarity);
-      if (fp.primaryHex) bits.push(`primary=${fp.primaryHex}`);
-      if (fp.choreographySignature) bits.push(`motion=${fp.choreographySignature}`);
-      if (fp.shaderPreset) bits.push(`3d=${fp.shaderPreset}`);
-      if (fp.layoutMotifs.length > 0) bits.push(`layout=[${fp.layoutMotifs.slice(0, 3).join('+')}]`);
-      return `${fp.workspaceName}(${bits.join(', ')})`;
-    })
-    .join('; ');
-
-  return [
-    `CROSS-PROJECT ANTI-REPETITION MEMORY (Recent projects already used: ${summary}):`,
-    '  -> For THIS project, deliberately choose a FRESH polarity/color story, a DISTINCT motion choreography language (do NOT reuse the same 3D shader or layout cadence!), and a domain-unique interactive centerpiece so consecutive user projects NEVER look or move like clones!',
-  ].join('\n');
-}
-
-const CHOREOGRAPHY_RECIPES: Readonly<Record<ChoreographySignature, { label: string; directive: string }>> = {
-  'apple-keynote': {
-    label: 'Apple Keynote Studio (Scroll-Scrubbed Scale & Display Restraint)',
-    directive:
-      'Use Apple.com studio craft: pure porcelain/OLED canvas with 90-8-2 color restraint, generous vertical breathing space, [data-ff-scroll-scale] expanding focal product stage (+ optional [data-ff-scroll-media] counter-zoom), [data-ff-text-scrub] scroll-illuminated manifesto, [data-ff-curtain] aperture image/card unveils, [data-ff-svg-draw] precision schematic/chart strokes, and interactive finish/spec switchers with animateFlipLayout. STRICTLY ZERO generic WebGL 3D blobs, ZERO neon [data-ff-beam] laser borders, ZERO ticker marquees!',
-  },
-  'editorial-monograph': {
-    label: 'Aesop / Pentagram Editorial Monograph (Curtain Unveils & Archival Calm)',
-    directive:
-      'Use editorial magazine craft: warm archival paper or crisp Swiss grid, 1px hairline dividers instead of nested cards, [data-ff-curtain] smooth clip-path unveils, [data-ff-kinetic-text] serene line-mask rises, gentle [data-ff-parallax], and [data-ff-svg-draw] bespoke botanical/architectural line illustrations. STRICTLY ZERO 3D canvases, ZERO tilt, ZERO neon beams, ZERO marquees!',
-  },
-  'linear-precision-craft': {
-    label: 'Linear / Vercel / Raycast Monochrome Craft (Product Window & Spring Micro-Physics)',
-    directive:
-      'Use Linear/Vercel/Raycast craft: 95% pure monochrome graphite or porcelain + 1px hairline partitions + subtle 1px top specular highlight (`inset 0 1px 0 rgba(255,255,255,0.08)`), centerpiece live interactive `.ff-window` product workspace (real filtering, keyboard ⌘K feel, live detail drawer), [data-ff-tabs] spring indicator, animateFlipLayout, and [data-ff-svg-draw] live workflow/architecture diagram. STRICTLY ZERO spinning 3D globes, ZERO ticker marquees, ZERO gaudy neon!',
-  },
-  'tactile-spring-native': {
-    label: 'Family.co / Rauno / Emil Kowalski Tactile Spring (Dock Wave & Native Fluidity)',
-    directive:
-      'Use Family.co/Emil Kowalski/iOS native tactile craft: warm alabaster or clean OLED, concentric radii, tactile `scale(0.96)` spring press (`SPRING_PRESETS.apple`), [data-ff-dock] proximity magnification dock (on desktop/tablet) or crisp bottom tabbar + bottom-sheet drawer (on mobile/mini-program), fluid [data-ff-tabs] morphing pills, animateFlipLayout expandable cards, and smooth [data-ff-ticker] counters. STRICTLY ZERO WebGL shaders or spinning laser borders!',
-  },
-  'bespoke-canvas-story': {
-    label: 'Stripe / Interactive Visual Essay (Bespoke Domain 2D Canvas & Sticky Scrollytelling)',
-    directive:
-      'Build a 100% DOMAIN-NATIVE interactive visualization — write a clean, lightweight custom 2D `<canvas>` animation (DPR <= 2, off-screen IntersectionObserver pause) OR animated `[data-ff-svg-draw]` diagram tailored specifically to THIS business (e.g., live payment bezier pulses, coffee extraction curve, audio spectrum, route map, or live telemetry wave), paired with `[data-ff-scroll-story]` sticky chapter narration and `animateFlipLayout`. Do NOT recycle generic abstract WebGL blobs!',
-  },
-  'spatial-webgl-sculpt': {
-    label: 'Stripe / Linear / Paper Shaders Spatial Craft (Icing-on-the-Cake 3D)',
-    directive:
-      'Treat 3D as subtle elevation (锦上添花, NEVER a rigid box!): prefer `.ff-3d-ambient-bg` (`data-ff-mode="ambient"` behind Hero/CTA) or `.ff-3d-card-accent` (`data-ff-mode="accent"` inside ONE matching Bento card), reserving `.ff-3d-stage-seamless` ONLY for genuine 3D hero subjects. Wire `data-ff-stage-trigger` on controls; BAN `[data-ff-beam]` borders & boilerplate HUD bars.',
-  },
+const CHOREOGRAPHY: Record<ChoreographySignature, { label: string; directive: string }> = {
+  'apple-keynote': { label: 'Apple Keynote Studio (Scroll-Scrubbed Scale & Display Restraint)', directive: 'Pure porcelain/OLED canvas with 90-8-2 restraint, [data-ff-scroll-scale], [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], animateFlipLayout. ZERO generic WebGL blobs, ZERO [data-ff-beam], ZERO marquees!' },
+  'editorial-monograph': { label: 'Aesop / Pentagram Editorial Monograph (Curtain Unveils & Archival Calm)', directive: 'Warm archival paper or Swiss grid, 1px hairline dividers, [data-ff-curtain], [data-ff-kinetic-text], [data-ff-parallax], [data-ff-svg-draw]. ZERO 3D canvases, ZERO tilt, ZERO beams!' },
+  'linear-precision-craft': { label: 'Linear / Vercel / Raycast Monochrome Craft (Product Window & Spring Micro-Physics)', directive: '95% monochrome graphite/porcelain + 1px hairlines + live operable `.ff-window` workspace, [data-ff-tabs], animateFlipLayout, [data-ff-svg-draw]. ZERO spinning globes or gaudy neon!' },
+  'tactile-spring-native': { label: 'Family.co / Rauno / Emil Kowalski Tactile Spring (Dock Wave & Native Fluidity)', directive: 'Concentric radii, `scale(0.96)` spring press (`SPRING_PRESETS.apple`), [data-ff-dock] or bottom tabbar + bottom-sheet drawer, [data-ff-tabs], animateFlipLayout, [data-ff-ticker]. ZERO WebGL!' },
+  'bespoke-canvas-story': { label: 'Stripe / Interactive Visual Essay (Bespoke Domain 2D Canvas & Sticky Scrollytelling)', directive: '100% DOMAIN-NATIVE 2D `<canvas>` (DPR<=2, IntersectionObserver pause) or `[data-ff-svg-draw]` diagram + `[data-ff-scroll-story]` + `animateFlipLayout`. ZERO recycled 3D blobs!' },
+  'spatial-webgl-sculpt': { label: 'Stripe / Linear / Paper Shaders Spatial Craft (Icing-on-the-Cake 3D)', directive: 'Subtle elevation (锦上添花): prefer `.ff-3d-ambient-bg` (`data-ff-mode="ambient"`) or `.ff-3d-card-accent` (`data-ff-mode="accent"`), reserving `.ff-3d-stage-seamless` ONLY for genuine 3D hero subjects. BAN `[data-ff-beam]`.' },
 };
 
-function selectChoreographySignature(params: {
-  domainContext: string;
-  designNotes?: string | null;
-  familyId: string;
-  isMobileTerminal: boolean;
-  motionBudgetTier: string;
-  recentFingerprints: readonly DesignFingerprint[];
-}): ChoreographySignature {
-  const combined = `${params.domainContext}\n${params.designNotes ?? ''}`;
-  const lower = combined.toLowerCase();
+export function collectRecentDesignFingerprints(currentWorkspacePath: string, maxSiblings = 5): DesignFingerprint[] {
+  if (!currentWorkspacePath) return [];
+  const parentDir = path.dirname(currentWorkspacePath), curName = path.basename(currentWorkspacePath);
+  if (!parentDir || !fs.existsSync(parentDir)) return [];
+  let entries: fs.Dirent[] = [];
+  try { entries = fs.readdirSync(parentDir, { withFileTypes: true }); } catch { return []; }
 
-  // Explicit 3D / WebGL / Web3 spatial ask -> spatial-webgl-sculpt
-  const hasExplicit3dAsk =
-    /3d|webgl|粒子|地球|globe|shader|流体雕塑|元宇宙|空间计算|虚拟币|web3|crypto|defi|nft|blockchain/i.test(lower);
-  if (hasExplicit3dAsk) return 'spatial-webgl-sculpt';
+  const cands = entries
+    .filter((e) => e.isDirectory() && e.name !== curName && !e.name.startsWith('.'))
+    .map((e) => {
+      const dir = path.join(parentDir, e.name), p1 = path.join(dir, '.pipeline/design-prototype.html'), p2 = path.join(dir, '.pipeline/design-spec.json');
+      try { const mt = fs.existsSync(p1) ? fs.statSync(p1).mtimeMs : fs.existsSync(p2) ? fs.statSync(p2).mtimeMs : 0; return { name: e.name, dir, mt }; } catch { return { name: e.name, dir, mt: 0 }; }
+    })
+    .filter((c) => c.mt > 0).sort((a, b) => b.mt - a.mt).slice(0, maxSiblings);
 
-  // Mobile / Mini-Program prioritizes native tactile spring ergonomics first
-  if (params.isMobileTerminal) {
-    return 'tactile-spring-native';
+  const out: DesignFingerprint[] = [];
+  for (const item of cands) {
+    let primaryHex: string | null = null, bgHex: string | null = null, accentHex: string | null = null;
+    const sp = path.join(item.dir, '.pipeline/design-spec.json'), tk = path.join(item.dir, '.pipeline/design-tokens.css'), pr = path.join(item.dir, '.pipeline/design-prototype.html');
+    if (fs.existsSync(sp)) try { const s = JSON.parse(fs.readFileSync(sp, 'utf8')) as { tokens?: { primaryColor?: string; bgColor?: string; accentColor?: string } }; primaryHex = s.tokens?.primaryColor?.toLowerCase() ?? null; bgHex = s.tokens?.bgColor?.toLowerCase() ?? null; accentHex = s.tokens?.accentColor?.toLowerCase() ?? null; } catch { /* ignore */ }
+    if ((!primaryHex || !bgHex) && fs.existsSync(tk)) try { const css = fs.readFileSync(tk, 'utf8').slice(0, 8192); primaryHex ??= css.match(/--ff-color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; bgHex ??= css.match(/--ff-color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; accentHex ??= css.match(/--ff-color-accent\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; } catch { /* ignore */ }
+    let shaderPreset: string | null = null, choreographySignature: ChoreographySignature | null = null, layoutMotifs: string[] = [];
+    if (fs.existsSync(pr)) try {
+      const html = fs.readFileSync(pr, 'utf8').slice(0, 65536);
+      shaderPreset = html.match(/data-ff-webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? (/data-ff-globe\b/i.test(html) ? 'globe' : null);
+      choreographySignature = shaderPreset ? 'spatial-webgl-sculpt' : /data-ff-scroll-scale|data-ff-text-scrub/i.test(html) ? 'apple-keynote' : /data-ff-dock\b/i.test(html) ? 'tactile-spring-native' : /data-ff-curtain\b/i.test(html) ? 'editorial-monograph' : /data-ff-scroll-story|data-ff-svg-draw/i.test(html) ? 'bespoke-canvas-story' : /ff-window\b/i.test(html) ? 'linear-precision-craft' : null;
+      layoutMotifs = MOTIF_PATTERNS.filter(([re]) => re.test(html)).map(([, tag]) => tag);
+    } catch { /* ignore */ }
+    const lum = relativeLuminance(bgHex);
+    if (primaryHex || bgHex || shaderPreset || choreographySignature || layoutMotifs.length) {
+      out.push({ workspaceName: item.name, polarity: lum === null ? 'unknown' : lum < 0.35 ? 'dark' : 'light', primaryHex, bgHex, accentHex, shaderPreset, choreographySignature, layoutMotifs });
+    }
   }
-  // Explicit Apple / Keynote / Hardware ask -> apple-keynote
-  if (/苹果|apple|keynote|cupertino|硬件|数码|耳机|汽车|新能源|相机|手机|发布页|hardware|device|wearable/i.test(lower)) {
-    return 'apple-keynote';
-  }
-  // Explicit Editorial / Luxury / Cafe / Architecture / Gallery ask -> editorial-monograph
-  if (/杂志|画册|美学|香氛|咖啡|茶|酒店|建筑|画廊|家居|出版|editorial|aesop|monocle|atelier|luxury/i.test(lower)) {
-    return 'editorial-monograph';
-  }
-  if (params.familyId === 'playful-tactile-consumer') {
-    return 'tactile-spring-native';
-  }
-  // Explicit Linear / Vercel / Devtools / Workbench -> linear-precision-craft
-  if (
-    params.familyId === 'linear-spatial-product' ||
-    params.familyId === 'calm-saas-workbench' ||
-    params.familyId === 'swiss-precision-terminal' ||
-    params.motionBudgetTier === 'precision-minimal' ||
-    /linear|vercel|raycast|cursor|极简|工作台|saas|看板|工具/i.test(lower)
-  ) {
-    return 'linear-precision-craft';
-  }
-
-  // Rotate cleanly among the non-3D world-class signatures so consecutive projects never feel cloned
-  const non3dPool: ChoreographySignature[] = [
-    'apple-keynote',
-    'linear-precision-craft',
-    'bespoke-canvas-story',
-    'editorial-monograph',
-    'tactile-spring-native',
-  ];
-  const recentlyUsed = new Set(
-    params.recentFingerprints
-      .slice(0, 3)
-      .map((fp) => fp.choreographySignature)
-      .filter((s): s is ChoreographySignature => Boolean(s))
-  );
-  const fresh = non3dPool.find((sig) => !recentlyUsed.has(sig));
-  return fresh ?? 'apple-keynote';
+  return out;
 }
 
-/**
- * Compiles ONE unified, contradiction-free, concise Art-Direction Brief for S2 `creative-director`.
- * Empowers bespoke per-project synthesis using ForgeFlow's primitives rather than fixed templates.
- */
+export function formatAntiRepetitionDirective(fps: readonly DesignFingerprint[]): string {
+  if (!fps.length) return '';
+  const summary = fps.map((fp) => `${fp.workspaceName}(${[fp.polarity !== 'unknown' && fp.polarity, fp.primaryHex && `primary=${fp.primaryHex}`, fp.choreographySignature && `motion=${fp.choreographySignature}`, fp.shaderPreset && `3d=${fp.shaderPreset}`, fp.layoutMotifs.length && `layout=[${fp.layoutMotifs.slice(0, 3).join('+')}]`].filter(Boolean).join(', ')})`).join('; ');
+  return `CROSS-PROJECT ANTI-REPETITION MEMORY (Recent projects already used: ${summary}):\n  -> For THIS project, deliberately choose a FRESH polarity/color story, a DISTINCT motion choreography language, and a domain-unique centerpiece!`;
+}
+
+function selectChoreography(domain: string, notes: string | null | undefined, familyId: string, isMobile: boolean, tier: string, fps: readonly DesignFingerprint[]): ChoreographySignature {
+  const lower = `${domain}\n${notes ?? ''}`.toLowerCase();
+  if (/3d|webgl|粒子|地球|globe|shader|流体雕塑|元宇宙|空间计算|虚拟币|web3|crypto|defi|nft|blockchain/i.test(lower)) return 'spatial-webgl-sculpt';
+  if (isMobile || familyId === 'playful-tactile-consumer') return 'tactile-spring-native';
+  if (/苹果|apple|keynote|cupertino|硬件|数码|耳机|汽车|新能源|相机|手机|发布页|hardware|device|wearable/i.test(lower)) return 'apple-keynote';
+  if (/杂志|画册|美学|香氛|咖啡|茶|酒店|建筑|画廊|家居|出版|editorial|aesop|monocle|atelier|luxury/i.test(lower)) return 'editorial-monograph';
+  if (familyId === 'linear-spatial-product' || familyId === 'calm-saas-workbench' || familyId === 'swiss-precision-terminal' || tier === 'precision-minimal' || /linear|vercel|raycast|cursor|极简|工作台|saas|看板|工具/i.test(lower)) return 'linear-precision-craft';
+  const used = new Set(fps.slice(0, 3).map((f) => f.choreographySignature).filter(Boolean));
+  return (['apple-keynote', 'linear-precision-craft', 'bespoke-canvas-story', 'editorial-monograph', 'tactile-spring-native'] as ChoreographySignature[]).find((s) => !used.has(s)) ?? 'apple-keynote';
+}
+
 export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): CompiledDesignBrief {
-  const domainContext = `${input.projectName}\n${input.requirement}`;
-  const bp = resolveDynamicAestheticBlueprint(domainContext, input.designNotes);
-  const motionBudget = deriveMotionBudgetGuide(domainContext);
+  const domain = `${input.projectName}\n${input.requirement}`;
+  const bp = resolveDynamicAestheticBlueprint(domain, input.designNotes);
+  const budget = deriveMotionBudgetGuide(domain);
   const recentFingerprints = collectRecentDesignFingerprints(input.workspacePath);
-  const usedPrimaryHexes = recentFingerprints
-    .map((fp) => fp.primaryHex)
-    .filter((hex): hex is string => Boolean(hex));
-  const usedShaders = new Set(
-    recentFingerprints.map((fp) => fp.shaderPreset).filter((s): s is string => Boolean(s))
-  );
+  const usedPrimary = recentFingerprints.map((f) => f.primaryHex).filter((x): x is string => Boolean(x));
+  const usedShaders = new Set(recentFingerprints.map((f) => f.shaderPreset).filter((x): x is string => Boolean(x)));
+  const inspirationSeed = selectEditorialPalette(domain, input.designNotes, usedPrimary);
 
-  const inspirationSeed = selectEditorialPalette(domainContext, input.designNotes, usedPrimaryHexes);
-
-  const terminalFormFactor =
-    input.terminalFormFactor ??
-    inferTerminalFormFactor({
-      requirement: input.requirement,
-    });
-  const terminalSpec = getTerminalProfileSpec(terminalFormFactor);
-  const isMobileTerminal = isMobileLikeTerminal(terminalFormFactor);
-
+  const formFactor = input.terminalFormFactor ?? inferTerminalFormFactor({ requirement: input.requirement });
+  const terminalSpec = getTerminalProfileSpec(formFactor), isMobile = isMobileLikeTerminal(formFactor);
   const parentDir = input.workspacePath ? path.dirname(input.workspacePath) : '';
-  const siblingWorkspacePaths = recentFingerprints
-    .map((fp) => (parentDir ? path.join(parentDir, fp.workspaceName) : ''))
-    .filter(Boolean);
-
   const dynamicDirection = synthesizeDynamicAestheticDirection({
-    projectName: input.projectName,
-    requirement: input.requirement,
-    designNotes: input.designNotes,
-    workspacePath: input.workspacePath,
-    isMobileTerminal,
-    motionBudgetTier: motionBudget.tier,
-    siblingWorkspacePaths,
+    projectName: input.projectName, requirement: input.requirement, designNotes: input.designNotes,
+    workspacePath: input.workspacePath, isMobileTerminal: isMobile, motionBudgetTier: budget.tier,
+    siblingWorkspacePaths: recentFingerprints.map((f) => (parentDir ? path.join(parentDir, f.workspaceName) : '')).filter(Boolean),
   });
 
-  const choreographySignature = selectChoreographySignature({
-    domainContext,
-    designNotes: input.designNotes,
-    familyId: bp.family.id,
-    isMobileTerminal,
-    motionBudgetTier: motionBudget.tier,
-    recentFingerprints,
-  });
-  const choreographySpec = CHOREOGRAPHY_RECIPES[choreographySignature];
+  const choreographySignature = selectChoreography(domain, input.designNotes, bp.family.id, isMobile, budget.tier, recentFingerprints);
+  const choreoSpec = CHOREOGRAPHY[choreographySignature];
+  const h3d = selectHarmonious3dPreset({ domainContext: domain, designNotes: input.designNotes, polarity: dynamicDirection.preferredPolarity, typographyVoice: dynamicDirection.typographyVoice, usedShaders });
+  const recommendedShader = choreographySignature !== 'spatial-webgl-sculpt' || bp.recommendedWebglPreset === 'none' ? 'none' : h3d.preset;
+  const antiRep = formatAntiRepetitionDirective(recentFingerprints);
+  const spacing = bp.dials.density <= 4 ? 'Spacious Apple/Editorial (section 88–112px, card 28–36px)' : bp.dials.density >= 8 ? 'High-Density Precision (section 24–36px, card 20–24px)' : 'Balanced Studio Showcase (section 64–84px, card 24–30px)';
 
-  // Semantic Aesthetic-to-3D Harmony Selection: ONLY when spatial-webgl-sculpt is earned,
-  // and cross-project rotation stays strictly within the domain-harmonious shortlist!
-  const harmonious3d = selectHarmonious3dPreset({
-    domainContext,
-    designNotes: input.designNotes,
-    polarity: dynamicDirection.preferredPolarity,
-    typographyVoice: dynamicDirection.typographyVoice,
-    usedShaders,
-  });
-  const recommendedShader: string =
-    choreographySignature !== 'spatial-webgl-sculpt' || bp.recommendedWebglPreset === 'none'
-      ? 'none'
-      : harmonious3d.preset;
-
-  const antiRepetitionBlock = formatAntiRepetitionDirective(recentFingerprints);
-  const spacingScale =
-    bp.dials.density <= 4
-      ? 'Spacious Apple/Editorial (section 88–112px, card 28–36px, calm negative space)'
-      : bp.dials.density >= 8
-        ? 'High-Density Precision (section 24–36px, card 20–24px, 1px hairlines)'
-        : 'Balanced Studio Showcase (section 64–84px, card 24–30px)';
-
-  const benchmarksInline = DESIGN_INSPIRATION_BENCHMARKS.map((b) => b.source).join(' · ');
-  const interactionInline = bp.matchedInteractionPatterns.map((p) => p.name).join(' | ');
-
-  const lines: string[] = [
-    '\nYou are the Principal Design Director & Motion Choreographer (Apple.com / Linear / Stripe / Aesop / Pentagram caliber).',
-    'Read `.pipeline/01-prd.md` first. Craft a **100% bespoke, high-taste, domain-authentic, directly operable** visual identity & interactive prototype for THIS project (NEVER gate first paint behind an unrequested login wall).',
-  ];
-
-  if (input.referenceUrlBlock) {
-    lines.push(`\n0. Live Reference URL Replica DNA (HIGHEST VISUAL PRIORITY):\n${input.referenceUrlBlock}`);
-  }
-
-  lines.push(
+  const lines = [
+    '\nYou are the Lead Creative Art Director & Motion Choreographer (Apple.com / Linear / Stripe / Aesop / Pentagram caliber).',
+    'Read `.pipeline/01-prd.md` first. Craft a **100% bespoke, high-taste, domain-authentic, directly operable** visual identity & interactive prototype (NEVER gate first paint behind an unrequested login wall).',
+    input.referenceUrlBlock ? `\n0. Live Reference URL Replica DNA (HIGHEST VISUAL PRIORITY):\n${input.referenceUrlBlock}` : '',
     `\n1. BESPOKE ART DIRECTION, TERMINAL (${terminalSpec.shortBadge}) & ANTI-CLICHÉ TASTE LAWS:`,
     `   - **TARGET TERMINAL**: ${terminalSpec.designFormContract}`,
     `   - ${dynamicDirection.promptBlock}`,
-    `   - **Optional Palette Reference Seed** (non-binding — prefer inventing an original 90-8-2 palette matching polarity=\`${dynamicDirection.preferredPolarity}\` & WCAG AA >= 4.5): ${inspirationSeed.name} (${inspirationSeed.polarity}; primary=${inspirationSeed.primary}, bg=${inspirationSeed.bg}, accent=${inspirationSeed.accent}). BAN generic dark-navy+sky-cyan (#38bdf8), indigo/purple (#6366f1/#8b5cf6) gradients, blur-3xl blobs, and 4-layer card-in-card nesting.`,
-    `   - **Mandatory Engine Delegation**: (a) If (and ONLY if) using 3D/WebGL, delegate to \`<canvas data-ff-webgl="...">\` or \`<canvas data-ff-globe>\` (NEVER raw \`gl.createShader\`/\`shaderSource\` GLSL!); (b) For domain-specific 2D visuals (waves, charts, coffee/audio/route animations), you MAY write clean 2D \`<canvas>\` (\`DPR<=2\`, IntersectionObserver pause) or animated \`<svg data-ff-svg-draw>\`; (c) Icons MUST use \`<i data-ff-icon="..."></i>\` or crisp inline \`<svg>\` (NEVER \`innerHTML="<svg..."\`); (d) Reveals MUST use \`[data-ff-curtain]\` / \`[data-ff-reveal]\` / \`[data-ff-stagger-group]\` / \`[data-ff-kinetic-text]\`. Benchmarks: ${benchmarksInline}.`
-  );
-
-  if (antiRepetitionBlock) {
-    lines.push(`   - ${antiRepetitionBlock}`);
-  }
-
-  lines.push(
-    `\n2. CHOREOGRAPHY SIGNATURE — ${choreographySpec.label} (Variance=${bp.dials.variance}/10 | Motion=${bp.dials.motion}/10 | Density=${bp.dials.density}/10 -> ${spacingScale}):`,
-    `   - **Signature Choreography Directive**: ${choreographySpec.directive}`,
+    `   - **Optional Palette Seed** (non-binding, polarity=\`${dynamicDirection.preferredPolarity}\`, WCAG AA >= 4.5): ${inspirationSeed.name} (${inspirationSeed.polarity}; primary=${inspirationSeed.primary}, bg=${inspirationSeed.bg}, accent=${inspirationSeed.accent}). BAN dark-navy+sky-cyan (#38bdf8), indigo/purple (#6366f1/#8b5cf6) gradients, and blur-3xl blobs.`,
+    `   - **Mandatory Engine Delegation**: (a) 3D/WebGL ONLY via \`<canvas data-ff-webgl="...">\` or \`<canvas data-ff-globe>\` (NEVER raw \`gl.createShader\`/\`shaderSource\`); (b) 2D visuals via clean 2D \`<canvas>\` (\`DPR<=2\`) or \`<svg data-ff-svg-draw>\`; (c) Icons via \`<i data-ff-icon="..."></i>\` or crisp inline \`<svg>\` (NEVER \`innerHTML\`); (d) Reveals via \`[data-ff-curtain]\`/\`[data-ff-reveal]\`/\`[data-ff-stagger-group]\`. Benchmarks: ${DESIGN_INSPIRATION_BENCHMARKS.map((b) => b.source).join(' · ')}.`,
+    antiRep ? `   - ${antiRep}` : '',
+    `\n2. CHOREOGRAPHY SIGNATURE — ${choreoSpec.label} (Variance=${bp.dials.variance}/10 | Motion=${bp.dials.motion}/10 | Density=${bp.dials.density}/10 -> ${spacing}):`,
+    `   - **Directive**: ${choreoSpec.directive}`,
     recommendedShader === 'none'
       ? dynamicDirection.spatial3dModality === 'css-3d-depth'
-        ? '   - **ANTI-CLICHÉ 3D GUARD (Zero-WebGL CSS Depth Only)**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Optionally wrap the live `.ff-window` in `[data-ff-3d-stage]` (Linear scroll-flattening perspective) or give ONE physical pass `[data-ff-3d-card]` + `[data-ff-3d-layer="1|2"]`.'
-        : '   - **ANTI-CLICHÉ 3D GUARD**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Rely on Apple/Editorial/Linear choreography (`[data-ff-scroll-scale]`, `[data-ff-text-scrub]`, `[data-ff-curtain]`, `[data-ff-svg-draw]`, `[data-ff-dock]`, `animateFlipLayout`) + domain SVG/2D craft.'
-      : `   - **Purposeful 3D (\`${harmonious3d.modality}\`, max 1 WebGL/page, NEVER getContext()/[data-ff-beam]!)**: \`${recommendedShader === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${recommendedShader}">`}\` (options: ${harmonious3d.shortlist.join('|')}). ${harmonious3d.placementGuide}`,
+        ? '   - **ANTI-CLICHÉ 3D GUARD (CSS Depth Only)**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Optionally use `[data-ff-3d-stage]` on `.ff-window` or `[data-ff-3d-card]`.'
+        : '   - **ANTI-CLICHÉ 3D GUARD**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Use Apple/Editorial/Linear choreography + domain SVG/2D craft.'
+      : `   - **Purposeful 3D (\`${h3d.modality}\`, max 1 WebGL/page, NEVER getContext()/[data-ff-beam]!)**: \`${recommendedShader === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${recommendedShader}">`}\` (options: ${h3d.shortlist.join('|')}). ${h3d.placementGuide}`,
     '   - **Motion & Spatial Primitives**: [data-ff-3d-stage], [data-ff-3d-card]+[data-ff-3d-layer], .ff-3d-ambient-bg, .ff-3d-card-accent, .ff-3d-stage-seamless, [data-ff-scroll-scale], [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], [data-ff-dock], [data-ff-scroll-story], [data-ff-kinetic-text], [data-ff-blur-in], [data-ff-tabs], [data-ff-stagger-group], [data-ff-ticker], [data-ff-scroll-progress], animateFlipLayout(), SPRING_PRESETS.apple, .ff-window, .ff-bento, .ff-blueprint-grid, .ff-pressable.',
     input.usesBuiltinUiKit
-      ? `   - UI & 78-Icon Kit (${input.uiLibraryName} + ${input.cssLibraryShortName}): .ff-btn/.ff-btn-primary/.ff-btn-outline/.ff-btn-ghost, .ff-card, .ff-badge, .ff-input, .ff-table-wrap+.ff-table, .ff-kpi, .ff-kbd, .ff-icon-box, .ff-stack/.ff-row/.ff-between/.ff-grid-2/.ff-grid-3; icons \`<i data-ff-icon="shield-check"></i>\` (ZERO empty boxes/Emoji); [data-ff-cmdk], [data-ff-copy], [data-ff-accordion], [data-ff-modal-open]/[data-ff-drawer-open]/[data-ff-close], ForgeFlowUI.toast()/.el(). Patterns: ${interactionInline}.`
-      : `   - UI & CSS Mode (${input.uiLibraryName} + ${input.cssLibraryName}): Built-in UI kit opted out — follow ${input.cssLibraryShortName} with crisp inline SVGs (ZERO empty icon boxes/Emoji), without referencing /ui-kit.css. Patterns: ${interactionInline}.`,
+      ? `   - UI & 78-Icon Kit (${input.uiLibraryName} + ${input.cssLibraryShortName}): .ff-btn/.ff-btn-primary/.ff-btn-outline/.ff-btn-ghost, .ff-card, .ff-badge, .ff-input, .ff-table-wrap+.ff-table, .ff-kpi, .ff-kbd, .ff-icon-box, .ff-stack/.ff-row/.ff-between/.ff-grid-2/.ff-grid-3; icons \`<i data-ff-icon="shield-check"></i>\`; [data-ff-cmdk], [data-ff-copy], [data-ff-accordion], [data-ff-modal-open]/[data-ff-drawer-open]/[data-ff-close], ForgeFlowUI.toast()/.el(). Patterns: ${bp.matchedInteractionPatterns.map((p) => p.name).join(' | ')}.`
+      : `   - UI & CSS Mode (${input.uiLibraryName} + ${input.cssLibraryName}): Built-in UI kit opted out — follow ${input.cssLibraryShortName} with crisp inline SVGs, without referencing /ui-kit.css. Patterns: ${bp.matchedInteractionPatterns.map((p) => p.name).join(' | ')}.`,
     '\n3. NON-NEGOTIABLE LAYER, ANTI-CLIPPING & P0 LAWS (Desktop 1280px + Mobile 390px CDP auto-gated):',
-    '   - NON-MASKING & ZERO-BOILERPLATE RED LINES: (1) Canvases NEVER overlap H1/text/buttons (backdrops z-index:-1 + pointer-events:none; 3D in .ff-3d-stage); (2) NEVER `mask-image` on `<body>`/`<main>`/`<section>`; (3) NEVER `i[data-ff-icon]::after` fallback boxes; (4) On loading buttons update `<span class="btn-label">.textContent` (never `btn.textContent = btn.innerHTML`); (5) `[data-ff-ticker="99.98" data-ff-suffix="%"]` preserves decimals.',
-    '   - ANTI-CLIPPING & GEOMETRY (Claude Artifacts / v0 Standard): H1 `<= 3.25rem` (`text-wrap: balance`, CJK `letter-spacing >= -0.02em`), H2 `<= 2.1rem`, Body `15–16px`, hero above 800px fold, card padding `>= 20px`, section gap `>= 48px`. NEVER use raw `vw` font sizes inside narrow cards (use bounded `rem`/`cqi`); ALWAYS set `min-width: 0` on flex/grid text columns, `flex-wrap: wrap` on multi-element card headers (Balance + Donut Ring), `white-space: nowrap` on currency/KPI numbers, `display: block` on stacked ring-center lines, `display:inline-flex;margin-bottom:10px` on badges above headings, and NEVER `position:absolute` buttons over right-aligned tags. Use CSS classes (not inline `style=""`). NEVER render a top debug state-switcher bar ("正常 / 骨架加载 / 空态 / 离线错误") — trigger empty/loading states via real controls (search/refresh).',
-    '   - 120fps & CSP Security (P0): GPU `transform`/`opacity` ONLY (`DPR <= 2`, off-screen `IntersectionObserver` pause, one-shot `[data-ff-reveal]`/`[data-ff-stagger-group]`). CSP lives ONLY in HTTP headers — NEVER write `<meta http-equiv="Content-Security-Policy">` in HTML; 100% operable JS via `addEventListener` (ZERO `onclick=`, ZERO `innerHTML`, explicit `catch (err)`, ZERO internal prompt copy).',
-    '\n4. OUTPUT THREE FILES: `DESIGN.md`, `.pipeline/design-tokens.css` (complete `:root` tokens), and `.pipeline/design-prototype.html` (self-contained operable HTML+CSS+JS demo with ZERO external CDN links).'
-  );
+    '   - NON-MASKING & ZERO-BOILERPLATE: Canvases NEVER overlap H1/text/buttons; NEVER `mask-image` on `<body>`/`<main>`/`<section>`; NEVER `i[data-ff-icon]::after` fallback boxes; update `<span class="btn-label">.textContent` on loading buttons.',
+    '   - GEOMETRY: H1 `<= 3.25rem` (`text-wrap: balance`, CJK `letter-spacing >= -0.02em`), H2 `<= 2.1rem`, Body `15–16px`, hero above 800px fold, card padding `>= 20px`, section gap `>= 48px`, `min-width: 0` on flex/grid text, `white-space: nowrap` on KPIs. NEVER render a top debug state-switcher bar (`.devbar`).',
+    '   - 120fps & CSP Security (P0): GPU `transform`/`opacity` ONLY (`DPR <= 2`, IntersectionObserver pause). NEVER `<meta http-equiv="Content-Security-Policy">`; ZERO `onclick=`, ZERO `innerHTML`, explicit `catch (err)`.',
+    '\n4. OUTPUT THREE FILES: `DESIGN.md`, `.pipeline/design-tokens.css` (complete `:root` tokens), and `.pipeline/design-prototype.html` (self-contained operable HTML+CSS+JS demo with ZERO external CDN links).',
+    input.visualCritique ? `\n5. VLM Art-Director Screenshot Critique on Your Previous Draft (MUST fix & elevate):\n${input.visualCritique}` : '',
+  ].filter(Boolean);
 
-  if (input.visualCritique) {
-    lines.push(
-      `\n5. VLM Art-Director Screenshot Critique on Your Previous Draft (MUST fix & elevate):\n${input.visualCritique}`
-    );
-  }
-
-  return {
-    promptBlock: lines.join('\n'),
-    inspirationSeed,
-    recentFingerprints,
-    recommendedShader,
-    choreographySignature,
-    dynamicDirection,
-    dials: bp.dials,
-  };
+  return { promptBlock: lines.join('\n'), inspirationSeed, recentFingerprints, recommendedShader, choreographySignature, dynamicDirection, dials: bp.dials };
 }

@@ -393,6 +393,7 @@ const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
   if (stages.length > 1) push(lv, \`页面同时挂载了 \${stages.length} 个 3D/WebGL 画布，动效堆砌浮于表面（单页最多保留 1 个）\`);
   for (const st of stages) {
     if (!st.dataset.ffRenderer && (st.width || 0) < 32) push(iv, \`3D/WebGL 画布 (\${st.getAttribute('data-ff-webgl') || 'globe'}) 未完成渲染挂载\`);
+    else verified++;
     if (st.closest('[data-ff-beam]')) push(lv, '3D 舞台外层叠加了旋转激光边框 [data-ff-beam]，动效浮于表面且喧宾夺主');
   }
   if (document.querySelector('[data-ff-reveal],[data-ff-stagger-group],[data-ff-ticker],[data-ff-spotlight]') && !document.documentElement.classList.contains('ff-motion-ready')) {
