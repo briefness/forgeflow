@@ -244,8 +244,13 @@ export interface TestLockManifest { lockedAt: string; algorithm: 'sha256'; files
 
 export function computeTestLock(ws: string, relativeFiles: string[]): TestLockManifest {
   const files: Record<string, string> = {};
-  for (const rel of relativeFiles) {
-    const abs = path.join(ws, rel);
+  const root = path.resolve(ws);
+  for (const rawRel of relativeFiles) {
+    if (typeof rawRel !== 'string') continue;
+    const rel = rawRel.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel) continue;
+    const abs = path.resolve(root, rel);
+    if (abs === root || !abs.startsWith(root + path.sep)) throw new Error(`Invalid locked test file path: ${rel}`);
     if (!fs.existsSync(abs)) throw new Error(`Locked test file missing: ${rel}`);
     files[rel] = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
   }

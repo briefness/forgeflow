@@ -23,12 +23,32 @@ export const ROLE_NAMES: Readonly<Record<string, string>> = {
   'product-analyst': 'AI 产品体验分析师',
   'solution-architect': 'AI 解决方案架构师',
   'creative-director': 'AI 创意视觉主创',
+  'creative-director-vlm': 'S2 视觉与交互实测引擎',
   'qa-engineer': 'AI 测试与切片工程师',
   'fullstack-coder': 'AI 全栈研发工程师',
   'repair-engineer': 'AI 根因自愈工程师',
   'code-reviewer': 'AI 对抗式代码审查员',
   'release-engineer': 'AI 预发与发布工程师',
+  'release-verifier': 'AI 预发与发布核验官',
 };
+
+const CMD_SOURCE_LABELS: Readonly<Record<string, string>> = {
+  typecheck: '语法与类型静态检查',
+  migrate: '数据库迁移与约束校验',
+  'acceptance-test': '锁定 AC 验收测试套件',
+  test: '锁定 AC 验收测试套件',
+  'e2e-smoke': '端到端业务冒烟测试',
+  e2e: '端到端业务冒烟测试',
+  build: '生产构建与产物打包',
+  healthcheck: '生产健康探针核验',
+  deploy: '环境部署执行器',
+};
+
+const BENIGN_WARN_LINE_RE = /^(?:\(node:\d+\)\s*ExperimentalWarning:\s*SQLite is an experimental feature|\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)|npm warn Unknown env config\b)/i;
+
+export function stripBenignRuntimeWarnings(raw: string): string {
+  return raw.split(/\r?\n/).filter((l) => !BENIGN_WARN_LINE_RE.test(l.trim())).join('\n');
+}
 
 const SHORT_STAGES: Record<number, string> = { 1: '需求', 2: '设计', 3: '切片', 4: '开发', 5: '验收', 6: '发布' };
 
@@ -48,8 +68,14 @@ export const statusLabel = (s: string) => STATUS_LABELS[s] ?? s;
 export const verdictLabel = (v: string) => VERDICT_LABELS[v] ?? v;
 export const formatTime = (iso?: string | null) => (iso ? new Date(iso).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
 export const formatLogSourceLabel = (s: string) => {
+  if (s === 'system:pipeline' || s === 'orchestrator:pipeline') return '流水线进度与里程碑';
+  if (s === 'verifier:s5') return 'S5 全维度实战验收引擎';
+  if (s === 'verifier:s2') return 'S2 设计原型无头浏览器实测';
+  if (s === 'verifier:s4') return 'S4 质量与安全门禁';
   const [id, role] = s.split(':');
-  return id && role ? `${ROLE_NAMES[role] ?? role} (${id})` : `沙箱终端 · ${s}`;
+  if (id === 'cmd' && role) return CMD_SOURCE_LABELS[role] ?? `自动化命令 · ${role}`;
+  if (id && role) return ROLE_NAMES[role] ?? role;
+  return `沙箱终端 · ${s}`;
 };
 
 export function stageDotClass(status: string): string {
@@ -76,7 +102,7 @@ export function normalizeLogText(raw: string): string {
     out = [...kept, ...files].join('\n');
   }
   const hasThoughts = /^\s*💭\s*思考：/m.test(out);
-  return out.split(/\r?\n/).filter((l) => {
+  return stripBenignRuntimeWarnings(out).split(/\r?\n/).filter((l) => {
     const t = l.trim();
     return !/^⏳\s*(?:模型持续推理中|正在持续生成产物)/.test(t) && !(hasThoughts && t === '💭 模型正在进行任务分析与方案推理...');
   }).join('\n');
@@ -86,12 +112,16 @@ export function activeSectionStatusHint(sec: MergedLogSection): string {
   const lines = sec.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     const l = lines[i]!;
-    const wm = l.match(/^📄\s*正在(?:编写|生成)文件：(.+)$/);
-    if (wm?.[1]) return `正在流式编写 ${wm[1]}，生成完毕后将自动落盘校验...`;
-    const pm = l.match(/^✎\s*正在生成增量补丁：(.+)$/);
-    if (pm?.[1]) return `正在生成 ${pm[1]} 的增量修复补丁...`;
-    if (l.startsWith('💭 思考：')) return '模型正在推演实现细节，即将输出目标代码文件...';
-    if (l.startsWith('$')) return '沙箱正在执行自动化命令校验...';
+    const prog = l.match(/^📄\s*编写进度[：:]\s*(.+)$/);
+    if (prog?.[1]) return `正在流式编写 ${prog[1]}…`;
+    const wm = l.match(/^📄\s*正在(?:编写|生成)文件[：:]\s*(.+)$/);
+    if (wm?.[1]) return `正在流式编写 ${wm[1]}，完成后将自动落盘校验…`;
+    const pm = l.match(/^✎\s*正在生成增量补丁[：:]\s*(.+)$/);
+    if (pm?.[1]) return `正在生成 ${pm[1]} 的增量修复补丁…`;
+    const dm = l.match(/^(?:✓|✎)\s*(?:已新建文件|已修改文件|已写入文件|已应用(?:纠偏)?增量补丁)[：:]\s*(.+)$/);
+    if (dm?.[1]) return `已落盘 ${dm[1]}，继续处理后续文件…`;
+    if (l.startsWith('💭 思考：') || l.startsWith('💭 思考:')) return 'AI 正在推演架构与实现细节，即将输出代码文件…';
+    if (l.startsWith('$')) return '沙箱正在执行自动化命令校验…';
   }
-  return sec.source.includes(':') ? '已载入工作区源码与验收契约，正在推演方案...' : '正在执行当前阶段任务...';
+  return sec.source.includes(':') ? '已载入工作区源码与验收契约，正在推演方案…' : '正在执行当前阶段任务…';
 }

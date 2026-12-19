@@ -58,7 +58,7 @@ const getCache = (db) => dbCaches.get(db) ?? (dbCaches.set(db, createBoundedCach
 export function openServiceDb(dbPath = path.resolve(ROOT_DIR, 'data/service.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   db.exec(fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8'));
   return db;
 }
@@ -88,7 +88,7 @@ import { createIdempotencyGuard, createObservabilityTracker } from './resilience
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SEC_HEADERS = Object.freeze({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin' });
-const sendJson = (res, status, data, extra = {}) => { res.writeHead(status, { ...SEC_HEADERS, 'content-type': 'application/json; charset=utf-8', ...extra }); res.end(JSON.stringify(data)); };
+const sendJson = (res, status, data, extra = {}) => { res.writeHead(status, { ...SEC_HEADERS, 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', ...extra }); res.end(JSON.stringify(data)); };
 
 export function createApiService(dbPath) {
   const db = openServiceDb(dbPath);

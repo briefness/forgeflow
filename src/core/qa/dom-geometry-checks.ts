@@ -2,14 +2,111 @@
  * Shared browser-side DOM geometry checks for S2 prototype critique (`visual-qa.ts`)
  * and S5 live app verification (`web-browser-verifier.ts`):
  *  1. Detects visible content elements sliced/clipped by an ancestor's `overflow: hidden/clip` or `contain: paint`.
- *  2. Detects floating `position: absolute/fixed` overlays/badges occluding underlying text/metric/control elements.
+ *  2. Detects floating `position: absolute/fixed` overlays/badges (text or opaque decorative blocks) occluding underlying text/metrics.
+ *  3. Detects scrolled-state sticky/fixed navbar transparency, multi-point z-index occlusion, oversized scroll-progress bars, and opaque positioned overlays covering navbar brand/links.
  *
- * Exported as a plain JS snippet string so `tsconfig.server.json` (non-DOM lib) compiles cleanly.
+ * Exported as plain JS snippet strings so `tsconfig.server.json` (non-DOM lib) compiles cleanly.
  */
+
+export const SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS = `(() => {
+  const issues = [];
+  const add = (m) => { if (m && !issues.includes(m) && issues.length < 4) issues.push(m); };
+  const rgba = (s) => {
+    const m = String(s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+  };
+  const isPainted = (el) => {
+    if (!el || el.hidden || el.closest('[hidden]')) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') >= 0.12;
+  };
+  const isModalLike = (el) => Boolean(
+    el && el.closest('dialog, [role="dialog"], [role="alertdialog"], [role="menu"], .modal, .drawer, .toast, [class*="modal"], [class*="drawer"], [class*="dropdown"], [class*="popover"], [class*="toast"], .mobile-menu')
+  );
+
+  // A. Scroll progress bar geometry guard (catches CSS cascade blow-up such as position:fixed + height:100%)
+  for (const el of Array.from(document.querySelectorAll('[data-ff-scroll-progress], [class*="scroll-progress"], [class*="reading-progress"], [id*="scroll-progress"]'))) {
+    if (!isPainted(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width >= 16 && r.height > 8) {
+      add(\`滚动进度条高度异常 (\${Math.round(r.height)}px > 8px，宽 \${Math.round(r.width)}px)，存在样式级联膨胀或定位错层遮挡导航/页面，请限制为 <= 3px 细线且嵌套进度条禁止继承 position: fixed\`);
+      break;
+    }
+  }
+
+  // B. Sticky/fixed top navbar integrity, multi-point z-index, and opaque overlay occlusion (including pointer-events:none)
+  const navs = Array.from(document.querySelectorAll('header, nav, [class*="nav"]')).filter((el) => {
+    if (!isPainted(el) || isModalLike(el)) return false;
+    const st = getComputedStyle(el);
+    if (st.position !== 'fixed' && st.position !== 'sticky') return false;
+    const r = el.getBoundingClientRect();
+    return r.top <= 16 && r.width >= window.innerWidth * 0.6 && r.height >= 36 && r.height <= 130;
+  }).slice(0, 2);
+
+  for (const nav of navs) {
+    const st = getComputedStyle(nav), c = rgba(st.backgroundColor);
+    const hasBlur = (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
+    if ((c ? c[3] : 0) < 0.35 && !hasBlur) {
+      add('吸顶导航栏在页面滚动后背景透明无底色，导致下方正文卡片与导航文字重叠穿模');
+    }
+    const nr = nav.getBoundingClientRect();
+    for (const frac of [0.12, 0.5, 0.88]) {
+      const hit = document.elementFromPoint(Math.round(nr.left + nr.width * frac), Math.round(nr.top + nr.height * 0.5));
+      if (hit && !nav.contains(hit) && !hit.contains(nav) && !isModalLike(hit)) {
+        add('吸顶导航栏 z-index 层级低于下方滚动内容，滚动时被正文卡片遮挡穿模');
+        break;
+      }
+    }
+
+    const navItems = Array.from(nav.querySelectorAll('a, button, [class*="brand"], [class*="logo"]')).filter((el) => {
+      if (!isPainted(el) || isModalLike(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 16 && r.height >= 12 && r.top >= nr.top - 4 && r.bottom <= nr.bottom + 4;
+    }).slice(0, 16);
+    if (!navItems.length) continue;
+
+    const overlays = Array.from(document.querySelectorAll('div, span, aside, section, p')).filter((el) => {
+      if (el === nav || !isPainted(el) || isModalLike(el)) return false;
+      const ost = getComputedStyle(el);
+      if (ost.position !== 'fixed' && ost.position !== 'absolute') return false;
+      const oz = Number.parseInt(ost.zIndex, 10);
+      if (Number.isFinite(oz) && oz < 0) return false;
+      const or = el.getBoundingClientRect();
+      if (or.width < 32 || or.height < 14 || or.bottom <= nr.top + 4 || or.top >= nr.bottom - 4) return false;
+      const bg = rgba(ost.backgroundColor);
+      const hasBg = (bg ? bg[3] : 0) >= 0.35 || Boolean(ost.backgroundImage && ost.backgroundImage !== 'none');
+      return hasBg;
+    }).slice(0, 24);
+
+    navOverlayLoop: for (const ov of overlays) {
+      const or = ov.getBoundingClientRect(), ost = getComputedStyle(ov), oz = Number.parseInt(ost.zIndex, 10);
+      for (const item of navItems) {
+        if (ov === item || ov.contains(item) || item.contains(ov)) continue;
+        if (ost.position !== 'fixed' && (!Number.isFinite(oz) || oz <= 0) && (ov.compareDocumentPosition(item) & 4)) continue;
+        const ir = item.getBoundingClientRect();
+        const iw = Math.min(or.right, ir.right) - Math.max(or.left, ir.left);
+        const ih = Math.min(or.bottom, ir.bottom) - Math.max(or.top, ir.top);
+        if (iw < 10 || ih < 8) continue;
+        const area = ir.width * ir.height;
+        if (area > 0 && (iw * ih) / area >= 0.25) {
+          const tag = ov.tagName.toLowerCase() + (ov.hasAttribute('data-ff-scroll-progress') ? '[data-ff-scroll-progress]' : typeof ov.className === 'string' && ov.className.trim() ? '.' + ov.className.trim().split(/\\s+/)[0] : '');
+          const label = (item.textContent || item.getAttribute('aria-label') || '导航项').replace(/\\s+/g, ' ').trim().slice(0, 18);
+          add(\`顶部导航区域存在不透明定位浮层 (\${tag}, \${Math.round(or.width)}×\${Math.round(or.height)}px) 遮挡导航内容 "\${label}"，请检查 z-index 层级与定位范围\`);
+          break navOverlayLoop;
+        }
+      }
+    }
+  }
+  return issues;
+})()`;
 
 export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
   const issues = [];
   const add = (m) => { if (m && !issues.includes(m) && issues.length < 4) issues.push(m); };
+  const rgba = (s) => {
+    const m = String(s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+  };
   const isShown = (el) => {
     if (!el || el.hidden || el.closest('[hidden], [aria-hidden="true"]')) return false;
     const st = getComputedStyle(el);
@@ -63,16 +160,21 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
     }
   }
 
-  // 2. Detect floating position:absolute/fixed badges/cards occluding underlying readable text/metrics
+  // 2. Detect floating position:absolute/fixed badges/cards or opaque foreground blocks occluding underlying readable text/metrics
   const overlays = Array.from(document.querySelectorAll('div, aside, span, a, button, p, section, article')).filter((el) => {
-    if (!isShown(el) || isIgnoredOverlay(el)) return false;
+    if (!el || el.hidden || el.closest('[hidden]') || isIgnoredOverlay(el)) return false;
     const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return false;
     if (st.position !== 'absolute' && st.position !== 'fixed') return false;
     const z = Number.parseInt(st.zIndex, 10);
     if (Number.isFinite(z) && z < 0) return false;
     const r = el.getBoundingClientRect();
-    if (r.width < 44 || r.height < 20 || r.width > window.innerWidth * 0.72 || r.height > window.innerHeight * 0.6) return false;
-    return clipText(el).length >= 2;
+    if (r.width < 44 || r.height < 20 || r.width > window.innerWidth * 0.72 || r.height > window.innerHeight * 0.6 || r.right <= 0 || r.left >= window.innerWidth) return false;
+    const hasText = !el.closest('[aria-hidden="true"]') && clipText(el).length >= 2;
+    if (hasText) return true;
+    const bg = rgba(st.backgroundColor);
+    const isOpaqueForeground = (bg ? bg[3] : 0) >= 0.45 && (st.position === 'fixed' || (Number.isFinite(z) && z > 0));
+    return isOpaqueForeground;
   }).slice(0, 30);
 
   if (overlays.length) {
@@ -95,8 +197,109 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
         const area = lr.width * lr.height;
         const ratio = area > 0 ? (iw * ih) / area : 0;
         if (ratio >= 0.18) {
-          add(\`绝对定位浮层 "\${clipText(ov)}" 与下方内容 "\${directText(leaf).slice(0, 18)}" 发生重叠遮挡（遮挡 \${Math.round(ratio * 100)}%），禁止用 position:absolute 浮标覆盖卡片文本/指标，请改为 Flex/Grid 文档流排版\`);
+          const ovLabel = clipText(ov) || (ov.tagName.toLowerCase() + (typeof ov.className === 'string' && ov.className.trim() ? '.' + ov.className.trim().split(/\\s+/)[0] : ''));
+          add(\`绝对定位浮层 "\${ovLabel}" 与下方内容 "\${directText(leaf).slice(0, 18)}" 发生重叠遮挡（遮挡 \${Math.round(ratio * 100)}%），禁止用 position:absolute/fixed 浮标覆盖卡片文本/指标，请改为 Flex/Grid 文档流排版\`);
           break overlapLoop;
+        }
+      }
+    }
+  }
+  // 3. Native form control theme parity check (color-scheme & unstyled light <select> on dark pages)
+  const lumOf = (c) => {
+    if (!c || c[3] < 0.15) return null;
+    const ch = c.slice(0, 3).map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const bodyLum = lumOf(rgba(getComputedStyle(document.body).backgroundColor)) ?? lumOf(rgba(getComputedStyle(document.documentElement).backgroundColor));
+  if (bodyLum !== null) {
+    const nativeWidgetSel = 'select, input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"], input[type="week"], input[type="checkbox"], input[type="radio"], input[type="range"]';
+    const formCtrls = Array.from(document.querySelectorAll(nativeWidgetSel)).filter((el) => {
+      if (!el || el.hidden || el.closest('[hidden]')) return false;
+      const st = getComputedStyle(el);
+      return st.display !== 'none' && st.visibility !== 'hidden';
+    }).slice(0, 24);
+    for (const ctrl of formCtrls) {
+      const st = getComputedStyle(ctrl);
+      const cs = String(st.colorScheme || '').toLowerCase();
+      if (bodyLum < 0.25 && !cs.includes('dark')) {
+        add('深色主题页面中的原生表单控件 (<select>/日期/勾选框) 未声明 color-scheme: dark，导致系统下拉框/日期选择器弹出亮色面板与主题割裂，请在 :root 设置 color-scheme: dark 并使用主题表面色令牌');
+        break;
+      }
+      if (bodyLum > 0.72 && cs === 'dark') {
+        add('浅色主题页面中的原生表单控件被错误声明为 color-scheme: dark，导致系统控件极性与浅色主题冲突');
+        break;
+      }
+      if (ctrl.tagName === 'SELECT' && !ctrl.classList.contains('ff-select-native-proxy') && parseFloat(st.opacity || '1') > 0.2) {
+        const selLum = lumOf(rgba(st.backgroundColor));
+        const pLum = ctrl.parentElement ? lumOf(rgba(getComputedStyle(ctrl.parentElement).backgroundColor)) : null;
+        if (bodyLum < 0.25 && selLum !== null && selLum > 0.78 && (pLum === null || pLum < 0.3)) {
+          add('深色页面中的下拉框 <select> 仍使用默认亮白背景，与暗色主题严重割裂，请使用 .ff-select 及主题表面/文字令牌统一样式');
+          break;
+        }
+      }
+    }
+  }
+  // 4. Unauthorized/misplaced absolute <canvas> occluding captions or preserve-3d scenes
+  for (const cv of Array.from(document.querySelectorAll('canvas')).slice(0, 8)) {
+    if (!isShown(cv)) continue;
+    const cst = getComputedStyle(cv);
+    if (cst.position !== 'absolute' && cst.position !== 'fixed') continue;
+    const cr = cv.getBoundingClientRect(), cz = Number.parseInt(cst.zIndex, 10);
+    const parentStage = cv.parentElement;
+    if (parentStage && !cv.hasAttribute('data-ff-webgl') && !cv.hasAttribute('data-ff-globe') && Number.isFinite(cz) && cz > 0) {
+      if (parentStage.querySelector('[style*="preserve-3d"]') || Array.from(parentStage.children).some((ch) => ch !== cv && getComputedStyle(ch).transformStyle === 'preserve-3d')) {
+        add(\`非声明式定位画布 (<canvas>, z-index=\${cz}) 盖在 CSS 3D (preserve-3d) 场景正上方，遮挡并压扁原有 3D 视觉\`);
+        break;
+      }
+    }
+    const stageRoot = cv.closest('[data-ff-3d-stage], section, header') || cv.parentElement;
+    if (stageRoot && cr.width >= 120 && cr.height >= 80) {
+      for (const cap of Array.from(stageRoot.querySelectorAll('[class*="caption"], [class*="orbit-top"], figcaption, small')).slice(0, 12)) {
+        if (!isShown(cap) || cap.contains(cv) || cv.contains(cap)) continue;
+        const lr = cap.getBoundingClientRect();
+        const iw = Math.min(cr.right, lr.right) - Math.max(cr.left, lr.left);
+        const ih = Math.min(cr.bottom, lr.bottom) - Math.max(cr.top, lr.top);
+        if (iw > 12 && ih > 6 && (iw * ih) / Math.max(1, lr.width * lr.height) >= 0.2) {
+          add(\`绝对定位 <canvas> 遮挡了说明文字 "\${clipText(cap)}"，请调整画布层级或移除未授权 WebGL 叠加\`);
+          break;
+        }
+      }
+    }
+  }
+  // 5. Desktop hamburger button leakage alongside horizontal navbar
+  if (window.innerWidth >= 1024) {
+    for (const nav of Array.from(document.querySelectorAll('header, nav')).slice(0, 3)) {
+      if (!isShown(nav)) continue;
+      const visibleLinks = Array.from(nav.querySelectorAll('nav a, [class*="nav-links"] a')).filter((a) => isShown(a) && (a.textContent || '').trim().length > 0).length;
+      if (visibleLinks < 3) continue;
+      const toggle = Array.from(nav.querySelectorAll('.nav-toggle, [class*="hamburger"], button[aria-label*="导航菜单"]')).find((b) => isShown(b));
+      if (toggle) {
+        add('桌面宽屏 (>=1024px) 顶部导航栏已展示水平菜单，但移动端汉堡按钮 (.nav-toggle) 仍同时可见，请在桌面端保持 display: none');
+        break;
+      }
+    }
+  }
+  // 6. Horizontal toolbar wrapping / vertical midline misalignment
+  if (window.innerWidth >= 900) {
+    for (const bar of Array.from(document.querySelectorAll('[class*="toolbar"], [class*="filter-bar"]')).slice(0, 6)) {
+      if (!isShown(bar)) continue;
+      for (const lbl of Array.from(bar.querySelectorAll('label')).slice(0, 6)) {
+        const inp = lbl.querySelector('input, select');
+        if (!inp || !isShown(inp)) continue;
+        const lr = lbl.getBoundingClientRect(), ir = inp.getBoundingClientRect();
+        if (lr.height > ir.height + 10) {
+          add(\`工具栏输入框标签发生异常断行膨胀 (label 高 \${Math.round(lr.height)}px vs input 高 \${Math.round(ir.height)}px)，请检查图标占位标签是否未脱离文档流\`);
+          break;
+        }
+      }
+      const ctrls = Array.from(bar.querySelectorAll('input:not([type="hidden"]), .ff-select-wrap, select:not(.ff-select-native-proxy), button')).filter((el) => isShown(el) && el.getBoundingClientRect().height >= 28 && el.getBoundingClientRect().height <= 64);
+      if (ctrls.length >= 2) {
+        const centers = ctrls.map((el) => { const r = el.getBoundingClientRect(); return { el, cy: r.top + r.height / 2, top: r.top, bot: r.bottom }; });
+        const maxDelta = Math.max(...centers.map((c) => c.cy)) - Math.min(...centers.map((c) => c.cy));
+        const hasOverlapRow = centers.every((c) => c.top < centers[0].bot && c.bot > centers[0].top);
+        if (hasOverlapRow && maxDelta > 8) {
+          add(\`水平工具栏同行控件垂直未对齐（中心线最大偏差 \${Math.round(maxDelta)}px > 8px），请统一输入框、下拉框与按钮高度及对齐方式\`);
+          break;
         }
       }
     }

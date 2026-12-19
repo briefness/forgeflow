@@ -38,6 +38,7 @@ export function ffIcon(name, { size = 18, strokeWidth = 1.75, className = '', la
   ]) svg.setAttribute(k, v);
   if (label) { svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', label); }
   else svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
   for (const d of paths) {
     const p = document.createElementNS(SVG_NS, 'path');
     p.setAttribute('d', d);
@@ -51,8 +52,28 @@ export function mountIcons(root = document) {
     if (host.dataset.ffIconBound === '1') continue;
     host.dataset.ffIconBound = '1';
     const name = (host.dataset.ffIcon || host.dataset.icon || host.getAttribute('aria-label') || 'sparkles').trim();
-    const size = Number(host.dataset.ffSize || host.dataset.size || 18) || 18;
-    host.replaceChildren(ffIcon(name, { size, label: host.getAttribute('aria-label') || '' }));
+    const clsSize = String(host.getAttribute('class') || '').match(/\\bicon-(12|14|16|18|20|24|28|32)\\b/);
+    const size = Number(host.dataset.ffSize || host.dataset.size || (clsSize ? clsSize[1] : 18)) || 18;
+    const svg = ffIcon(name, { size, label: host.getAttribute('aria-label') || '' });
+    const isEmptyPlaceholder =
+      (host.tagName === 'I' || (host.tagName === 'SPAN' && !(host.textContent || '').trim()))
+      && !host.hasAttribute('data-ff-copy')
+      && !host.matches('button, a, [role="button"], [tabindex]');
+    if (isEmptyPlaceholder) {
+      if (host.classList?.length) svg.classList.add(...host.classList);
+      if (host.id) svg.id = host.id;
+      const title = host.getAttribute('title');
+      if (title) svg.setAttribute('title', title);
+      const inlineStyle = host.getAttribute('style');
+      if (inlineStyle) svg.setAttribute('style', inlineStyle);
+      if (host.hasAttribute('data-ff-icon')) svg.setAttribute('data-ff-icon', name);
+      if (host.hasAttribute('data-icon')) svg.setAttribute('data-icon', name);
+      if (host.dataset.ffSize) svg.setAttribute('data-ff-size', host.dataset.ffSize);
+      svg.setAttribute('data-ff-icon-bound', '1');
+      host.replaceWith(svg);
+    } else {
+      host.replaceChildren(svg);
+    }
   }
   for (const box of root.querySelectorAll('.icon-btn, .ff-icon-box, button[class*="icon"], span[class*="icon"]')) {
     if (box.dataset.ffIconBound === '1' || (box.textContent || '').trim().length > 0 || box.querySelector('svg, img, canvas')) continue;
@@ -145,8 +166,15 @@ export function mountCopyControls(root = document) {
         if (iconHost) {
           const origName = iconHost.dataset.ffIcon || 'copy';
           const sz = Number(iconHost.dataset.ffSize || 16) || 16;
-          iconHost.replaceChildren(ffIcon('check', { size: sz }));
-          setTimeout(() => iconHost.replaceChildren(ffIcon(origName, { size: sz })), 1600);
+          if (iconHost.tagName.toLowerCase() === 'svg') {
+            const origHtml = Array.from(iconHost.childNodes).map((n) => n.cloneNode(true));
+            const checkSvg = ffIcon('check', { size: sz });
+            iconHost.replaceChildren(...Array.from(checkSvg.childNodes));
+            setTimeout(() => iconHost.replaceChildren(...origHtml), 1600);
+          } else {
+            iconHost.replaceChildren(ffIcon('check', { size: sz }));
+            setTimeout(() => iconHost.replaceChildren(ffIcon(origName, { size: sz })), 1600);
+          }
         }
         toast(btn.dataset.ffCopyToast || '已复制到剪贴板', { type: 'success', duration: 2200 });
       } catch (err) { console.warn('[ui-kit:copy]', err); }
@@ -189,10 +217,251 @@ export function mountCommandPalettes(root = document) {
   }
 }
 
+let activeSelectCloser = null;
+let themeSyncBound = false;
+
+function parseRgbLuminance(colorStr) {
+  const m = String(colorStr || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+  if (!m || (m[4] !== undefined && Number(m[4]) < 0.05)) return null;
+  const c = [Number(m[1]), Number(m[2]), Number(m[3])].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+export function syncNativeTheme() {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  const body = document.body;
+  const lum = (body && parseRgbLuminance(getComputedStyle(body).backgroundColor)) ?? parseRgbLuminance(getComputedStyle(document.documentElement).backgroundColor);
+  if (lum !== null) {
+    const target = lum < 0.35 ? 'dark' : 'light';
+    const cur = String(getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+    if (cur === 'normal' || (target === 'dark' && !cur.includes('dark')) || (target === 'light' && cur === 'dark')) {
+      document.documentElement.style.colorScheme = target;
+    }
+  }
+  if (!themeSyncBound && typeof MutationObserver === 'function') {
+    themeSyncBound = true;
+    new MutationObserver(() => requestAnimationFrame(syncNativeTheme)).observe(document.documentElement, {
+      attributes: true, attributeFilter: ['class', 'data-theme'],
+    });
+  }
+}
+
+export function mountThemedSelects(root = document) {
+  if (typeof document === 'undefined') return;
+  for (const select of root.querySelectorAll('select:not([multiple]):not([size]):not([data-ff-native])')) {
+    if (select.dataset.ffSelectBound === '1' || select.closest('.ff-select-wrap')) continue;
+    select.dataset.ffSelectBound = '1';
+
+    const st = getComputedStyle(select);
+    const parent = select.parentElement;
+    const pSt = parent ? getComputedStyle(parent) : null;
+    const rect = select.getBoundingClientRect();
+    const pRect = parent ? parent.getBoundingClientRect() : null;
+    const isInline = select.classList.contains('ff-select-compact') || st.display.startsWith('inline') ||
+      Boolean(pSt && pSt.display.includes('flex') && pSt.flexDirection !== 'column' && pRect && rect.width > 0 && rect.width < pRect.width * 0.85);
+
+    const wrap = document.createElement('div');
+    wrap.className = isInline ? 'ff-select-wrap ff-select-wrap-inline' : 'ff-select-wrap';
+    wrap.style.verticalAlign = 'middle';
+    const effH = Math.max(Math.round(rect.height || 0), Math.round(parseFloat(st.minHeight) || 0));
+    if (effH >= 24) wrap.style.setProperty('--ff-sel-h', \`\${effH}px\`);
+    if (st.borderRadius && st.borderRadius !== '0px') wrap.style.setProperty('--ff-sel-r', st.borderRadius);
+    if (st.backgroundColor && st.backgroundColor !== 'rgba(0, 0, 0, 0)') wrap.style.setProperty('--ff-sel-bg', st.backgroundColor);
+    if (st.borderWidth && st.borderWidth !== '0px') wrap.style.setProperty('--ff-sel-bd', \`\${st.borderWidth} \${st.borderStyle || 'solid'} \${st.borderColor}\`);
+    if (st.color) wrap.style.setProperty('--ff-sel-fg', st.color);
+    if (st.fontSize) wrap.style.setProperty('--ff-sel-fs', st.fontSize);
+
+    const display = document.createElement('div');
+    const inheritedClasses = String(select.className || '').split(/\\s+/).filter((c) => c && c !== 'ff-select-native-proxy');
+    display.className = [...new Set(['ff-select', ...inheritedClasses, 'ff-select-display'])].join(' ');
+    display.setAttribute('aria-hidden', 'true');
+    const labelSpan = document.createElement('span');
+    labelSpan.style.overflow = 'hidden';
+    labelSpan.style.textOverflow = 'ellipsis';
+    display.appendChild(labelSpan);
+
+    if (parent) parent.insertBefore(wrap, select);
+    wrap.appendChild(display);
+    select.classList.add('ff-select-native-proxy');
+    wrap.appendChild(select);
+
+    let menu = null;
+    let open = false;
+    let activeIdx = 0;
+
+    const syncLabel = () => {
+      const opt = select.selectedOptions?.[0] || select.options[select.selectedIndex] || select.options[0];
+      labelSpan.textContent = opt ? opt.textContent || '' : '';
+      display.classList.toggle('is-placeholder', Boolean(!opt || opt.value === ''));
+      wrap.classList.toggle('is-disabled', Boolean(select.disabled));
+    };
+
+    const closeMenu = () => {
+      if (!open) return;
+      open = false;
+      wrap.classList.remove('is-open');
+      select.setAttribute('aria-expanded', 'false');
+      if (menu) {
+        menu.classList.remove('is-open');
+        const m = menu;
+        setTimeout(() => { if (!open && m.isConnected) m.hidden = true; }, 150);
+      }
+      if (activeSelectCloser === closeMenu) activeSelectCloser = null;
+    };
+
+    const getOptionButtons = () => (menu ? Array.from(menu.querySelectorAll('.ff-select-option:not([aria-disabled="true"])')) : []);
+
+    const highlightActive = () => {
+      const btns = getOptionButtons();
+      if (!btns.length) return;
+      activeIdx = Math.max(0, Math.min(activeIdx, btns.length - 1));
+      btns.forEach((b, i) => b.classList.toggle('is-active', i === activeIdx));
+      btns[activeIdx]?.scrollIntoView?.({ block: 'nearest' });
+    };
+
+    const selectOptionValue = (val) => {
+      if (select.value !== val) {
+        select.value = val;
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      syncLabel();
+      closeMenu();
+    };
+
+    const renderMenu = () => {
+      if (!menu) {
+        menu = document.createElement('div');
+        menu.className = 'ff-select-menu';
+        menu.setAttribute('role', 'listbox');
+        menu.hidden = true;
+        document.body.appendChild(menu);
+      }
+      menu.replaceChildren();
+      const appendOpt = (opt) => {
+        const isSel = opt.value === select.value && opt.selected;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ff-select-option';
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', String(isSel));
+        if (opt.disabled) btn.setAttribute('aria-disabled', 'true');
+        btn.dataset.ffVal = opt.value;
+        const txt = document.createElement('span');
+        txt.textContent = opt.textContent || '';
+        btn.appendChild(txt);
+        if (isSel) btn.appendChild(ffIcon('check', { size: 14 }));
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          if (!opt.disabled) selectOptionValue(opt.value);
+        });
+        menu.appendChild(btn);
+      };
+      for (const child of Array.from(select.children)) {
+        if (child.tagName === 'OPTGROUP') {
+          const grp = document.createElement('div');
+          grp.className = 'ff-select-group-label';
+          grp.textContent = child.getAttribute('label') || '';
+          menu.appendChild(grp);
+          for (const opt of Array.from(child.children)) if (opt.tagName === 'OPTION') appendOpt(opt);
+        } else if (child.tagName === 'OPTION') appendOpt(child);
+      }
+      const btns = getOptionButtons();
+      const selIdx = btns.findIndex((b) => b.getAttribute('aria-selected') === 'true');
+      activeIdx = selIdx >= 0 ? selIdx : 0;
+    };
+
+    const positionMenu = () => {
+      if (!menu) return;
+      const r = wrap.getBoundingClientRect();
+      const vh = window.innerHeight || 800;
+      const spaceBelow = vh - r.bottom - 12;
+      const spaceAbove = r.top - 12;
+      const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+      menu.classList.toggle('is-up', openUp);
+      menu.style.left = \`\${Math.max(8, Math.min(r.left, window.innerWidth - Math.max(r.width, 160) - 8))}px\`;
+      menu.style.width = \`\${Math.max(r.width, 160)}px\`;
+      if (openUp) {
+        menu.style.top = 'auto';
+        menu.style.bottom = \`\${vh - r.top + 6}px\`;
+      } else {
+        menu.style.bottom = 'auto';
+        menu.style.top = \`\${r.bottom + 6}px\`;
+      }
+    };
+
+    const openMenu = () => {
+      if (select.disabled || !select.isConnected) return;
+      if (activeSelectCloser && activeSelectCloser !== closeMenu) activeSelectCloser();
+      renderMenu();
+      positionMenu();
+      menu.hidden = false;
+      open = true;
+      wrap.classList.add('is-open');
+      select.setAttribute('aria-expanded', 'true');
+      activeSelectCloser = closeMenu;
+      requestAnimationFrame(() => { if (open && menu) { menu.classList.add('is-open'); highlightActive(); } });
+    };
+
+    select.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0 || select.disabled) return;
+      ev.preventDefault();
+      select.focus();
+      open ? closeMenu() : openMenu();
+    });
+
+    select.addEventListener('keydown', (ev) => {
+      if (select.disabled) return;
+      if (ev.key === 'Escape' && open) { ev.preventDefault(); closeMenu(); return; }
+      if (ev.key === 'Tab' && open) { closeMenu(); return; }
+      if (ev.key === ' ' || ev.key === 'Enter') {
+        ev.preventDefault();
+        if (!open) { openMenu(); return; }
+        const btns = getOptionButtons();
+        if (btns[activeIdx]) selectOptionValue(btns[activeIdx].dataset.ffVal ?? '');
+        return;
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        if (!open) { openMenu(); return; }
+        const btns = getOptionButtons();
+        if (!btns.length) return;
+        activeIdx = (activeIdx + (ev.key === 'ArrowDown' ? 1 : btns.length - 1)) % btns.length;
+        highlightActive();
+      }
+    });
+
+    select.addEventListener('change', syncLabel);
+    select.addEventListener('blur', () => { setTimeout(() => { if (open && document.activeElement !== select && !(menu && menu.contains(document.activeElement))) closeMenu(); }, 60); });
+    if (select.form) select.form.addEventListener('reset', () => requestAnimationFrame(syncLabel));
+    if (typeof HTMLSelectElement !== 'undefined') {
+      for (const prop of ['value', 'selectedIndex']) {
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, prop);
+        if (desc?.get && desc?.set) {
+          try {
+            Object.defineProperty(select, prop, {
+              configurable: true,
+              get() { return desc.get.call(this); },
+              set(v) { desc.set.call(this, v); syncLabel(); },
+            });
+          } catch { /* non-configurable instance */ }
+        }
+      }
+    }
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(() => requestAnimationFrame(syncLabel)).observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'selected', 'value'] });
+    }
+    syncLabel();
+  }
+}
+
 let escBound = false;
 let domObserverBound = false;
 export function initUiKit(root = document) {
-  mountIcons(root); mountOverlays(root); mountAccordions(root); mountCopyControls(root); mountCommandPalettes(root);
+  syncNativeTheme(); mountIcons(root); mountThemedSelects(root); mountOverlays(root); mountAccordions(root); mountCopyControls(root); mountCommandPalettes(root);
   if (!domObserverBound && typeof MutationObserver === 'function' && typeof document !== 'undefined') {
     const target = document.body || document.documentElement;
     if (target) {
@@ -201,13 +470,20 @@ export function initUiKit(root = document) {
       const mo = new MutationObserver((mutations) => {
         if (scheduled || !mutations.some((m) => m.addedNodes?.length)) return;
         scheduled = true;
-        requestAnimationFrame(() => { scheduled = false; mountIcons(document); mountOverlays(document); mountAccordions(document); mountCopyControls(document); });
+        requestAnimationFrame(() => { scheduled = false; mountIcons(document); mountThemedSelects(document); mountOverlays(document); mountAccordions(document); mountCopyControls(document); });
       });
       mo.observe(target, { childList: true, subtree: true });
     }
   }
   if (!escBound && typeof document !== 'undefined') {
     escBound = true;
+    document.addEventListener('pointerdown', (ev) => {
+      if (activeSelectCloser && !ev.target?.closest?.('.ff-select-wrap, .ff-select-menu')) activeSelectCloser();
+    }, { passive: true });
+    window.addEventListener('scroll', (ev) => {
+      if (activeSelectCloser && !(ev.target instanceof Element && ev.target.closest('.ff-select-menu'))) activeSelectCloser();
+    }, { passive: true, capture: true });
+    window.addEventListener('resize', () => { if (activeSelectCloser) activeSelectCloser(); }, { passive: true });
     document.addEventListener('keydown', (ev) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         const cmdk = document.querySelector('[data-ff-cmdk]');
@@ -215,6 +491,7 @@ export function initUiKit(root = document) {
         return;
       }
       if (ev.key === 'Escape') {
+        if (activeSelectCloser) activeSelectCloser();
         for (const openEl of document.querySelectorAll('.ff-modal-backdrop.is-open, .ff-drawer-backdrop.is-open, [data-ff-cmdk].is-open')) closeOverlay(openEl);
       }
     });
@@ -222,7 +499,7 @@ export function initUiKit(root = document) {
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  window.ForgeFlowUI ||= { FF_ICONS, resolveIconName, el, ffIcon, mountIcons, toast, openOverlay, closeOverlay, mountOverlays, mountAccordions, mountCopyControls, mountCommandPalettes, initUiKit };
+  window.ForgeFlowUI ||= { FF_ICONS, resolveIconName, el, ffIcon, syncNativeTheme, mountIcons, mountThemedSelects, toast, openOverlay, closeOverlay, mountOverlays, mountAccordions, mountCopyControls, mountCommandPalettes, initUiKit };
   const boot = () => { try { initUiKit(document); } catch (err) { console.warn('[ui-kit]', err); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true }); else boot();
 }

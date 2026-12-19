@@ -1034,7 +1034,7 @@ server.listen(port, '127.0.0.1');
       });
 
       expect(turnNo).toBe(2);
-      expect(seenPayloads[0]?.max_tokens).toBe(16384);
+      expect(seenPayloads[0]?.max_tokens).toBe(32768);
       expect(seenPayloads[0]?.reasoning_effort).toBe('low');
       expect(res.filesWritten).toContain('.pipeline/02-spec.md');
       const specText = fs.readFileSync(path.join(ws, '.pipeline/02-spec.md'), 'utf8');
@@ -2168,5 +2168,515 @@ try {
     } finally {
       await bootedShowcase.close();
     }
+  });
+
+  it('parses AI thinking, live file-writing progress, file diffs, and folded retry notices cleanly without mid-word truncation', async () => {
+    const { LiveStreamLogBuffer } = await import('../src/core/runners/llm-transport.js');
+    const { parseActivityLog, isTransientRetryChunk, summarizeParsedActivity } = await import('../web/src/lib/log-parser.js');
+
+    const chunks: string[] = [];
+    const buf = new LiveStreamLogBuffer((chunk) => chunks.push(chunk));
+    const longThought =
+      'Work on the market panel toolbar is now in progress, covering search, tab-based filtering, sorting, and watch-only toggle functionality while keeping keyboard focus accessible across responsive breakpoints and avoiding any horizontal layout overflow on mobile screens.';
+    buf.pushReasoning(`${longThought}\n`);
+    buf.pushContent('<<<FILE: .pipeline/design-prototype.html>>>\n');
+    buf.pushContent(`${'<div>line</div>\n'.repeat(160)}<<<END_FILE>>>\n`);
+    buf.flush();
+
+    const streamed = chunks.join('');
+    expect(streamed).toContain('💭 思考：');
+    expect(streamed).not.toContain('toggle funct…');
+    expect(streamed).toContain('📄 正在编写文件：.pipeline/design-prototype.html');
+    expect(streamed).toMatch(/📄 编写进度：\.pipeline\/design-prototype\.html（已生成 \d+ 行）/);
+
+    expect(isTransientRetryChunk('[api-cn] Network/timeout error (fetch failed) — retrying (1/3) in 625ms...\n')).toBe(true);
+    expect(isTransientRetryChunk('↻ 网络连接短暂波动 (fetch failed)，约 0.6s 后自动重连 (1/3)…\n')).toBe(true);
+    expect(isTransientRetryChunk('Fatal: syntax error in src/app.ts\n')).toBe(false);
+
+    const sampleLog = [
+      '▶ 任务目标：构思定制视觉风格并生成原型',
+      '  ↳ 模型引擎：ark-code-latest（火山方舟）',
+      '🛠 启动多轮 Tool-Use Coding Agent 模式（按需读取文件、精准编辑与自检）',
+      '[api-cn] Network/timeout error (fetch failed) — retrying (1/3) in 625ms...',
+      '[api-cn] 单轮输出达到 max_tokens 上限，正在自动无缝续写 (1/2)...',
+      '↻ 内容较长，已触发自动无缝续写 (2/2)…',
+      '💭 思考：设计顶部导航栏与资产行情筛选区布局',
+      '📄 正在编写文件：.pipeline/design-prototype.html',
+      '📄 编写进度：.pipeline/design-prototype.html（已生成 300 行）',
+      '✎ 已修改文件：.pipeline/design-prototype.html（+48 / -12 行 · 共 520 行 · 18.2 KB）',
+      '✓ 阶段生成完成（耗时 24.3s · Token 1000 in / 800 out · $0.0150）',
+    ].join('\n');
+
+    const parsed = parseActivityLog(sampleLog);
+    expect(parsed.hasStructured).toBe(true);
+    expect(parsed.objective).toContain('构思定制视觉风格');
+    expect(parsed.thoughts).toEqual(['设计顶部导航栏与资产行情筛选区布局']);
+    expect(parsed.notices).toHaveLength(4);
+    expect(parsed.notices[0]).toBe('启动多轮 Tool-Use Coding Agent 模式（按需读取文件、精准编辑与自检）');
+    expect(/[\uD800-\uDFFF\uFFFD]/.test(parsed.notices[0]!)).toBe(false);
+    expect(parsed.notices[1]).toContain('自动重试 (1/3)');
+    expect(parsed.notices[2]).toContain('自动无缝续写 (1/2)');
+    expect(parsed.notices[3]).toContain('自动无缝续写 (2/2)');
+
+    // Verify tool-agent-loop run_check supports kind="syntax" without shell metacharacter rejections
+    const { executeWorkspaceTool } = await import('../src/core/runners/tool-agent-loop.js');
+    const toolWs = makeTempDir('ff-tool-check-');
+    fs.writeFileSync(path.join(toolWs, 'ok.mjs'), 'export const x = 1;\n', 'utf8');
+    const syntaxOut = await executeWorkspaceTool(toolWs, 'run_check', { kind: 'syntax', path: 'ok.mjs' }, {
+      lockedFiles: new Set(), filesWritten: new Set(), skippedReadonlyFiles: new Set(),
+    });
+    expect(syntaxOut).toContain('OK (exit 0)');
+    const blockedOut = await executeWorkspaceTool(toolWs, 'run_check', { command: 'node --check ok.mjs && echo hi' }, {
+      lockedFiles: new Set(), filesWritten: new Set(), skippedReadonlyFiles: new Set(),
+    });
+    expect(blockedOut).toContain('BLOCKED:');
+    expect(parsed.fileChanges).toHaveLength(1);
+    expect(parsed.fileChanges[0]).toMatchObject({
+      path: '.pipeline/design-prototype.html',
+      kind: 'modified',
+      added: 48,
+      removed: 12,
+    });
+    expect(parsed.terminalLines).toHaveLength(0);
+    expect(summarizeParsedActivity(parsed, false)).toBe('已修改 .pipeline/design-prototype.html (+48 / -12)');
+
+    // Verify S2 visual polish prompt injects existing design-prototype.html for surgical SEARCH/REPLACE patching
+    const { buildStagePrompt } = await import('../src/core/runners/cli-runner.js');
+    const polishWs = makeTempDir('ff-s2-polish-prompt-');
+    fs.mkdirSync(path.join(polishWs, '.pipeline'), { recursive: true });
+    const existingHtml = `<!doctype html><html><head><title>NOVA</title></head><body><h1>NOVA</h1>${'<div>section</div>\n'.repeat(80)}</body></html>`;
+    fs.writeFileSync(path.join(polishWs, '.pipeline/design-prototype.html'), existingHtml, 'utf8');
+    const polishPrompt = buildStagePrompt({
+      role: 'creative-director',
+      stageId: 'S2_ARCH_DB',
+      projectName: 'NOVA',
+      slug: 'nova',
+      requirement: '虚拟币官网',
+      iterationNo: 1,
+      profile: getProfileById('web-fullstack')!,
+      workspacePath: polishWs,
+      visualCritique: 'Fix 390px horizontal overflow in .market-row',
+    });
+    expect(polishPrompt).toContain('SURGICAL VISUAL POLISH PASS');
+    expect(polishPrompt).toContain('SEARCH/REPLACE');
+    expect(polishPrompt).toContain('Fix 390px horizontal overflow in .market-row');
+    expect(polishPrompt).toContain('--- CURRENT ON-DISK FILE: .pipeline/design-prototype.html ---');
+    expect(polishPrompt).toContain('<h1>NOVA</h1>');
+  });
+
+  it('normalizes snake_case / missing-testFiles 03-tasks.json, hardens computeTestLock, and preserves S3/S4 prompt contracts', async () => {
+    const { loadNormalizedTaskSlices } = await import('../src/core/orchestration/task-slices.js');
+    const { computeTestLock } = await import('../src/core/git.js');
+    const { buildStagePrompt } = await import('../src/core/runners/cli-runner.js');
+
+    const ws = makeTempDir('ff-s3-task-norm-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'tests/acceptance'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'tests/acceptance.test.mjs'), 'import test from "node:test"; test("AC-1", () => {});\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'tests/acceptance/helpers.mjs'), 'export const ok = true;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'tests/e2e-smoke.mjs'), 'console.log("smoke");\n', 'utf8');
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/03-tasks.json'),
+      JSON.stringify({
+        test_command: 'node --test tests/acceptance.test.mjs',
+        tasks: [
+          {
+            id: 'T01',
+            title: 'Semantic Shell & Tokens',
+            description: 'Build semantic page shell',
+            files: ['public/index.html', 'public/styles.css'],
+            acceptance_criteria: ['AC-1: single H1 and skip link', 'AC-2: zero CDN'],
+          },
+          {
+            id: 'T02',
+            title: 'Domain & API',
+            description: 'Pure domain rules',
+            files: ['src/domain.mjs'],
+            acceptance_criteria: ['AC-3: filterMarkets works'],
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const slices = loadNormalizedTaskSlices(ws);
+    expect(slices).toHaveLength(2);
+    expect(slices[0]!.scope).toBe('frontend');
+    expect(slices[1]!.scope).toBe('backend');
+    expect(slices[0]!.acceptanceCriteria).toEqual(['AC-1: single H1 and skip link', 'AC-2: zero CDN']);
+    expect(slices[0]!.testFiles).toContain('tests/acceptance.test.mjs');
+    expect(slices[0]!.testFiles).toContain('tests/acceptance/helpers.mjs');
+    expect(slices[0]!.testFiles).not.toContain('tests/e2e-smoke.mjs');
+
+    // computeTestLock must safely ignore undefined/empty values and block path traversal
+    const lock = computeTestLock(ws, [undefined as unknown as string, '', ...slices[0]!.testFiles]);
+    expect(Object.keys(lock.files).sort()).toEqual(['tests/acceptance.test.mjs', 'tests/acceptance/helpers.mjs']);
+    expect(() => computeTestLock(ws, ['../outside.mjs'])).toThrow(/Invalid locked test file path/);
+
+    // S3 prompt must specify the exact 03-tasks.json schema; S4 repair prompt must declare locked test files & ROOT_CAUSE
+    const s3Prompt = buildStagePrompt({
+      role: 'qa-engineer',
+      stageId: 'S3_TASKS_TESTS',
+      projectName: 'NEXA',
+      slug: 'nexa',
+      requirement: '虚拟币官网',
+      iterationNo: 1,
+      profile: getProfileById('web-fullstack')!,
+      workspacePath: ws,
+    });
+    expect(s3Prompt).toContain('"testFiles": ["tests/acceptance.test.mjs"]');
+    expect(s3Prompt).toContain('"acceptanceCriteria"');
+
+    const repairPrompt = buildStagePrompt({
+      role: 'repair-engineer',
+      stageId: 'S4_BUILD_HEAL',
+      projectName: 'NEXA',
+      slug: 'nexa',
+      requirement: '虚拟币官网',
+      iterationNo: 1,
+      profile: getProfileById('web-fullstack')!,
+      workspacePath: ws,
+      repairContext: {
+        attemptNo: 1,
+        gateLayer: 'L2_TEST',
+        errorFingerprint: 'err-1',
+        errorOutput: 'AssertionError: expected 200',
+        lockedTestFiles: ['tests/acceptance.test.mjs'],
+      },
+    });
+    expect(repairPrompt).toContain('LOCKED TEST FILES (DO NOT EDIT): tests/acceptance.test.mjs');
+    expect(repairPrompt).toContain('ROOT_CAUSE:');
+  });
+
+  it('enforces S3 stage deliverable contracts, guides tool-loop completion, detects truncated tool args, seamlessly completes missing files, and salvages plain markdown reports', async () => {
+    const { inspectMissingStageDeliverables, salvagePlainMarkdownReportForStage } = await import(
+      '../src/core/orchestration/stage-contracts.js'
+    );
+    const { runToolUseCodingLoop } = await import('../src/core/runners/tool-agent-loop.js');
+    const { DirectApiAgentRunner } = await import('../src/core/runners/api-runner.js');
+    const { buildStagePrompt } = await import('../src/core/runners/cli-runner.js');
+
+    const profile = getProfileById('web-fullstack')!;
+
+    // 1. inspectMissingStageDeliverables detects missing tests/acceptance.test.mjs (matching app-13d7)
+    const s3Ws = makeTempDir('ff-s3-contract-');
+    fs.mkdirSync(path.join(s3Ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(path.join(s3Ws, '.pipeline/02-spec.md'), '# Spec\n- AC-1: Works cleanly\n', 'utf8');
+    fs.mkdirSync(path.join(s3Ws, 'public'), { recursive: true });
+    fs.mkdirSync(path.join(s3Ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(s3Ws, 'public/index.html'), '<!doctype html><html><body><h1 id="hero-title">ORBIT</h1></body></html>', 'utf8');
+    fs.writeFileSync(path.join(s3Ws, 'src/domain.mjs'), 'export function listAssets() { return []; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(s3Ws, '.pipeline/03-tasks.json'),
+      JSON.stringify({
+        tasks: [
+          {
+            id: 'SLICE-1',
+            title: 'Core UI',
+            scope: 'frontend',
+            description: 'Build UI',
+            acceptanceCriteria: ['AC-1: hero visible'],
+            testFiles: ['tests/acceptance.test.mjs'],
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    expect(
+      inspectMissingStageDeliverables({
+        stageId: 'S3_TASKS_TESTS',
+        role: 'qa-engineer',
+        workspacePath: s3Ws,
+        profile,
+      })
+    ).toEqual(['tests/acceptance.test.mjs']);
+
+    // Compact S3 prompt includes core spec + DOM anchor + repoMap
+    const compactPrompt = buildStagePrompt(
+      {
+        role: 'qa-engineer',
+        stageId: 'S3_TASKS_TESTS',
+        projectName: 'ORBIT',
+        slug: 'orbit',
+        requirement: '虚拟币官网',
+        iterationNo: 1,
+        profile,
+        workspacePath: s3Ws,
+      },
+      { includeWorkspaceSnapshot: 'compact' }
+    );
+    expect(compactPrompt).toContain('hero-title');
+    expect(compactPrompt).toContain('AC-1: Works cleanly');
+    expect(compactPrompt).toContain('REPO MAP:');
+
+    fs.mkdirSync(path.join(s3Ws, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(s3Ws, 'tests/acceptance.test.mjs'), 'import test from "node:test"; test("AC-1", () => {});\n', 'utf8');
+    expect(
+      inspectMissingStageDeliverables({
+        stageId: 'S3_TASKS_TESTS',
+        role: 'qa-engineer',
+        workspacePath: s3Ws,
+        profile,
+      })
+    ).toEqual([]);
+
+    // Brownfield repo permits testFiles: [] when no legacy tests exist
+    const bfWs = makeTempDir('ff-s3-brownfield-');
+    fs.mkdirSync(path.join(bfWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(bfWs, '.pipeline/brownfield-baseline.json'),
+      JSON.stringify({ isBrownfield: true, baseCommitSha: 'abc', detectedStack: 'node', detectedCommands: {}, recordedAt: new Date().toISOString() }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(bfWs, '.pipeline/03-tasks.json'),
+      JSON.stringify({
+        tasks: [{ id: 'BF-1', title: 'Update', scope: 'backend', description: 'Patch', acceptanceCriteria: ['AC-1'], testFiles: [] }],
+      }),
+      'utf8'
+    );
+    expect(
+      inspectMissingStageDeliverables({
+        stageId: 'S3_TASKS_TESTS',
+        role: 'qa-engineer',
+        workspacePath: bfWs,
+        profile,
+      })
+    ).toEqual([]);
+
+    // 2. runToolUseCodingLoop enforces checkMissingDeliverables & handles truncated tool arguments
+    const loopWs = makeTempDir('ff-tool-contract-loop-');
+    let loopTurn = 0;
+    const seenToolBodies: string[] = [];
+    const contractServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      seenToolBodies.push(bodyStr);
+      loopTurn += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (loopTurn === 1) {
+        // Return truncated JSON args for write_file
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'write_file', arguments: '{"path":"tests/acceptance.test.mjs","content":"cut off' } }],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 40 },
+          })
+        );
+      } else if (loopTurn === 2) {
+        // Write only 03-tasks.json declaring tests/acceptance.test.mjs
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      id: 'tc2',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: '.pipeline/03-tasks.json',
+                          content: JSON.stringify({
+                            tasks: [{ id: 'S1', title: 'UI', scope: 'frontend', description: 'UI', acceptanceCriteria: ['AC-1'], testFiles: ['tests/acceptance.test.mjs'] }],
+                          }),
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 120, completion_tokens: 50 },
+          })
+        );
+      } else if (loopTurn === 3) {
+        // Try to finish early WITHOUT creating tests/acceptance.test.mjs
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'SUMMARY: Done with tasks.' } }],
+            usage: { prompt_tokens: 130, completion_tokens: 20 },
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      id: 'tc3',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: 'tests/acceptance.test.mjs',
+                          content: 'import test from "node:test"; test("AC-1", () => {});\n',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 140, completion_tokens: 30 },
+          })
+        );
+      }
+    });
+    await new Promise<void>((r) => contractServer.listen(0, '127.0.0.1', r));
+    try {
+      const addr = contractServer.address() as { port: number };
+      const loopRes = await runToolUseCodingLoop({
+        protocol: 'openai',
+        apiKey: 'test-key',
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        model: 'mock-model',
+        systemPrompt: '',
+        userPrompt: 'Create tasks and tests',
+        workspacePath: loopWs,
+        lockedFiles: new Set(),
+        maxTurns: 4,
+        checkMissingDeliverables: () =>
+          inspectMissingStageDeliverables({
+            stageId: 'S3_TASKS_TESTS',
+            role: 'qa-engineer',
+            workspacePath: loopWs,
+            profile,
+          }),
+      });
+      expect(seenToolBodies[1]).toContain('truncated or invalid');
+      expect(seenToolBodies[3]).toContain('[SYSTEM CONTRACT CHECK]');
+      expect(loopRes.completed).toBe(true);
+      expect(loopRes.filesWritten).toContain('.pipeline/03-tasks.json');
+      expect(loopRes.filesWritten).toContain('tests/acceptance.test.mjs');
+    } finally {
+      await new Promise<void>((r) => contractServer.close(() => r()));
+    }
+
+    // 3. DirectApiAgentRunner seamlessly falls through to targeted single-shot completion when tool loop hits maxTurns with missing deliverables
+    const runnerWs = makeTempDir('ff-api-targeted-completion-');
+    fs.mkdirSync(path.join(runnerWs, '.pipeline'), { recursive: true });
+    let reqCount = 0;
+    const prevMaxTurns = process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS;
+    process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS = '2';
+    const fallbackServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tools?: unknown[]; messages?: Array<{ content?: string }> };
+      reqCount += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (reqCount === 1 && Array.isArray(body.tools)) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      id: 't1',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: '.pipeline/03-tasks.json',
+                          content: JSON.stringify({
+                            tasks: [{ id: 'S1', title: 'UI', scope: 'frontend', description: 'UI', acceptanceCriteria: ['AC-1'], testFiles: ['tests/acceptance.test.mjs'] }],
+                          }),
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 50 },
+          })
+        );
+      } else if (reqCount === 2 && Array.isArray(body.tools)) {
+        // Still reading on turn 2 -> hits maxTurns=2 with tests/acceptance.test.mjs still missing!
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', tool_calls: [{ id: 't2', type: 'function', function: { name: 'list_files', arguments: '{}' } }] } }],
+            usage: { prompt_tokens: 120, completion_tokens: 20 },
+          })
+        );
+      } else {
+        // Targeted single-shot completion request (must mention missing tests/acceptance.test.mjs)
+        const promptText = JSON.stringify(body.messages ?? []);
+        expect(promptText).toContain('[SYSTEM TARGETED COMPLETION]');
+        expect(promptText).toContain('tests/acceptance.test.mjs');
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'SUMMARY: Completed missing test\n<<<FILE: tests/acceptance.test.mjs>>>\nimport test from "node:test"; test("AC-1", () => {});\n<<<END_FILE>>>',
+                },
+              },
+            ],
+            usage: { prompt_tokens: 200, completion_tokens: 60 },
+          })
+        );
+      }
+    });
+    await new Promise<void>((r) => fallbackServer.listen(0, '127.0.0.1', r));
+    try {
+      const addr = fallbackServer.address() as { port: number };
+      const runner = new DirectApiAgentRunner({
+        id: 'mock-openai',
+        name: 'Mock OpenAI',
+        provider: 'openai',
+        envKey: '',
+        defaultModel: 'mock-model',
+        defaultBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        requiresApiKey: false,
+      });
+      const result = await runner.runTask({
+        role: 'qa-engineer',
+        stageId: 'S3_TASKS_TESTS',
+        projectName: 'ORBIT',
+        slug: 'orbit',
+        requirement: '虚拟币官网',
+        iterationNo: 1,
+        profile,
+        workspacePath: runnerWs,
+      });
+      expect(result.filesWritten).toContain('.pipeline/03-tasks.json');
+      expect(result.filesWritten).toContain('tests/acceptance.test.mjs');
+      expect(result.usage?.inputTokens).toBe(420);
+      expect(result.usage?.outputTokens).toBe(130);
+      expect(fs.existsSync(path.join(runnerWs, 'tests/acceptance.test.mjs'))).toBe(true);
+    } finally {
+      if (prevMaxTurns === undefined) delete process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS;
+      else process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS = prevMaxTurns;
+      await new Promise<void>((r) => fallbackServer.close(() => r()));
+    }
+
+    // 4. salvagePlainMarkdownReportForStage handles unwrapped Markdown in S5/S6
+    const mdVerify = '# 预发验收报告\n\n- 全部 L1/L2/L3 自动化门禁、静态安全扫描、依赖审计与对抗式代码审查均已通过。\n- 性能实测 P95 < 120ms，首屏核心渲染与四态交互正常，安全头与 CSP 校验完整，允许上线放行。\n- 已核对 SHA-256 测试锁与端到端业务剧本一致性。';
+    expect(salvagePlainMarkdownReportForStage('S5_STAGE_VERIFY', 'release-verifier', mdVerify)).toEqual({
+      path: '.pipeline/04-verify.md',
+      content: `${mdVerify}\n`,
+    });
+    expect(salvagePlainMarkdownReportForStage('S6_DEPLOY_VERIFY', 'release-verifier', mdVerify)).toEqual({
+      path: '.pipeline/05-production.md',
+      content: `${mdVerify}\n`,
+    });
+    expect(salvagePlainMarkdownReportForStage('S5_STAGE_VERIFY', 'release-verifier', '<<<FILE: x.js>>>code<<<END_FILE>>>')).toBeNull();
   });
 });

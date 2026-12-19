@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
-import { OVERLAP_AND_CLIP_AUDIT_JS } from './qa/dom-geometry-checks.js';
+import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { buildSafeSubprocessEnv } from './security.js';
 
@@ -168,28 +168,16 @@ export async function withPlaywrightPage<T>(
 const LAYOUT_AUDIT_SCRIPT = `(async () => {
   const violations = [];
   const docH = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
-  let stickyErr = '';
+  let scrolledAudited = false;
   for (const y of [Math.floor(docH * 0.35), Math.floor(docH * 0.7), docH, 0]) {
     window.scrollTo(0, y);
     window.dispatchEvent(new Event('scroll'));
-    await new Promise((r) => setTimeout(r, 45));
-    if (!stickyErr && y > 180 && docH > 1050) {
-      for (const nav of Array.from(document.querySelectorAll('header, nav, [class*="nav"]')).slice(0, 3)) {
-        if (!nav || nav.hidden) continue;
-        const st = getComputedStyle(nav);
-        if ((st.position !== 'fixed' && st.position !== 'sticky') || st.display === 'none') continue;
-        const nr = nav.getBoundingClientRect();
-        if (nr.top > 16 || nr.width < window.innerWidth * 0.6 || nr.height < 36 || nr.height > 130) continue;
-        const m = String(st.backgroundColor || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
-        const alpha = m ? (m[4] === undefined ? 1 : Number(m[4])) : 0;
-        const hasBlur = (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
-        if (alpha < 0.35 && !hasBlur) { stickyErr = '吸顶导航栏滚动后背景透明无底色，导致下方正文卡片与导航文字重叠穿模'; break; }
-        const hit = document.elementFromPoint(Math.round(nr.left + nr.width * 0.5), Math.round(nr.top + nr.height * 0.5));
-        if (hit && !nav.contains(hit) && !hit.contains(nav)) { stickyErr = '吸顶导航栏 z-index 低于正文卡片，滚动时被下方内容遮挡穿模'; break; }
-      }
+    await new Promise((r) => setTimeout(r, 60));
+    if (!scrolledAudited && y > 180 && docH > 900) {
+      scrolledAudited = true;
+      for (const msg of ${SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS}) violations.push(msg);
     }
   }
-  if (stickyErr) violations.push(stickyErr);
   for (const anim of (document.getAnimations?.() || [])) {
     const iters = anim.effect?.getComputedTiming?.()?.iterations ?? anim.effect?.getTiming?.()?.iterations;
     if (iters && iters !== Infinity) try { anim.finish?.(); } catch {}
@@ -307,6 +295,9 @@ const PERF_AUDIT_SCRIPT = `(() => {
   const violations = [];
   const domNodes = document.querySelectorAll('*').length;
   if (domNodes > 2600) violations.push(\`页面 DOM 节点数膨胀 (\${domNodes} > 2600)\`);
+  const nav = performance.getEntriesByType?.('navigation')?.[0];
+  const ttfbMs = nav ? Math.max(0, Math.round((nav.responseStart || 0) - (nav.requestStart || 0))) : 0;
+  const domInteractiveMs = nav ? Math.max(0, Math.round(nav.domInteractive || 0)) : 0;
   const fcp = (performance.getEntriesByType?.('paint') || []).find((p) => p.name === 'first-contentful-paint');
   const fcpMs = fcp ? Math.round(fcp.startTime) : 0;
   if (fcpMs > 3000) violations.push(\`首屏首次内容绘制过慢 (FCP=\${fcpMs}ms > 3000ms)\`);
@@ -332,7 +323,7 @@ const PERF_AUDIT_SCRIPT = `(() => {
     const hit = badProps.find((p) => kfs.some((kf) => Object.prototype.hasOwnProperty.call(kf, p)));
     if (hit) { violations.push(\`持续运行的动画直接修改非合成布局属性 ("\${hit}")，引发高频 Reflow 掉帧\`); break; }
   }
-  return { violations, summary: \`FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 循环动画=\${infinite.length}, 过渡动画=\${running.length - infinite.length}, Canvas=\${canvases.length}\` };
+  return { violations, summary: \`TTFB=\${ttfbMs}ms, 可交互=\${domInteractiveMs}ms, FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 循环动画=\${infinite.length}, 过渡动画=\${running.length - infinite.length}, Canvas=\${canvases.length}\` };
 })()`;
 
 export async function runRealWebBrowserChecks(
@@ -449,6 +440,36 @@ export async function runRealWebBrowserChecks(
             ? '真实 Chrome CDP 填表提交并验证 DOM 渲染成功，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图'
             : '真实 Chrome CDP 交互式单页/展示控件响应校验通过，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图'
           : `真浏览器验收异常：mode=${interactive.mode}, submitted=${interactive.submitted}, rendered=${interactive.renderedInDom}, consoleErrors=${consoleErrors.length}(${consoleErrors.join('; ')}), exceptions=${pageExceptions.length}(${pageExceptions.join('; ')}), mobileOverflow=${mobileOverflow}`,
+      });
+
+      const tWeak = performance.now();
+      const weakNetHandler = async (route: { continue: () => Promise<void> }) => {
+        await new Promise((r) => setTimeout(r, 160));
+        await route.continue();
+      };
+      let weakNetState = { ok: true, latencyMs: 0, locked: false, err: '' };
+      try {
+        await context.route('**/api/**', weakNetHandler);
+        weakNetState = await page.evaluate(`(async () => {
+          const vis = (el) => { if (!el || el.hidden || el.closest('[hidden]')) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; };
+          const t0 = performance.now();
+          let err = '';
+          try { await fetch('/api/health', { cache: 'no-store' }); } catch (e) { err = String(e?.message || e); }
+          const locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => b.disabled);
+          return { ok: !err && !locked, latencyMs: Math.round(performance.now() - t0), locked, err };
+        })()`) as { ok: boolean; latencyMs: number; locked: boolean; err: string };
+      } catch (e) {
+        weakNetState = { ok: false, latencyMs: 0, locked: false, err: e instanceof Error ? e.message : String(e) };
+      } finally {
+        await context.unroute('**/api/**', weakNetHandler).catch(() => {});
+      }
+      const weakOk = weakNetState.ok && pageExceptions.length === 0;
+      checks.push({
+        dimension: 'network_resilience', id: 'WEB_BROWSER_WEAK_NET_RTT', title: '真实浏览器弱网高延迟抖动 (Slow-3G RTT) 交互防卡死验收',
+        passed: weakOk, durationMs: Number((performance.now() - tWeak).toFixed(2)),
+        detail: weakOk
+          ? `注入 +160ms API 弱网延迟抖动后实测往返 ${weakNetState.latencyMs}ms，主交互控件保持可用零锁死、零未捕获异常`
+          : `弱网高延迟下出现异常或交互锁死 (latency=${weakNetState.latencyMs}ms, locked=${weakNetState.locked}, err="${weakNetState.err}", exceptions=${pageExceptions.length})`,
       });
 
       const tOff = performance.now();

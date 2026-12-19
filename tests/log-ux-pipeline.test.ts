@@ -1,0 +1,215 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { extractSalientErrorExcerpt } from '../src/core/anti-loop.js';
+import { inspectReadonlyKitTestDeadlocks, stripFailingReadonlyKitAssertions } from '../src/core/orchestration/stage-contracts.js';
+import { WorkspaceLogStore } from '../src/core/orchestration/workspace-logs.js';
+import { buildUiKitJs } from '../src/core/profiles/kits/ui-kit-runtime.js';
+import { getProfileById } from '../src/core/profiles/registry.js';
+import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
+import { LiveStreamLogBuffer } from '../src/core/runners/llm-transport.js';
+import type { RunRecord, StageId } from '../src/core/types.js';
+import { parseActivityLog, summarizeParsedActivity } from '../web/src/lib/log-parser.js';
+import { formatLogSourceLabel, normalizeLogText, stripBenignRuntimeWarnings } from '../web/src/lib/workspace-helpers.js';
+
+const tmpDirs: string[] = [];
+afterEach(() => {
+  while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('Pipeline Log UX Optimization', () => {
+  it('prevents empty ROOT_CAUSE from capturing <<<FILE:...>>> and filters trivial meta-thoughts', () => {
+    const chunks: string[] = [];
+    const buf = new LiveStreamLogBuffer((chunk) => chunks.push(chunk));
+
+    buf.pushReasoning('We need output files only.\n');
+    buf.pushReasoning('We need need produce two files.\n');
+    buf.pushReasoning('Work on the market panel toolbar is now in progress across breakpoints.\n');
+    buf.pushContent('SUMMARY: 完成全栈核心功能\nROOT_CAUSE:\n<<<FILE: .pipeline/stack.json>>>\n{}\n<<<END_FILE>>>\n');
+    buf.flush();
+
+    const text = chunks.join('');
+    expect(text).not.toContain('We need output files only');
+    expect(text).not.toContain('We need need produce two files');
+    expect(text).toContain('Work on the market panel toolbar is now in progress across breakpoints');
+    expect(text).toContain('📋 方案摘要：完成全栈核心功能');
+    expect(text).not.toContain('🔍 根因诊断：<<<FILE');
+  });
+
+  it('ignores legacy bogus ROOT_CAUSE, parses S5 verifier checks & TAP output, and keeps failure diagnostics', () => {
+    const raw = [
+      '▶ 任务目标：S5 全维度验收',
+      '🔍 根因诊断：<<<FILE: .pipeline/stack.json>>>',
+      '── [1/3 安全第一要务] 启动动态渗透 (DAST) 与领域/终端安全红线验收 ──',
+      '✓ [安全] HTTP 安全响应头防御检查 (12.4ms) — 已启用 X-Content-Type-Options: nosniff',
+      '✕ [安全] 目录穿越拦截 (8.1ms) — 返回 HTTP 200',
+      '🔒 已锁定 3 个验收测试与业务剧本文件（SHA-256 防篡改保护已生效）',
+    ].join('\n');
+
+    const parsed = parseActivityLog(raw);
+    expect(parsed.rootCause).toBeNull();
+    expect(parsed.milestones.length).toBe(2);
+    expect(parsed.checks).toHaveLength(2);
+    expect(parsed.checks[0]).toMatchObject({ passed: true, category: '安全', title: 'HTTP 安全响应头防御检查', duration: '12.4ms' });
+    expect(parsed.checks[1]).toMatchObject({ passed: false, category: '安全', title: '目录穿越拦截', detail: '返回 HTTP 200' });
+    expect(summarizeParsedActivity(parsed, false)).toBe('发现 1 项未通过（共 2 项校验）');
+
+    const tapRaw = [
+      '$ node --test tests/acceptance.test.mjs',
+      'TAP version 13',
+      '    # Subtest: AC-1: 列表加载正常',
+      '    ok 1 - AC-1: 列表加载正常',
+      '      ---',
+      '      duration_ms: 4.5',
+      "      type: 'test'",
+      '      ...',
+      '    not ok 2 - AC-2: 负数转账必须返回 400',
+      '      ---',
+      '      duration_ms: 7.2',
+      '      expected: 400',
+      '      actual: 200',
+      '      error: status mismatch',
+      '      ...',
+      '1..1',
+      '# tests 2',
+      '# pass 1',
+      '# fail 1',
+    ].join('\n');
+
+    const tapParsed = parseActivityLog(tapRaw);
+    expect(tapParsed.command).toBe('node --test tests/acceptance.test.mjs');
+    expect(tapParsed.checks).toHaveLength(2);
+    expect(tapParsed.checks[0]).toMatchObject({ passed: true, title: 'AC-1: 列表加载正常', duration: '4.5ms' });
+    expect(tapParsed.checks[1]).toMatchObject({ passed: false, title: 'AC-2: 负数转账必须返回 400', duration: '7.2ms' });
+    expect(tapParsed.terminalLines.some((l) => l.includes('expected: 400'))).toBe(true);
+    expect(tapParsed.terminalLines.some((l) => l.includes("type: 'test'"))).toBe(false);
+    expect(tapParsed.terminalLines.some((l) => l.startsWith('TAP version'))).toBe(false);
+  });
+
+  it('strips benign Node SQLite ExperimentalWarning noise and formats human-readable source labels', () => {
+    const noisy = [
+      '(node:27232) ExperimentalWarning: SQLite is an experimental feature and might change at any time',
+      '(Use `node --trace-warnings ...` to show where the warning was created)',
+      '[mobile-contract-e2e] PASSED',
+    ].join('\n');
+    expect(stripBenignRuntimeWarnings(noisy).trim()).toBe('[mobile-contract-e2e] PASSED');
+    expect(normalizeLogText(noisy).trim()).toBe('[mobile-contract-e2e] PASSED');
+
+    expect(formatLogSourceLabel('api-cn:release-verifier')).toBe('AI 预发与发布核验官');
+    expect(formatLogSourceLabel('verifier:s5')).toBe('S5 全维度实战验收引擎');
+    expect(formatLogSourceLabel('verifier:s2')).toBe('S2 设计原型无头浏览器实测');
+    expect(formatLogSourceLabel('cmd:acceptance-test')).toBe('锁定 AC 验收测试套件');
+    expect(formatLogSourceLabel('cmd:healthcheck')).toBe('生产健康探针核验');
+    expect(formatLogSourceLabel('system:pipeline')).toBe('流水线进度与里程碑');
+  });
+
+  it('prevents read-only built-in kit deadlocks across ui-kit, S2 prompts, S3 pre-lock guards, and TAP excerpts', () => {
+    const kitJs = buildUiKitJs();
+    expect(kitJs).toContain("svg.setAttribute('focusable', 'false')");
+
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-kit-deadlock-'));
+    tmpDirs.push(ws);
+    fs.mkdirSync(path.join(ws, 'public'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'public/ui-kit.js'), kitJs, 'utf8');
+
+    const badTestRel = 'tests/acceptance.test.mjs';
+    fs.writeFileSync(
+      path.join(ws, badTestRel),
+      [
+        "import assert from 'node:assert/strict';",
+        "const kit = read('public/ui-kit.js');",
+        'assert.match(kit, /replaceWith\\(svg\\)/);',
+        'assert.match(kit, /nonexistent_readonly_attr_xyz/);',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const safeTestRel = 'tests/http-smoke.test.mjs';
+    fs.writeFileSync(
+      path.join(ws, safeTestRel),
+      [
+        "const res = await fetch(`${base}/ui-kit.js`);",
+        "assert.match(html, /ui-kit\\.js/);",
+      ].join('\n'),
+      'utf8'
+    );
+
+    const findings = inspectReadonlyKitTestDeadlocks(ws, [badTestRel, safeTestRel]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toContain('[READONLY_KIT_DEADLOCK]');
+    expect(findings[0]).toContain('public/ui-kit.js');
+
+    const pruned = stripFailingReadonlyKitAssertions(ws, [badTestRel, safeTestRel]);
+    expect(pruned).toEqual([badTestRel]);
+    const healedCode = fs.readFileSync(path.join(ws, badTestRel), 'utf8');
+    expect(healedCode).toContain('assert.match(kit, /replaceWith\\(svg\\)/);');
+    expect(healedCode).toContain('// [auto-pruned impossible assertion on read-only platform kit] assert.match(kit, /nonexistent_readonly_attr_xyz/);');
+
+    const tapError = [
+      '# Subtest: AC-4: unified 44px market controls',
+      'not ok 4 - AC-4: unified 44px market controls',
+      '  ---',
+      '  duration_ms: 0.72025',
+      "  type: 'test'",
+      "  location: '/tmp/app/tests/acceptance.test.mjs:112:1'",
+      '  failureType: \'testCodeFailure\'',
+      '  error: |-',
+      '    AssertionError [ERR_ASSERTION]: missing focusable',
+      "    '/**\\n' +",
+      '    ... 26413 more characters',
+      "    expected: /focusable/",
+      '  ...',
+    ].join('\n');
+    const excerpt = extractSalientErrorExcerpt(tapError, 260);
+    expect(excerpt).toContain('not ok 4 - AC-4');
+    expect(excerpt).toContain('AssertionError');
+    expect(excerpt).not.toContain('duration_ms');
+    expect(excerpt).not.toContain("type: 'test'");
+    expect(excerpt).not.toContain('location:');
+
+    const s2Prompt = buildStagePrompt({
+      role: 'solution-architect',
+      stageId: 'S2_ARCH_DB',
+      projectName: 'NOVA',
+      slug: 'nova',
+      requirement: '虚拟币官网',
+      iterationNo: 1,
+      profile: getProfileById('web-fullstack')!,
+      workspacePath: ws,
+    });
+    expect(s2Prompt).toContain('IMMUTABLE PLATFORM KITS');
+  });
+
+  it('hydrates and coalesces full S1-S4 persisted logs across simulated server restart even after new append', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-log-hydrate-'));
+    tmpDirs.push(ws);
+    const run = { id: 'run-restart-test' } as unknown as RunRecord;
+
+    const store1 = new WorkspaceLogStore();
+    const stages: [StageId, number][] = [
+      ['S1_PRD_STACK', 100],
+      ['S2_ARCH_DB', 300],
+      ['S3_TASKS_TESTS', 250],
+      ['S4_BUILD_HEAL', 250],
+    ];
+    for (const [stage, count] of stages) {
+      for (let i = 0; i < count; i++) {
+        store1.appendLiveLog(run, stage, 'api-cn:fullstack-coder', 'stdout', `${stage} line ${i}\n`, ws);
+      }
+    }
+    await store1.flushRunLogWrites(run.id);
+
+    // Simulate server restart: brand-new empty WorkspaceLogStore appends 1 log before any GET /logs
+    const store2 = new WorkspaceLogStore();
+    store2.appendLiveLog(run, 'S4_BUILD_HEAL', 'api-cn:fullstack-coder', 'stdout', 'post-restart line\n', ws);
+    await store2.flushRunLogWrites(run.id);
+
+    const logs = store2.getRunLogs(run.id, ws);
+    const seenStages = new Set(logs.map((l) => l.stageId));
+    expect(seenStages).toEqual(new Set(['S1_PRD_STACK', 'S2_ARCH_DB', 'S3_TASKS_TESTS', 'S4_BUILD_HEAL']));
+    expect(logs.some((l) => l.text.includes('post-restart line'))).toBe(true);
+    expect(logs.some((l) => l.text.includes('S1_PRD_STACK line 0'))).toBe(true);
+  });
+});

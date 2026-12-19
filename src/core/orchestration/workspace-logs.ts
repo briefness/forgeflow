@@ -58,23 +58,48 @@ export class WorkspaceLogStore {
     return path.join(ws, '.pipeline/logs', `${path.basename(runId).replace(/[^a-zA-Z0-9_-]/g, '')}.jsonl`);
   }
 
-  readPersistedLogs(ws: string, runId: string, tail?: number): LiveLogEntry[] {
+  private appendCoalescedEntry(bucket: LiveLogEntry[], entry: LiveLogEntry, maxEntries = 800): void {
+    const prev = bucket.at(-1);
+    const startsNewRound = /^\s*▶\s*任务目标：/.test(entry.text);
+    if (
+      prev
+      && prev.stageId === entry.stageId
+      && prev.source === entry.source
+      && prev.stream === entry.stream
+      && !(startsNewRound && /▶\s*任务目标：/.test(prev.text))
+      && prev.text.length + entry.text.length <= 16_000
+    ) {
+      prev.text += entry.text;
+    } else {
+      bucket.push({ ...entry });
+      if (bucket.length > maxEntries) bucket.splice(0, bucket.length - maxEntries);
+    }
+  }
+
+  private ensureHydratedBucket(runId: string, workspacePath?: string | null): LiveLogEntry[] {
+    const existing = this.liveLogs.get(runId);
+    if (existing) return existing;
+    const hydrated = workspacePath ? this.readPersistedLogs(workspacePath, runId, 800) : [];
+    this.liveLogs.set(runId, hydrated);
+    return hydrated;
+  }
+
+  readPersistedLogs(ws: string, runId: string, maxMergedEntries = 800): LiveLogEntry[] {
     const logPath = this.getRunLogFilePath(ws, runId);
     if (!fs.existsSync(logPath)) return [];
     try {
       const lines = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
-      const out: LiveLogEntry[] = [];
-      for (const l of (tail ? lines.slice(-tail) : lines)) {
-        try { out.push(JSON.parse(l) as LiveLogEntry); } catch { /* skip */ }
+      const merged: LiveLogEntry[] = [];
+      for (const l of lines) {
+        try { this.appendCoalescedEntry(merged, JSON.parse(l) as LiveLogEntry, maxMergedEntries); } catch { /* skip */ }
       }
-      return out;
+      return merged;
     } catch { return []; }
   }
 
   getRunLogs(runId: string, workspacePath: string | null): LiveLogEntry[] {
-    const cached = this.liveLogs.get(runId);
-    if (cached?.length) return cached;
-    return workspacePath ? this.readPersistedLogs(workspacePath, runId, 600) : [];
+    if (this.liveLogs.has(runId)) return [...this.liveLogs.get(runId)!];
+    return workspacePath ? [...this.ensureHydratedBucket(runId, workspacePath)] : [];
   }
 
   exportRunLogsText(runId: string, workspacePath: string): string {
@@ -122,13 +147,10 @@ export class WorkspaceLogStore {
       id: crypto.randomUUID(), runId: run.id, stageId, source, stream,
       text: text.slice(0, 4000), timestamp: new Date().toISOString(),
     };
-    const bucket = this.liveLogs.get(run.id) ?? [];
-    const prev = bucket.at(-1);
-    if (prev && prev.stageId === stageId && prev.source === source && prev.stream === stream && prev.text.length + entry.text.length <= 16_000) prev.text += entry.text;
-    else { bucket.push({ ...entry }); if (bucket.length > 400) bucket.splice(0, bucket.length - 400); }
-    this.liveLogs.set(run.id, bucket);
+    const bucket = this.ensureHydratedBucket(run.id, workspacePath);
+    this.appendCoalescedEntry(bucket, entry, 800);
     if (workspacePath && fs.existsSync(workspacePath)) {
-      this.enqueueAsyncFileAppend(run.id, this.getRunLogFilePath(workspacePath, run.id), `${JSON.stringify(entry)}\n`, 2 * 1024 * 1024);
+      this.enqueueAsyncFileAppend(run.id, this.getRunLogFilePath(workspacePath, run.id), `${JSON.stringify(entry)}\n`, 8 * 1024 * 1024);
     }
     return entry;
   }

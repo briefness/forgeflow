@@ -100,6 +100,7 @@ export interface OrchestratorHost {
   emitStream(type: PipelineStreamEvent['type'], projectId: string, runId: string, data: Record<string, unknown>): void;
   invalidateWorkspaceView(ws: string): void;
   flushRunLogWrites(runId: string): Promise<void>;
+  appendLiveLog(run: RunRecord, stageId: StageId, source: string, stream: 'stdout' | 'stderr', rawText: string, workspacePath?: string): void;
   startRun(projectId: string, options?: { changeRequest?: string | null; triggeredBy?: string }): RunRecord;
   getRunDetail(runId: string): RunDetail | null;
   exportRunReportMarkdown(runId: string): string;

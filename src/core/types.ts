@@ -120,6 +120,25 @@ export type RunnerKind = 'builtin' | 'cli' | 'api';
 
 export type TargetType = 'web' | 'mobile' | 'api' | 'desktop';
 
+export type StressTestTier = 'auto' | 'fast' | 'standard' | 'deep';
+
+export type VerificationPackId =
+  | 'terminal-web'
+  | 'terminal-miniprogram'
+  | 'terminal-mobile-app'
+  | 'terminal-hybrid-app'
+  | 'terminal-desktop'
+  | 'terminal-api'
+  | 'domain-financial-ledger'
+  | 'domain-rbac-idor'
+  | 'domain-public-seo';
+
+export interface VerificationPolicyConfig {
+  stressTier?: StressTestTier;
+  forceEnablePacks?: VerificationPackId[];
+  forceSkipPacks?: VerificationPackId[];
+}
+
 export type MobileTestTarget =
   | 'auto'
   | 'local-usb'
@@ -254,6 +273,7 @@ export interface ProjectRecord {
   mobileTestTarget: MobileTestTarget;
   mobileDeviceEndpoint: string | null;
   mobileStrictRealDevice: boolean;
+  verificationPolicy?: VerificationPolicyConfig | null;
   deployTarget: DeployTarget;
   deployEndpoint: string | null;
   appStartCommand: string | null;
@@ -424,6 +444,7 @@ export interface CreateProjectInput {
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
+  verificationPolicy?: VerificationPolicyConfig | null;
   deployTarget?: DeployTarget;
   deployEndpoint?: string | null;
   appStartCommand?: string | null;

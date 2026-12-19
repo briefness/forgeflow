@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ProjectRecord, StageId } from '../../src/core/types.js';
 import { api } from './lib/api.js';
 import {
@@ -24,8 +24,20 @@ import RunnerSettingsModal from './components/RunnerSettingsModal.vue';
 import SecondaryWorkspaceTabs from './components/SecondaryWorkspaceTabs.vue';
 import TeamAuthModal from './components/TeamAuthModal.vue';
 
-const activeTab = ref<ActiveTab>('files');
+const VALID_TABS = new Set<ActiveTab>(['gate', 'files', 'logs', 'quality', 'ops', 'repairs', 'audit', 'secrets', 'profiles']);
+const readStoredTab = (): ActiveTab => {
+  try {
+    const saved = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('ff-active-tab') : null;
+    return saved && VALID_TABS.has(saved as ActiveTab) ? (saved as ActiveTab) : 'files';
+  } catch { return 'files'; }
+};
+const activeTab = ref<ActiveTab>(readStoredTab());
+watch(activeTab, (tab) => { try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('ff-active-tab', tab); } catch { /* ignore */ } });
+const logStageFilter = ref<StageId | 'ALL'>('ALL');
 const ws = useWorkspaceState(activeTab);
+watch(() => ws.runDetail.value?.run.id, (id) => {
+  if (id && activeTab.value === 'gate' && !ws.pendingGate.value) activeTab.value = ws.canCancel.value ? 'logs' : 'files';
+});
 
 const previewMarkdown = ref(true);
 const previewDesignProto = ref(true);
@@ -53,6 +65,10 @@ function openDesignStudio(tab: DesignStudioTab = 'prototype') {
 }
 
 function handleStageCardClick(stageId: StageId) {
+  if (activeTab.value === 'logs') {
+    logStageFilter.value = logStageFilter.value === stageId ? 'ALL' : stageId;
+    return;
+  }
   const st = ws.getStageRecord(stageId)?.status;
   if (st === 'waiting_gate' && ws.pendingGate.value && ws.canWrite.value) { activeTab.value = 'gate'; return; }
   if (st === 'running') { activeTab.value = 'logs'; return; }
@@ -62,6 +78,7 @@ function handleStageCardClick(stageId: StageId) {
 
 function selectProject(proj: ProjectRecord) {
   ws.selectedProjectId.value = proj.id; ws.selectedRunId.value = proj.latestRunId;
+  logStageFilter.value = 'ALL';
   showIterationBox.value = designExportMenuOpen.value = artifactExportMenuOpen.value = moreTabsMenuOpen.value = infoDrawerOpen.value = mobileSidebarOpen.value = false;
 }
 
@@ -300,7 +317,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
             <CodeExplorerPane v-else-if="activeTab === 'files'" :run-detail="ws.runDetail.value" :project-id="ws.selectedProject.value?.id ?? null" :selected-file-path="ws.selectedFilePath.value" :file-content="ws.fileContent.value" :file-loading="ws.fileLoading.value" :can-write="ws.canWrite.value" :preview-design-proto="previewDesignProto" :preview-markdown="previewMarkdown" :is-design-prototype-file="ws.isDesignPrototypeFile.value" :is-design-figma-svg-file="ws.isDesignFigmaSvgFile.value" :is-design-tokens-file="ws.isDesignTokensFile.value" :is-markdown-file="ws.isMarkdownFile.value" :is-mobile-terminal-preview="ws.isMobileTerminalPreview.value" :active-terminal-spec="ws.activeTerminalSpec.value" :markdown-blocks="ws.markdownBlocks.value" @select-file="ws.openWorkspaceFile" @update:preview-design-proto="previewDesignProto = $event" @update:preview-markdown="previewMarkdown = $event" @copy-figma="ws.handleCopyDesignToFigma" @open-design-studio="openDesignStudio" />
 
-            <LiveActivityPane v-else-if="activeTab === 'logs'" :sections="ws.mergedLogSections.value" :run-id="ws.runDetail.value?.run.id ?? null" :can-cancel="ws.canCancel.value && ws.runDetail.value?.run.status === 'running'" :live-elapsed-label="ws.mergedLogSections.value.length ? ws.formatSectionElapsed(ws.mergedLogSections.value.at(-1)!.timestamp) : '0s'" :format-stage-label="ws.formatLogStageLabel" :format-source-label="formatLogSourceLabel" :format-time="formatTime" :summarize-running-section="activeSectionStatusHint" @open-audit="activeTab = 'audit'" @clear-logs="ws.liveLogs.value = []" />
+            <LiveActivityPane v-else-if="activeTab === 'logs'" v-model:stage-filter="logStageFilter" :sections="ws.mergedLogSections.value" :run-id="ws.runDetail.value?.run.id ?? null" :can-cancel="ws.canCancel.value && ws.runDetail.value?.run.status === 'running'" :live-elapsed-label="ws.mergedLogSections.value.length ? ws.formatSectionElapsed(ws.mergedLogSections.value.at(-1)!.timestamp) : '0s'" :format-stage-label="ws.formatLogStageLabel" :format-source-label="formatLogSourceLabel" :format-time="formatTime" :summarize-running-section="activeSectionStatusHint" @open-audit="activeTab = 'audit'" @clear-logs="ws.liveLogs.value = []" @open-file="(fp) => { activeTab = 'files'; ws.openWorkspaceFile(fp); }" />
 
             <div v-else-if="activeTab === 'quality'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5"><div class="max-w-5xl mx-auto"><QualityVerificationPanel :run-detail="ws.runDetail.value" /></div></div>
 

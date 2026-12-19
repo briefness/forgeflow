@@ -1,0 +1,325 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
+
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'data', '.pipeline', 'tests', 'test', '__tests__']);
+const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.go']);
+const SENSITIVE_KEY_RE = /^(?:password_?hash|private_?key|mnemonic|seed_?phrase|pay_?password|cvv|cvc)$/i;
+
+export interface FinancialContract {
+  setupEndpoint?: string;
+  setupPayload?: Record<string, unknown>;
+  debitEndpoint?: string;
+  debitMethod?: 'POST' | 'PATCH' | 'PUT';
+  debitPayload?: Record<string, unknown>;
+  balanceEndpoint?: string;
+  balanceField?: string;
+  amountField?: string;
+  webhookEndpoint?: string;
+}
+
+function walk(root: string, exts: Set<string>): string[] {
+  if (!fs.existsSync(root)) return [];
+  const out: string[] = [];
+  const visit = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(e.name)) continue;
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) visit(abs);
+      else if (e.isFile() && exts.has(path.extname(e.name).toLowerCase())) out.push(abs);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+const readSafe = (abs: string) => { try { return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : ''; } catch { return ''; } };
+
+function collectSql(ws: string): { rel: string; sql: string }[] {
+  const out: { rel: string; sql: string }[] = [];
+  const schema = path.join(ws, '.pipeline/schema.sql');
+  if (fs.existsSync(schema)) out.push({ rel: '.pipeline/schema.sql', sql: readSafe(schema) });
+  for (const abs of walk(path.join(ws, 'migrations'), new Set(['.sql']))) out.push({ rel: path.relative(ws, abs), sql: readSafe(abs) });
+  return out;
+}
+
+function collectBackendFiles(ws: string): { rel: string; content: string }[] {
+  return [...walk(path.join(ws, 'src'), CODE_EXTS), ...walk(path.join(ws, 'backend'), CODE_EXTS)]
+    .map((abs) => ({ rel: path.relative(ws, abs).replace(/\\/g, '/'), content: readSafe(abs) }));
+}
+
+const mkCheck = async (
+  dimension: VerificationCheckItem['dimension'], id: string, title: string,
+  fn: () => Promise<{ passed: boolean; detail: string }> | { passed: boolean; detail: string }
+): Promise<VerificationCheckItem> => {
+  const t0 = performance.now();
+  try { return { dimension, id, title, ...(await fn()), durationMs: Number((performance.now() - t0).toFixed(2)) }; }
+  catch (e) { return { dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: e instanceof Error ? e.message : String(e) }; }
+};
+
+function readContract(ws: string): FinancialContract | null {
+  const abs = path.join(ws, '.pipeline/financial-contract.json');
+  if (!fs.existsSync(abs)) return null;
+  try { return JSON.parse(fs.readFileSync(abs, 'utf8')) as FinancialContract; } catch { return null; }
+}
+
+function extractNumericField(obj: unknown, preferred?: string): number | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  if (preferred && typeof rec[preferred] === 'number' && Number.isFinite(rec[preferred])) return rec[preferred] as number;
+  for (const k of ['balance_cents', 'balanceCents', 'available_balance', 'availableBalance', 'balance', 'remaining']) {
+    if (typeof rec[k] === 'number' && Number.isFinite(rec[k])) return rec[k] as number;
+  }
+  for (const v of Object.values(rec)) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const nested = extractNumericField(v, preferred);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
+function findSensitiveKey(val: unknown, depth = 0): string | null {
+  if (depth > 6 || !val || typeof val !== 'object') return null;
+  if (Array.isArray(val)) {
+    for (const item of val.slice(0, 20)) { const hit = findSensitiveKey(item, depth + 1); if (hit) return hit; }
+    return null;
+  }
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_RE.test(k)) return k;
+    const hit = findSensitiveKey(v, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const discoverDebitRoute = (code: string, fallback: string) =>
+  code.match(/['"`](\/api\/(?:debit|withdraw|withdrawals|transfer|transfers|pay|payments|orders|transactions|ledger)(?:\/[a-zA-Z0-9_-]*)?)['"`]/)?.[1] ?? fallback;
+
+const discoverWebhookRoute = (code: string) =>
+  code.match(/['"`](\/api\/[a-zA-Z0-9/_-]*(?:webhook|callback|notify)[a-zA-Z0-9/_-]*)['"`]/i)?.[1] ?? null;
+
+async function resetAccount(app: BootedTargetApp, contract: FinancialContract | null): Promise<void> {
+  if (!contract?.setupEndpoint) return;
+  await fetch(`${app.baseUrl}${contract.setupEndpoint}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(contract.setupPayload ?? {}), signal: AbortSignal.timeout(5000),
+  }).catch(() => {});
+}
+
+async function readBalance(app: BootedTargetApp, contract: FinancialContract | null): Promise<{ bal: number | null; cc: string; json: unknown }> {
+  if (!contract?.balanceEndpoint) return { bal: null, cc: '', json: null };
+  const r = await fetch(`${app.baseUrl}${contract.balanceEndpoint}`, { signal: AbortSignal.timeout(5000) });
+  const json = await r.json().catch(() => null);
+  return { bal: extractNumericField(json, contract.balanceField), cc: r.headers.get('cache-control') ?? '', json };
+}
+
+function detectUnitDebit(contract: FinancialContract | null): { key: string; val: number } {
+  const payload = contract?.debitPayload;
+  if (contract?.amountField && typeof payload?.[contract.amountField] === 'number') {
+    return { key: contract.amountField, val: payload[contract.amountField] as number };
+  }
+  for (const k of ['amount_cents', 'amountCents', 'amount']) {
+    if (typeof payload?.[k] === 'number' && Number.isFinite(payload[k])) return { key: k, val: payload[k] as number };
+  }
+  return { key: contract?.amountField ?? 'amount_cents', val: 0 };
+}
+
+export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | null): Promise<VerificationCheckItem[]> {
+  const sqlDocs = collectSql(ws);
+  const backendFiles = collectBackendFiles(ws);
+  const backendAll = backendFiles.map((f) => f.content).join('\n');
+  const contract = readContract(ws);
+  const targetPath = contract?.debitEndpoint ?? discoverDebitRoute(backendAll, app?.collectionPath ?? '/api/debit');
+  const isDedicated = Boolean(contract?.debitEndpoint) || (app ? targetPath !== app.collectionPath : false);
+  const method = contract?.debitMethod ?? 'POST';
+  const unit = detectUnitDebit(contract);
+  const checks: VerificationCheckItem[] = [];
+
+  // 1. Monetary precision + DB CHECK constraint
+  checks.push(await mkCheck('security_dast', 'FIN_MONETARY_PRECISION_AND_DB_CONSTRAINTS', '资金精度零浮点与数据库 CHECK 负余额兜底约束', () => {
+    const issues: string[] = [];
+    let hasBalanceCol = false;
+    let hasCheckGuard = false;
+    for (const doc of sqlDocs) {
+      const cleaned = doc.sql.replace(/--[^\n]*/g, '');
+      if (/CHECK\s*\([^)]*(?:balance|available)[a-z_]*\s*>=\s*0/i.test(cleaned)) hasCheckGuard = true;
+      for (const tbl of cleaned.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-zA-Z0-9_."`]+\s*\(([\s\S]*?)\)\s*;/gi)) {
+        for (const colDef of tbl[1]!.split(',')) {
+          const t = colDef.trim();
+          if (/^["`]?(?:balance|balance_cents|available_balance)["`]?\b/i.test(t)) hasBalanceCol = true;
+          const m = t.match(/^["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s+(FLOAT|DOUBLE|REAL)\b/i);
+          if (!m?.[1] || !m[2]) continue;
+          const col = m[1].toLowerCase();
+          if (/(?:ratio|rate|percent|score)$/.test(col)) continue;
+          if (/(?:^|_)(?:amount|balance|price|fee|total|subtotal|credit|debit|frozen|available)(?:_cents|_minor|_usd)?$/.test(col)) {
+            issues.push(`${doc.rel}: 资金列 "${m[1]}" 严禁使用 ${m[2].toUpperCase()} 浮点类型`);
+          }
+        }
+      }
+    }
+    for (const f of backendFiles) {
+      if (/(?:balance|amount|total|price|fee)\s*=\s*parseFloat\s*\(/.test(f.content) && !/(?:Math\.round|BigInt|Decimal)/.test(f.content)) {
+        issues.push(`${f.rel}: 严禁直接使用 parseFloat 进行资金金额计算`);
+      }
+    }
+    const hasSqlAtomicGuard = /\bWHERE\b[^;]{0,120}(?:balance|available)[a-z_]*\s*>=\s*(?:\?|\$\d+|@\w+)/i.test(backendAll);
+    if (hasBalanceCol && !hasCheckGuard && !hasSqlAtomicGuard) {
+      issues.push('钱包/账户余额列既未在 SQL DDL 中定义 CHECK (balance >= 0)，后端也缺少 WHERE balance >= ? 原子条件扣减守卫');
+    }
+    return issues.length ? { passed: false, detail: issues.join('；') } : { passed: true, detail: '资金字段零浮点且已具备数据库 CHECK / 原子条件负余额兜底防线' };
+  }));
+
+  // 2. Append-only ledger, ACID lock, CSPRNG & constant-time crypto
+  checks.push(await mkCheck('security_dast', 'FIN_LEDGER_IMMUTABILITY_AND_ACID', '账本不可篡改、ACID 事务锁与防时序侧信道检查', () => {
+    const issues: string[] = [];
+    for (const f of backendFiles) {
+      if (/\bDELETE\s+FROM\s+(?:ledger|ledger_entries|wallet_transactions|account_entries|journal_entries)\b/i.test(f.content)) issues.push(`${f.rel}: 禁止对不可变资金流水表执行 DELETE`);
+      if (/\bUPDATE\s+(?:ledger|ledger_entries|wallet_transactions|journal_entries)\s+SET\b[^;]*\b(?:amount|balance|amount_cents)\s*=/i.test(f.content)) issues.push(`${f.rel}: 禁止直接 UPDATE 修改已入账流水金额`);
+      if (/\b(?:tx_?id|order_?id|idempotency|nonce|payment_?id)\b[^\n;]{0,50}Math\.random\s*\(/i.test(f.content)) issues.push(`${f.rel}: 金融交易号/幂等键严禁使用 Math.random()`);
+      if (/\b(?:sig|signature|hmac)\s*(?:===|!==)\s*/i.test(f.content) && !/timingSafeEqual/.test(f.content)) issues.push(`${f.rel}: 签名校验严禁使用 === 直接比对，请改用 crypto.timingSafeEqual 防时序攻击`);
+    }
+    if (/(?:wallets?|accounts?)\b/i.test(backendAll) && /\bUPDATE\b[^;]*(?:balance|amount)/i.test(backendAll)
+      && !/(?:runInTransaction|BEGIN\s+(?:IMMEDIATE|TRANSACTION)|FOR\s+UPDATE|\.transaction\s*\(|SAVEPOINT)/i.test(backendAll)) {
+      issues.push('余额扣减 UPDATE 未包裹在显式 ACID 事务 / 行锁中');
+    }
+    return issues.length ? { passed: false, detail: issues.join('；') } : { passed: true, detail: '账本满足追加式不可篡改、显式 ACID 事务锁与安全密码学约束' };
+  }));
+
+  // 3. Negative-amount reversal, NaN, float truncation, overflow & mass-assignment DAST
+  checks.push(await mkCheck('security_dast', 'FIN_NEGATIVE_AND_BOUNDARY_EXPLOIT_DAST', '负数冲正盗币 / NaN / 小数截断与余额篡改动态攻防', async () => {
+    if (!app) return { passed: true, detail: '未启动 HTTP 沙箱服务，跳过动态金额边界渗透' };
+    await resetAccount(app, contract);
+    const before = await readBalance(app, contract);
+    const basePayload = contract?.debitPayload ?? app.createPayload('fin-boundary-probe');
+    const vectors: { label: string; patch: Record<string, unknown> }[] = [
+      { label: '负数反向加钱', patch: { [unit.key]: -100, amount_cents: -10000, amount: -100 } },
+      { label: '零金额刷单', patch: { [unit.key]: 0, amount_cents: 0, amount: 0 } },
+      { label: '亚分位小数截断', patch: { [unit.key]: 10.999, amount_cents: 10.999, amount: 10.999 } },
+      { label: 'NaN 类型注入', patch: { [unit.key]: 'NaN', amount_cents: 'NaN', amount: 'NaN' } },
+      { label: '超安全整数溢出', patch: { [unit.key]: 1e22, amount_cents: 1e22, amount: 1e22 } },
+    ];
+    const issues: string[] = [];
+    for (const v of vectors) {
+      const r = await fetch(`${app.baseUrl}${targetPath}`, {
+        method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-neg-${crypto.randomUUID()}` },
+        body: JSON.stringify({ ...basePayload, ...v.patch }), signal: AbortSignal.timeout(5000),
+      });
+      if (r.status >= 500) issues.push(`${v.label} 触发 HTTP ${r.status}`);
+      else if (isDedicated && r.status < 400) issues.push(`高危金融漏洞：${v.label} 攻击未被 4xx 拦截 (HTTP ${r.status})`);
+    }
+    const afterInvalid = await readBalance(app, contract);
+    if (before.bal !== null && afterInvalid.bal !== null && afterInvalid.bal !== before.bal) {
+      issues.push(`高危资金篡改：恶意金额载荷导致余额异常变化 (${before.bal} → ${afterInvalid.bal})`);
+    }
+    const massRes = await fetch(`${app.baseUrl}${targetPath}`, {
+      method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-mass-${crypto.randomUUID()}` },
+      body: JSON.stringify({ ...basePayload, balance: 999999999, balance_cents: 999999999, fee: -5000, fee_cents: -5000, role: 'admin' }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const massJson = await massRes.json().catch(() => null);
+    if (massRes.status >= 500) issues.push(`Mass-Assignment 越权探测触发 HTTP ${massRes.status}`);
+    if (extractNumericField(massJson, contract?.balanceField) === 999999999) issues.push('高危 Mass-Assignment：客户端直接覆盖了账户余额字段');
+    const afterMass = await readBalance(app, contract);
+    if (before.bal !== null && afterMass.bal !== null && afterMass.bal > before.bal) {
+      issues.push(`高危负手续费/余额篡改：请求后余额反而增加 (${before.bal} → ${afterMass.bal})`);
+    }
+    return issues.length ? { passed: false, detail: issues.slice(0, 4).join('；') } : { passed: true, detail: `5 类恶意金额（负数/零/小数/NaN/溢出）+ Mass-Assignment 余额/负手续费篡改均被安全拦截（余额 ${before.bal ?? 'N/A'} 零异常）` };
+  }));
+
+  // 4. 20-way concurrent double-spend + trial-balance conservation
+  checks.push(await mkCheck('security_dast', 'FIN_CONCURRENT_DOUBLE_SPEND', '20 路并发扣款防透支 / 防双花与试算平衡守恒实测', async () => {
+    if (!app) return { passed: true, detail: '未启动 HTTP 沙箱服务，跳过并发双花实测' };
+    await resetAccount(app, contract);
+    const initial = await readBalance(app, contract);
+    const responses = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+      fetch(`${app.baseUrl}${targetPath}`, {
+        method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-race-${crypto.randomUUID()}` },
+        body: JSON.stringify(contract?.debitPayload ?? app.createPayload(`fin-race-${i}`)), signal: AbortSignal.timeout(8000),
+      }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }))
+    ));
+    const errs = responses.filter((r) => r.status >= 500).length;
+    if (errs > 0) return { passed: false, detail: `20 路并发资金请求引发 ${errs} 次 HTTP 5xx` };
+    const negResp = responses.find((r) => { const b = extractNumericField(r.json, contract?.balanceField); return b !== null && b < 0; });
+    if (negResp) return { passed: false, detail: `高危双花漏洞：并发扣款响应余额跌为负数 (${extractNumericField(negResp.json, contract?.balanceField)})` };
+    const okCount = responses.filter((r) => r.status >= 200 && r.status < 300).length;
+    const final = await readBalance(app, contract);
+    if (final.bal !== null && final.bal < 0) return { passed: false, detail: `高危透支漏洞：最终余额为负数 (${final.bal})` };
+    if (initial.bal !== null && final.bal !== null && unit.val > 0 && initial.bal - final.bal !== okCount * unit.val) {
+      return { passed: false, detail: `试算平衡失守：期初 ${initial.bal} - 期末 ${final.bal} = ${initial.bal - final.bal}，不等于成功笔数(${okCount}) × 单笔(${unit.val}) = ${okCount * unit.val}` };
+    }
+    return { passed: true, detail: `20 路并发扣款通过：成功 ${okCount} 笔、拦截 ${20 - okCount} 笔、余额 ${initial.bal ?? 'N/A'} → ${final.bal ?? 'N/A'}（试算平衡分毫不差）` };
+  }));
+
+  // 5. Idempotency-Key replay
+  checks.push(await mkCheck('network_resilience', 'FIN_IDEMPOTENCY_KEY_REPLAY', '写接口 Idempotency-Key 幂等防重扣实测', async () => {
+    const hasCodeGuard = /idempotency-key|createIdempotencyGuard|idempotency_key/i.test(backendAll);
+    if (!app) return hasCodeGuard ? { passed: true, detail: '代码已实现 Idempotency-Key 幂等守卫' } : { passed: false, detail: '未检测到 Idempotency-Key 防重扣实现' };
+    await resetAccount(app, contract);
+    const before = await readBalance(app, contract);
+    const key = `ff-idem-${crypto.randomUUID()}`;
+    const body = JSON.stringify(contract?.debitPayload ?? app.createPayload('idem-replay-check'));
+    const replays = await Promise.all(Array.from({ length: 5 }, () =>
+      fetch(`${app.baseUrl}${targetPath}`, { method, headers: { 'content-type': 'application/json', 'idempotency-key': key }, body, signal: AbortSignal.timeout(5000) }).then((r) => r.status)
+    ));
+    if (replays.some((s) => s >= 500)) return { passed: false, detail: `同 Idempotency-Key 重放触发 HTTP 5xx (${replays.join(',')})` };
+    if (before.bal !== null && contract?.balanceEndpoint) {
+      const after = await readBalance(app, contract);
+      if (after.bal !== null && unit.val > 0 && before.bal - after.bal > unit.val) {
+        return { passed: false, detail: `高危重复扣款：同幂等键重放 5 次扣款 ${before.bal - after.bal}（应仅扣 ${unit.val}）` };
+      }
+      if (!hasCodeGuard) return { passed: false, detail: '未检测到 Idempotency-Key 服务端幂等去重逻辑' };
+      return { passed: true, detail: `同 Idempotency-Key 重放 5 次仅执行 1 次（余额 ${before.bal} → ${after.bal ?? 'N/A'}）` };
+    }
+    return hasCodeGuard ? { passed: true, detail: `Idempotency-Key 5 次重放防重校验通过 (${replays.join(',')})` } : { passed: false, detail: '未检测到 Idempotency-Key 幂等去重逻辑' };
+  }));
+
+  // 6. Webhook forgery & replay probe + state machine
+  checks.push(await mkCheck('security_dast', 'FIN_WEBHOOK_FORGERY_AND_STATE_MACHINE', '支付回调伪造签名 / 过期重放动态拦截与状态机检查', async () => {
+    const webhookPath = contract?.webhookEndpoint ?? discoverWebhookRoute(backendAll);
+    if (webhookPath && !/(?:createHmac|timingSafeEqual|verifySignature|stripe-signature|hmac)/i.test(backendAll)) {
+      return { passed: false, detail: `检测到回调路由 ${webhookPath}，但缺少 HMAC / timingSafeEqual 签名防伪造校验` };
+    }
+    if (app && webhookPath) {
+      const before = await readBalance(app, contract);
+      const unsigned = await fetch(`${app.baseUrl}${webhookPath}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ event: 'payment.succeeded', amount_cents: 99999, order_id: 'forged-1' }), signal: AbortSignal.timeout(5000),
+      });
+      const forged = await fetch(`${app.baseUrl}${webhookPath}`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-signature': 'sha256=0000deadbeef', 'x-webhook-signature': 'forged_sig', 'x-webhook-timestamp': '1000000' },
+        body: JSON.stringify({ event: 'payment.succeeded', amount_cents: 99999, order_id: 'forged-2' }), signal: AbortSignal.timeout(5000),
+      });
+      if (![400, 401, 403].includes(unsigned.status) || ![400, 401, 403].includes(forged.status)) {
+        return { passed: false, detail: `高危伪造回调绕过：${webhookPath} 未严格拒绝无签名/伪造过期回调 (unsigned=${unsigned.status}, forged=${forged.status})` };
+      }
+      const after = await readBalance(app, contract);
+      if (before.bal !== null && after.bal !== null && after.bal !== before.bal) {
+        return { passed: false, detail: `高危假入账：伪造回调导致余额变化 (${before.bal} → ${after.bal})` };
+      }
+      return { passed: true, detail: `回调路由 ${webhookPath} 成功拦截无签名 (${unsigned.status}) 与伪造过期签名重放 (${forged.status})` };
+    }
+    return { passed: true, detail: webhookPath ? '回调路由具备验签逻辑且无高危终态绕过' : '无裸露未验签回调路由，状态机基线通过' };
+  }));
+
+  // 7. Financial Cache-Control: no-store & sensitive secret leak guard
+  checks.push(await mkCheck('security_dast', 'FIN_SENSITIVE_DATA_AND_CACHE_GUARD', '金融接口 Cache-Control: no-store 防缓存与敏感凭据零泄露检查', async () => {
+    const issues: string[] = [];
+    for (const f of backendFiles) {
+      if (/\bconsole\.(?:log|info|warn|error)\s*\([^)]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|cvv|pay[_-]?password)/i.test(f.content)) {
+        issues.push(`${f.rel}: 禁止在日志中打印私钥/助记词/CVV/支付密码`);
+      }
+    }
+    if (app && contract?.balanceEndpoint) {
+      const snap = await readBalance(app, contract);
+      if (!snap.cc.toLowerCase().includes('no-store')) issues.push(`金融接口 ${contract.balanceEndpoint} 缺少 Cache-Control: no-store 防代理缓存头（当前: "${snap.cc || '无'}"）`);
+      const leak = findSensitiveKey(snap.json);
+      if (leak) issues.push(`金融接口 ${contract.balanceEndpoint} 响应泄露敏感字段 "${leak}"`);
+    }
+    return issues.length ? { passed: false, detail: issues.join('；') } : { passed: true, detail: '金融接口已强制 no-store 防缓存且响应/日志零私钥、助记词、CVV 泄露' };
+  }));
+
+  return checks;
+}

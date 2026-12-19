@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildInlineMotionKitBundleJs, buildMotionKitCss } from '../profiles/motion-kit-template.js';
-import { buildInlineUiKitBundleJs, buildUiKitCss } from '../profiles/ui-kit-template.js';
+import { buildInlineUiKitBundleJs, buildUiKitCss, buildUiKitJs } from '../profiles/ui-kit-template.js';
+import { relativeLuminance } from './aesthetic-director.js';
 import { MAX_DESIGN_TEXT_BYTES } from './catalog.js';
 import { liftInlineStylesToClasses } from './static-integrity.js';
 import { readDesignPrototypeHtml, readDesignTokensCss } from './storage.js';
@@ -126,6 +127,15 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
       if (m?.[1]) { aliases.push(`${target}: ${m[1].trim()};`); break; }
     }
   }
+  const bgHex =
+    combined.match(/--(?:ff-)?color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combined.match(/--bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combined.match(/body\s*\{[^}]*background(?:-color)?\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    null;
+  const bgLum = relativeLuminance(bgHex);
+  if (bgLum !== null && !/color-scheme\s*:/i.test(combined)) {
+    aliases.push(`color-scheme: ${bgLum < 0.35 ? 'dark' : 'light'};`);
+  }
   return aliases.length ? `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>` : '';
 }
 
@@ -133,7 +143,7 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
   const baseHtml = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))).html;
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
   const usesMotionKit = /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(baseHtml);
-  const usesUiKit = /\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/.test(baseHtml);
+  const usesUiKit = /<select\b|\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/i.test(baseHtml);
 
   const kitCss = [
     tokensCss ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>` : '',
@@ -181,6 +191,39 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
   return outputHtml;
 }
 
+export function extractApprovedPrototypeContract(rawHtml: string): string {
+  const hasWebglCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?webgl\b/i.test(rawHtml);
+  const hasGlobeCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?globe\b/i.test(rawHtml);
+  const hasAnyCanvas = /<canvas\b/i.test(rawHtml);
+  const canvasCount = (rawHtml.match(/<canvas\b/gi) ?? []).length;
+  const webglPreset = rawHtml.match(/\bdata-(?:ff-)?webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
+  const hasCss3d = /\bdata-ff-3d-stage\b|\bpreserve-3d\b/i.test(rawHtml);
+  const mode = hasWebglCanvas || hasGlobeCanvas
+    ? 'DECLARATIVE_WEBGL_OR_GLOBE'
+    : hasAnyCanvas
+      ? 'CUSTOM_CANVAS_3D'
+      : hasCss3d
+        ? 'PURE_CSS_3D_ZERO_CANVAS'
+        : 'STATIC_OR_2D';
+  const desktopHiddenToggles = /\.(?:nav-toggle|menu-toggle|hamburger)\s*\{[^}]*display\s*:\s*none\b/i.test(rawHtml);
+  const lines = [
+    `APPROVED PROTOTYPE 1:1 FIDELITY CONTRACT (mode=${mode}, canvasCount=${canvasCount}${webglPreset ? `, webglPreset=${webglPreset}` : ''}):`,
+    mode === 'PURE_CSS_3D_ZERO_CANVAS'
+      ? '- 3D STAGE LOCK: Prototype uses pure CSS 3D (0 `<canvas>`). Do NOT introduce `webgl-stage.js` / `globe-3d.js` `<canvas>` overlays, do NOT add `isolation: isolate` onto `preserve-3d` stages, and preserve exact CSS 3D DOM/classes + `data-ff-3d-stage`/`data-ff-3d-card`.'
+      : mode === 'DECLARATIVE_WEBGL_OR_GLOBE'
+        ? `- 3D STAGE LOCK: Keep exact ${canvasCount} declarative \`<canvas>\` element(s)${webglPreset ? ` with \`data-ff-webgl="${webglPreset}"\`` : ''}. NEVER drop, replace, or alter the shader preset.`
+        : mode === 'CUSTOM_CANVAS_3D'
+          ? `- 3D STAGE LOCK: Preserve exact ${canvasCount} custom \`<canvas>\` stage element(s) without adding extra WebGL overlays.`
+          : '- 3D STAGE LOCK: Prototype has zero `<canvas>` 3D stages. Do NOT inject unrequested WebGL canvases.',
+    desktopHiddenToggles
+      ? '- RESPONSIVE NAV LOCK: `.nav-toggle` MUST stay `display: none` on desktop (`> 820px`) and only become `display: inline-flex` inside mobile `@media`; keep all its classes (`btn btn-ghost icon-btn nav-toggle`).'
+      : '',
+    '- TOOLBAR & ICON PARITY: Keep `mountIcons` placeholder replacement (`<i data-ff-icon="...">` replaced directly by `<svg>`), keep toolbar inputs/selects/buttons strictly equal height on one horizontal midline, and do NOT force `min-height` mismatches.',
+    '- TEST HYGIENE: Write CSS-class regexes flexibly (e.g. `class="[^"]*\\bnav-toggle\\b"`) instead of banning utility classes, and never write tests that contradict the approved 3D mode above.',
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
 export function promoteDesignPrototypeToPublic(workspacePath: string): { promoted: boolean; filesWritten: string[] } {
   const rawProto = readDesignPrototypeHtml(workspacePath);
   if (!rawProto?.trim()) return { promoted: false, filesWritten: [] };
@@ -210,7 +253,7 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): { promote
   if (lifted.liftedCss) styleBlocks.push(lifted.liftedCss);
 
   const hasUiKit = fs.existsSync(path.join(workspacePath, 'public/ui-kit.css')) ||
-    /\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/.test(html);
+    /<select\b|\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/i.test(html);
 
   const headLinks = [
     ...(hasUiKit && !/href=["']\/ui-kit\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/ui-kit.css">'] : []),
@@ -243,6 +286,11 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): { promote
   };
 
   writePub('index.html', `${html.trim()}\n`);
+  if (hasUiKit) {
+    writePub('ui-kit.css', buildUiKitCss());
+    writePub('ui-kit.js', buildUiKitJs());
+  }
+  if (fs.existsSync(path.join(publicDir, 'motion-kit.css'))) writePub('motion-kit.css', buildMotionKitCss());
 
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').trim();
   const cssParts = [
@@ -254,14 +302,14 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): { promote
     .replace(/\[data-ff-reveal\]:not\(\.in\)(?!:not\(\.is-revealed\))/gi, '[data-ff-reveal]:not(.in):not(.is-revealed)');
   writePub('styles.css', mergedCss);
 
-  writePub('app.js', `import * as MotionKit from './motion-kit.js';
+  writePub('app.js', `${hasUiKit ? "import { initUiKit } from './ui-kit.js';\n" : ''}import * as MotionKit from './motion-kit.js';
 import { mountWebglStage } from './webgl-stage.js';
 import { mountInteractiveGlobe } from './globe-3d.js';
 
 if (typeof window !== 'undefined' && !window.ForgeFlowMotion) {
   window.ForgeFlowMotion = { ...MotionKit, mountWebglStage, mountInteractiveGlobe };
 }
-const bootMotion = () => MotionKit.initMotionKit(document);
+const bootMotion = () => { ${hasUiKit ? 'initUiKit(document); ' : ''}MotionKit.initMotionKit(document); };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootMotion, { once: true });
 else bootMotion();
 `);

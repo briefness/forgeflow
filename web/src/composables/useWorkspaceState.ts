@@ -7,16 +7,21 @@ import { resolveFrameworkPlan } from '../../../src/core/profiles/framework-catal
 import { getTerminalProfileSpec, isMobileLikeTerminal, type TerminalFormFactor } from '../../../src/core/profiles/terminal-standards.js';
 import { api, type AuthStatePayload, type MetaPayload } from '../lib/api.js';
 import { parseMarkdownBlocks } from '../lib/markdown.js';
-import { normalizeLogText, type ActiveTab, type MergedLogSection, type ThemePreference, type WorkspaceTabItem } from '../lib/workspace-helpers.js';
+import { isTransientRetryChunk, parseActivityLog, summarizeParsedActivity } from '../lib/log-parser.js';
+import { normalizeLogText, stripBenignRuntimeWarnings, type ActiveTab, type MergedLogSection, type ThemePreference, type WorkspaceTabItem } from '../lib/workspace-helpers.js';
 
 export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   const authState = ref<AuthStatePayload | null>(null);
   const loginError = ref<string | null>(null);
   const meta = ref<MetaPayload | null>(null);
+  const readSession = (key: string) => { try { return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null; } catch { return null; } };
+  const writeSession = (key: string, val: string | null) => { try { if (typeof sessionStorage === 'undefined') return; if (val) sessionStorage.setItem(key, val); else sessionStorage.removeItem(key); } catch { /* ignore */ } };
   const projects = ref<ProjectRecord[]>([]);
-  const selectedProjectId = ref<string | null>(null);
-  const selectedRunId = ref<string | null>(null);
+  const selectedProjectId = ref<string | null>(readSession('ff-selected-project'));
+  const selectedRunId = ref<string | null>(readSession('ff-selected-run'));
   const runDetail = ref<RunDetail | null>(null);
+  watch(selectedProjectId, (v) => writeSession('ff-selected-project', v));
+  watch(selectedRunId, (v) => writeSession('ff-selected-run', v));
 
   const selectedFilePath = ref<string | null>(null);
   const fileContent = ref('');
@@ -101,18 +106,34 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
 
   const mergedLogSections = computed<MergedLogSection[]>(() => {
     const out: MergedLogSection[] = [];
+    const objectiveSplitRe = /(?=(?:^|\r?\n)▶\s*任务目标：)/;
     for (const item of liveLogs.value) {
-      const prev = out.at(-1);
-      if (prev && prev.stageId === item.stageId && prev.source === item.source && prev.stream === item.stream) prev.text += item.text;
-      else out.push({ ...item });
+      const subParts = item.text.split(objectiveSplitRe).filter((p) => p.length > 0);
+      subParts.forEach((part, pIdx) => {
+        const startsNewRound = /^\s*▶\s*任务目标：/.test(part);
+        const prev = out.at(-1);
+        const isBenignStderr = item.stream === 'stderr' && stripBenignRuntimeWarnings(part).trim().length === 0;
+        if (isBenignStderr) return;
+        const isRetryOnly = isTransientRetryChunk(part);
+        const effectiveStream: 'stdout' | 'stderr' = isRetryOnly ? 'stdout' : item.stream;
+        if (prev && prev.stageId === item.stageId && prev.source === item.source && !(startsNewRound && /▶\s*任务目标：/.test(prev.text))) {
+          prev.text += part;
+          if (effectiveStream === 'stderr') prev.stream = 'stderr';
+        } else {
+          out.push({ ...item, id: pIdx > 0 ? `${item.id}#${pIdx}` : item.id, stream: effectiveStream, text: part });
+        }
+      });
     }
-    return out.map((s) => ({ ...s, text: normalizeLogText(s.text).trimEnd() }));
+    return out.map((s) => ({ ...s, text: normalizeLogText(s.text).trimEnd() })).filter((s) => s.text.length > 0);
   });
 
   const latestLiveActivityLine = computed(() => {
     if (!runDetail.value?.run.id) return '';
-    const lastLine = mergedLogSections.value.at(-1)?.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1);
-    if (lastLine) return lastLine.length > 150 ? `${lastLine.slice(0, 150)}…` : lastLine;
+    const lastSec = mergedLogSections.value.at(-1);
+    if (lastSec) {
+      const headline = summarizeParsedActivity(parseActivityLog(lastSec.text), canCancel.value);
+      if (headline) return headline.length > 150 ? `${headline.slice(0, 150)}…` : headline;
+    }
     const ev = runDetail.value.events.at(-1)?.message?.trim();
     if (ev) return ev.length > 150 ? `${ev.slice(0, 150)}…` : ev;
     return runDetail.value.run.status === 'queued' ? '已在调度队列就绪，即将分配沙箱执行...' : 'AI 引擎与沙箱流水线正在执行当前阶段...';
@@ -191,7 +212,12 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     if (requiresLogin.value) { meta.value = null; projects.value = []; runDetail.value = null; return; }
     const [m, p] = await Promise.all([api.getMeta(), api.listProjects()]);
     meta.value = m; projects.value = p.projects;
-    if (!selectedProjectId.value && p.projects[0]) { selectedProjectId.value = p.projects[0].id; selectedRunId.value = p.projects[0].latestRunId; }
+    if (!selectedProjectId.value || !p.projects.some((item) => item.id === selectedProjectId.value)) {
+      selectedProjectId.value = p.projects[0]?.id ?? null;
+      selectedRunId.value = p.projects[0]?.latestRunId ?? null;
+    } else if (!selectedRunId.value) {
+      selectedRunId.value = p.projects.find((item) => item.id === selectedProjectId.value)?.latestRunId ?? null;
+    }
     await refreshSelectedRun({ reloadLogs: true, reloadFile: true });
 
     unsubscribeSse = api.subscribeEvents((event) => {
@@ -201,8 +227,9 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
         const entry = event.data.entry as LiveLogEntry | undefined;
         if (entry && entry.runId === activeRunId) {
           const last = liveLogs.value.at(-1);
-          if (last && last.stageId === entry.stageId && last.source === entry.source && last.stream === entry.stream && last.text.length + entry.text.length <= 24_000) last.text += entry.text;
-          else { liveLogs.value.push({ ...entry }); if (liveLogs.value.length > 300) liveLogs.value.splice(0, liveLogs.value.length - 300); }
+          const startsNewRound = /^\s*▶\s*任务目标：/.test(entry.text);
+          if (last && last.stageId === entry.stageId && last.source === entry.source && last.stream === entry.stream && !startsNewRound && last.text.length + entry.text.length <= 24_000) last.text += entry.text;
+          else { liveLogs.value.push({ ...entry }); if (liveLogs.value.length > 800) liveLogs.value.splice(0, liveLogs.value.length - 800); }
         }
         return;
       }
@@ -259,13 +286,35 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   }
 
   async function refreshSelectedRun(options?: { reloadLogs?: boolean; reloadFile?: boolean; silentFile?: boolean }) {
-    const targetRunId = selectedRunId.value ?? selectedProject.value?.latestRunId ?? null;
+    let targetRunId = selectedRunId.value ?? selectedProject.value?.latestRunId ?? null;
     if (!targetRunId) { runDetail.value = null; selectedFilePath.value = null; fileContent.value = ''; loadedRunLogsId = loadedFileRunKey = null; return; }
     const needLogs = Boolean(options?.reloadLogs || loadedRunLogsId !== targetRunId);
-    const [detail, logsRes] = await Promise.all([api.getRunDetail(targetRunId), needLogs ? api.getRunLogs(targetRunId).catch(() => ({ logs: [] as LiveLogEntry[] })) : Promise.resolve(null)]);
+    const inFlightStartIds = new Set(liveLogs.value.map((x) => x.id));
+    let detail: RunDetail;
+    try {
+      detail = await api.getRunDetail(targetRunId);
+    } catch {
+      const fallback = selectedProject.value?.latestRunId ?? null;
+      if (!fallback || fallback === targetRunId) return;
+      targetRunId = fallback;
+      selectedRunId.value = fallback;
+      detail = await api.getRunDetail(targetRunId);
+    }
+    const logsRes = needLogs ? await api.getRunLogs(targetRunId).catch(() => null) : null;
     const pinned = !runDetail.value || runDetail.value.run.id !== targetRunId || replayStep.value >= runDetail.value.events.length;
     runDetail.value = detail;
-    if (logsRes) { liveLogs.value = logsRes.logs; loadedRunLogsId = targetRunId; }
+    if (logsRes !== null) {
+      const merged = [...logsRes.logs];
+      const existingIds = new Set(merged.map((x) => x.id));
+      const lastTs = merged.at(-1)?.timestamp ?? '';
+      for (const item of liveLogs.value) {
+        if (item.runId === targetRunId && !inFlightStartIds.has(item.id) && !existingIds.has(item.id) && item.timestamp >= lastTs) {
+          merged.push(item);
+        }
+      }
+      liveLogs.value = merged;
+      loadedRunLogsId = targetRunId;
+    }
     if (pinned) replayStep.value = detail.events.length;
     if (detail.workspaceFiles.length) {
       const nextFile = detail.workspaceFiles.some((f) => f.path === selectedFilePath.value) ? selectedFilePath.value! : detail.workspaceFiles[0]!.path;
@@ -371,9 +420,13 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
 
   const handleSaveProjectSettings = (patch: UpdateProjectInput, onSaved?: () => void) => selectedProject.value && runBusyAction(async () => {
     const { designImport, ...rest } = patch;
+    const wasWaitingGate = runDetail.value?.run.status === 'waiting_gate';
     await api.updateProject(selectedProject.value!.id, rest);
     if (designImport) await api.updateProjectDesign(selectedProject.value!.id, designImport);
     onSaved?.(); await refreshProjectsAndRun();
+    if (wasWaitingGate && runDetail.value && runDetail.value.run.status !== 'waiting_gate') {
+      return '项目运行策略已生效，已自动解除卡点并继续推进流水线';
+    }
     return designImport ? '项目配置与设计稿基线已更新' : '项目运行策略已更新';
   }, '保存配置失败', settingsSaving);
 

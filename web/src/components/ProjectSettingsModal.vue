@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { DesignMode, DesignReferenceKind, DesignUploadImageInput } from '../../../src/core/design-system.js';
 import type { RunnerInfo } from '../../../src/core/runners/types.js';
 import type { SandboxMode } from '../../../src/core/sandbox.js';
-import type { DeployTarget, MobileTestTarget, ProjectRecord, StackPreferences, TargetType, UpdateProjectInput } from '../../../src/core/types.js';
+import type { DeployTarget, MobileTestTarget, ProjectRecord, StackPreferences, StressTestTier, TargetType, UpdateProjectInput, VerificationPackId } from '../../../src/core/types.js';
 import type { DeployTargetMeta, MobileTestTargetMeta } from '../lib/api.js';
 import { attachAccessibleFormValidation, attachDialogLightDismissFallback, readDesignImageFiles } from '../lib/form-a11y.js';
 import DynamicStackPicker from './DynamicStackPicker.vue';
@@ -46,6 +46,8 @@ const f = reactive({
   mobileTestTarget: 'auto' as MobileTestTarget,
   mobileDeviceEndpoint: '',
   mobileStrictRealDevice: false,
+  stressTier: 'auto' as StressTestTier,
+  forceEnablePacks: [] as VerificationPackId[],
   deployTarget: 'local-sandbox' as DeployTarget,
   deployEndpoint: '',
   appStartCommand: '',
@@ -91,6 +93,8 @@ function syncFromProject(p: ProjectRecord | null) {
     mobileTestTarget: p.mobileTestTarget ?? 'auto',
     mobileDeviceEndpoint: p.mobileDeviceEndpoint ?? '',
     mobileStrictRealDevice: Boolean(p.mobileStrictRealDevice),
+    stressTier: p.verificationPolicy?.stressTier ?? 'auto',
+    forceEnablePacks: [...(p.verificationPolicy?.forceEnablePacks ?? [])],
     deployTarget: p.deployTarget ?? 'local-sandbox',
     deployEndpoint: p.deployEndpoint ?? '',
     appStartCommand: p.appStartCommand ?? '',
@@ -167,6 +171,9 @@ function handleSubmit() {
     mobileTestTarget: f.mobileTestTarget,
     mobileDeviceEndpoint: f.mobileDeviceEndpoint.trim() || null,
     mobileStrictRealDevice: f.mobileStrictRealDevice,
+    verificationPolicy: (f.stressTier !== 'auto' || f.forceEnablePacks.length > 0)
+      ? { stressTier: f.stressTier, ...(f.forceEnablePacks.length ? { forceEnablePacks: [...f.forceEnablePacks] } : {}) }
+      : null,
     deployTarget: f.deployTarget,
     deployEndpoint: f.deployEndpoint.trim() || null,
     appStartCommand: f.appStartCommand.trim() || null,
@@ -189,7 +196,7 @@ function handleSubmit() {
     <div class="flex items-center justify-between px-6 pt-5 pb-4 ff-hairline-b">
       <div>
         <h1 id="project-settings-title" class="text-lg font-semibold tracking-tight">项目运行配置与策略</h1>
-        <p class="text-xs text-[var(--text-muted)] mt-0.5">调整执行引擎、容器沙箱、Git 远程仓库、Webhook 告警与预算/卡点护栏，下一次运行即时生效</p>
+        <p class="text-xs text-[var(--text-muted)] mt-0.5">调整执行引擎、容器沙箱、Git 远程仓库、Webhook 告警与预算/卡点护栏，保存后对当前运行（含暂停/续跑）与后续迭代即时生效</p>
       </div>
       <button type="button" aria-label="关闭弹窗" class="inline-flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-slate-500/10 ff-press" @click="dialogRef?.close()">✕</button>
     </div>
@@ -316,6 +323,23 @@ function handleSubmit() {
           <input id="edit-mobile-endpoint" v-model="f.mobileDeviceEndpoint" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" :placeholder="selectedMobileTargetMeta?.endpointPlaceholder ?? '192.168.1.50:5555 或 http://192.168.1.60:4723'" class="ff-input text-xs font-mono" />
         </div>
         <label v-if="f.mobileTestTarget !== 'contract-only'" class="flex items-center gap-2 cursor-pointer text-xs"><input v-model="f.mobileStrictRealDevice" type="checkbox" class="h-4 w-4" /><span>强制真机门禁（真机不可用时拒绝自动兜底并阻断发布）</span></label>
+      </div>
+
+      <div class="surface-subtle rounded-2xl p-4 space-y-3">
+        <div>
+          <label for="edit-stress-tier" class="block text-xs font-semibold mb-1">智能验收策略与压测档位（按形态与业务风险自动路由）</label>
+          <select id="edit-stress-tier" v-model="f.stressTier" class="ff-input text-xs">
+            <option value="auto">智能自动匹配（常规 Fast · 金融/API/高并发自动升档 Standard）</option>
+            <option value="fast">Fast · 并发冒烟 + 热点 Key 锁竞争 (~3s)</option>
+            <option value="standard">Standard · 阶梯增压 + 429 限流自愈 + 内存泄漏采样 (~12s)</option>
+            <option value="deep">Deep · 多波次混合负载长稳浸泡 (~25s)</option>
+          </select>
+        </div>
+        <div class="grid grid-cols-1 gap-2 text-xs">
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="f.forceEnablePacks" type="checkbox" value="domain-financial-ledger" class="h-4 w-4" /><span>强制开启金融资金账本五铁律（精度 / 并发防双花 / 幂等 / 流水守恒）</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="f.forceEnablePacks" type="checkbox" value="domain-rbac-idor" class="h-4 w-4" /><span>强制开启多角色鉴权与防越权 IDOR 渗透</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="f.forceEnablePacks" type="checkbox" value="domain-public-seo" class="h-4 w-4" /><span>强制开启公网站点 SEO 与分享元数据验收</span></label>
+        </div>
       </div>
 
       <div class="surface-subtle rounded-2xl p-4 space-y-3">

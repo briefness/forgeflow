@@ -223,7 +223,7 @@ const hydrate = (r) => ({ id: r.id, title: r.title, status: r.status, payload: J
 export function openAppDb(dbPath = path.resolve(ROOT_DIR, 'data/app.sqlite')) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   db.exec(fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8'));
   return db;
 }
@@ -388,6 +388,7 @@ mountDetailView();
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{APP_TITLE}} — Web Application">
   <title>{{APP_TITLE}}</title>
   <link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/motion-kit.css">
 </head>

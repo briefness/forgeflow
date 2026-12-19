@@ -8,11 +8,13 @@ import { diagnoseCausalFaultContext, extractFocusedFailureLog } from '../anti-lo
 import { formatReferenceReplicaPromptBlock, resolveDynamicAestheticBlueprint, type ExtractedUrlStyleDna } from '../aesthetic-intelligence.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import { compileBespokeDesignBrief } from '../design-brief.js';
+import { extractApprovedPrototypeContract } from '../design/prototype-sandbox.js';
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
 import { buildProjectAgentsCharter } from '../profiles/engineering-charter.js';
 import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import { buildRepoMap } from '../repo-map.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
+import { describeObjective } from './api-runner.js';
 
 export interface CliRunnerReadiness { available: boolean; detail: string; extraEnv?: Record<string, string>; }
 export interface CliRunnerOptions {
@@ -86,7 +88,7 @@ export class CliAgentRunner implements AgentRunner {
 
     const prompt = buildStagePrompt(ctx);
     const args = this.opts.buildArgs(prompt);
-    ctx.onLog?.(`[runner:${this.opts.id}] 执行 ${this.opts.binary} (${ctx.stageId} / ${ctx.role})\n`, 'stdout');
+    ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${this.opts.name} (${this.opts.binary})\n`, 'stdout');
 
     const env = buildSafeSubprocessEnv(readiness?.extraEnv);
     const combined = await new Promise<string>((resolve, reject) => {
@@ -208,13 +210,17 @@ function readOptional(ws: string, rel: string, maxChars = 4000): string {
 }
 
 function loadUrlStyleDna(ws: string): ExtractedUrlStyleDna | null {
-  const raw = readOptional(ws, '.pipeline/design-reference-dna.json', 24_000);
+  const raw = readOptional(ws, '.pipeline/reference-url-dna.json', 24_000) || readOptional(ws, '.pipeline/design-reference-dna.json', 24_000);
   if (!raw) return null;
   try { return JSON.parse(raw) as ExtractedUrlStyleDna; } catch { return null; }
 }
 
 function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof resolveFrameworkPlan>): string {
-  const hasApprovedProto = fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-prototype.html'));
+  const protoAbs = path.join(ctx.workspacePath, '.pipeline/design-prototype.html');
+  const hasApprovedProto = fs.existsSync(protoAbs);
+  const protoContract = hasApprovedProto && ctx.profile.targetType === 'web'
+    ? extractApprovedPrototypeContract(readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 120_000))
+    : '';
   const isStaticMock = stackPlan.backend.id === 'static-mock';
 
   if (ctx.role === 'creative-director') {
@@ -262,22 +268,42 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
         `ROLE: Solution Architect (${ctx.role}).`,
         stackPlan.promptBlock,
         'Produce `.pipeline/02-spec.md`, `.pipeline/schema.sql`, `DESIGN.md`, and `.pipeline/design-tokens.css`.',
+        protoContract,
+        'IMMUTABLE PLATFORM KITS (BLACK-BOX BOUNDARY): `public/ui-kit.js`, `public/ui-kit.css`, `public/motion-kit.js`, `public/motion-kit.css`, `public/webgl-stage.js`, and `public/globe-3d.js` are pre-built READ-ONLY platform runtimes that S4 CANNOT modify. Treat them as black-box capabilities — NEVER prescribe internal source-code edits or white-box regex requirements inside those read-only kit files in `.pipeline/02-spec.md`.',
         isStaticMock ? 'Static/Mock Showcase Priority: keep data layer purely client-side (`public/adapters/mock-*-repository.js`), zero DB/backend boilerplate.' : 'Enforce parameterized SQL, WAL mode, strict CSP, and clean domain/repository layering.',
-      ].join('\n');
+      ].filter(Boolean).join('\n');
     case 'S3_TASKS_TESTS':
       return [
         `ROLE: QA & Delivery Engineer (${ctx.role}).`,
-        'Produce `.pipeline/03-tasks.json`, `.pipeline/acceptance-scenarios.json`, and `tests/acceptance.test.mjs` covering every AC.',
-        'IMMUTABLE BUILT-IN KIT FILES: `public/motion-kit.js`, `public/motion-kit.css`, `public/ui-kit.js`, `public/ui-kit.css`, `public/webgl-stage.js`, `public/globe-3d.js` are read-only platform kits (DOM-only/canvas-managed); NEVER write tests asserting internal DPR/devicePixelRatio constants or modifying kit internals.',
-      ].join('\n');
+        'Write `.pipeline/03-tasks.json` using the EXACT JSON schema `{ "tasks": [{ "id": "SLICE-1", "title": "...", "scope": "database|backend|frontend|mobile|integration", "description": "...", "acceptanceCriteria": ["AC-1: ..."], "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices.',
+        'Create executable `tests/acceptance.test.mjs` covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`) and update `.pipeline/acceptance-scenarios.json` with browser & `api_assert` scenarios.',
+        hasApprovedProto && ctx.profile.targetType === 'web'
+          ? 'CRITICAL DOM ALIGNMENT: `public/index.html` and `public/styles.css` were seeded 1:1 from the approved `.pipeline/design-prototype.html`. Anchor EVERY browser selector (`#id`, `[data-testid]`, links, buttons, sections) in `.pipeline/acceptance-scenarios.json` to existing elements in `public/index.html`.'
+          : '',
+        protoContract,
+        isStaticMock
+          ? 'Static/Mock Frontend Scope: keep `tests/acceptance.test.mjs` focused on frontend domain/mock logic and HTTP static/health serving instead of demanding heavy SQLite/Outbox backend pipelines.'
+          : '',
+        'IMMUTABLE BUILT-IN KIT FILES & TEST HYGIENE: `public/motion-kit.js`, `public/motion-kit.css`, `public/ui-kit.js`, `public/ui-kit.css`, `public/webgl-stage.js`, `public/globe-3d.js` are read-only platform kits (DOM-only/canvas-managed); NEVER call `read()` / `readFileSync()` / `readFile()` on those kit files, NEVER write source-text regex assertions against kit internals, and NEVER assert internal DPR/devicePixelRatio constants or modify kit internals — only test project/business files, HTML script tags, or HTTP serving. For path-traversal security checks in `.pipeline/acceptance-scenarios.json`, test encoded `/%2e%2e/src/server.mjs` and accept 400 or 404.',
+      ].filter(Boolean).join('\n');
     case 'S4_BUILD_HEAL': {
+      if (ctx.role === 'repair-engineer') {
+        const locked = ctx.repairContext?.lockedTestFiles ?? [];
+        return [
+          'ROLE: Principal Self-Heal Repair Engineer (repair-engineer).',
+          locked.length ? `LOCKED TEST FILES (DO NOT EDIT): ${locked.join(', ')}` : 'NEVER edit locked acceptance tests or `.pipeline/acceptance-scenarios.json`.',
+          protoContract,
+          'MANDATORY 4-Step Root-Cause Protocol: (1) Trace upstream origin rather than masking downstream symptoms; (2) Align SQL/domain/route/UI contracts at the source; (3) NEVER add `@ts-ignore`, empty `catch {}`, `setTimeout` sleep hacks, or `// TODO`; (4) Keep minimal blast radius, preserve 1:1 `.pipeline/design-prototype.html` parity & read-only built-in kit files, and include `ROOT_CAUSE: <one-line upstream cause & fix>`.',
+        ].filter(Boolean).join('\n');
+      }
+      const acList = Array.isArray(ctx.slice?.acceptanceCriteria) ? ctx.slice.acceptanceCriteria : [];
       const parts = [
         `ROLE: Fullstack Engineer (${ctx.role}).`,
-        ctx.slice ? `ACTIVE SLICE: ${ctx.slice.id} — ${ctx.slice.title}\nDescription: ${ctx.slice.description}\nAC: ${ctx.slice.acceptanceCriteria.join('; ')}` : 'Implement full runnable application passing all tests and quality gates.',
+        ctx.slice ? `ACTIVE SLICE: ${ctx.slice.id} — ${ctx.slice.title}\nDescription: ${ctx.slice.description}\nAC: ${acList.join('; ')}` : 'Implement full runnable application passing all tests and quality gates.',
         isStaticMock ? 'Static/Mock Showcase Priority: implement deterministic mock adapters in `public/adapters/mock-*-repository.js` and keep server lightweight/static.' : '',
       ];
       if (hasApprovedProto && ctx.profile.targetType === 'web') {
-        parts.push('Approved Visual Shell Freeze: `.pipeline/design-prototype.html` is already approved and promoted into `public/`. Preserve its exact visual shell, tokens, layout, and `data-ff-webgl`/`data-ff-globe` attributes; only wire interactive logic & data bindings.');
+        parts.push(`Approved Visual Shell Freeze: \`.pipeline/design-prototype.html\` is already approved and promoted into \`public/\`. Preserve its exact visual shell, tokens, layout, and 3D stage mode; only wire interactive logic & data bindings.\n${protoContract}`);
       } else if (ctx.profile.targetType === 'web') {
         const dyn = resolveDynamicAestheticBlueprint(ctx.requirement);
         parts.push(dyn.promptBlock);
@@ -285,13 +311,13 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
       return parts.filter(Boolean).join('\n\n');
     }
     case 'S5_STAGE_VERIFY':
-      return `ROLE: Verification & Self-Heal Engineer (${ctx.role}). Fix all failing checks, runtime/visual/security defects without relaxing or modifying locked tests.`;
+      return `ROLE: Verification & Self-Heal Engineer (${ctx.role}). Fix all failing checks, runtime/visual/security defects without relaxing or modifying locked tests, and write \`.pipeline/04-verify.md\` summarizing staging verification and release readiness.`;
     default:
-      return `ROLE: Release & Operations Engineer (${ctx.role}). Ensure build, healthcheck, rollback manifest, and release docs are verified.`;
+      return `ROLE: Release & Operations Engineer (${ctx.role}). Ensure build, healthcheck, rollback manifest, and release docs are verified, and write \`.pipeline/05-production.md\`.`;
   }
 }
 
-export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspaceSnapshot?: boolean }): string {
+export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspaceSnapshot?: boolean | 'compact' }): string {
   const stackPlan = resolveFrameworkPlan({ requirement: ctx.requirement, targetType: ctx.profile.targetType, preferences: ctx.stackPreferences });
   const charter = buildProjectAgentsCharter(
     { projectName: ctx.projectName, slug: ctx.slug, requirement: ctx.requirement, stackPreferences: ctx.stackPreferences },
@@ -300,19 +326,31 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
   const roleDirective = buildRoleDirective(ctx, stackPlan);
 
   if (ctx.role === 'creative-director') {
-    const prd = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 1800);
-    const feedback = readOptional(ctx.workspacePath, '.pipeline/human-feedback.md', 800);
+    const existingProto = readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 140_000);
+    if (ctx.visualCritique && existingProto && existingProto.length >= 600) {
+      const existingTokens = readOptional(ctx.workspacePath, '.pipeline/design-tokens.css', 12_000);
+      return [
+        `PROJECT: ${ctx.projectName} (${ctx.slug}) | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
+        'ROLE: Lead Creative Art Director — SURGICAL VISUAL POLISH PASS (Patch Existing Prototype Only).',
+        'CRITICAL EFFICIENCY RULE: Do NOT rewrite the entire `.pipeline/design-prototype.html` or re-emit unchanged `DESIGN.md` / `design-tokens.css`! Output ONLY minimal, exact standalone Aider SEARCH/REPLACE patch blocks (`FILE: .pipeline/design-prototype.html` + `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE`) fixing the exact critique issues below.',
+        `VISUAL CRITIQUE TO ADDRESS (FIX EVERY ITEM):\n${ctx.visualCritique}`,
+        existingTokens ? `--- CURRENT ON-DISK FILE: .pipeline/design-tokens.css ---\n${existingTokens}\n--- END FILE ---` : '',
+        `--- CURRENT ON-DISK FILE: .pipeline/design-prototype.html ---\n${existingProto}\n--- END FILE ---`,
+      ].filter(Boolean).join('\n\n');
+    }
+    const prd = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 2400);
+    const feedback = readOptional(ctx.workspacePath, '.pipeline/human-feedback.md', 1000);
     return [
       `PROJECT: ${ctx.projectName} (${ctx.slug}) | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
       `REQUIREMENT: ${ctx.requirement}`,
       roleDirective,
       prd ? `PRD EXCERPT:\n${prd}` : '',
       feedback ? `HUMAN FEEDBACK:\n${feedback}` : '',
-    ].filter(Boolean).join('\n\n').slice(0, 9200);
+    ].filter(Boolean).join('\n\n').slice(0, 16_000);
   }
 
   const brownfield = loadBrownfieldBaseline(ctx.workspacePath);
-  const repoMap = ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S5_STAGE_VERIFY'
+  const repoMap = ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S5_STAGE_VERIFY'
     ? buildRepoMap(ctx.workspacePath, 6000)
     : '';
   const failureBlock = ctx.repairContext
@@ -324,9 +362,14 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
         ctx.repairContext.previousAttemptsDigest ? `PREVIOUS ATTEMPTS:\n${ctx.repairContext.previousAttemptsDigest}` : '',
       ].filter(Boolean).join('\n')
     : '';
-  const snapshot = opts?.includeWorkspaceSnapshot
-    ? buildWorkspaceContextSnapshot(ctx.workspacePath, 160_000, { stageId: ctx.stageId, role: ctx.role })
-    : '';
+  const compactTargetFiles = ctx.stageId === 'S3_TASKS_TESTS'
+    ? ['package.json', '.pipeline/02-spec.md', 'DESIGN.md', 'public/index.html', '.pipeline/acceptance-scenarios.json', '.pipeline/03-tasks.json']
+    : ['package.json', '.pipeline/03-tasks.json', '.pipeline/02-spec.md', '.pipeline/acceptance-scenarios.json', 'public/index.html'];
+  const snapshot = opts?.includeWorkspaceSnapshot === 'compact'
+    ? buildWorkspaceContextSnapshot(ctx.workspacePath, 42_000, { stageId: ctx.stageId, role: ctx.role, targetFiles: compactTargetFiles })
+    : opts?.includeWorkspaceSnapshot
+      ? buildWorkspaceContextSnapshot(ctx.workspacePath, 160_000, { stageId: ctx.stageId, role: ctx.role })
+      : '';
 
   return [
     `PROJECT: ${ctx.projectName} (${ctx.slug}) | Stage: ${ctx.stageId} | Iter #${ctx.iterationNo}`,

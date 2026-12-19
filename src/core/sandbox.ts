@@ -54,10 +54,18 @@ function runSpawned(p: {
     const MAX = 512 * 1024;
     let captured = '', settled = false, timedOut = false;
 
+    const BENIGN_STDERR_LINE_RE = /^(?:\(node:\d+\)\s*ExperimentalWarning:\s*SQLite is an experimental feature|\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)|npm warn Unknown env config\b)/i;
     const append = (buf: Buffer, stream: 'stdout' | 'stderr') => {
       const text = redactSecrets(buf.toString('utf8'));
       if (captured.length < MAX) captured += text.slice(0, MAX - captured.length);
-      if (text) p.onLog?.(text, stream);
+      if (!text) return;
+      if (stream === 'stderr') {
+        const cleaned = text.split(/\r?\n/).filter((l) => !BENIGN_STDERR_LINE_RE.test(l.trim())).join('\n');
+        if (!cleaned.trim()) return;
+        p.onLog?.(cleaned.endsWith('\n') ? cleaned : `${cleaned}\n`, stream);
+        return;
+      }
+      p.onLog?.(text, stream);
     };
     child.stdout?.on('data', (c: Buffer) => append(c, 'stdout'));
     child.stderr?.on('data', (c: Buffer) => append(c, 'stderr'));

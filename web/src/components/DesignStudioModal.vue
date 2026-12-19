@@ -6,7 +6,7 @@ import { inferTerminalFormFactor, isMobileLikeTerminal } from '../../../src/core
 import { api } from '../lib/api.js';
 import { attachDialogLightDismissFallback } from '../lib/form-a11y.js';
 
-export type DesignStudioTab = 'prototype' | 'svg' | 'tokens' | 'refs';
+export type DesignStudioTab = 'prototype' | 'figma-bridge' | 'svg' | 'tokens' | 'refs';
 
 const props = defineProps<{ open: boolean; project: ProjectRecord | null; canWrite: boolean; hasBuiltRun?: boolean; initialTab?: DesignStudioTab }>();
 const emit = defineEmits<{ close: []; saved: [payload: { designMode: DesignMode; designSpec: DesignSpec; hasDesignPrototype: boolean; designRefs: DesignReferenceAsset[] }] }>();
@@ -25,6 +25,9 @@ const existingRefs = ref<DesignReferenceAsset[]>([]);
 const referenceKind = ref<DesignReferenceKind>('exact-mockup'), initialReferenceKind = ref<DesignReferenceKind>('exact-mockup');
 const designNotes = ref(''), initialNotes = ref('');
 const prototypeHtml = ref(''), prototypeFileName = ref<string | null>(null), prototypeDirty = ref(false);
+const figmaSceneJson = ref(''), figmaSceneFileName = ref<string | null>(null), figmaSceneDirty = ref(false);
+const figmaShareUrl = ref(''), figmaAccessToken = ref(''), figmaUrlImporting = ref(false);
+const figmaSceneCopyStatus = ref<'idle' | 'copying' | 'copied' | 'error'>('idle');
 const figmaSvg = ref(''), figmaSvgFileName = ref<string | null>(null), figmaSvgDirty = ref(false);
 const tokensText = ref(''), tokensFileName = ref<string | null>(null), tokensDirty = ref(false);
 const stagedImages = ref<DesignUploadImageInput[]>([]), removedRefFilenames = ref<string[]>([]);
@@ -62,6 +65,7 @@ const designModeBadge = computed(() => {
 
 const pendingChangeTags = computed(() => [
   prototypeDirty.value && prototypeHtml.value.trim() ? `HTML 原型${prototypeFileName.value ? ` (${prototypeFileName.value})` : ''}` : '',
+  figmaSceneDirty.value && figmaSceneJson.value.trim() ? `Figma 1:1 场景包${figmaSceneFileName.value ? ` (${figmaSceneFileName.value})` : ''}` : '',
   figmaSvgDirty.value && figmaSvg.value.trim() ? `Figma 矢量稿${figmaSvgFileName.value ? ` (${figmaSvgFileName.value})` : ''}` : '',
   tokensDirty.value && tokensText.value.trim() ? `Design Tokens${tokensFileName.value ? ` (${tokensFileName.value})` : ''}` : '',
   stagedImages.value.length ? `新增 ${stagedImages.value.length} 张参考图` : '',
@@ -74,6 +78,7 @@ const hasPendingChanges = computed(() => pendingChangeTags.value.length > 0);
 
 const editorTabs = computed(() => [
   { id: 'prototype' as const, label: 'HTML 交互原型', dirty: prototypeDirty.value && Boolean(prototypeHtml.value.trim()) },
+  { id: 'figma-bridge' as const, label: 'Figma 1:1 双向桥接', dirty: figmaSceneDirty.value && Boolean(figmaSceneJson.value.trim()) },
   { id: 'svg' as const, label: 'Figma 分层稿 (.svg)', dirty: figmaSvgDirty.value && Boolean(figmaSvg.value.trim()) },
   { id: 'tokens' as const, label: 'Variables / Tokens', dirty: tokensDirty.value && Boolean(tokensText.value.trim()) },
   { id: 'refs' as const, label: `参考图与说明 (${remainingExistingRefsCount.value + stagedImages.value.length})`, dirty: stagedImages.value.length > 0 || removedRefFilenames.value.length > 0 || designNotes.value.trim() !== initialNotes.value.trim() || designMode.value !== serverDesignMode.value },
@@ -90,10 +95,10 @@ function applyServerState(res: { designMode: DesignMode; designSpec: DesignSpec 
 }
 
 function resetStagedFields() {
-  prototypeHtml.value = figmaSvg.value = tokensText.value = '';
-  prototypeFileName.value = figmaSvgFileName.value = tokensFileName.value = feedbackError.value = feedbackNotice.value = null;
-  prototypeDirty.value = figmaSvgDirty.value = tokensDirty.value = showDiscardConfirm.value = justSavedAfterBuild.value = false;
-  stagedImages.value = []; removedRefFilenames.value = []; figmaCopyStatus.value = 'idle';
+  prototypeHtml.value = figmaSceneJson.value = figmaSvg.value = tokensText.value = '';
+  prototypeFileName.value = figmaSceneFileName.value = figmaSvgFileName.value = tokensFileName.value = feedbackError.value = feedbackNotice.value = null;
+  prototypeDirty.value = figmaSceneDirty.value = figmaSvgDirty.value = tokensDirty.value = showDiscardConfirm.value = justSavedAfterBuild.value = false;
+  stagedImages.value = []; removedRefFilenames.value = []; figmaCopyStatus.value = 'idle'; figmaSceneCopyStatus.value = 'idle';
 }
 
 watch(() => props.open, async (isOpen) => {
@@ -125,11 +130,46 @@ async function handleCopySvgToFigma() {
   if (!props.project || figmaCopyStatus.value === 'copying') return;
   figmaCopyStatus.value = 'copying'; feedbackError.value = null;
   try {
-    await navigator.clipboard.writeText(await api.fetchProjectDesignArtifactText(props.project.id, 'figma-svg'));
+    await navigator.clipboard.writeText(await api.fetchProjectDesignArtifactText(props.project.id, 'figma-svg', { capture: true }));
     figmaCopyStatus.value = 'copied';
-    feedbackNotice.value = '已复制分层矢量画板！打开 Figma 按 ⌘V / Ctrl+V 编辑，改完后可 Copy as SVG 或导出 .svg 拖回下方重新导入';
+    feedbackNotice.value = '已实时渲染并复制 1:1 分层矢量稿！切到 Figma 按 ⌘V / Ctrl+V 即可粘贴真实页面图层';
     setTimeout(() => { if (figmaCopyStatus.value === 'copied') figmaCopyStatus.value = 'idle'; }, 4500);
-  } catch (err) { figmaCopyStatus.value = 'error'; feedbackError.value = err instanceof Error ? err.message : '复制失败，请直接点击导出 .svg 文件拖入 Figma'; }
+  } catch (err) { figmaCopyStatus.value = 'error'; feedbackError.value = err instanceof Error ? err.message : '复制失败，请直接导出 .svg 或 .figma-scene.json'; }
+}
+
+async function handleCopyFigmaSceneJson(includeMobile = false) {
+  if (!props.project || figmaSceneCopyStatus.value === 'copying') return;
+  figmaSceneCopyStatus.value = 'copying'; feedbackError.value = null;
+  try {
+    const text = await api.fetchProjectFigmaSceneText(props.project.id, { mobile: includeMobile });
+    await navigator.clipboard.writeText(text);
+    figmaSceneCopyStatus.value = 'copied';
+    feedbackNotice.value = '已复制 1:1 Figma 场景包 JSON！在 Figma 中打开「ForgeFlow 1:1 Bridge」插件粘贴即可 1:1 还原全部画板与 Variables';
+    setTimeout(() => { if (figmaSceneCopyStatus.value === 'copied') figmaSceneCopyStatus.value = 'idle'; }, 4500);
+  } catch (err) {
+    figmaSceneCopyStatus.value = 'error';
+    feedbackError.value = err instanceof Error ? err.message : '捕获 1:1 Figma 场景包失败';
+  }
+}
+
+async function handleImportFromFigmaUrl() {
+  if (!props.project || !props.canWrite || figmaUrlImporting.value) return;
+  if (!figmaShareUrl.value.trim() || !figmaAccessToken.value.trim()) {
+    feedbackError.value = '请同时填写 Figma 设计稿链接与 Personal Access Token';
+    return;
+  }
+  figmaUrlImporting.value = true; feedbackError.value = feedbackNotice.value = null;
+  try {
+    const updated = await api.importFigmaUrl(props.project.id, { figmaUrl: figmaShareUrl.value.trim(), accessToken: figmaAccessToken.value.trim() });
+    applyServerState(updated);
+    justSavedAfterBuild.value = Boolean(props.hasBuiltRun);
+    feedbackNotice.value = updated.designSpec.summary;
+    emit('saved', { designMode: updated.designMode, designSpec: updated.designSpec, hasDesignPrototype: updated.hasDesignPrototype, designRefs: updated.designRefs });
+  } catch (err) {
+    feedbackError.value = err instanceof Error ? err.message : '从 Figma 链接拉取 1:1 设计稿失败';
+  } finally {
+    figmaUrlImporting.value = false;
+  }
 }
 
 async function loadCurrentSource(kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css') {
@@ -176,7 +216,15 @@ async function ingestFiles(files: FileList | File[]) {
       figmaSvg.value = text; figmaSvgFileName.value = file.name; figmaSvgDirty.value = true; activeTab.value = 'svg'; imported.push(`Figma SVG (${file.name})`);
     } else if (file.type === 'application/json' || file.type === 'text/css' || /\.(?:json|css)$/.test(lower)) {
       const text = await file.text();
-      if (lower.endsWith('.json')) { try { JSON.parse(text); } catch { feedbackError.value = `文件 ${file.name} 不是合法的 JSON 格式`; continue; } }
+      if (lower.endsWith('.json')) {
+        let parsedJson: Record<string, unknown> | null = null;
+        try { parsedJson = JSON.parse(text) as Record<string, unknown>; } catch { feedbackError.value = `文件 ${file.name} 不是合法的 JSON 格式`; continue; }
+        if (parsedJson && (parsedJson.generator === 'forgeflow-figma-bridge' || Array.isArray(parsedJson.artboards))) {
+          figmaSceneJson.value = text; figmaSceneFileName.value = file.name; figmaSceneDirty.value = true; activeTab.value = 'figma-bridge';
+          imported.push(`Figma 1:1 场景包 (${file.name})`);
+          continue;
+        }
+      }
       tokensText.value = text; tokensFileName.value = file.name; tokensDirty.value = true; activeTab.value = 'tokens'; imported.push(`Design Tokens (${file.name})`);
     } else if (['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || /\.(?:png|jpe?g|webp)$/.test(lower)) {
       if (remainingExistingRefsCount.value + stagedImages.value.length >= 4) { feedbackError.value = '最多同时保留 4 张参考图，请先移除旧图后再添加'; activeTab.value = 'refs'; continue; }
@@ -199,6 +247,10 @@ async function handleSave() {
   if (referenceKind.value !== initialReferenceKind.value) payload.referenceKind = referenceKind.value;
   if (designNotes.value.trim() !== initialNotes.value.trim()) payload.designNotes = designNotes.value.trim() || null;
   if (prototypeDirty.value && prototypeHtml.value.trim()) payload.prototypeHtml = prototypeHtml.value;
+  if (figmaSceneDirty.value && figmaSceneJson.value.trim()) {
+    try { JSON.parse(figmaSceneJson.value.trim()); } catch { feedbackError.value = 'Figma 1:1 场景包 JSON 语法有误，请检查后重试'; activeTab.value = 'figma-bridge'; return; }
+    payload.figmaSceneJson = figmaSceneJson.value.trim();
+  }
   if (figmaSvgDirty.value && figmaSvg.value.trim()) payload.figmaSvg = figmaSvg.value;
   if (tokensDirty.value && tokensText.value.trim()) {
     const raw = tokensText.value.trim();
@@ -245,8 +297,10 @@ async function handleSave() {
             <button v-if="hasDesignPrototype || hasFigmaSvg" type="button" class="h-8 px-3 rounded-xl text-xs font-semibold ff-press" :class="showInlinePreview ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900' : 'bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10'" @click="showInlinePreview = !showInlinePreview; if (showInlinePreview && !hasDesignPrototype && hasFigmaSvg) previewKind = 'svg'">{{ showInlinePreview ? '收起内嵌预览' : '展开实时预览' }}</button>
             <a v-if="hasDesignPrototype" :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev })" target="_blank" rel="noopener noreferrer" class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-primary inline-flex items-center">新窗口预览 ↗</a>
             <a v-if="hasDesignPrototype" :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev, download: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">下载 HTML 原型 (.html)</a>
-            <button v-if="hasFigmaSvg" type="button" :disabled="figmaCopyStatus === 'copying'" class="h-8 px-3 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="handleCopySvgToFigma">{{ figmaCopyStatus === 'copied' ? '✓ 已复制（切到 Figma 按 ⌘V）' : figmaCopyStatus === 'copying' ? '生成中...' : '复制至 Figma (⌘V)' }}</button>
-            <a v-if="hasFigmaSvg" :href="api.projectDesignArtifactUrl(project.id, 'figma-svg', { rev: artifactRev, download: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 Figma (.svg)</a>
+            <button v-if="hasDesignPrototype || hasFigmaSvg" type="button" :disabled="figmaCopyStatus === 'copying'" class="h-8 px-3 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="handleCopySvgToFigma">{{ figmaCopyStatus === 'copied' ? '✓ 已复制 1:1（去 Figma 按 ⌘V）' : figmaCopyStatus === 'copying' ? '1:1 渲染捕获中...' : '复制 1:1 到 Figma (⌘V)' }}</button>
+            <a v-if="hasDesignPrototype" :href="api.projectFigmaSceneUrl(project.id, { download: true, mobile: true, rev: artifactRev })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 1:1 场景包 (.json)</a>
+            <a :href="api.figmaPluginDownloadUrl()" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-indigo-500/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 ff-press inline-flex items-center">下载 Figma 1:1 插件</a>
+            <a v-if="hasFigmaSvg" :href="api.projectDesignArtifactUrl(project.id, 'figma-svg', { rev: artifactRev, download: true, capture: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 1:1 SVG</a>
             <a v-if="hasFigmaTokens" :href="api.projectDesignArtifactUrl(project.id, 'figma-tokens', { rev: artifactRev, download: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 Variables (.json)</a>
             <a v-if="hasDesignTokensCss" :href="api.projectDesignArtifactUrl(project.id, 'tokens-css', { rev: artifactRev, download: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 Tokens (.css)</a>
           </div>
@@ -313,6 +367,42 @@ async function handleSave() {
               </div>
             </div>
             <textarea v-model="prototypeHtml" rows="8" spellcheck="false" placeholder="在此粘贴或编辑修改后的 HTML 交互原型源码（<!doctype html>...），保存后将自动去重注入脚本并同步更新预览与 CSS 变量" class="ff-input text-xs font-mono leading-relaxed resize-y" @input="prototypeDirty = prototypeHtml.trim().length > 0"></textarea>
+          </div>
+
+          <div v-else-if="activeTab === 'figma-bridge'" class="space-y-3">
+            <div class="rounded-xl p-3 surface-subtle space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-semibold">ForgeFlow → Figma（1:1 真实渲染导出）</div>
+                <a :href="api.figmaPluginDownloadUrl()" download class="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 inline-flex items-center">下载插件 (.tar.gz)</a>
+              </div>
+              <p class="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                在 Figma Desktop 中点击 <strong>Plugins → Development → Import plugin from manifest…</strong> 导入解压后的 <code class="font-mono">figma-plugin/manifest.json</code>（免费版可用），再将下方 1:1 场景包粘贴到插件中，即可完整还原画板、矢量 SVG、渐变、阴影、毛玻璃、文字与 Variables。
+              </p>
+              <div v-if="hasDesignPrototype" class="flex flex-wrap items-center gap-2 pt-0.5">
+                <button type="button" :disabled="figmaSceneCopyStatus === 'copying'" class="h-7 px-3 rounded-lg text-[11px] font-medium ff-btn-primary" @click="handleCopyFigmaSceneJson(false)">{{ figmaSceneCopyStatus === 'copied' ? '✓ 已复制 1:1 场景 JSON' : figmaSceneCopyStatus === 'copying' ? 'Headless Chrome 1:1 捕获中...' : '复制 1:1 场景 JSON（给 Figma 插件）' }}</button>
+                <a :href="api.projectFigmaSceneUrl(project.id, { download: true, mobile: true, rev: artifactRev })" download class="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 inline-flex items-center">下载 Desktop+Mobile 场景包 (.json)</a>
+              </div>
+            </div>
+
+            <div class="rounded-xl p-3 surface-subtle space-y-2">
+              <div class="text-xs font-semibold">方式 A：从 Figma 链接 + Token 直连 1:1 导入</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input v-model="figmaShareUrl" type="url" placeholder="https://www.figma.com/design/<fileKey>/...?node-id=1-2" class="ff-input text-xs font-mono" />
+                <input v-model="figmaAccessToken" type="password" placeholder="Figma Personal Access Token (figd_...)" class="ff-input text-xs font-mono" />
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] text-[var(--text-muted)]">仅连接官方 api.figma.com，自动编译为 1:1 HTML 原型 + CSS Tokens + 参考图</span>
+                <button type="button" :disabled="figmaUrlImporting || !figmaShareUrl.trim() || !figmaAccessToken.trim()" class="h-7 px-3 rounded-lg text-[11px] font-medium ff-btn-primary disabled:opacity-50" @click="handleImportFromFigmaUrl">{{ figmaUrlImporting ? '拉取并编译中...' : '拉取并 1:1 导入项目' }}</button>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-semibold">方式 B：粘贴或拖入 Figma 插件导出的 .figma-scene.json</div>
+                <button v-if="figmaSceneDirty" type="button" class="h-6 px-2 rounded-lg text-[11px] text-rose-600 dark:text-rose-300 hover:bg-rose-500/10" @click="figmaSceneJson = ''; figmaSceneFileName = null; figmaSceneDirty = false">撤销待导入</button>
+              </div>
+              <textarea v-model="figmaSceneJson" rows="6" spellcheck="false" placeholder='粘贴 ForgeFlow Figma Bridge 插件导出的 JSON（{"version":1,"generator":"forgeflow-figma-bridge","artboards":[...]}），点击底部「导入并立即生效」即可 1:1 编译到项目原型' class="ff-input text-xs font-mono leading-relaxed resize-y" @input="figmaSceneDirty = figmaSceneJson.trim().length > 0"></textarea>
+            </div>
           </div>
 
           <div v-else-if="activeTab === 'svg'" class="space-y-2">

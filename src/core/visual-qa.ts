@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { OVERLAP_AND_CLIP_AUDIT_JS } from './qa/dom-geometry-checks.js';
+import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import { auditPrototypeToProductionParity, comparePrototypeToProductionPixels } from './qa/pixel-parity.js';
 import {
   DESIGN_PROTOTYPE_REL, DESIGN_TOKENS_CSS_REL, inspectPrototypeStaticIntegrity,
@@ -280,18 +280,10 @@ const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
   const contrast = (el) => { const bg = bgOf(el), fg0 = rgba(getComputedStyle(el).color) || [0,0,0,1], fg = fg0[3]<1 ? over(fg0,bg) : fg0; const l1 = lum(fg), l2 = lum(bg); return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05); };
 
   const docH = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
-  if (docH > 980) {
+  if (docH > 900) {
     window.scrollTo(0, Math.min(380, Math.floor(docH * 0.35))); window.dispatchEvent(new Event('scroll'));
     await new Promise((r) => setTimeout(r, 70));
-    for (const nav of Array.from(document.querySelectorAll('header, nav, [class*="nav"]')).filter((el) => {
-      if (!vis(el)) return false; const st = getComputedStyle(el); if (st.position !== 'fixed' && st.position !== 'sticky') return false;
-      const r = el.getBoundingClientRect(); return r.top <= 16 && r.width >= window.innerWidth * 0.6 && r.height >= 36 && r.height <= 130;
-    }).slice(0, 2)) {
-      const st = getComputedStyle(nav), c = rgba(st.backgroundColor), hasBlur = (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
-      if ((c ? c[3] : 0) < 0.35 && !hasBlur) push(lv, '吸顶导航栏在页面滚动后背景完全透明，导致正文卡片与导航文字重叠穿模');
-      const nr = nav.getBoundingClientRect(), hit = document.elementFromPoint(Math.round(nr.left+nr.width*0.5), Math.round(nr.top+nr.height*0.5));
-      if (hit && !nav.contains(hit) && !hit.contains(nav)) push(lv, '吸顶导航栏 z-index 层级低于下方滚动内容，滚动时被正文卡片遮挡穿模');
-    }
+    for (const msg of ${SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS}) push(lv, msg);
   }
   const step = Math.max(420, Math.floor((window.innerHeight || 840) * 0.72));
   for (let y = step; y < docH; y += step) { window.scrollTo(0, y); window.dispatchEvent(new Event('scroll')); await new Promise((r) => setTimeout(r, 55)); }

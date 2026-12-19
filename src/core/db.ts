@@ -6,6 +6,7 @@ import type { UserRecord, UserRole } from './auth.js';
 import type { ProjectCustomCommands } from './brownfield.js';
 import { normalizeDesignMode } from './design-system.js';
 import { normalizeStackPreferences } from './profiles/framework-catalog.js';
+import { normalizeVerificationPolicy } from './qa/verification-plan.js';
 import type { RunnerRuntimeConfig } from './runners/types.js';
 import type { SandboxMode } from './sandbox.js';
 import { decryptSecretValue, encryptSecretValue } from './security.js';
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS projects (
   canary_enabled INTEGER NOT NULL DEFAULT 0, freeze_windows TEXT,
   mobile_test_target TEXT NOT NULL DEFAULT 'auto', mobile_device_endpoint TEXT,
   mobile_strict_real_device INTEGER NOT NULL DEFAULT 0,
+  verification_policy_json TEXT,
   deploy_target TEXT NOT NULL DEFAULT 'local-sandbox', deploy_endpoint TEXT,
   app_start_command TEXT, app_health_path TEXT, production_url TEXT,
   auto_rollback_on_incident INTEGER NOT NULL DEFAULT 1, auto_hotfix_on_incident INTEGER NOT NULL DEFAULT 0,
@@ -141,6 +143,7 @@ const MIGRATIONS: [string, string, string][] = [
   ['projects', 'mobile_test_target', "TEXT NOT NULL DEFAULT 'auto'"],
   ['projects', 'mobile_device_endpoint', 'TEXT'],
   ['projects', 'mobile_strict_real_device', 'INTEGER NOT NULL DEFAULT 0'],
+  ['projects', 'verification_policy_json', 'TEXT'],
   ['projects', 'deploy_target', "TEXT NOT NULL DEFAULT 'local-sandbox'"],
   ['projects', 'deploy_endpoint', 'TEXT'],
   ['projects', 'app_start_command', 'TEXT'],
@@ -296,6 +299,7 @@ export class ForgeFlowDB {
       git_delivery_mode: p.gitDeliveryMode, canary_enabled: boolInt(p.canaryEnabled),
       freeze_windows: p.freezeWindows, mobile_test_target: p.mobileTestTarget,
       mobile_device_endpoint: p.mobileDeviceEndpoint, mobile_strict_real_device: boolInt(p.mobileStrictRealDevice),
+      verification_policy_json: p.verificationPolicy ? JSON.stringify(p.verificationPolicy) : null,
       deploy_target: p.deployTarget, deploy_endpoint: p.deployEndpoint, app_start_command: p.appStartCommand,
       app_health_path: p.appHealthPath, production_url: p.productionUrl,
       auto_rollback_on_incident: boolInt(p.autoRollbackOnIncident), auto_hotfix_on_incident: boolInt(p.autoHotfixOnIncident),
@@ -332,6 +336,7 @@ export class ForgeFlowDB {
       ['gitDeliveryMode', 'git_delivery_mode'], ['canaryEnabled', 'canary_enabled', (v) => boolInt(Boolean(v))],
       ['freezeWindows', 'freeze_windows'], ['mobileTestTarget', 'mobile_test_target'],
       ['mobileDeviceEndpoint', 'mobile_device_endpoint'], ['mobileStrictRealDevice', 'mobile_strict_real_device', (v) => boolInt(Boolean(v))],
+      ['verificationPolicy', 'verification_policy_json', (v) => (v ? JSON.stringify(normalizeVerificationPolicy(v as ProjectRecord['verificationPolicy'])) : null)],
       ['deployTarget', 'deploy_target'], ['deployEndpoint', 'deploy_endpoint'],
       ['appStartCommand', 'app_start_command'], ['appHealthPath', 'app_health_path'],
       ['productionUrl', 'production_url'], ['autoRollbackOnIncident', 'auto_rollback_on_incident', (v) => boolInt(Boolean(v))],
@@ -365,11 +370,12 @@ export class ForgeFlowDB {
     this.many('SELECT * FROM runs WHERE project_id = ? ORDER BY iteration_no DESC, started_at DESC LIMIT ?', mapRunRow, projectId, limit);
   listStaleRunningRuns = () => this.many("SELECT * FROM runs WHERE status IN ('running', 'queued')", mapRunRow);
 
-  updateRun(id: string, patch: Partial<Pick<RunRecord, 'status' | 'currentStage' | 'errorMessage' | 'finishedAt' | 'inputTokens' | 'outputTokens' | 'estimatedCostUsd' | 'durationMs' | 'releaseTag' | 'branchName' | 'prUrl'>>): void {
+  updateRun(id: string, patch: Partial<Pick<RunRecord, 'status' | 'currentStage' | 'errorMessage' | 'finishedAt' | 'inputTokens' | 'outputTokens' | 'estimatedCostUsd' | 'durationMs' | 'releaseTag' | 'branchName' | 'prUrl' | 'maxRepairAttempts' | 'maxBudgetUsd'>>): void {
     const map: Record<string, string> = {
       status: 'status', currentStage: 'current_stage', errorMessage: 'error_message', finishedAt: 'finished_at',
       inputTokens: 'input_tokens', outputTokens: 'output_tokens', estimatedCostUsd: 'estimated_cost_usd',
       durationMs: 'duration_ms', releaseTag: 'release_tag', branchName: 'branch_name', prUrl: 'pr_url',
+      maxRepairAttempts: 'max_repair_attempts', maxBudgetUsd: 'max_budget_usd',
     };
     const data: Record<string, SqlVal> = {};
     for (const [k, col] of Object.entries(map)) {
@@ -529,6 +535,7 @@ const mapProjectRow = (r: Row): ProjectRecord => ({
   canaryEnabled: Number(r.canary_enabled ?? 0) === 1, freezeWindows: optStr(r.freeze_windows),
   mobileTestTarget: String(r.mobile_test_target || 'auto') as MobileTestTarget,
   mobileDeviceEndpoint: optStr(r.mobile_device_endpoint), mobileStrictRealDevice: Number(r.mobile_strict_real_device ?? 0) === 1,
+  verificationPolicy: r.verification_policy_json ? normalizeVerificationPolicy(parseJson(r.verification_policy_json, null)) : null,
   deployTarget: String(r.deploy_target || 'local-sandbox') as DeployTarget, deployEndpoint: optStr(r.deploy_endpoint),
   appStartCommand: optStr(r.app_start_command), appHealthPath: optStr(r.app_health_path), productionUrl: optStr(r.production_url),
   autoRollbackOnIncident: r.auto_rollback_on_incident === undefined ? true : Number(r.auto_rollback_on_incident) === 1,

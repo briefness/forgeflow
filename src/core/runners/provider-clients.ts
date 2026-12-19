@@ -146,7 +146,8 @@ async function callSingleTurn(
     const cleanBase = normalizeOpenAiCompatibleBaseUrl(baseUrl);
     const vendor = inferVendorLabel(proto, cleanBase);
     const isReasoner = /reasoner|\br1\b|qwq|thinking|ark-code/i.test(model);
-    const maxTokens = Math.max(4096, Number(process.env.OPENAI_MAX_TOKENS ?? 16384) || 16384);
+    const defaultMaxTokens = isReasoner ? 32768 : 16384;
+    const maxTokens = Math.max(4096, Number(process.env.OPENAI_MAX_TOKENS ?? defaultMaxTokens) || defaultMaxTokens);
     const msgs = [{ role: 'system', content: system }, ...conversation];
     const headers = { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
     const post = (body: Record<string, unknown>) =>
@@ -158,6 +159,9 @@ async function callSingleTurn(
       ...(!isLocal && (/volces\.com|\/api\/plan\/v3/i.test(cleanBase) || /ark|seed|doubao/i.test(model) || isReasoner) ? { reasoning_effort: reasoningEffort ?? 'low' } : {}),
       ...(jsonMode && !isReasoner ? { response_format: { type: 'json_object' } } : {}),
     });
+    if ((res.status === 400 || res.status === 422) && !isLocal && maxTokens > 16384) {
+      res = await post({ model, stream: true, max_tokens: 16384, messages: msgs });
+    }
     if (res.status === 400 || res.status === 422) res = await post({ model, stream: true, ...(isLocal ? {} : { max_tokens: 8192 }), messages: msgs });
     if (res.status === 400 || res.status === 422) res = await post({ model, stream: true, messages: msgs });
     if (!res.ok) throw new Error(`${isLocal ? 'Ollama/Local' : vendor} API error ${res.status}: ${redactSecrets(await res.text())}`);
@@ -277,7 +281,7 @@ export async function callLlmProvider(params: ProviderCallParams): Promise<{ tex
     totalUsage = addUsage(totalUsage, r.usage);
     const hitCeiling = ['length', 'max_tokens', 'MAX_TOKENS'].includes(r.finishReason ?? '') || hasUnclosedFencedFileBlock(combined);
     if (!hitCeiling || !r.text.trim() || turn === 2) break;
-    params.onLog?.(`\n[${params.runnerId}] 单轮输出达到 max_tokens 上限，正在自动无缝续写 (${turn + 1}/2)...\n`, 'stdout');
+    params.onLog?.(`\n↻ 内容较长，已触发自动无缝续写 (${turn + 1}/2)…\n`, 'stdout');
     conv.push(
       { role: 'assistant', content: r.text },
       { role: 'user', content: 'Your previous output reached max_tokens and was cut off mid-stream. Continue outputting IMMEDIATELY from the exact character where you stopped. Do NOT repeat earlier text and do NOT add any preamble.' }

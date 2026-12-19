@@ -102,7 +102,7 @@ export function mountSpotlightCards(root = document) {
   const flush = () => {
     const evt = pendingEvt; pendingEvt = null;
     if (!evt || prefersReducedMotion()) return;
-    const card = evt.target?.closest?.('[data-ff-spotlight], [data-ff-glow-border], [data-ff-glare-card]') || null;
+    const card = evt.target?.closest?.('[data-ff-spotlight], [data-ff-glow-border], [data-ff-glare-card], .spotlight') || null;
     if (activeCard !== card) {
       if (activeCard) {
         activeCard.style.setProperty('--ff-spot-opacity', '0');
@@ -117,6 +117,8 @@ export function mountSpotlightCards(root = document) {
     const x = evt.clientX - r.left, y = evt.clientY - r.top;
     card.style.setProperty('--ff-spot-x', \`\${x.toFixed(1)}px\`);
     card.style.setProperty('--ff-spot-y', \`\${y.toFixed(1)}px\`);
+    card.style.setProperty('--spot-x', \`\${x.toFixed(1)}px\`);
+    card.style.setProperty('--spot-y', \`\${y.toFixed(1)}px\`);
     card.style.setProperty('--ff-spot-opacity', '1');
     const tilt = canSafelyTilt(card) && r.width > 0 && r.height > 0;
     card.style.setProperty('--ff-tilt-x', tilt ? \`\${(((r.height / 2 - y) / r.height) * 4.5).toFixed(2)}deg\` : '0deg');
@@ -283,7 +285,10 @@ export function mountScrollEffects(root = document) {
   const update = () => {
     rafPending = false;
     const ratio = Math.max(0, Math.min(1, window.scrollY / Math.max(1, document.documentElement.scrollHeight - window.innerHeight)));
-    for (const bar of progressBars) bar.style.setProperty('--ff-scroll-p', ratio.toFixed(4));
+    for (const bar of progressBars) {
+      bar.style.setProperty('--ff-scroll-p', ratio.toFixed(4));
+      bar.style.transform = \`scaleX(\${ratio.toFixed(4)})\`;
+    }
     if (parallaxNodes.length && !prefersReducedMotion() && !isLowPowerDevice() && window.innerWidth >= 768) {
       const vh = window.innerHeight || 800;
       for (const el of parallaxNodes) {
@@ -391,7 +396,10 @@ export function mountEditorialChoreography(root = document) {
   for (const el of revealNodes) {
     if (el.hasAttribute('data-ff-svg-draw') && el.dataset.ffDrawReady !== '1') {
       el.dataset.ffDrawReady = '1';
-      el.querySelectorAll('path, circle, ellipse, rect, line, polyline, polygon').forEach((sh, idx) => {
+      const shapes = typeof el.getTotalLength === 'function'
+        ? [el]
+        : Array.from(el.querySelectorAll('path, circle, ellipse, rect, line, polyline, polygon'));
+      shapes.forEach((sh, idx) => {
         if (typeof sh.getTotalLength !== 'function') return;
         try {
           const len = Math.ceil(sh.getTotalLength());
@@ -489,7 +497,9 @@ export function mountEditorialChoreography(root = document) {
 
 export function mountSpatialDepthPrimitives(root = document) {
   if (prefersReducedMotion() || isLowPowerDevice()) return;
-  const stages = Array.from(root.querySelectorAll('[data-ff-3d-stage]')).filter((el) => el.dataset.ff3dStageBound !== '1');
+  const stages = Array.from(root.querySelectorAll('[data-ff-3d-stage]'))
+    .filter((el) => el.dataset.ff3dStageBound !== '1')
+    .filter((el) => !el.classList.contains('ff-3d-stage-seamless') || Boolean(el.querySelector(':scope > .ff-window, :scope > .ff-3d-stage-plane')));
   if (stages.length) {
     stages.forEach((s) => { s.dataset.ff3dStageBound = '1'; });
     let rafPending = false;
@@ -511,6 +521,14 @@ export function mountSpatialDepthPrimitives(root = document) {
   for (const card of root.querySelectorAll('[data-ff-3d-card]')) {
     if (card.dataset.ff3dCardBound === '1' || card.matches('form, table, input, textarea, select')) continue;
     card.dataset.ff3dCardBound = '1';
+    const host = card.closest('[data-ff-3d-stage]') || card;
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(card) : null;
+    const isTransparentRig = Boolean(
+      cs
+      && (!cs.backgroundColor || cs.backgroundColor === 'transparent' || /rgba\\([^)]*,\\s*0(?:\\.0+)?\\s*\\)/.test(cs.backgroundColor))
+      && (!cs.backgroundImage || cs.backgroundImage === 'none')
+      && (parseFloat(cs.borderTopWidth || '0') === 0)
+    );
     let rect = null, rafId = 0, lastEvt = null;
     const flushCard = () => {
       rafId = 0;
@@ -518,27 +536,36 @@ export function mountSpatialDepthPrimitives(root = document) {
       if (!e || prefersReducedMotion()) return;
       const focused = document.activeElement;
       if (focused && card.contains(focused) && focused.matches('input, textarea, select')) return;
-      const r = rect || (rect = card.getBoundingClientRect());
+      const r = rect || (rect = host.getBoundingClientRect());
       if (r.width <= 0 || r.height <= 0) return;
       const nx = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width - 0.5) * 2));
       const ny = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height - 0.5) * 2));
-      card.style.setProperty('--ff-c3d-rx', (-ny * 6.5).toFixed(2) + 'deg');
-      card.style.setProperty('--ff-c3d-ry', (nx * 6.5).toFixed(2) + 'deg');
+      const rx = (-ny * 6.5).toFixed(2) + 'deg';
+      const ry = (nx * 6.5).toFixed(2) + 'deg';
+      card.style.setProperty('--ff-c3d-rx', rx);
+      card.style.setProperty('--ff-c3d-ry', ry);
+      card.style.setProperty('--tilt-x', rx);
+      card.style.setProperty('--tilt-y', ry);
       card.style.setProperty('--ff-c3d-angle', Math.round(125 + nx * 35 - ny * 25) + 'deg');
-      card.style.setProperty('--ff-c3d-glare', '0.85');
+      card.style.setProperty('--ff-c3d-glare', isTransparentRig ? '0' : '0.85');
     };
-    card.addEventListener('pointerenter', () => { rect = card.getBoundingClientRect(); }, { passive: true });
-    card.addEventListener('pointermove', (e) => { lastEvt = e; if (!rafId) rafId = requestAnimationFrame(flushCard); }, { passive: true });
-    card.addEventListener('pointerleave', () => {
+    host.addEventListener('pointerenter', () => { rect = host.getBoundingClientRect(); }, { passive: true });
+    host.addEventListener('pointermove', (e) => { lastEvt = e; if (!rafId) rafId = requestAnimationFrame(flushCard); }, { passive: true });
+    host.addEventListener('pointerleave', () => {
       rect = lastEvt = null;
-      card.style.setProperty('--ff-c3d-rx', '0deg'); card.style.setProperty('--ff-c3d-ry', '0deg'); card.style.setProperty('--ff-c3d-glare', '0');
+      card.style.setProperty('--ff-c3d-rx', '0deg'); card.style.setProperty('--ff-c3d-ry', '0deg');
+      card.style.setProperty('--tilt-x', '0deg'); card.style.setProperty('--tilt-y', '0deg');
+      card.style.setProperty('--ff-c3d-glare', '0');
     }, { passive: true });
   }
 }
 
 let motionKitMounted = false;
 export function initMotionKit(root = document) {
-  if (!prefersReducedMotion()) document.documentElement.classList.add('ff-motion-ready');
+  if (!prefersReducedMotion()) {
+    document.documentElement.classList.add('ff-motion-ready');
+    document.documentElement.classList.add('motion-ready');
+  }
   mountStaggerReveals(root); mountKineticText(root); mountScrollStory(root); mountEditorialChoreography(root);
   mountSpatialDepthPrimitives(root); mountMagneticControls(root); mountNumberTickers(root); mountSlidingTabs(root);
   mountScrollEffects(root); mountDeclarativeStages(root);

@@ -169,10 +169,17 @@ export const api = {
 
   getProjectDesign: (projectId: string) => request<ProjectDesignResp>(`/api/projects/${enc(projectId)}/design`),
   updateProjectDesign: (projectId: string, p: DesignUploadInput) => post<ProjectDesignResp<DesignSpec>>(`/api/projects/${enc(projectId)}/design`, p, 30_000),
-  projectDesignArtifactUrl: (projectId: string, kind: DesignKind, opts?: { rev?: string | number | null; download?: boolean; raw?: boolean }) =>
-    withQs(`/api/projects/${enc(projectId)}/design/artifacts/${enc(kind)}`, { v: opts?.rev, download: opts?.download, raw: opts?.raw }),
-  fetchProjectDesignArtifactText: (projectId: string, kind: DesignKind, opts?: { raw?: boolean }) =>
-    fetchText(api.projectDesignArtifactUrl(projectId, kind, { raw: opts?.raw, rev: Date.now() }), '读取设计稿产物失败'),
+  projectDesignArtifactUrl: (projectId: string, kind: DesignKind, opts?: { rev?: string | number | null; download?: boolean; raw?: boolean; capture?: boolean; mobile?: boolean }) =>
+    withQs(`/api/projects/${enc(projectId)}/design/artifacts/${enc(kind)}`, { v: opts?.rev, download: opts?.download, raw: opts?.raw, capture: opts?.capture, mobile: opts?.mobile }),
+  fetchProjectDesignArtifactText: (projectId: string, kind: DesignKind, opts?: { raw?: boolean; capture?: boolean }) =>
+    fetchText(api.projectDesignArtifactUrl(projectId, kind, { raw: opts?.raw, capture: opts?.capture, rev: Date.now() }), '读取设计稿产物失败'),
+  projectFigmaSceneUrl: (projectId: string, opts?: { download?: boolean; mobile?: boolean; force?: boolean; rev?: string | number | null }) =>
+    withQs(`/api/projects/${enc(projectId)}/design/figma-scene`, { download: opts?.download, mobile: opts?.mobile, force: opts?.force, v: opts?.rev }),
+  fetchProjectFigmaSceneText: (projectId: string, opts?: { mobile?: boolean; force?: boolean }) =>
+    fetchText(api.projectFigmaSceneUrl(projectId, { mobile: opts?.mobile, force: opts?.force, rev: Date.now() }), '捕获 1:1 Figma 场景包失败'),
+  importFigmaUrl: (projectId: string, p: { figmaUrl: string; accessToken: string }) =>
+    post<ProjectDesignResp<DesignSpec>>(`/api/projects/${enc(projectId)}/design/figma-import-url`, p, 45_000),
+  figmaPluginDownloadUrl: () => '/api/figma-plugin/download',
   projectDesignRefUrl: (projectId: string, filename: string) => `/api/projects/${enc(projectId)}/design-refs/${enc(filename)}`,
 
   designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean) =>

@@ -9,7 +9,8 @@ import type { QualityScorecard } from '../quality-gate.js';
 import { parsePrdUxExpansionSections } from '../runners/cli-runner.js';
 import type { RuntimeVerificationReport } from '../runtime-verifier.js';
 import { redactSecrets } from '../security.js';
-import type { GateReviewDigest, RunDetail, TaskSlice } from '../types.js';
+import type { GateReviewDigest, RunDetail } from '../types.js';
+import { loadNormalizedTaskSlicesOptional } from './task-slices.js';
 import { readJsonFileSafe } from './types.js';
 
 export function buildGateReviewDigest(
@@ -33,7 +34,7 @@ export function buildGateReviewDigest(
   const clip = (s: string | null, max: number) => (s ? (s.length > max ? `${s.slice(0, max).trim()}…` : s) : null);
   const fullPrd = readRaw('.pipeline/01-prd.md');
   const uxPlan = parsePrdUxExpansionSections(fullPrd, requirement, targetType);
-  const tasks = readJsonFileSafe<{ tasks?: TaskSlice[] }>(ws, '.pipeline/03-tasks.json')?.tasks ?? [];
+  const tasks = loadNormalizedTaskSlicesOptional(ws);
   const lock = readJsonFileSafe<TestLockManifest>(ws, '.pipeline/test-lock.json');
   const scens = readJsonFileSafe<{ scenarios?: { title?: string; id?: string }[] }>(ws, ACCEPTANCE_SCENARIOS_FILE)?.scenarios ?? [];
   return {

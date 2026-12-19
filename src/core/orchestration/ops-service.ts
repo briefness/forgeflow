@@ -6,6 +6,8 @@ import path from 'node:path';
 import { hasExistingCodebase, loadBrownfieldBaseline } from '../brownfield.js';
 import { executeDeployAdapter } from '../deploy-adapter.js';
 import {
+  capturePrototypeToFigmaScene,
+  fetchFigmaSceneFromUrl,
   hasDesignPrototype,
   listDesignReferences,
   loadDesignSpec,
@@ -240,6 +242,49 @@ export function updateProjectDesignOp(host: OrchestratorHost, projectId: string,
     hasFigmaSvg: Boolean(readDesignFigmaSvgRaw(project.workspacePath) || canFigma), hasFigmaTokens: canFigma,
     hasDesignTokensCss: Boolean(readDesignTokensCss(project.workspacePath)), designRefs: spec.references,
   };
+}
+
+export async function captureProjectFigmaSceneOp(
+  host: OrchestratorHost,
+  projectId: string,
+  options?: { force?: boolean; includeMobile?: boolean }
+): Promise<{ json: string; svg: string; filename: string; fromCache: boolean }> {
+  const project = host.db.getProject(projectId);
+  if (!project) throw new Error(`Project not found: ${projectId}`);
+  const slug = project.slug || projectId.slice(0, 8);
+  const captured = await capturePrototypeToFigmaScene(project.workspacePath, project.name, options);
+  if (!captured) throw new Error('当前项目尚无交互原型或未检测到无头 Chrome，无法执行 1:1 渲染捕获');
+  return {
+    json: JSON.stringify(captured.bundle),
+    svg: captured.svg,
+    filename: `forgeflow-${slug}.figma-scene.json`,
+    fromCache: captured.fromCache,
+  };
+}
+
+export async function importFigmaUrlToProjectOp(
+  host: OrchestratorHost,
+  projectId: string,
+  params: { figmaUrl: string; accessToken: string },
+  actor = 'human-operator'
+) {
+  const project = host.db.getProject(projectId);
+  if (!project) throw new Error(`Project not found: ${projectId}`);
+  const bundle = await fetchFigmaSceneFromUrl({
+    figmaUrl: params.figmaUrl,
+    accessToken: params.accessToken,
+    projectName: project.name,
+  });
+  return updateProjectDesignOp(
+    host,
+    projectId,
+    {
+      figmaSceneJson: JSON.stringify(bundle),
+      designMode: 'imported',
+      referenceKind: 'exact-mockup',
+    },
+    actor
+  );
 }
 
 export function readProjectDesignArtifactOp(

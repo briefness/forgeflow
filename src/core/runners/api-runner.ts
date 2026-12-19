@@ -7,6 +7,7 @@ import type {
 import { buildStagePrompt } from './cli-runner.js';
 import { runToolUseCodingLoop } from './tool-agent-loop.js';
 import { extractFocusedFailureLog } from '../anti-loop.js';
+import { inspectMissingStageDeliverables, salvagePlainMarkdownReportForStage } from '../orchestration/stage-contracts.js';
 import { applySearchReplacePatches, type FilePatchOperation } from '../repo-map.js';
 import { assertSafeWorkspaceRelativeWrite, redactSecrets } from '../security.js';
 import {
@@ -60,12 +61,30 @@ const SYSTEM_PROMPT = [
 
 const normRel = (p: string) => path.normalize(p).replace(/^(\.\.[/\\])+/, '').replace(/\\/g, '/').replace(/^\.\//, '');
 
-function describeObjective(ctx: AgentTaskContext): string {
+function computeLineDelta(prev: string, next: string): { added: number; removed: number } {
+  const counts = new Map<string, number>();
+  for (const line of prev.split(/\r?\n/)) counts.set(line, (counts.get(line) ?? 0) + 1);
+  let added = 0;
+  for (const line of next.split(/\r?\n/)) {
+    const c = counts.get(line) ?? 0;
+    if (c > 0) counts.set(line, c - 1);
+    else added++;
+  }
+  let removed = 0;
+  for (const c of counts.values()) removed += c;
+  return { added, removed };
+}
+
+export function describeObjective(ctx: AgentTaskContext): string {
+  if (ctx.role === 'code-reviewer') return '执行独立对抗式代码审查（排查越权、注入、竞态与架构死角）';
   if (ctx.stageId === 'S1_PRD_STACK') return '拆解用户需求、补全交互体验闭环并制定技术栈选型 (.pipeline/01-prd.md)';
   if (ctx.stageId === 'S2_ARCH_DB') {
-    return ctx.role === 'creative-director'
-      ? '构思定制视觉风格、生成 CSS 设计令牌与可交互 HTML 原型 (.pipeline/design-prototype.html)'
-      : '设计模块化分层架构、缓存/幂等契约与索引数据库 DDL (.pipeline/02-spec.md)';
+    if (ctx.role === 'creative-director') {
+      return ctx.visualCritique
+        ? '根据无头浏览器视觉与交互验收反馈，精准增量修补设计原型 (.pipeline/design-prototype.html)'
+        : '构思定制视觉风格、生成 CSS 设计令牌与可交互 HTML 原型 (.pipeline/design-prototype.html)';
+    }
+    return '设计模块化分层架构、缓存/幂等契约与索引数据库 DDL (.pipeline/02-spec.md)';
   }
   if (ctx.stageId === 'S3_TASKS_TESTS') return '拆解业务开发切片并编写防篡改锁定验收测试与端到端剧本';
   if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
@@ -175,11 +194,15 @@ export class DirectApiAgentRunner implements AgentRunner {
       });
 
     if (ctx.role === 'code-reviewer') {
+      const tRev = Date.now();
+      const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
+      ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${eff.model}（${vendor}）\n`, 'stdout');
       const { text, usage } = await invoke(
         'You are an independent read-only adversarial code reviewer. Output valid JSON only.',
         buildStagePrompt(ctx, { includeWorkspaceSnapshot: false }),
         { jsonMode: true }
       );
+      ctx.onLog?.(`✓ 阶段生成完成（独立对抗式代码审查完毕 · 耗时 ${((Date.now() - tRev) / 1000).toFixed(1)}s · Token ${usage.inputTokens} in / ${usage.outputTokens} out · $${usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
       return { summary: `[${this.config.id}] 独立对抗式代码审查完成`, filesWritten: [], rawOutput: redactSecrets(text).slice(0, 8000), usage };
     }
 
@@ -204,6 +227,10 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     let rawText = '';
     let usage: AgentUsageMetrics = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    let preUsage: AgentUsageMetrics = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    const preWrittenFiles: string[] = [];
+    const preSkippedReadonly: string[] = [];
+    let missingAfterToolLoop: string[] = [];
     let reusedToolText = false;
 
     const enableToolLoop =
@@ -213,22 +240,38 @@ export class DirectApiAgentRunner implements AgentRunner {
       ['fullstack-coder', 'repair-engineer', 'qa-engineer'].includes(ctx.role);
 
     if (enableToolLoop) {
-      ctx.onLog?.('🛠 启动多轮 Tool-Use Coding Agent 模式（read_file / search_code / edit_file / write_file / run_check）\n', 'stdout');
+      // Seed compact core specs & DOM anchors (~42KB) so tool-use agents write deliverables in 2-4 turns instead of burning turns reading specs
+      const toolUserPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: 'compact' });
+      ctx.onLog?.('🛠 启动多轮 Tool-Use Coding Agent 模式（已预载核心契约，按需读取源码与自检）\n', 'stdout');
       try {
         const tr = await runToolUseCodingLoop({
           protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama', apiKey, baseUrl: eff.baseUrl, model: eff.model,
-          systemPrompt: SYSTEM_PROMPT, userPrompt, workspacePath: ctx.workspacePath, lockedFiles: lockedSet, reasoningEffort,
+          systemPrompt: '', userPrompt: toolUserPrompt, workspacePath: ctx.workspacePath, lockedFiles: lockedSet, reasoningEffort,
+          checkMissingDeliverables: () => inspectMissingStageDeliverables(ctx),
           signal: ctx.signal, onLog: ctx.onLog, label: this.config.id,
         });
+        preUsage = addUsage(preUsage, tr.usage);
+        for (const fw of tr.filesWritten) if (!preWrittenFiles.includes(fw)) preWrittenFiles.push(fw);
+        for (const sr of tr.skippedReadonlyFiles) if (!preSkippedReadonly.includes(sr)) preSkippedReadonly.push(sr);
+
         if (tr.completed && tr.filesWritten.length > 0) {
+          ctx.onLog?.(`✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${tr.turnsUsed} 轮工具协作 · Token ${tr.usage.inputTokens} in / ${tr.usage.outputTokens} out · $${tr.usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
           return {
             summary: `[${this.config.id} · Tool-Loop ${tr.turnsUsed}轮] ${tr.summary}`, rootCause: tr.rootCause,
             filesWritten: tr.filesWritten, skippedReadonlyFiles: tr.skippedReadonlyFiles.length ? tr.skippedReadonlyFiles : undefined,
             rawOutput: tr.rawOutput.slice(0, 8000), usage: tr.usage,
           };
         }
-        if (tr.turnsUsed >= 1 && tr.rawOutput.trim()) { rawText = tr.rawOutput; usage = tr.usage; reusedToolText = true; }
-        else ctx.onLog?.('ⓘ 端点未支持原生 tools，自动无缝回退单轮结构化文件生成模式...\n', 'stdout');
+        if (!tr.completed && tr.missingDeliverables?.length && tr.filesWritten.length > 0) {
+          missingAfterToolLoop = tr.missingDeliverables;
+          ctx.onLog?.(`⚠ Tool-Use 轮次耗尽，尚缺产物 [${tr.missingDeliverables.join(', ')}]，自动切换单轮补齐模式完成剩余文件...\n`, 'stdout');
+        } else if (tr.turnsUsed >= 1 && tr.rawOutput.trim() && tr.filesWritten.length === 0) {
+          rawText = tr.rawOutput;
+          usage = preUsage;
+          reusedToolText = true;
+        } else {
+          ctx.onLog?.('ⓘ 端点未支持原生 tools，自动无缝回退单轮结构化文件生成模式...\n', 'stdout');
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         if (msg === 'RUN_CANCELLED') throw e;
@@ -237,9 +280,16 @@ export class DirectApiAgentRunner implements AgentRunner {
     }
 
     if (!reusedToolText) {
-      const r = await invoke(SYSTEM_PROMPT, userPrompt, { reasoningEffort });
+      const effectiveSinglePrompt = missingAfterToolLoop.length > 0
+        ? [
+            buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }),
+            '',
+            `[SYSTEM TARGETED COMPLETION]: Earlier tool turns already wrote [${preWrittenFiles.join(', ')}]. Output ONLY the remaining missing required deliverable file(s) right now using <<<FILE: path>>>...<<<END_FILE>>> blocks: ${missingAfterToolLoop.join(', ')}`,
+          ].join('\n')
+        : userPrompt;
+      const r = await invoke(SYSTEM_PROMPT, effectiveSinglePrompt, { reasoningEffort });
       rawText = r.text;
-      usage = r.usage;
+      usage = addUsage(preUsage, r.usage);
     }
 
     let parsed: StructuredFileResponse | null = null;
@@ -255,25 +305,40 @@ export class DirectApiAgentRunner implements AgentRunner {
       firstErr = e instanceof Error ? e : new Error(String(e));
     }
 
+    if (!parsed && firstErr) {
+      const salvagedDoc = salvagePlainMarkdownReportForStage(ctx.stageId, ctx.role, rawText);
+      if (salvagedDoc) {
+        ctx.onLog?.(`ⓘ 已自动识别并封装纯 Markdown 报告产物：${salvagedDoc.path}\n`, 'stdout');
+        parsed = { summary: `Generated ${salvagedDoc.path}`, files: [salvagedDoc], patches: [] };
+      }
+    }
+
     if (!parsed) {
       ctx.onLog?.('⚠ 模型首轮输出包含工具调用标签或空文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n', 'stderr');
       const corr = [
-        userPrompt, '',
+        missingAfterToolLoop.length > 0 ? buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }) : userPrompt, '',
         `[SYSTEM AUTO-CORRECTION]: Previous output could not be applied (${firstErr?.message.slice(0, 180) ?? 'no editable files/patches'}).`,
+        missingAfterToolLoop.length > 0 ? `Required missing file(s): ${missingAfterToolLoop.join(', ')}.` : '',
         `NO tool runtime exists and empty <<<FILE>>> blocks are invalid.${lockedSet.size ? ` Do NOT output locked files (${[...lockedSet].join(', ')}).` : ''}`,
         'Output complete runnable files right now using SUMMARY: ... and <<<FILE: path>>>...<<<END_FILE>>>.',
-      ].join('\n');
+      ].filter(Boolean).join('\n');
       const retry = await invoke(SYSTEM_PROMPT, corr, { reasoningEffort });
       rawText = retry.text;
       usage = addUsage(usage, retry.usage);
-      parsed = filterLocked(parseStructuredJson(rawText), true);
+      try {
+        parsed = filterLocked(parseStructuredJson(rawText), true);
+      } catch (e) {
+        const salvagedRetry = salvagePlainMarkdownReportForStage(ctx.stageId, ctx.role, rawText);
+        if (salvagedRetry) parsed = { summary: `Generated ${salvagedRetry.path}`, files: [salvagedRetry], patches: [] };
+        else throw e;
+      }
       if (!parsed.files.length && !parsed.patches.length) {
         throw new Error(`模型纠偏后仍未产出可写源码文件（可能仅尝试修改了锁定的验收测试文件：${[...lockedSet].join(', ')}）`);
       }
     }
 
     const written: string[] = [];
-    const skippedReadonly: string[] = [];
+    const skippedReadonly: string[] = [...preSkippedReadonly];
     const fullSet = new Set(parsed.files.map((f) => normRel(f.path)));
     const patches = parsed.patches.filter((p) => {
       const rel = normRel(p.path);
@@ -306,16 +371,25 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
       const err = validateFileWriteIntegrity(ctx.workspacePath, normalized, file.content);
       if (err) throw new Error(err);
+      const existed = fs.existsSync(absPath);
+      const prevContent = existed ? fs.readFileSync(absPath, 'utf8') : null;
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, file.content, 'utf8');
-      ctx.onLog?.(`✓ 已写入文件：${normalized}（${file.content.split(/\r?\n/).length} 行 · ${(Buffer.byteLength(file.content, 'utf8') / 1024).toFixed(1)} KB）\n`, 'stdout');
+      const lineCount = file.content.split(/\r?\n/).length;
+      const kb = (Buffer.byteLength(file.content, 'utf8') / 1024).toFixed(1);
+      if (prevContent !== null) {
+        const d = computeLineDelta(prevContent, file.content);
+        ctx.onLog?.(`✎ 已修改文件：${normalized}（+${d.added} / -${d.removed} 行 · 共 ${lineCount} 行 · ${kb} KB）\n`, 'stdout');
+      } else {
+        ctx.onLog?.(`✓ 已新建文件：${normalized}（${lineCount} 行 · ${kb} KB）\n`, 'stdout');
+      }
       if (!written.includes(normalized)) written.push(normalized);
     }
 
     ctx.onLog?.(`✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · Token ${usage.inputTokens} in / ${usage.outputTokens} out · $${usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
     return {
       summary: parsed.summary || `[${this.config.id}] 完成 ${ctx.stageId}`, rootCause: parsed.rootCause,
-      filesWritten: written, skippedReadonlyFiles: skippedReadonly.length ? skippedReadonly : undefined,
+      filesWritten: [...new Set([...preWrittenFiles, ...written])], skippedReadonlyFiles: skippedReadonly.length ? skippedReadonly : undefined,
       rawOutput: redactSecrets(rawText).slice(0, 8000), usage,
     };
   }
@@ -332,8 +406,10 @@ export class DirectApiAgentRunner implements AgentRunner {
     const failed: { patch: FilePatchOperation; errorMessage: string }[] = [];
     for (const p of patches) {
       try {
+        const added = p.edits.reduce((n, e) => n + e.replace.split(/\r?\n/).length, 0);
+        const removed = p.edits.reduce((n, e) => n + e.search.split(/\r?\n/).length, 0);
         for (const done of applySearchReplacePatches(ctx.workspacePath, [p], lockedSet)) {
-          ctx.onLog?.(`✎ 已应用增量补丁：${done}\n`, 'stdout');
+          ctx.onLog?.(`✎ 已应用增量补丁：${done}（+${added} / -${removed} 行 · ${p.edits.length} 处修改）\n`, 'stdout');
           if (!written.includes(done)) written.push(done);
         }
       } catch (err) {

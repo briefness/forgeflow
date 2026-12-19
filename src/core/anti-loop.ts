@@ -217,12 +217,11 @@ export const isLikelyTransientFlake = (err: string): boolean =>
   /\b(EADDRINUSE|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up)\b/i.test(err);
 
 export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): string {
-  const lines = rawError.split(/\r?\n/).map((l) => l.trim()).filter((l) =>
-    l && !/^(?:TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b)/i.test(l)
-  );
+  const noiseLineRe = /^(?:TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|duration_ms:\s*[\d.]+|type:\s*'(?:test|suite)'|failureType:\s*|location:\s*|stack:\s*\|?-?$|error:\s*\|-?$|'[/*\s]|"\s*\+|\.\.\.\s+\d+\s+more characters)/i;
+  const lines = rawError.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !noiseLineRe.test(l));
   if (!lines.length) return rawError.replace(/\s+/g, ' ').trim().slice(0, maxChars);
   const idx = lines.findIndex((l) => /^(?:not ok \d+\b|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|Error:|\[[A-Z0-9_-]+\])/i.test(l));
-  const start = idx > 0 ? Math.max(0, idx - 1) : 0;
+  const start = idx > 0 && !lines[idx - 1]!.startsWith('# Subtest:') ? Math.max(0, idx - 1) : Math.max(0, idx);
   return lines.slice(start, start + 8).join(' | ').slice(0, maxChars);
 }
 

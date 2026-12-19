@@ -125,7 +125,7 @@ export async function fetchWithRetry(
         Number.isFinite(ra) && ra > 0
           ? Math.min(15_000, ra * 1000)
           : Math.min(15_000, baseDelayMs * 2 ** attempt + Math.floor(Math.random() * 120));
-      options?.onLog?.(`[${label}] HTTP ${res.status} rate-limit/transient error — retrying (${attempt + 1}/${maxRetries}) in ${backoff}ms...\n`, 'stderr');
+      options?.onLog?.(`↻ 模型接口临时繁忙 (HTTP ${res.status})，约 ${(backoff / 1000).toFixed(1)}s 后自动重试 (${attempt + 1}/${maxRetries})…\n`, 'stdout');
       await waitWithSignal(backoff, options?.signal);
     } catch (err) {
       clearTimeout(connectTimer);
@@ -138,7 +138,7 @@ export async function fetchWithRetry(
             : new Error(String(err));
       if (attempt === maxRetries) throw lastError;
       const backoff = Math.min(15_000, baseDelayMs * 2 ** attempt + Math.floor(Math.random() * 120));
-      options?.onLog?.(`[${label}] Network/timeout error (${redactSecrets(lastError.message)}) — retrying (${attempt + 1}/${maxRetries}) in ${backoff}ms...\n`, 'stderr');
+      options?.onLog?.(`↻ 网络连接短暂波动 (${redactSecrets(lastError.message).slice(0, 80)})，约 ${(backoff / 1000).toFixed(1)}s 后自动重连 (${attempt + 1}/${maxRetries})…\n`, 'stdout');
       await waitWithSignal(backoff, options?.signal);
     }
   }
@@ -240,6 +240,13 @@ export async function probeOllamaModels(rawBaseUrl?: string | null): Promise<{
   }
 }
 
+function trimAtNaturalBoundary(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const slice = text.slice(0, maxLen);
+  const cut = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('，'), slice.lastIndexOf('、'), slice.lastIndexOf('；'), slice.lastIndexOf(','), slice.lastIndexOf(';'));
+  return `${(cut > maxLen * 0.65 ? slice.slice(0, cut) : slice).trimEnd()}…`;
+}
+
 function cleanReasoningSentence(raw: string): string | null {
   const clean = raw
     .replace(/<\/?think>/gi, '')
@@ -249,9 +256,10 @@ function cleanReasoningSentence(raw: string): string | null {
     .replace(/\s+/g, ' ')
     .trim();
   if (clean.length < 10 || /^(?:```|<<<|<<<<<<<|=======|>>>>>>>|\{|\[|\}|\]|\/\/|\/\*)/.test(clean)) return null;
+  if (clean.length < 52 && /^(?:we\s+need(?:\s+need)?|i\s+need|i\s+will|let'?s)\s+(?:to\s+)?(?:output|produce|write|generate|draft|audit|review)\b/i.test(clean) && !/\/|\.[A-Za-z0-9]/.test(clean)) return null;
   if (/^(?:import|export|const|let|var|function|return|CREATE\s+TABLE|INSERT\s+INTO|SELECT\s+)\b/i.test(clean)) return null;
   if (/^<(?:seed:tool_call|tool_call|function|parameter|div|span|main|html|head|body|script|style)\b/i.test(clean)) return null;
-  return clean.length > 130 ? `${clean.slice(0, 128)}…` : clean;
+  return trimAtNaturalBoundary(clean, 260);
 }
 
 export class LiveStreamLogBuffer {
@@ -259,6 +267,9 @@ export class LiveStreamLogBuffer {
   private carry = '';
   private inThink = false;
   private win = '';
+  private activeFile: string | null = null;
+  private activeFileLines = 0;
+  private lastProgressLines = 0;
   private loggedSummary = false;
   private loggedRc = false;
   private readonly thoughts = new Set<string>();
@@ -273,7 +284,7 @@ export class LiveStreamLogBuffer {
     if (!c || this.thoughts.has(c)) return;
     const now = Date.now();
     const fm = c.match(/\b(?:src|public|tests|migrations|app|backend|\.pipeline)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+\b/)?.[0];
-    if (!force && this.thoughts.size > 0 && !(fm && !this.thoughtFiles.has(fm)) && now - this.lastThoughtMs < 3500) return;
+    if (!force && this.thoughts.size > 0 && !(fm && !this.thoughtFiles.has(fm)) && now - this.lastThoughtMs < 2200) return;
     this.thoughts.add(c);
     if (fm) this.thoughtFiles.add(fm);
     this.lastThoughtMs = now;
@@ -288,7 +299,7 @@ export class LiveStreamLogBuffer {
       this.emitThought(this.carry.slice(0, m.index));
       this.carry = this.carry.slice(m.index + m[0].length);
     }
-    if (this.carry.length > 260) {
+    if (this.carry.length > 380) {
       this.emitThought(this.carry);
       this.carry = '';
     }
@@ -326,36 +337,56 @@ export class LiveStreamLogBuffer {
     } else {
       this.win = comb;
     }
+    const isValidSummaryField = (v: string) =>
+      v.length >= 2 && !/^(?:<<<|<<<<<<<|---|none|n\/a|null|nil|无|暂无|not\s+applicable)\b/i.test(v);
     if (!this.loggedSummary) {
       const s =
-        this.win.match(/(?:^|\n)\s*SUMMARY:\s*([^\r\n]+)\r?\n/i)?.[1]?.trim() ??
+        this.win.match(/(?:^|\n)[ \t]*SUMMARY:[ \t]*([^\r\n]+)\r?\n/i)?.[1]?.trim() ??
         this.win.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)+)"/)?.[1]?.trim();
-      if (s) {
+      if (s && isValidSummaryField(s)) {
         this.loggedSummary = true;
         this.onLog?.(`📋 方案摘要：${redactSecrets(s).slice(0, 220)}\n`, 'stdout');
       }
     }
     if (!this.loggedRc) {
-      const rc = this.win.match(/(?:^|\n)\s*ROOT_CAUSE:\s*([^\r\n]+)\r?\n/i)?.[1]?.trim();
-      if (rc) {
+      const rc = this.win.match(/(?:^|\n)[ \t]*ROOT_CAUSE:[ \t]*([^\r\n]+)\r?\n/i)?.[1]?.trim();
+      if (rc && isValidSummaryField(rc)) {
         this.loggedRc = true;
         this.onLog?.(`🔍 根因诊断：${redactSecrets(rc).slice(0, 220)}\n`, 'stdout');
       }
     }
-    const logFile = (fp: string, icon: string, verb: string) => {
+    const logFile = (fp: string, icon: string, verb: string, trackLines = false) => {
       if (fp && !this.files.has(fp)) {
         this.files.add(fp);
+        if (trackLines) {
+          this.activeFile = fp;
+          this.activeFileLines = 0;
+          this.lastProgressLines = 0;
+        }
         this.onLog?.(`${icon} ${verb}：${fp}\n`, 'stdout');
       }
     };
     for (const m of this.win.matchAll(/<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>/gi)) {
-      logFile((m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim(), '📄', '正在编写文件');
+      logFile((m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim(), '📄', '正在编写文件', true);
     }
     for (const m of this.win.matchAll(/(?:^|\r?\n)[ \t]*(?:FILE:\s*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?[ \t]*\r?\n<<<<<<< SEARCH/g)) {
       logFile((m[1] ?? '').trim(), '✎', '正在生成增量补丁');
     }
     for (const m of this.win.matchAll(/"path"\s*:\s*"([^"\r\n]+)"/g)) {
       logFile((m[1] ?? '').trim(), '📄', '正在编写文件');
+    }
+    if (this.activeFile) {
+      const endIdx = text.search(/<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>/i);
+      const bodyChunk = endIdx >= 0 ? text.slice(0, endIdx) : text;
+      const nlCount = (bodyChunk.match(/\n/g) ?? []).length;
+      if (nlCount > 0) {
+        this.activeFileLines += nlCount;
+        if (this.activeFileLines - this.lastProgressLines >= 150) {
+          this.lastProgressLines = this.activeFileLines;
+          this.onLog?.(`📄 编写进度：${this.activeFile}（已生成 ${this.activeFileLines} 行）\n`, 'stdout');
+        }
+      }
+      if (endIdx >= 0) this.activeFile = null;
     }
   }
 

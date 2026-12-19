@@ -7,7 +7,8 @@ export function buildMotionKitCss(): string {
 @layer ff-kit {
 :root { --ff-spot-color: rgba(94, 234, 212, 0.16); --ff-spot-border: rgba(94, 234, 212, 0.44); --ff-beam-color: var(--ff-color-primary, #2dd4bf); }
 
-html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible) { opacity: 0; transform: translate3d(0, 16px, 0); }
+html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible),
+html.motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible) { opacity: 0; transform: translate3d(0, 16px, 0); }
 [data-ff-reveal] {
   transition: opacity var(--ff-duration-slow, 340ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)), transform var(--ff-duration-slow, 340ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
   transition-delay: calc(var(--ff-stagger-idx, 0) * 45ms);
@@ -114,9 +115,16 @@ html [data-ff-text-reveal].is-revealed, html [data-ff-text-reveal].in, html [dat
 }
 
 [data-ff-scroll-progress] {
-  position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 90; pointer-events: none;
+  display: block; position: fixed; top: 0; left: 0; right: 0; height: 2px; max-height: 6px; z-index: 120; pointer-events: none;
   transform-origin: 0 50%; transform: scaleX(var(--ff-scroll-p, 0));
   background: linear-gradient(90deg, var(--ff-color-primary, #2dd4bf), var(--ff-color-accent, #38bdf8));
+}
+:is(header, nav) > [data-ff-scroll-progress] {
+  position: absolute; top: auto; bottom: 0; left: 0; right: 0; height: 2px; max-height: 6px; z-index: 2;
+}
+:is(header, nav) * [data-ff-scroll-progress],
+:is([class*="progress"], [class*="track"]) > [data-ff-scroll-progress] {
+  position: static; top: auto; left: auto; right: auto; bottom: auto; width: 100%; height: 100%; max-height: 6px; z-index: auto;
 }
 [data-ff-parallax] { transform: translate3d(0, var(--ff-parallax-y, 0px), 0); }
 
@@ -149,7 +157,7 @@ body, main, section, article, header, footer, #app, #top { mask-image: none !imp
 .ff-3d-stage canvas[data-ff-webgl], .ff-3d-stage canvas[data-ff-globe], .ff-3d-stage-seamless canvas[data-ff-webgl], .ff-3d-stage-seamless canvas[data-ff-globe] { cursor: grab; touch-action: pan-y; }
 .ff-3d-stage canvas[data-ff-webgl]:active, .ff-3d-stage canvas[data-ff-globe]:active, .ff-3d-stage-seamless canvas[data-ff-webgl]:active, .ff-3d-stage-seamless canvas[data-ff-globe]:active { cursor: grabbing; }
 .ff-3d-stage-seamless { position: relative; isolation: isolate; overflow: visible; background: transparent; border: 0; box-shadow: none; }
-.ff-3d-stage-seamless canvas[data-ff-webgl], .ff-3d-stage-seamless canvas[data-ff-globe] { -webkit-mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); }
+.ff-3d-stage-seamless canvas { -webkit-mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); }
 .ff-3d-ambient-bg { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); }
 .ff-3d-ambient-bg canvas { width: 100%; height: 100%; display: block; pointer-events: none; }
 .ff-3d-card-accent { position: absolute; right: -18px; bottom: -26px; width: min(290px, 66%); height: 220px; z-index: 0; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); }
@@ -157,12 +165,12 @@ body, main, section, article, header, footer, #app, #top { mask-image: none !imp
 .ff-3d-card-accent-interactive { pointer-events: auto; cursor: grab; }
 
 [data-ff-3d-stage] { perspective: 1800px; transform-style: preserve-3d; }
-[data-ff-3d-stage] > .ff-3d-stage-plane, [data-ff-3d-stage] > .ff-window, [data-ff-3d-stage] > :first-child {
+[data-ff-3d-stage] > .ff-3d-stage-plane, [data-ff-3d-stage] > .ff-window, [data-ff-3d-stage]:not(.ff-3d-stage-seamless) > :only-child:not(canvas) {
   transform: rotateX(var(--ff-p3d-rx, 7deg)) rotateY(var(--ff-p3d-ry, 0deg)) scale(var(--ff-p3d-s, 0.975));
   transform-origin: center top; transition: transform 240ms var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 28px 68px -24px rgba(0, 0, 0, 0.38), 0 8px 20px -10px rgba(0, 0, 0, 0.18);
 }
-[data-ff-3d-stage]:hover > :first-child { will-change: transform; }
+[data-ff-3d-stage] > .ff-3d-stage-plane:hover, [data-ff-3d-stage] > .ff-window:hover, [data-ff-3d-stage]:not(.ff-3d-stage-seamless):hover > :only-child:not(canvas) { will-change: transform; }
 [data-ff-3d-card] { position: relative; transform-style: preserve-3d; transform: perspective(1100px) rotateX(var(--ff-c3d-rx, 0deg)) rotateY(var(--ff-c3d-ry, 0deg)); transition: transform 220ms var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1)); }
 [data-ff-3d-card]:hover { will-change: transform; }
 [data-ff-3d-card]::after {
@@ -231,9 +239,14 @@ html.ff-motion-ready [data-ff-curtain]:not(.is-revealed) { clip-path: inset(12% 
 [data-ff-curtain] { transition: clip-path 720ms cubic-bezier(0.16, 1, 0.3, 1), opacity 540ms cubic-bezier(0.16, 1, 0.3, 1), transform 720ms cubic-bezier(0.16, 1, 0.3, 1); }
 html [data-ff-curtain].is-revealed { clip-path: inset(0 0 0 0 round var(--ff-curtain-r, 16px)) !important; opacity: 1 !important; transform: translate3d(0, 0, 0) scale(1) !important; }
 .ff-scrub-seg { opacity: var(--ff-seg-o, 1); transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1); }
-html.ff-motion-ready [data-ff-svg-draw]:not(.is-revealed) [data-ff-draw-len] { stroke-dashoffset: var(--ff-draw-len); }
-[data-ff-svg-draw] [data-ff-draw-len] { transition: stroke-dashoffset 960ms cubic-bezier(0.22, 1, 0.36, 1); transition-delay: calc(var(--ff-draw-idx, 0) * 90ms); }
-html [data-ff-svg-draw].is-revealed [data-ff-draw-len] { stroke-dashoffset: 0 !important; }
+html.ff-motion-ready [data-ff-svg-draw]:not(.is-revealed) [data-ff-draw-len],
+html.motion-ready [data-ff-svg-draw]:not(.is-revealed) [data-ff-draw-len],
+html.ff-motion-ready [data-ff-svg-draw][data-ff-draw-len]:not(.is-revealed),
+html.motion-ready [data-ff-svg-draw][data-ff-draw-len]:not(.is-revealed) { stroke-dashoffset: var(--ff-draw-len); }
+[data-ff-svg-draw] [data-ff-draw-len],
+[data-ff-svg-draw][data-ff-draw-len] { transition: stroke-dashoffset 960ms cubic-bezier(0.22, 1, 0.36, 1); transition-delay: calc(var(--ff-draw-idx, 0) * 90ms); }
+html [data-ff-svg-draw].is-revealed [data-ff-draw-len],
+html [data-ff-svg-draw][data-ff-draw-len].is-revealed { stroke-dashoffset: 0 !important; }
 [data-ff-dock] { display: inline-flex; align-items: flex-end; gap: 8px; }
 [data-ff-dock-item] { transform: translate3d(0, var(--ff-dock-y, 0px), 0) scale(var(--ff-dock-scale, 1)); transform-origin: bottom center; transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
 [data-ff-dock]:hover [data-ff-dock-item] { will-change: transform; }
@@ -246,8 +259,8 @@ html [data-ff-svg-draw].is-revealed [data-ff-draw-len] { stroke-dashoffset: 0 !i
     opacity: 1 !important; transform: none !important; filter: none !important; clip-path: none !important; transition: none !important;
   }
   .ff-scrub-seg { opacity: 1 !important; transition: none !important; }
-  [data-ff-svg-draw] [data-ff-draw-len] { stroke-dashoffset: 0 !important; transition: none !important; }
-  [data-ff-scroll-scale], [data-ff-scroll-scale] [data-ff-scroll-media], [data-ff-3d-stage] > :first-child,
+  [data-ff-svg-draw] [data-ff-draw-len], [data-ff-svg-draw][data-ff-draw-len] { stroke-dashoffset: 0 !important; transition: none !important; }
+  [data-ff-scroll-scale], [data-ff-scroll-scale] [data-ff-scroll-media], [data-ff-3d-stage] > .ff-3d-stage-plane, [data-ff-3d-stage] > .ff-window, [data-ff-3d-stage]:not(.ff-3d-stage-seamless) > :only-child:not(canvas),
   [data-ff-3d-card], [data-ff-3d-card]::after, [data-ff-3d-card] [data-ff-3d-layer], [data-ff-dock-item],
   [data-ff-spotlight], [data-ff-spotlight]::before, [data-ff-glow-border]::after, [data-ff-beam]::before,
   [data-ff-magnetic], [data-ff-marquee-track], [data-ff-shimmer], [data-ff-parallax], .ff-pressable, [data-ff-tabs] > .ff-tab-indicator {

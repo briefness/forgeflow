@@ -7,7 +7,8 @@ import { getTerminalProfileSpec, inferTerminalFormFactor, type TerminalFormFacto
 
 export type FrontendFrameworkId =
   | 'auto' | 'vanilla-esm' | 'vue3-vite' | 'react-vite' | 'nextjs-app' | 'astro-islands' | 'svelte-kit'
-  | 'expo-rn' | 'taro-miniprogram' | 'uniapp-miniprogram' | 'flutter-mobile' | 'ios-swiftui' | 'android-compose' | 'none';
+  | 'expo-rn' | 'capacitor-hybrid' | 'taro-miniprogram' | 'uniapp-miniprogram' | 'flutter-mobile'
+  | 'ios-swiftui' | 'android-compose' | 'electron-desktop' | 'tauri-desktop' | 'none';
 
 export type BackendFrameworkId =
   | 'auto' | 'static-mock' | 'node-native' | 'hono-ts' | 'fastify-ts' | 'express-ts' | 'nestjs-ts' | 'python-fastapi' | 'go-gin';
@@ -107,6 +108,15 @@ export const FRONTEND_FRAMEWORKS = mkFw<Exclude<FrontendFrameworkId, 'auto'>>([
   ['expo-rn', 'Expo (React Native) + TypeScript', 'Expo RN', 'iOS / Android 跨端原生体验与统一导航手势', '移动端 App（iOS / Android）', /\bexpo\b|react\s*native|移动端|\bios\b|\bandroid\b|手机\s*app/i,
     '`app/src/domain/`、`app/src/api-client.ts`、`app/src/state.ts`、`app/src/components/`、`app/src/screens/`',
     '统一 44pt 触控热区与 SafeArea 适配，长列表虚拟化，网络请求与离线状态通过独立适配器隔离，敏感凭据走 SecureStore'],
+  ['capacitor-hybrid', 'Capacitor Hybrid (WebView 混合开发 App)', 'Capacitor Hybrid', 'Web 应用原生容器化、受控 JSBridge 白名单与双端安全区适配', 'H5 转原生、内容/活动混合开发 App', /\bcapacitor\b|\bcordova\b|hybrid\s*混合|混合开发\s*app|jsbridge/i,
+    '`capacitor.config.ts`、`src/bridge/native-bridge.ts`、`src/domain/`、`src/ui/`',
+    '严禁 `allowNavigation: ["*"]` 与无 origin 校验的 `postMessage`；配置 `viewport-fit=cover` + `env(safe-area-inset-*)` 与离线兜底页'],
+  ['electron-desktop', 'Electron + TypeScript 桌面客户端', 'Electron 桌面', '跨 macOS / Windows 桌面体验、强隔离沙箱进程模型与受控 IPC 桥接', '重交互桌面工作台、音视频与本地文件工具', /\belectron\b|electron\s*桌面/i,
+    '`electron/main.ts`、`electron/preload.ts`、`src/domain/`、`src/renderer/`',
+    '强制 `nodeIntegration: false` / `contextIsolation: true` / `sandbox: true`，`contextBridge` 仅暴露白名单方法，外链限制 `https:`/`mailto:`'],
+  ['tauri-desktop', 'Tauri v2 (Rust + Web) 轻量桌面客户端', 'Tauri 桌面', '极小安装包、Rust 原生能力与 Capabilities 最小权限安全模型', '高性能轻量桌面工具、开发者客户端', /\btauri\b|桌面客户端|桌面端应用|mac\s*桌面应用|windows\s*桌面客户端/i,
+    '`src-tauri/tauri.conf.json`、`src-tauri/capabilities/`、`src-tauri/src/`、`src/`',
+    '强制非空 CSP 与最小权限 `capabilities/*.json`（禁止通配 Shell/全盘 FS 权限），退出时优雅关闭本地存储'],
   ['taro-miniprogram', 'Taro 4 (React/TS) 小程序（微信 / 支付宝 / 抖音）', 'Taro 小程序', '主包 <=2MB 分包治理、胶囊按钮避让、差量 setData 与多端小程序编译', '微信小程序、支付宝小程序、抖音小程序与多端轻应用', /微信小程序|支付宝小程序|抖音小程序|小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i,
     '`src/app.config.ts`（主包 + `subPackages` + `tabBar`）、`src/domain/`、`src/adapters/wx-request.ts`、`src/pages/`、`src/subpackages/`、`src/components/`',
     '严禁依赖浏览器 DOM/Window API；主包 <=2MB 强制分包与按需注入；顶部导航动态避让微信右上角胶囊；`setData` 仅传最小差量路径'],
@@ -163,13 +173,13 @@ export const DATABASE_CHOICES: readonly { id: Exclude<DatabaseChoiceId, 'auto'>;
 export const UI_LIBRARIES: readonly UiLibraryOptionMeta[] = (
   [
     ['forgeflow-ui', '内置 ForgeFlow UI + Lucide 风格图标库（零依赖开箱即用）', '内置 UI Kit', '受 shadcn/ui、Radix、Lucide、Sonner 启发，离线沙箱 100% 同构可用', '原生 ESM / 快速高保真原型与免构建 Web 应用',
-      ['vanilla-esm', 'astro-islands', 'vue3-vite', 'react-vite', 'nextjs-app', 'svelte-kit'], /内置组件|forgeflow\s*ui|零依赖组件|ui-kit/i, true,
+      ['vanilla-esm', 'astro-islands', 'vue3-vite', 'react-vite', 'nextjs-app', 'svelte-kit', 'capacitor-hybrid', 'electron-desktop', 'tauri-desktop'], /内置组件|forgeflow\s*ui|零依赖组件|ui-kit/i, true,
       '直接复用内置 `/ui-kit.css` + `/ui-kit.js`（`.ff-btn`/`.ff-card`/`.ff-badge`/`.ff-input`/`.ff-table`/`.ff-kpi`/`<i data-ff-icon="shield-check"></i>`/`ForgeFlowUI.toast`/`openOverlay`/`[data-ff-accordion]`），严禁用手写粗糙 SVG 或 Emoji 替代矢量图标'],
     ['shadcn-ui', 'shadcn/ui + Radix Primitives + Tailwind + Lucide', 'shadcn/ui', '开源可复制源码组件标准（v0/Lovable 同款），完全可控且 AI 友好', 'React / Next.js 现代 SaaS、工作台与高定产品',
-      ['react-vite', 'nextjs-app'], /shadcn(?!-vue)|radix\s*ui|lucide-react/i, true,
+      ['react-vite', 'nextjs-app', 'electron-desktop', 'tauri-desktop'], /shadcn(?!-vue)|radix\s*ui|lucide-react/i, true,
       '遵循 shadcn/ui 源码所有权架构：基础原语拆在 `src/components/ui/`，统一绑定 CSS 变量 Tokens 与 Lucide 图标（离线沙箱同时提供 `/ui-kit.css` + `/ui-kit.js` 兜底）'],
     ['shadcn-vue', 'shadcn-vue + Reka UI (Radix Vue) + Tailwind + Lucide', 'shadcn-vue', 'Vue 3 无头无障碍原语 + 完全透明的 Tailwind 组件源码', 'Vue 3 现代应用、设计系统驱动产品',
-      ['vue3-vite'], /shadcn-vue|reka\s*ui|radix-vue/i, true,
+      ['vue3-vite', 'electron-desktop', 'tauri-desktop'], /shadcn-vue|reka\s*ui|radix-vue/i, true,
       '采用 Reka UI 无头无障碍语义 + `src/components/ui/` 可组合 `<script setup>` 原子组件，结合 Design Tokens 统一主题与焦点管理'],
     ['magic-aceternity', 'Magic UI + Aceternity 动效组件体系 + Lucide', 'Magic / Aceternity', '旗舰官网/产品发布页专属 Bento、光束边框、聚光卡片与微交互原语', '品牌官网、AI / Web3 / 开发者工具发布页与交互展厅',
       ['vanilla-esm', 'react-vite', 'nextjs-app', 'vue3-vite', 'astro-islands'], /magic\s*ui|aceternity|motion\s*primitives|framer\s*motion/i, true,
@@ -184,10 +194,10 @@ export const UI_LIBRARIES: readonly UiLibraryOptionMeta[] = (
       ['react-vite', 'nextjs-app'], /ant\s*design|\bantd\b|procomponents/i, true,
       '通过 `ConfigProvider` `theme.token` 注入品牌主色、圆角与字号梯度，杜绝默认蓝紫模板味'],
     ['daisyui', 'DaisyUI + Tailwind CSS（轻量语义组件类）', 'DaisyUI', '纯 CSS 语义类（btn/card/drawer/modal），零额外 JS 运行时负担', '轻量落地页、静态站、Astro / 服务端渲染应用',
-      ['vanilla-esm', 'astro-islands', 'svelte-kit', 'vue3-vite', 'react-vite'], /daisy\s*ui|daisyui/i, true,
+      ['vanilla-esm', 'astro-islands', 'svelte-kit', 'vue3-vite', 'react-vite', 'capacitor-hybrid', 'electron-desktop', 'tauri-desktop'], /daisy\s*ui|daisyui/i, true,
       '通过语义类与自定义 Theme Tokens 构建界面，交互状态优先使用原生 `<dialog>` / `<details>` 保持零冗余 JS'],
     ['none', '不使用 UI 组件库（纯定制手写 CSS Tokens）', '无 UI 库', '100% 定制排版与原子样式，不注入内置 UI 组件样式，最大化视觉自由度', '纯艺术创意网站、极简编辑杂志、纯后端 API 项目',
-      ['vanilla-esm', 'vue3-vite', 'react-vite', 'nextjs-app', 'astro-islands', 'svelte-kit', 'expo-rn', 'none'], /不用\s*ui\s*库|不使用\s*ui\s*库|无\s*ui\s*库|纯手写\s*css|no\s*ui\s*lib/i, false,
+      ['vanilla-esm', 'vue3-vite', 'react-vite', 'nextjs-app', 'astro-islands', 'svelte-kit', 'expo-rn', 'capacitor-hybrid', 'electron-desktop', 'tauri-desktop', 'none'], /不用\s*ui\s*库|不使用\s*ui\s*库|无\s*ui\s*库|纯手写\s*css|no\s*ui\s*lib/i, false,
       '不引入通用 UI 组件库，所有布局、卡片、按钮与图标均按 DESIGN.md 与 `.pipeline/design-tokens.css` 100% 定制手写'],
   ] as const
 ).map(([id, name, shortName, tagline, bestFor, compatibleFrontends, keywords, usesBuiltinUiKit, componentGuideline]) => ({
@@ -222,7 +232,7 @@ const VALID_SETS = {
 };
 
 const MOBILE_OR_NONE_FE = new Set<string>([
-  'none', 'expo-rn', 'taro-miniprogram', 'uniapp-miniprogram', 'flutter-mobile', 'ios-swiftui', 'android-compose',
+  'none', 'expo-rn', 'capacitor-hybrid', 'taro-miniprogram', 'uniapp-miniprogram', 'flutter-mobile', 'ios-swiftui', 'android-compose',
 ]);
 
 export function normalizeStackPreferences(raw?: StackPreferences | null): StackPreferences | null {
@@ -257,14 +267,17 @@ export function resolveFrameworkPlan(params: {
   const feExplicit = preferences?.frontendFramework && preferences.frontendFramework !== 'auto' ? preferences.frontendFramework : null;
   const feId: Exclude<FrontendFrameworkId, 'auto'> = feExplicit ?? (
     targetType === 'api' ? 'none'
-      : targetType === 'mobile'
-        ? (/uni-?app|uniapp/i.test(lower) ? 'uniapp-miniprogram'
-          : /小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i.test(lower) ? 'taro-miniprogram'
-          : /\bflutter\b|\bdart\b/i.test(lower) ? 'flutter-mobile'
-          : /原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i.test(lower) ? 'ios-swiftui'
-          : /原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i.test(lower) ? 'android-compose'
-          : 'expo-rn')
-        : (FRONTEND_FRAMEWORKS.find((f) => !MOBILE_OR_NONE_FE.has(f.id) && f.keywords?.test(lower))?.id ?? 'vanilla-esm')
+      : targetType === 'desktop'
+        ? (/\btauri\b|\brust\b/i.test(lower) ? 'tauri-desktop' : 'electron-desktop')
+        : targetType === 'mobile'
+          ? (/uni-?app|uniapp/i.test(lower) ? 'uniapp-miniprogram'
+            : /小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i.test(lower) ? 'taro-miniprogram'
+            : /\bcapacitor\b|\bcordova\b|混合开发|hybrid\s*app|jsbridge/i.test(lower) ? 'capacitor-hybrid'
+            : /\bflutter\b|\bdart\b/i.test(lower) ? 'flutter-mobile'
+            : /原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i.test(lower) ? 'ios-swiftui'
+            : /原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i.test(lower) ? 'android-compose'
+            : 'expo-rn')
+          : (FRONTEND_FRAMEWORKS.find((f) => !MOBILE_OR_NONE_FE.has(f.id) && f.keywords?.test(lower))?.id ?? 'vanilla-esm')
   );
 
   const beExplicit = preferences?.backendFramework && preferences.backendFramework !== 'auto' ? preferences.backendFramework : null;

@@ -12,11 +12,23 @@ import { runAcceptanceScenarios, type ScenarioExecutionResult } from './acceptan
 import { auditIterationArchitectureDrift, type ArchitectureDriftReport } from './iteration-drift.js';
 import { runMobileChecks, type MobileVerificationOptions } from './mobile-verifier.js';
 import { runIncrementalMutationTesting, type MutationTestReport } from './mutation-tester.js';
+import type { StackPreferences } from './profiles/framework-catalog.js';
 import type { TerminalFormFactor } from './profiles/terminal-standards.js';
+import { runFinancialLedgerPack, runRbacIdorPack } from './qa/domain-risk-packs.js';
+import { runFullStackSecurityPack } from './qa/fullstack-security-pack.js';
+import { evaluateRealEnvVerificationScores } from './qa/real-env-scoring.js';
+import { runAdaptiveStressSuite, type ExtendedPerformanceMetrics } from './qa/stress-profiler.js';
+import {
+  runDesktopVerification,
+  runMiniProgramVerification,
+  runMobileAndHybridVerification,
+  runWebExtendedVerification,
+} from './qa/terminal-verifiers.js';
+import { resolveVerificationPlan, type ResolvedVerificationPlan } from './qa/verification-plan.js';
 import { isDockerAvailable, resolveDockerMountPath, type SandboxMode } from './sandbox.js';
 import { buildSafeSubprocessEnv } from './security.js';
 import { runShadowTrafficReplay, runVisualBaselineDiff, type ShadowReplayReport, type VisualRegressionReport } from './shadow-replay.js';
-import type { TargetType } from './types.js';
+import type { TargetType, VerificationPolicyConfig } from './types.js';
 import { runVisualQa, type VisualQaReport } from './visual-qa.js';
 import { runRealWebBrowserChecks } from './web-browser-verifier.js';
 
@@ -28,13 +40,15 @@ export interface PerformanceMetrics { concurrency: number; totalRequests: number
 export interface RuntimeVerificationReport {
   generatedAt: string; passed: boolean; overallScore: number;
   dimensions: { uiContract: { passed: boolean; score: number }; securityDast: { passed: boolean; score: number }; networkResilience: { passed: boolean; score: number }; performanceBaseline: { passed: boolean; score: number } };
-  performance: PerformanceMetrics | null; checks: VerificationCheckItem[]; scenarioResults: ScenarioExecutionResult[];
+  performance: ExtendedPerformanceMetrics | null; checks: VerificationCheckItem[]; scenarioResults: ScenarioExecutionResult[];
   visualQa: VisualQaReport | null; mutationTest?: MutationTestReport | null; shadowReplay?: ShadowReplayReport | null;
   visualDiff?: VisualRegressionReport | null; architectureDrift?: ArchitectureDriftReport | null;
+  verificationPlan?: ResolvedVerificationPlan;
 }
 export interface RuntimeBootOptions { startCommand?: string | null; healthPath?: string | null; sandboxMode?: SandboxMode; dockerImage?: string | null; }
 export interface BootedTargetApp {
   baseUrl: string; port: number; healthPath: string; collectionPath: string; isCustomCommand: boolean;
+  childPid?: number;
   createPayload: (text: string) => Record<string, unknown>; close: () => Promise<void>;
 }
 
@@ -101,7 +115,7 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
       });
     };
     if (!(await waitForHttp(`${baseUrl}${healthPath}`, 15_000, () => exited))) { await close(); return null; }
-    return { baseUrl, port, healthPath, collectionPath: healthPath, isCustomCommand: true, createPayload: (t) => ({ title: t }), close };
+    return { baseUrl, port, healthPath, collectionPath: healthPath, isCustomCommand: true, childPid: child.pid, createPayload: (t) => ({ title: t }), close };
   }
 
   const cand = targetType === 'mobile'
@@ -127,7 +141,7 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
   });
   if (!port) { child.kill('SIGKILL'); fs.rmSync(tmpDb, { force: true }); return null; }
   return {
-    baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, isCustomCommand: false,
+    baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, isCustomCommand: false, childPid: child.pid,
     createPayload: (t) => ({ [cand.field]: t }),
     close: async () => {
       if (child.exitCode === null) {
@@ -169,42 +183,192 @@ export async function runRuntimeVerification(
   options?: {
     mobile?: MobileVerificationOptions; boot?: RuntimeBootOptions; testCommand?: string;
     productionUrl?: string | null; changedFiles?: string[] | null; isBrownfield?: boolean;
-    sandboxMode?: SandboxMode; dockerImage?: string | null; iterationNo?: number; terminalFormFactor?: TerminalFormFactor;
+    sandboxMode?: SandboxMode; dockerImage?: string | null; iterationNo?: number;
+    terminalFormFactor?: TerminalFormFactor; requirement?: string;
+    stackPreferences?: StackPreferences | null; verificationPolicy?: VerificationPolicyConfig | null;
+    skipMutationTest?: boolean;
+    onLog?: (line: string, stream?: 'stdout' | 'stderr') => void;
   }
 ): Promise<RuntimeVerificationReport> {
+  const plan = resolveVerificationPlan(workspacePath, {
+    targetType, terminalFormFactor: options?.terminalFormFactor, requirement: options?.requirement,
+    stackPreferences: options?.stackPreferences, verificationPolicy: options?.verificationPolicy,
+  });
+  const emit = (line: string, stream: 'stdout' | 'stderr' = 'stdout') => options?.onLog?.(line, stream);
+  const dimTag = (d: VerificationDimension) => (d === 'security_dast' ? '安全' : d === 'performance_baseline' ? '性能' : d === 'network_resilience' ? '韧性' : '体验');
   const checks: VerificationCheckItem[] = [], scenarioResults: ScenarioExecutionResult[] = [];
+  const pushCheck = (item: VerificationCheckItem) => {
+    checks.push(item);
+    emit(`${item.passed ? '✓' : '✕'} [${dimTag(item.dimension)}] ${item.title} (${item.durationMs}ms) — ${item.detail.slice(0, 180)}`, item.passed ? 'stdout' : 'stderr');
+  };
+  const pushChecks = (items: VerificationCheckItem[]) => { for (const c of items) pushCheck(c); };
+
+  const activeLabels = plan.packs.filter((p) => p.active).map((p) => p.label).join('、');
+  const skippedLabels = plan.packs.filter((p) => !p.active).map((p) => p.label).join('、');
+  emit(`↳ 自适应验收路由：端形态 ${plan.terminalFormFactor} · 压测档位 ${plan.stressTier.toUpperCase()}（${plan.stressReason}）`);
+  emit(`↳ 本次启用：${activeLabels}${skippedLabels ? ` ｜ 按需跳过：${skippedLabels}` : ''}`);
+
   let visualQa: VisualQaReport | null = null, mutationTest: MutationTestReport | null = null;
   let shadowReplay: ShadowReplayReport | null = null, visualDiff: VisualRegressionReport | null = null;
-  let architectureDrift: ArchitectureDriftReport | null = null, perfMetrics: PerformanceMetrics | null = null;
+  let architectureDrift: ArchitectureDriftReport | null = null, perfMetrics: ExtendedPerformanceMetrics | null = null;
 
   const check = async (dimension: VerificationDimension, id: string, title: string, fn: () => Promise<{ passed: boolean; detail: string }>) => {
     const t0 = performance.now();
-    try { const r = await fn(); checks.push({ dimension, id, title, ...r, durationMs: Number((performance.now() - t0).toFixed(2)) }); }
-    catch (e) { checks.push({ dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: e instanceof Error ? e.message : String(e) }); }
+    try { pushCheck({ dimension, id, title, ...(await fn()), durationMs: Number((performance.now() - t0).toFixed(2)) }); }
+    catch (e) { pushCheck({ dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: e instanceof Error ? e.message : String(e) }); }
   };
 
+  const tBoot = performance.now();
   let app: BootedTargetApp | null = null, bootErr: string | null = null;
   try {
     app = await bootWorkspaceServer(workspacePath, targetType, { ...options?.boot, sandboxMode: options?.sandboxMode ?? options?.boot?.sandboxMode, dockerImage: options?.dockerImage ?? options?.boot?.dockerImage });
   } catch (e) { bootErr = e instanceof Error ? e.message : String(e); }
+  const bootMs = Number((performance.now() - tBoot).toFixed(2));
+
+  const isClientOnlyPack = !app && !bootErr && (
+    plan.activePackIds.includes('terminal-miniprogram')
+    || plan.activePackIds.includes('terminal-desktop')
+    || plan.activePackIds.includes('terminal-hybrid-app')
+    || ['ios-swiftui', 'android-compose', 'flutter-mobile'].includes(plan.frontendFramework)
+  ) && !options?.boot?.startCommand?.trim();
 
   try {
     if (!app) {
-      if (!bootErr && options?.isBrownfield && !options?.boot?.startCommand?.trim()) {
-        const d = '存量仓库未配置自定义起服命令 (appStartCommand)，已跳过动态 HTTP 探针';
-        checks.push(
-          { dimension: 'ui_contract', id: 'BOOT_SERVER_SKIPPED', title: '存量仓库 HTTP 探针（未配置启动命令）', passed: true, durationMs: 0, detail: d },
-          { dimension: 'security_dast', id: 'DAST_SKIPPED_NO_SERVER', title: '动态 DAST 渗透（需配置启动命令）', passed: true, durationMs: 0, detail: d },
-          { dimension: 'network_resilience', id: 'RESILIENCE_SKIPPED_NO_SERVER', title: '弱网与混沌冲击（需配置启动命令）', passed: true, durationMs: 0, detail: d },
-          { dimension: 'performance_baseline', id: 'PERF_SKIPPED_NO_SERVER', title: '并发性能基线（需配置启动命令）', passed: true, durationMs: 0, detail: d }
-        );
+      if (!bootErr && (options?.isBrownfield || isClientOnlyPack) && !options?.boot?.startCommand?.trim()) {
+        const d = isClientOnlyPack ? '纯客户端工程无内置 HTTP 入口，已执行对应终端静态/安全/体积专项验收' : '存量仓库未配置自定义起服命令 (appStartCommand)，已跳过动态 HTTP 探针';
+        emit(`↳ ${d}`);
+        if (plan.activePackIds.includes('terminal-miniprogram')) pushChecks(await runMiniProgramVerification(workspacePath, null));
+        else if (plan.activePackIds.includes('terminal-desktop')) pushChecks(await runDesktopVerification(workspacePath, null));
+        else if (plan.activePackIds.includes('terminal-mobile-app') || plan.activePackIds.includes('terminal-hybrid-app')) {
+          pushChecks(await runMobileAndHybridVerification(workspacePath, null, { plan, mobile: options?.mobile }));
+        } else {
+          pushCheck({ dimension: 'ui_contract', id: 'BOOT_SERVER_SKIPPED', title: '存量仓库 HTTP 探针（未配置启动命令）', passed: true, durationMs: 0, detail: d });
+        }
+        emit('↳ 执行全栈四层静态安全基线（前端 · 后端与密码学 · 中间件容器 · 数据库）');
+        pushChecks(await runFullStackSecurityPack(workspacePath, null, { targetType, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
+        if (plan.activePackIds.includes('domain-financial-ledger')) pushChecks(await runFinancialLedgerPack(workspacePath, null));
+        if (plan.activePackIds.includes('domain-rbac-idor')) pushChecks(await runRbacIdorPack(workspacePath, null));
+        if (!checks.some((c) => c.dimension === 'security_dast')) pushCheck({ dimension: 'security_dast', id: 'DAST_SKIPPED_NO_SERVER', title: '动态 DAST 渗透（无运行中 HTTP 服务）', passed: true, durationMs: 0, detail: d });
+        if (!checks.some((c) => c.dimension === 'network_resilience')) pushCheck({ dimension: 'network_resilience', id: 'RESILIENCE_SKIPPED_NO_SERVER', title: '弱网与混沌冲击（无运行中 HTTP 服务）', passed: true, durationMs: 0, detail: d });
+        if (!checks.some((c) => c.dimension === 'performance_baseline')) pushCheck({ dimension: 'performance_baseline', id: 'PERF_SKIPPED_NO_SERVER', title: '并发性能基线（无运行中 HTTP 服务）', passed: true, durationMs: 0, detail: d });
       } else {
-        checks.push({ dimension: 'ui_contract', id: 'BOOT_SERVER', title: '目标服务动态启动探针', passed: false, durationMs: 0, detail: bootErr ?? '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs，或自定义 appStartCommand 未就绪）' });
+        pushCheck({ dimension: 'ui_contract', id: 'BOOT_SERVER', title: '目标服务动态启动探针', passed: false, durationMs: 0, detail: bootErr ?? '未找到可启动的目标服务入口（src/server.mjs、src/service.mjs 或 backend/src/api.mjs，或自定义 appStartCommand 未就绪）' });
       }
     } else {
+      // ---- [1/3] SECURITY FIRST (P0 Non-Negotiable · Weight 40%) ----
+      emit('── [1/3 安全第一要务] 启动动态渗透 (DAST) 与领域/终端安全红线验收 ──');
+      await check('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
+        const ok = (await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) })).headers.get('x-content-type-options')?.toLowerCase() === 'nosniff';
+        return { passed: ok, detail: ok ? '已启用 X-Content-Type-Options: nosniff 防 MIME 嗅探保护' : '缺少 X-Content-Type-Options: nosniff 响应头' };
+      });
+      await check('security_dast', 'DAST_PATH_TRAVERSAL', '目录穿越与敏感文件读取拦截', async () => {
+        const [p1, p2] = await Promise.all([rawGet(app!.port, '/%2e%2e/%2e%2e/package.json'), rawGet(app!.port, '/.env.local')]);
+        const ok = !(p2.status === 200 && p2.body.includes('=')) && p1.status < 500 && p2.status < 500 && p1.status !== 200;
+        return { passed: ok, detail: ok ? `路径穿越与敏感文件探测均被安全拒绝 (status=${p1.status}/${p2.status})` : `目录穿越或敏感文件防泄漏未达标 (status=${p1.status}/${p2.status})` };
+      });
+      if (!plan.isStaticMockOnly) {
+        await check('security_dast', 'DAST_SQL_INJECTION', 'SQL 注入攻击载荷免疫测试', async () => {
+          const p = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload("Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --")), signal: AbortSignal.timeout(5000) });
+          const l = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) });
+          const ok = p.status < 500 && l.status === 200;
+          return { passed: ok, detail: ok ? '参数化查询成功抵御 DROP TABLE SQL 注入载荷，数据表完好无损' : `SQL 注入探测导致服务异常 (POST=${p.status}, GET=${l.status})` };
+        });
+        await check('security_dast', 'DAST_XSS_ESCAPING', '存储型 / 反射型 XSS 脚本逃逸测试', async () => {
+          const xss = '<script>window.__ff_dast_xss=1</script>';
+          await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload(xss)), signal: AbortSignal.timeout(5000) });
+          if (targetType === 'web' && (await (await fetch(`${app!.baseUrl}/`, { signal: AbortSignal.timeout(5000) })).text()).includes(xss)) {
+            return { passed: false, detail: '高危漏洞：Web 页面直接反射了未转义的 <script> 标签，存在存储型 XSS' };
+          }
+          const ct = (await fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) })).headers.get('content-type') ?? '';
+          const ok = ct.includes('application/json');
+          return { passed: ok, detail: ok ? 'XSS 载荷未在 HTML 中裸露执行，接口严格以 application/json 输出' : `接口 Content-Type 异常 (${ct})，存在 MIME 混淆 XSS 风险` };
+        });
+        await check('security_dast', 'DAST_MALFORMED_OVERSIZED', '畸形 JSON 与超大包 DoS 防御测试', async () => {
+          const bad = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
+          let hugeStatus = 413;
+          try { hugeStatus = (await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload('X'.repeat(300 * 1024))), signal: AbortSignal.timeout(5000) })).status; } catch { hugeStatus = 413; }
+          const alive = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
+          const ok = app!.isCustomCommand ? bad.status < 500 && hugeStatus < 500 && alive.status < 500 : bad.status === 400 && (hugeStatus === 413 || hugeStatus === 400) && alive.status === 200;
+          return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 300KB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
+        });
+      } else {
+        await check('security_dast', 'DAST_STATIC_REFLECTED_XSS', '静态站点反射型 XSS 探测', async () => {
+          const xss = '<script>window.__ff_dast_xss=1</script>';
+          const body = await (await fetch(`${app!.baseUrl}/?q=${encodeURIComponent(xss)}`, { signal: AbortSignal.timeout(5000) })).text();
+          return body.includes(xss)
+            ? { passed: false, detail: '高危漏洞：静态响应反射了未转义的 <script> 标签' }
+            : { passed: true, detail: '反射型 XSS 探测安全（未回显可执行脚本）' };
+        });
+      }
+
+      emit('↳ 执行全栈四层纵深安全基线（前端防篡改 · 后端密码学与防堆栈泄露 · 中间件容器隔离 · 数据库完整性）');
+      pushChecks(await runFullStackSecurityPack(workspacePath, app, { targetType, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
+
+      if (plan.activePackIds.includes('domain-financial-ledger')) {
+        emit('↳ 执行金融级核心资金攻防专项（零浮点与DB约束 · 负数盗币/NaN/篡改价格拦截 · 20路防双花试算平衡 · 幂等防重 · 伪造回调拦截 · no-store防缓存）');
+        pushChecks(await runFinancialLedgerPack(workspacePath, app));
+      }
+      if (plan.activePackIds.includes('domain-rbac-idor')) {
+        emit('↳ 执行高风险业务专项包：多角色鉴权与防越权 IDOR');
+        pushChecks(await runRbacIdorPack(workspacePath, app));
+      }
+
+      // ---- [2/3] PERFORMANCE, STRESS & RESILIENCE (Weight 40%) ----
+      emit(`── [2/3 性能与韧性压测] 启动 ${plan.stressTier.toUpperCase()} 档位并发压测与弱网断连测试 ──`);
+      if (!plan.isStaticMockOnly) {
+        await check('network_resilience', 'WEAK_NET_SLOW_CHUNKS', '弱网 Slow-3G 分片延迟传输重组测试', async () => {
+          const full = JSON.stringify(app!.createPayload('WeakNet Slow Chunk Item')), mid = Math.floor(full.length / 2);
+          const r = await slowChunkPost(app!.port, app!.collectionPath, [full.slice(0, 6), full.slice(6, mid), full.slice(mid)], 25);
+          const ok = app!.isCustomCommand ? r.status < 500 : r.status === 201;
+          return { passed: ok, detail: ok ? `分片延迟到达的 HTTP Chunked 请求正常处理无服务端崩溃 (HTTP ${r.status})` : `弱网分片请求处理失败 (status=${r.status})` };
+        });
+        await check('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
+          await abortUpload(app!.port, app!.collectionPath);
+          const r = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
+          return { passed: r.status < 500, detail: r.status < 500 ? `客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (HTTP ${r.status})` : `连接闪断后服务未能正常恢复 (status=${r.status})` };
+        });
+        await check('network_resilience', 'CHAOS_FAULT_INJECTION', '混沌故障注入（并发断连风暴 + 畸形请求冲击恢复）', async () => {
+          await Promise.allSettled([
+            abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath),
+            fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'DELETE', signal: AbortSignal.timeout(3000) }),
+            fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not-json', signal: AbortSignal.timeout(3000) }),
+          ]);
+          const [a, l] = await Promise.all([fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) }), fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) })]);
+          const ok = a.status < 500 && l.status < 500;
+          return { passed: ok, detail: ok ? `混沌冲击后服务毫秒级恢复且业务接口正常 (HTTP ${a.status}/${l.status})` : `混沌故障注入后服务异常退化 (health=${a.status}, collection=${l.status})` };
+        });
+      } else {
+        await check('network_resilience', 'STATIC_ABORT_RECOVERY', '静态服务并发连接中断恢复测试', async () => {
+          await Promise.allSettled([rawGet(app!.port, '/').catch(() => {}), rawGet(app!.port, '/styles.css').catch(() => {})]);
+          const r = await fetch(`${app!.baseUrl}/`, { signal: AbortSignal.timeout(5000) });
+          return { passed: r.status < 500, detail: `并发中断冲击后静态页面响应正常 (HTTP ${r.status})` };
+        });
+      }
+
+      pushCheck({
+        dimension: 'performance_baseline',
+        id: 'PERF_COLD_START_BOOT',
+        title: '服务冷启动与健康探针首字节就绪耗时',
+        passed: bootMs <= 12_000,
+        durationMs: bootMs,
+        detail: `服务进程冷启动至健康探针 HTTP 200 就绪耗时 ${bootMs}ms`,
+      });
+      const p95Limit = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
+      const stressRes = await runAdaptiveStressSuite(app, { tier: plan.stressTier, isStaticMockOnly: plan.isStaticMockOnly, p95LimitMs: p95Limit, childPid: app.childPid });
+      perfMetrics = stressRes.metrics;
+      pushChecks(stressRes.checks);
+
+      // ---- [3/3] USER EXPERIENCE & TERMINAL CONTRACT (Weight 20%) ----
+      emit('── [3/3 用户体验与终端契约] 启动目标端专属验收与真实交互校验 ──');
+      // Reboot a clean sandbox DB before UI/screenshot acceptance so DAST/Stress payloads never pollute user screenshots or cause artificial overflow
+      if (!app.isCustomCommand && !plan.isStaticMockOnly && !plan.activePackIds.includes('terminal-api')) {
+        await app.close().catch(() => {});
+        const cleanApp = await bootWorkspaceServer(workspacePath, targetType, { ...options?.boot, sandboxMode: options?.sandboxMode ?? options?.boot?.sandboxMode, dockerImage: options?.dockerImage ?? options?.boot?.dockerImage }).catch(() => null);
+        if (cleanApp) app = cleanApp;
+      }
       await check('ui_contract', 'UI_ENTRY_CONTRACT', '界面 DOM 语义结构与核心契约检查', async () => {
-        if (targetType === 'web') {
-          const res = await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) }), html = await res.text();
+        if (targetType === 'web' || plan.activePackIds.includes('terminal-web') || plan.activePackIds.includes('terminal-desktop')) {
+          const res = await fetch(`${app!.baseUrl}/`, { signal: AbortSignal.timeout(5000) }), html = await res.text();
           const hasRoot = html.includes('<main') || /id=["'](?:app|root|main)["']/i.test(html);
           const hasHead = html.includes('<h1') || (hasRoot && /<script\b/i.test(html));
           const hasCtrl = html.includes('<button') || html.includes('<form') || html.includes('<input') || /<a\s+[^>]*href=/i.test(html);
@@ -213,138 +377,84 @@ export async function runRuntimeVerification(
           return { passed: true, detail: 'Web 首页 HTTP 200，具备完整语义化容器、主标题与交互控件结构且无内联事件脚本' };
         }
         if (targetType === 'mobile') {
-          const ok = fs.existsSync(path.join(workspacePath, 'app/App.tsx')) && fs.existsSync(path.join(workspacePath, '.maestro/smoke-flow.yaml')) && (await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) })).status === 200;
+          const ok = fs.existsSync(path.join(workspacePath, 'app/App.tsx')) && fs.existsSync(path.join(workspacePath, '.maestro/smoke-flow.yaml')) && (await fetch(`${app!.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) })).status === 200;
           return { passed: ok, detail: ok ? 'Expo App.tsx 组件、Maestro UI 自动化流与后端健康接口全部就绪' : '移动端 UI 契约或后端健康接口缺失' };
         }
-        const h = await fetch(`${app.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
-        const l = await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
+        const h = await fetch(`${app!.baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) });
+        const l = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) });
         return { passed: h.status === 200 && l.status === 200, detail: `API 服务健康探针 (${h.status}) 与业务集合接口 (${l.status}) 契约一致` };
       });
 
-      if (targetType === 'web') checks.push(...(await runRealWebBrowserChecks(workspacePath, app.baseUrl, { isBrownfield: options?.isBrownfield })));
-      const sr = await runAcceptanceScenarios(workspacePath, app.baseUrl, { terminalFormFactor: options?.terminalFormFactor });
-      checks.push(...sr.checks); scenarioResults.push(...sr.results);
+      if (plan.activePackIds.includes('terminal-web')) {
+        pushChecks(await runRealWebBrowserChecks(workspacePath, app.baseUrl, { isBrownfield: options?.isBrownfield }));
+        pushChecks(await runWebExtendedVerification(workspacePath, app.baseUrl, plan));
+      } else if (plan.activePackIds.includes('terminal-miniprogram')) {
+        pushChecks(await runMiniProgramVerification(workspacePath, app.baseUrl));
+      } else if (plan.activePackIds.includes('terminal-desktop')) {
+        pushChecks(await runDesktopVerification(workspacePath, app.baseUrl));
+        pushChecks(await runRealWebBrowserChecks(workspacePath, app.baseUrl, { isBrownfield: options?.isBrownfield }));
+      } else if (plan.activePackIds.includes('terminal-mobile-app') || plan.activePackIds.includes('terminal-hybrid-app')) {
+        pushChecks(await runMobileAndHybridVerification(workspacePath, app.baseUrl, { plan, mobile: options?.mobile }));
+      }
+
+      if (!plan.activePackIds.includes('terminal-api')) {
+        const sr = await runAcceptanceScenarios(workspacePath, app.baseUrl, { terminalFormFactor: plan.terminalFormFactor });
+        pushChecks(sr.checks); scenarioResults.push(...sr.results);
+      }
 
       const tDrift = performance.now();
       architectureDrift = auditIterationArchitectureDrift(workspacePath, { iterationNo: options?.iterationNo ?? 1, persistBaselineOnPass: true });
-      checks.push({ dimension: 'ui_contract', id: 'ARCHITECTURE_DRIFT_GUARD', title: '跨迭代架构漂移与数据库表规范体检', passed: architectureDrift.passed, durationMs: Number((performance.now() - tDrift).toFixed(2)), detail: architectureDrift.summary });
+      pushCheck({ dimension: 'ui_contract', id: 'ARCHITECTURE_DRIFT_GUARD', title: '跨迭代架构漂移与数据库表规范体检', passed: architectureDrift.passed, durationMs: Number((performance.now() - tDrift).toFixed(2)), detail: architectureDrift.summary });
 
-      if (targetType === 'mobile') checks.push(...(await runMobileChecks(workspacePath, options?.mobile)));
-      const vqa = await runVisualQa(workspacePath);
-      if (vqa.report) visualQa = vqa.report; if (vqa.check) checks.push(vqa.check);
-      const vd = runVisualBaselineDiff(workspacePath);
-      if (vd.report) visualDiff = vd.report; if (vd.check) checks.push(vd.check);
+      if (!plan.activePackIds.includes('terminal-api')) {
+        const vqa = await runVisualQa(workspacePath);
+        if (vqa.report) visualQa = vqa.report; if (vqa.check) pushCheck(vqa.check);
+        const vd = runVisualBaselineDiff(workspacePath);
+        if (vd.report) visualDiff = vd.report; if (vd.check) pushCheck(vd.check);
+      }
 
       if (options?.productionUrl?.trim()) {
         const prod = options.productionUrl.trim();
         let paths = [...new Set([app.healthPath, app.collectionPath])];
         try { const u = new URL(prod); if (u.pathname && u.pathname !== '/') paths = [u.pathname]; } catch { /* default */ }
         const sh = await runShadowTrafficReplay({ productionUrl: prod, stagingBaseUrl: app.baseUrl, paths });
-        shadowReplay = sh.report; checks.push(sh.check);
+        shadowReplay = sh.report; pushCheck(sh.check);
       }
-
-      // ---- 2. Security DAST ----
-      await check('security_dast', 'DAST_SECURITY_HEADERS', 'HTTP 安全响应头防御检查', async () => {
-        const ok = (await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) })).headers.get('x-content-type-options')?.toLowerCase() === 'nosniff';
-        return { passed: ok, detail: ok ? '已启用 X-Content-Type-Options: nosniff 防 MIME 嗅探保护' : '缺少 X-Content-Type-Options: nosniff 响应头' };
-      });
-      await check('security_dast', 'DAST_SQL_INJECTION', 'SQL 注入攻击载荷免疫测试', async () => {
-        const p = await fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app.createPayload("Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --")), signal: AbortSignal.timeout(5000) });
-        const l = await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
-        const ok = p.status < 500 && l.status === 200;
-        return { passed: ok, detail: ok ? '参数化查询成功抵御 DROP TABLE SQL 注入载荷，数据表完好无损' : `SQL 注入探测导致服务异常 (POST=${p.status}, GET=${l.status})` };
-      });
-      await check('security_dast', 'DAST_XSS_ESCAPING', '存储型 / 反射型 XSS 脚本逃逸测试', async () => {
-        const xss = '<script>window.__ff_dast_xss=1</script>';
-        await fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app.createPayload(xss)), signal: AbortSignal.timeout(5000) });
-        if (targetType === 'web' && (await (await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) })).text()).includes(xss)) {
-          return { passed: false, detail: '高危漏洞：Web 页面直接反射了未转义的 <script> 标签，存在存储型 XSS' };
-        }
-        const ct = (await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) })).headers.get('content-type') ?? '';
-        const ok = ct.includes('application/json');
-        return { passed: ok, detail: ok ? 'XSS 载荷未在 HTML 中裸露执行，接口严格以 application/json 输出' : `接口 Content-Type 异常 (${ct})，存在 MIME 混淆 XSS 风险` };
-      });
-      await check('security_dast', 'DAST_PATH_TRAVERSAL', '目录穿越与敏感文件读取拦截', async () => {
-        const [p1, p2] = await Promise.all([rawGet(app.port, '/%2e%2e/%2e%2e/package.json'), rawGet(app.port, '/.env.local')]);
-        const ok = !(p2.status === 200 && p2.body.includes('=')) && p1.status < 500 && p2.status < 500 && p1.status !== 200;
-        return { passed: ok, detail: ok ? `路径穿越与敏感文件探测均被安全拒绝 (status=${p1.status}/${p2.status})` : `目录穿越或敏感文件防泄漏未达标 (status=${p1.status}/${p2.status})` };
-      });
-      await check('security_dast', 'DAST_MALFORMED_OVERSIZED', '畸形 JSON 与超大包 DoS 防御测试', async () => {
-        const bad = await fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
-        let hugeStatus = 413;
-        try { hugeStatus = (await fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app.createPayload('X'.repeat(300 * 1024))), signal: AbortSignal.timeout(5000) })).status; } catch { hugeStatus = 413; }
-        const alive = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
-        const ok = app.isCustomCommand ? bad.status < 500 && hugeStatus < 500 && alive.status < 500 : bad.status === 400 && (hugeStatus === 413 || hugeStatus === 400) && alive.status === 200;
-        return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 300KB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
-      });
-
-      // ---- 3. Network Resilience & Chaos ----
-      await check('network_resilience', 'WEAK_NET_SLOW_CHUNKS', '弱网 Slow-3G 分片延迟传输重组测试', async () => {
-        const full = JSON.stringify(app.createPayload('WeakNet Slow Chunk Item')), mid = Math.floor(full.length / 2);
-        const r = await slowChunkPost(app.port, app.collectionPath, [full.slice(0, 6), full.slice(6, mid), full.slice(mid)], 25);
-        const ok = app.isCustomCommand ? r.status < 500 : r.status === 201;
-        return { passed: ok, detail: ok ? `分片延迟到达的 HTTP Chunked 请求正常处理无服务端崩溃 (HTTP ${r.status})` : `弱网分片请求处理失败 (status=${r.status})` };
-      });
-      await check('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
-        await abortUpload(app.port, app.collectionPath);
-        const r = await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
-        return { passed: r.status < 500, detail: r.status < 500 ? `客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (HTTP ${r.status})` : `连接闪断后服务未能正常恢复 (status=${r.status})` };
-      });
-      await check('network_resilience', 'CHAOS_FAULT_INJECTION', '混沌故障注入（并发断连风暴 + 畸形请求冲击恢复）', async () => {
-        await Promise.allSettled([
-          abortUpload(app.port, app.collectionPath), abortUpload(app.port, app.collectionPath), abortUpload(app.port, app.collectionPath),
-          fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'DELETE', signal: AbortSignal.timeout(3000) }),
-          fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not-json', signal: AbortSignal.timeout(3000) }),
-        ]);
-        const [a, l] = await Promise.all([fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) }), fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) })]);
-        const ok = a.status < 500 && l.status < 500;
-        return { passed: ok, detail: ok ? `混沌冲击（3 路并发 TCP 闪断 + 非法方法 + 畸形包）后，服务毫秒级恢复且业务接口正常 (HTTP ${a.status}/${l.status})` : `混沌故障注入后服务异常退化 (health=${a.status}, collection=${l.status})` };
-      });
-
-      // ---- 4. Concurrent Performance Baseline ----
-      const p95Limit = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
-      await check('performance_baseline', 'PERF_CONCURRENT_BURST', `30 并发突发读写延迟基线 (P95 <= ${p95Limit}ms)`, async () => {
-        await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) });
-        const n = 30, lats: number[] = []; let errs = 0; const tBatch = performance.now();
-        await Promise.all(Array.from({ length: n }, async (_, i) => {
-          const t0 = performance.now();
-          try {
-            const w = !app.isCustomCommand && i % 5 === 0;
-            const res = w
-              ? await fetch(`${app.baseUrl}${app.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app.createPayload(`Perf-${i}`)), signal: AbortSignal.timeout(5000) })
-              : await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
-            if (!(app.isCustomCommand ? res.status < 500 : res.status === (w ? 201 : 200))) errs++;
-          } catch { errs++; } finally { lats.push(performance.now() - t0); }
-        }));
-        const sorted = lats.toSorted((a, b) => a - b);
-        const errorRatePercent = Number(((errs / n) * 100).toFixed(2));
-        perfMetrics = { concurrency: n, totalRequests: n, errorRatePercent, p50Ms: pct(sorted, 50), p95Ms: pct(sorted, 95), maxMs: pct(sorted, 100), rps: Math.round(n / Math.max(0.001, (performance.now() - tBatch) / 1000)) };
-        return { passed: errorRatePercent === 0 && perfMetrics.p95Ms <= p95Limit, detail: `并发 ${n} 请求：错误率 ${errorRatePercent}% · P50=${perfMetrics.p50Ms}ms · P95=${perfMetrics.p95Ms}ms · 吞吐 ${perfMetrics.rps} req/s` };
-      });
     }
   } finally {
     await app?.close();
   }
 
-  if (options?.testCommand?.trim()) {
+  if (options?.testCommand?.trim() && !options?.skipMutationTest) {
     const mut = await runIncrementalMutationTesting(workspacePath, options.testCommand.trim(), 4, { changedFiles: options.changedFiles, sandboxMode: options.sandboxMode, dockerImage: options.dockerImage });
-    mutationTest = mut.report; checks.push(mut.check);
+    mutationTest = mut.report; pushCheck(mut.check);
   }
 
-  const score = (dim: VerificationDimension) => {
-    const arr = checks.filter((c) => c.dimension === dim);
-    if (!arr.length) return { passed: false, score: 0 };
-    const ok = arr.filter((c) => c.passed).length;
-    return { passed: ok === arr.length, score: Math.round((ok / arr.length) * 100) };
+  const evalRes = evaluateRealEnvVerificationScores({
+    checks,
+    performance: perfMetrics,
+    visualQa,
+    visualDiff,
+    shadowReplay,
+    scenarioResults,
+  });
+  const securityDast = { passed: evalRes.security.passed, score: evalRes.security.score };
+  const performanceBaseline = {
+    passed: checks.filter((c) => c.dimension === 'performance_baseline').every((c) => c.passed),
+    score: evalRes.performance.baselineScore,
   };
-  const uiContract = score('ui_contract'), securityDast = score('security_dast');
-  const networkResilience = score('network_resilience'), performanceBaseline = score('performance_baseline');
+  const networkResilience = {
+    passed: checks.filter((c) => c.dimension === 'network_resilience').every((c) => c.passed),
+    score: evalRes.performance.resilienceScore,
+  };
+  const uiContract = { passed: evalRes.experience.passed, score: evalRes.experience.uiContractScore };
 
   return {
     generatedAt: new Date().toISOString(),
-    passed: uiContract.passed && securityDast.passed && networkResilience.passed && performanceBaseline.passed,
-    overallScore: Math.round(uiContract.score * 0.25 + securityDast.score * 0.35 + networkResilience.score * 0.2 + performanceBaseline.score * 0.2),
+    passed: evalRes.passed,
+    overallScore: evalRes.overallScore,
     dimensions: { uiContract, securityDast, networkResilience, performanceBaseline },
     performance: perfMetrics, checks, scenarioResults, visualQa, mutationTest, shadowReplay, visualDiff, architectureDrift,
+    verificationPlan: plan,
   };
 }

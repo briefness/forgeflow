@@ -59,6 +59,7 @@ export interface DesignUploadImageInput { name?: string; label?: string; dataUrl
 export interface DesignUploadInput {
   designMode?: DesignMode; referenceKind?: DesignReferenceKind; designNotes?: string | null;
   designTokensJson?: string | null; prototypeHtml?: string | null; figmaSvg?: string | null;
+  figmaSceneJson?: string | null;
   images?: DesignUploadImageInput[]; removeImageFilenames?: string[]; clearExistingImages?: boolean;
 }
 export interface AntiSlopFinding { file: string; rule: string; detail: string; }

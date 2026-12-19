@@ -4,7 +4,15 @@
  */
 import type { TargetType } from '../types.js';
 
-export type TerminalFormFactor = 'web' | 'miniprogram' | 'mobile-cross' | 'native-ios' | 'native-android' | 'api';
+export type TerminalFormFactor =
+  | 'web'
+  | 'miniprogram'
+  | 'mobile-cross'
+  | 'hybrid-mobile'
+  | 'native-ios'
+  | 'native-android'
+  | 'desktop'
+  | 'api';
 
 export interface TerminalProfileSpec {
   id: TerminalFormFactor;
@@ -59,6 +67,20 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '移动交互与适配：包裹 SafeArea 与 `KeyboardAvoidingView`，触控热区 >= 44x44pt，支持下拉刷新、乐观更新、离线态与 `Idempotency-Key` 防重。',
       '安全与持久化：敏感凭据强制使用 `expo-secure-store` / Keychain / Keystore，严禁明文存 `AsyncStorage`/`SharedPreferences`。',
     ]),
+  mkProfile('hybrid-mobile', '混合开发 App（Capacitor / WebView Hybrid · iOS & Android）', 'Hybrid App 390px', true, false,
+    'HYBRID MOBILE TERMINAL FORM FACTOR (390px WEBVIEW SHELL MANDATORY): Centered `max-width: 430px` phone shell with `viewport-fit=cover`, `env(safe-area-inset-top/bottom)` clearance, sticky bottom TabBar, >=44px touch targets, and offline fallback state. NEVER render a 1280px desktop navbar or footer!',
+    [
+      'JSBridge 与 WebView 安全底线（P0）：严格配置 `allowNavigation` / `originWhitelist` 白名单（严禁 `*`）；`postMessage` 强制校验 `event.origin`；禁用 Android `setAllowUniversalAccessFromFileURLs`。',
+      '容器与安全区适配：`viewport-fit=cover` + `env(safe-area-inset-*)` 避让刘海/灵动岛与底部手势条，处理软键盘弹起与橡皮筋滚动穿透。',
+      '弱网与离线兜底：内置离线/加载失败友好降级页与重试按钮，敏感凭据走原生 Secure Storage 插件而非明文 `localStorage`。',
+    ]),
+  mkProfile('desktop', '桌面客户端（Electron / Tauri v2 · macOS / Windows）', '桌面端 1280px', false, false,
+    'DESKTOP CLIENT FORM FACTOR (1024px–1440px RESIZABLE SHELL): Clean native-feel titlebar/sidebar layout scaling gracefully from `1024×680` minimum window to widescreen without horizontal overflow, keyboard shortcut hints, and crisp offline-first local state.',
+    [
+      '进程沙箱与防 RCE 红线（P0）：Electron 强制 `nodeIntegration: false`、`contextIsolation: true`、`sandbox: true`、`webSecurity: true`，`preload` 仅通过 `contextBridge` 暴露最小参数化接口（禁透传 `ipcRenderer`/`fs`/`child_process`）；`shell.openExternal` 仅放行 `https:`/`mailto:`；Tauri v2 必配非空 CSP 与最小权限 `capabilities/*.json`。',
+      '窗口与本地存储生命周期：最小 `1024×680` 至超宽屏自适应零溢出；应用退出/收到 `SIGTERM` 时优雅刷盘关闭本地 SQLite 与监听句柄。',
+      '性能与体验：主进程禁同步阻塞 I/O，重任务下沉 Worker/Rust 命令，提供明确键盘快捷键与原生菜单体验。',
+    ]),
   mkProfile('web', 'Web 端（桌面 / 响应式 Web 应用与官网）', 'Web 1280px', false, false,
     'WEB DESKTOP + RESPONSIVE FORM FACTOR (1280px DESKTOP + 390px MOBILE): Full-bleed responsive desktop (`1280px+`, frosted sticky navbar, above-the-fold Hero + core console) collapsing cleanly to `390px` mobile with zero horizontal overflow.',
     [
@@ -73,26 +95,31 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
 
 export const BACKEND_SERVICE_STANDARDS: readonly string[] = [
   '清晰分层（Ports & Adapters）：严格隔离 `Routes/Controller`、`Service/Domain`（零 HTTP 耦合）、`Repository/Adapter`（DB/Redis/MQ），支持单测无痛替换依赖。',
-  '接口契约与健壮性：RESTful 命名与语义状态码，统一错误结构（`code`/`message`/`requestId`），全量入参 Schema 强校验并限制请求体上限。',
+  '接口契约与健壮性：RESTful 命名与语义状态码，统一错误结构（`code`/`message`/`requestId`），全量入参 Schema 强校验并限制请求体上限；错误响应严禁泄露 `err.stack` 堆栈或内部绝对路径。',
   '高并发与高可用：写接口支持 `Idempotency-Key` 幂等；热点读配 LRU + TTL 抖动 + Singleflight + 写后失效；外部 I/O 配超时与熔断；支持 `SIGTERM` 优雅停机与 `/api/health`。',
-  '全链路安全与可观测：透传 `X-Request-Id` 与脱敏 JSON 日志；RBAC 与归属权校验防 IDOR；HTTP 安全头 + 滑动窗口限流；DB/Redis/MQ 仅绑定内网或 `127.0.0.1`。',
+  '密码学与防污染红线：Token/OTP/Session/Nonce/交易流水号严禁 `Math.random()`，强制 `crypto.randomUUID()`/`randomBytes()`/`randomInt()`；签名比对强制 `crypto.timingSafeEqual`；密码哈希强制 `scrypt`/`argon2`/`bcrypt`（禁 MD5/SHA1）；杜绝原型链污染（过滤 `__proto__`/`constructor`/`prototype`）与 Mass-Assignment 批量透传。',
+  '全链路安全与可观测：透传 `X-Request-Id` 与脱敏 JSON 日志；RBAC 与归属权校验防 IDOR；HTTP 安全头 + 滑动窗口限流；严禁 `Access-Control-Allow-Origin: *` 与 `Access-Control-Allow-Credentials: true` 共存；敏感/写接口强制 `Cache-Control: no-store`；DB/Redis/MQ 仅绑定内网或 `127.0.0.1`。',
 ];
 
 export const DATABASE_TABLE_STANDARDS: readonly string[] = [
   '命名与表结构：全小写 `snake_case`，必备 `id`、`created_at`、`updated_at`（按需配 `version` 乐观锁与 `deleted_at` 软删）。',
-  '字段精度铁律：金额/余额/费率严禁 `FLOAT`/`DOUBLE`/`REAL`（用整数分或 `DECIMAL(18,8)`）；时间统一 UTC ISO-8601/`TIMESTAMPTZ`；枚举加 `CHECK` 约束。',
-  '索引与查询：100% 参数化 SQL；禁盲目 `SELECT *` 与 N+1；外键与高频 `WHERE`/`ORDER BY` 建复合索引；列表优先游标/Keyset 分页。',
-  '事务与迁移安全：多表联动写入裹入 `runInTransaction` ACID 事务；SQLite 开启 WAL 与 `busy_timeout`；迁移 DDL 前向兼容，禁无审批破坏性语句。',
+  '字段精度铁律：金额/余额/费率严禁 `FLOAT`/`DOUBLE`/`REAL`（用整数分或 `DECIMAL(18,8)`）；时间统一 UTC ISO-8601/`TIMESTAMPTZ`；枚举与范围强制加 `CHECK` 约束。',
+  '索引、查询与脱敏：100% 参数化 SQL；禁盲目 `SELECT *` 与 N+1；敏感凭据列（`password_hash`/`private_key`/`pay_password`/`secret`）严禁序列化返回客户端；外键与高频 `WHERE`/`ORDER BY` 建复合索引；列表优先游标/Keyset 分页。',
+  '事务、外键与迁移安全：多表联动写入裹入 `runInTransaction` ACID 事务；SQLite 强制开启 `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`；迁移 DDL 前向兼容，禁无审批破坏性语句。',
 ];
 
 export function inferTerminalFormFactor(input: { requirement?: string; targetType?: TargetType | string; frontendFramework?: string }): TerminalFormFactor {
   const fw = (input.frontendFramework ?? '').toLowerCase();
   const req = (input.requirement ?? '').toLowerCase();
   if (fw === 'none' || input.targetType === 'api') return 'api';
+  if (fw === 'electron-desktop' || fw === 'tauri-desktop' || input.targetType === 'desktop') return 'desktop';
+  if (fw === 'capacitor-hybrid') return 'hybrid-mobile';
   if (fw === 'taro-miniprogram' || fw === 'uniapp-miniprogram') return 'miniprogram';
   if (fw === 'ios-swiftui') return 'native-ios';
   if (fw === 'android-compose') return 'native-android';
   if (fw === 'expo-rn' || fw === 'flutter-mobile') return 'mobile-cross';
+  if (/\belectron\b|\btauri\b|桌面端|桌面客户端|桌面应用|mac\s*客户端|windows\s*客户端|pc\s*客户端/i.test(req)) return 'desktop';
+  if (/\bcapacitor\b|\bcordova\b|混合开发|hybrid\s*app|h5\s*套壳|webview\s*容器|jsbridge/i.test(req)) return 'hybrid-mobile';
   if (/小程序|微信小程序|支付宝小程序|抖音小程序|\btaro\b|uni-?app|\bwxml\b|\bwxss\b|mini[\s-]?program/i.test(req)) return 'miniprogram';
   if (/原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i.test(req)) return 'native-ios';
   if (/原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i.test(req)) return 'native-android';
@@ -104,7 +131,19 @@ export const getTerminalProfileSpec = (formFactor: TerminalFormFactor): Terminal
   TERMINAL_PROFILES[formFactor] ?? TERMINAL_PROFILES.web;
 
 export const isMobileLikeTerminal = (f: TerminalFormFactor): boolean =>
-  f === 'miniprogram' || f === 'mobile-cross' || f === 'native-ios' || f === 'native-android';
+  f === 'miniprogram' || f === 'mobile-cross' || f === 'hybrid-mobile' || f === 'native-ios' || f === 'native-android';
+
+export function inferDomainRiskSignals(input: { requirement?: string; isStaticMockOnly?: boolean }): {
+  financialLedger: boolean;
+  rbacMultiTenant: boolean;
+} {
+  if (input.isStaticMockOnly) return { financialLedger: false, rbacMultiTenant: false };
+  const req = input.requirement ?? '';
+  const mockNegated = /无真实资金|仅展示|纯前端\s*mock|无后端/i.test(req);
+  const financialLedger = !mockNegated && /支付结算|转账|提现|充值|账本|复式记账|钱包余额|撮合交易|清结算|收银台|计费扣款|\bledger\b|\bwallet\s+balance\b|\bpayment\s+settlement\b|\bdouble[\s-]?entry\b/i.test(req);
+  const rbacMultiTenant = /多租户|角色权限|\brbac\b|多角色|权限隔离|子账号|\bmulti[\s-]?tenant\b/i.test(req);
+  return { financialLedger, rbacMultiTenant };
+}
 
 export function buildPerLayerStandardsCharterBlock(input: {
   requirement?: string;
@@ -124,6 +163,23 @@ export function buildPerLayerStandardsCharterBlock(input: {
       '### 9.3 数据库与表结构设计规范（PostgreSQL / SQLite 生产规约）',
       ...DATABASE_TABLE_STANDARDS.map((r) => `- ${r}`),
     );
+    const risks = inferDomainRiskSignals({ requirement: input.requirement, isStaticMockOnly: input.isStaticMockOnly });
+    if (risks.financialLedger) {
+      out.push(
+        '### 9.4 金融与资金账本硬契约（S5 强制实测）',
+        '- 金额/余额/费率严禁 `FLOAT`/`DOUBLE`/`REAL` 与 JS 浮点运算，统一采用整数最小单位（分/聪/wei）或 `DECIMAL(18,8)`。',
+        '- 数据库引擎兜底约束：钱包/账户余额列强制 `CHECK (balance_cents >= 0)`，流水/转账金额列强制 `CHECK (amount_cents > 0)`，并开启外键约束，从 DB 层封死负余额与负数冲正。',
+        '- 负数盗币与边界防线：入参金额强制 `Number.isSafeInteger(amountCents) && amountCents > 0`（严防 `amount: -100` 反向加钱、`0`、`NaN`、`Infinity`、小数截断与超安全整数溢出）；价格/手续费/余额强制服务端权威计算，严禁信任客户端传入的 `price`/`fee`/`balance`/`role`。',
+        '- 并发锁与试算平衡：扣款/转账必须使用 `BEGIN IMMEDIATE` / `FOR UPDATE` / `runInTransaction` 原子条件更新（`WHERE balance_cents >= ?`）并同步写入追加式不可篡改流水表（`ledger_entries` 禁 `DELETE`/`UPDATE` 金额），保证「期初余额 - 期末余额 === 成功扣款流水总和」。',
+        '- 幂等、回调防伪与防缓存：资金写接口强制校验 `Idempotency-Key` 防重扣；订单/支付状态机单向不可逆；Webhook 必验 HMAC/`crypto.timingSafeEqual` + 时间戳防重放窗口（`<= 300s`）+ 事件 ID 幂等去重；所有金融接口强制 `Cache-Control: no-store`，严禁在响应、日志或 `localStorage` 暴露私钥、助记词、CVV、支付密码。',
+      );
+    }
+    if (risks.rbacMultiTenant) {
+      out.push(
+        '### 9.5 多角色鉴权与防越权 IDOR 契约（S5 强制实测）',
+        '- 私有接口未携带有效凭据统一返回 `401/403`；一切读写改删 SQL 必须绑定归属条件（`WHERE id = ? AND user_id = ?` 或租户隔离条件 `tenant_id = ?`），严防越权 IDOR。',
+      );
+    }
   }
   return out.join('\n');
 }

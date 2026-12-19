@@ -8,36 +8,62 @@ import type { VisualQaFinding } from '../visual-qa.js';
 export function comparePrototypeToProductionPixels(
   protoPngPath: string,
   prodPngPath: string
-): { diffPercent: number; fidelityPercent: number; comparedPixels: number } | null {
+): { diffPercent: number; fidelityPercent: number; comparedPixels: number; maxTileDiffPercent: number; hotTiles: number } | null {
   const a = decodePngScanlines(protoPngPath);
   const b = decodePngScanlines(prodPngPath);
   if (!a || !b || a.width < 16 || a.height < 16 || b.width < 16 || b.height < 16) return null;
 
+  const TILE_COLS = 8, TILE_ROWS = 5;
+  const tileStats = (w: number, h: number, sampleDiff: (x: number, y: number) => boolean) => {
+    const tot = new Int32Array(TILE_COLS * TILE_ROWS);
+    const bad = new Int32Array(TILE_COLS * TILE_ROWS);
+    const stepX = Math.max(1, Math.floor(w / 320)), stepY = Math.max(1, Math.floor(h / 200));
+    for (let y = 0; y < h; y += stepY) {
+      const ty = Math.min(TILE_ROWS - 1, Math.floor((y * TILE_ROWS) / h));
+      for (let x = 0; x < w; x += stepX) {
+        const tx = Math.min(TILE_COLS - 1, Math.floor((x * TILE_COLS) / w));
+        const idx = ty * TILE_COLS + tx;
+        tot[idx] = (tot[idx] ?? 0) + 1;
+        if (sampleDiff(x, y)) bad[idx] = (bad[idx] ?? 0) + 1;
+      }
+    }
+    let maxTile = 0, hot = 0;
+    for (let i = 0; i < tot.length; i++) {
+      if (!tot[i]) continue;
+      const pct = ((bad[i] ?? 0) / tot[i]!) * 100;
+      if (pct > maxTile) maxTile = pct;
+      if (pct > 52) hot++;
+    }
+    return { maxTileDiffPercent: Number(maxTile.toFixed(1)), hotTiles: hot };
+  };
+
   if (a.width === b.width && a.height === b.height) {
     const compared = a.width * a.height;
-    const diff = pixelmatch(a.raw, b.raw, undefined, a.width, a.height, { threshold: 0.14 });
+    const diffBuf = Buffer.alloc(compared * 4);
+    const diff = pixelmatch(a.raw, b.raw, diffBuf, a.width, a.height, { threshold: 0.14 });
     const diffPercent = Number(((diff / compared) * 100).toFixed(1));
-    return { diffPercent, fidelityPercent: Number(Math.max(0, 100 - diffPercent).toFixed(1)), comparedPixels: compared };
+    const ts = tileStats(a.width, a.height, (x, y) => {
+      const i = (y * a.width + x) * 4;
+      return diffBuf[i] === 255 && diffBuf[i + 1] === 0 && diffBuf[i + 2] === 0;
+    });
+    return { diffPercent, fidelityPercent: Number(Math.max(0, 100 - diffPercent).toFixed(1)), comparedPixels: compared, ...ts };
   }
 
   const cols = Math.min(a.width, b.width, 320);
   const rows = Math.min(a.height, b.height, 200);
   let compared = 0, differed = 0;
-  for (let sy = 0; sy < rows; sy++) {
+  const isDiffAt = (sx: number, sy: number) => {
     const y1 = Math.min(a.height - 1, Math.floor((sy * a.height) / rows));
     const y2 = Math.min(b.height - 1, Math.floor((sy * b.height) / rows));
-    for (let sx = 0; sx < cols; sx++) {
-      const x1 = Math.min(a.width - 1, Math.floor((sx * a.width) / cols));
-      const x2 = Math.min(b.width - 1, Math.floor((sx * b.width) / cols));
-      const i1 = (y1 * a.width + x1) * 4, i2 = (y2 * b.width + x2) * 4;
-      compared++;
-      if (Math.abs(a.raw[i1]! - b.raw[i2]!) > 24 || Math.abs(a.raw[i1 + 1]! - b.raw[i2 + 1]!) > 24 || Math.abs(a.raw[i1 + 2]! - b.raw[i2 + 2]!) > 24) {
-        differed++;
-      }
-    }
-  }
+    const x1 = Math.min(a.width - 1, Math.floor((sx * a.width) / cols));
+    const x2 = Math.min(b.width - 1, Math.floor((sx * b.width) / cols));
+    const i1 = (y1 * a.width + x1) * 4, i2 = (y2 * b.width + x2) * 4;
+    return Math.abs(a.raw[i1]! - b.raw[i2]!) > 24 || Math.abs(a.raw[i1 + 1]! - b.raw[i2 + 1]!) > 24 || Math.abs(a.raw[i1 + 2]! - b.raw[i2 + 2]!) > 24;
+  };
+  for (let sy = 0; sy < rows; sy++) for (let sx = 0; sx < cols; sx++) { compared++; if (isDiffAt(sx, sy)) differed++; }
+  const ts = tileStats(cols, rows, isDiffAt);
   const diffPercent = Number(((differed / Math.max(1, compared)) * 100).toFixed(1));
-  return { diffPercent, fidelityPercent: Number(Math.max(0, 100 - diffPercent).toFixed(1)), comparedPixels: compared };
+  return { diffPercent, fidelityPercent: Number(Math.max(0, 100 - diffPercent).toFixed(1)), comparedPixels: compared, ...ts };
 }
 
 export function auditPrototypeToProductionParity(
@@ -89,6 +115,17 @@ export function auditPrototypeToProductionParity(
 
   const p3d = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(protoHtml);
   const r3d = /<canvas\b[^>]*\bdata-ff-(?:webgl|globe)\b/i.test(prodHtml);
+  const appJsAbs = path.join(workspacePath, 'public', 'app.js');
+  const appJs = fs.existsSync(appJsAbs) ? fs.readFileSync(appJsAbs, 'utf8') : '';
+  const stylesAbs = path.join(workspacePath, 'public', 'styles.css');
+  const stylesCss = fs.existsSync(stylesAbs) ? fs.readFileSync(stylesAbs, 'utf8') : '';
+  const extraCss = fs.existsSync(path.join(workspacePath, 'public'))
+    ? fs.readdirSync(path.join(workspacePath, 'public')).filter((n) => n.endsWith('.css') && !/^(?:ui-kit|motion-kit|styles)\.css$/.test(n))
+        .map((n) => fs.readFileSync(path.join(workspacePath, 'public', n), 'utf8')).join('\n')
+    : '';
+  const allProdCss = `${stylesCss}\n${extraCss}`;
+  const protoHasAnyCanvas = /<canvas\b/i.test(protoHtml);
+
   if (p3d && !r3d) {
     push('critical', 'design_mismatch', '成品丢失了设计稿中的 3D WebGL / 地球舞台 (<canvas data-ff-webgl/globe>)',
       'S2 设计稿包含声明式 3D 舞台，但 `public/index.html` 将其删改或移除了 `data-ff-webgl` / `data-ff-globe` 属性。');
@@ -99,6 +136,23 @@ export function auditPrototypeToProductionParity(
       push('critical', 'design_mismatch', `3D WebGL 着色器预设漂移（设计稿为 "${pPreset}"，成品被改成了 "${rPreset}"）`,
         'S4 成品必须 1:1 保持 S2 设计稿批准的 3D 动效预设，请恢复一致的 `data-ff-webgl` 属性。');
     }
+  } else if (!protoHasAnyCanvas && /\bdata-ff-3d-stage\b|\bpreserve-3d\b/i.test(protoHtml)) {
+    const mountsUnauthorizedWebgl = /import\s*\(\s*['"]\.\/(?:webgl-stage|globe-3d)\.js['"]\s*\)|(?:mountWebglStage|mountInteractiveGlobe)\s*\(/.test(appJs);
+    if (mountsUnauthorizedWebgl) {
+      push('critical', 'design_mismatch', '成品在纯 CSS 3D 舞台上擅自叠加了未授权的 WebGL/Globe Canvas 遮罩',
+        'S2 设计稿为纯 CSS 3D 雕塑（零 `<canvas>`），但 `public/app.js` 动态挂载了 `webgl-stage.js` / `globe-3d.js`，破坏 1:1 视觉还原度。');
+    }
+    if (/\.(?:orbit-stage|hero-3d|scene-3d)[^{]*\{[^}]*isolation\s*:\s*isolate/i.test(allProdCss)) {
+      push('critical', 'design_mismatch', '成品对 CSS 3D 舞台容器添加了 isolation: isolate，导致 preserve-3d 层次压扁变形',
+        '请移除 3D 舞台容器上的 `isolation: isolate` 以保留设计稿原生 3D 透视层级。');
+    }
+  }
+
+  const protoHidesToggleDesktop = /\.nav-toggle\s*\{[^}]*display\s*:\s*none\b/i.test(protoHtml);
+  const prodBaseToggleMatch = stylesCss.split('@media')[0]?.match(/\.nav-toggle\s*\{([^}]*)\}/i);
+  if (protoHidesToggleDesktop && prodBaseToggleMatch && /display\s*:\s*(?:inline-)?flex|display\s*:\s*block/i.test(prodBaseToggleMatch[1]!)) {
+    push('critical', 'design_mismatch', '桌面端顶栏移动端菜单按钮 (.nav-toggle) 被错误改为常显',
+      '设计稿在桌面宽屏隐藏 `.nav-toggle`，但 `public/styles.css` 基础规则改为常显，导致桌面顶栏多余汉堡按钮。');
   }
 
   const protoPng = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
@@ -108,9 +162,9 @@ export function auditPrototypeToProductionParity(
     if (diff && diff.diffPercent > 38) {
       push('critical', 'design_mismatch', `设计稿与成品首屏像素差异过大（差异 ${diff.diffPercent}% · 视觉还原度 ${diff.fidelityPercent}%）`,
         'S5 成品首屏截图与已批准的 S2 设计稿截图存在大幅视觉偏离，请严格保持与 `.pipeline/design-prototype.html` 1:1 视觉一致。');
-    } else if (diff && diff.diffPercent > 22) {
-      push('warning', 'design_mismatch', `设计稿与成品首屏存在中度视觉偏移（差异 ${diff.diffPercent}% · 还原度 ${diff.fidelityPercent}%）`,
-        '请核对 Hero 留白、主色调、字体层级与卡片边框是否与已确认设计稿完全一致。');
+    } else if (diff && (diff.diffPercent > 22 || diff.hotTiles >= 2)) {
+      push('warning', 'design_mismatch', `设计稿与成品首屏存在显著局部视觉偏移（全局差异 ${diff.diffPercent}% · 高差异区块 ${diff.hotTiles} 个 · 最差区块 ${diff.maxTileDiffPercent}%）`,
+        '请核对顶栏按钮显隐、Hero 3D 舞台层级及工具栏对齐是否与已确认设计稿完全一致。');
     }
   }
   return findings;

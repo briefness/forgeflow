@@ -21,8 +21,10 @@ import {
 import { listProjectLessons, recordProjectLesson } from './lessons-memory.js';
 import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
 import { buildGateReviewDigest, formatRunReportMarkdown } from './orchestration/gate-digest.js';
+import { loadNormalizedTaskSlices } from './orchestration/task-slices.js';
 import {
-  createWorkspaceArchiveOp, getProjectDesignOp, readDesignFigmaSvgForRunOp,
+  captureProjectFigmaSceneOp, createWorkspaceArchiveOp, getProjectDesignOp,
+  importFigmaUrlToProjectOp, readDesignFigmaSvgForRunOp,
   readDesignFigmaTokensForRunOp, readDesignPrototypeHtmlForRunOp, readDesignReferenceForRunOp,
   readProjectDesignArtifactOp, readProjectDesignReferenceOp, readScreenshotBufferOp,
   readWorkspaceFileOp, reportIncidentOp, resolveIncidentOp, rollbackProjectOp,
@@ -91,6 +93,7 @@ export class PipelineOrchestrator extends EventEmitter {
       emitStream: (t, pid, rid, d) => this.emitStream(t, pid, rid, d),
       invalidateWorkspaceView: (ws) => this.wsStore.invalidateWorkspaceView(ws),
       flushRunLogWrites: (rid) => this.wsStore.flushRunLogWrites(rid),
+      appendLiveLog: (r, s, src, st, txt, ws) => this.appendLiveLog(r, s, src, st, txt, ws),
       startRun: (pid, opts) => this.startRun(pid, opts),
       getRunDetail: (rid) => this.getRunDetail(rid),
       exportRunReportMarkdown: (rid) => this.exportRunReportMarkdown(rid),
@@ -138,6 +141,11 @@ export class PipelineOrchestrator extends EventEmitter {
       this.db.updateProject(run.projectId, { status: 'interrupted' });
       this.recordAudit(run, 'run_interrupted', run.currentStage, 'orchestrator', `检测到未完成运行（停留在 ${run.currentStage}），已标记为可断点续跑状态`, {});
     }
+    for (const project of this.db.listProjects()) {
+      for (const run of this.db.listRunsForProject(project.id, 20)) {
+        if (run.status !== 'completed') this.reconcileRunLimitsWithProject(run, project, 'ceiling_sync');
+      }
+    }
     return stale;
   }
 
@@ -162,12 +170,33 @@ export class PipelineOrchestrator extends EventEmitter {
     const existing = this.db.getProject(projectId);
     if (!existing) throw new Error(`Project not found: ${projectId}`);
     const updated = this.db.updateProjectSettings(projectId, buildProjectSettingsPatch(existing, input, this.runners))!;
+    for (const run of this.db.listRunsForProject(projectId, 20)) {
+      if (run.status !== 'completed') this.reconcileRunLimitsWithProject(run, updated, 'explicit_save');
+    }
     const latestRun = updated.latestRunId ? this.db.getRun(updated.latestRunId) : null;
     if (latestRun) {
-      this.recordAudit(latestRun, 'project_settings_updated', latestRun.currentStage, actor, `已更新项目配置（Runner: ${updated.runnerId} · Sandbox: ${updated.sandboxMode} · 预算上限 $${updated.maxBudgetUsd}）`, {
+      this.recordAudit(latestRun, 'project_settings_updated', latestRun.currentStage, actor, `已更新项目配置（Runner: ${updated.runnerId} · Sandbox: ${updated.sandboxMode} · 修复上限 ${updated.maxRepairAttempts} 轮 · 预算上限 $${updated.maxBudgetUsd}）`, {
         runnerId: updated.runnerId, sandboxMode: updated.sandboxMode, maxRepairAttempts: updated.maxRepairAttempts, maxBudgetUsd: updated.maxBudgetUsd,
         requirePrdGate: updated.requirePrdGate, requireGate1: updated.requireGate1, requireTestGate: updated.requireTestGate, requireGate2: updated.requireGate2,
       });
+      if (latestRun.status !== 'completed') {
+        this.emitStream('run_updated', projectId, latestRun.id, { maxBudgetUsd: updated.maxBudgetUsd, maxRepairAttempts: updated.maxRepairAttempts });
+      }
+      if (latestRun.status === 'waiting_gate') {
+        const pendingGates = this.db.listGates(latestRun.id).filter((g) => g.status === 'pending');
+        for (const gate of pendingGates) {
+          if (gate.gateKey === 'GATE_BUDGET_EXCEEDED' && updated.maxBudgetUsd > latestRun.estimatedCostUsd) {
+            this.resolveGate(
+              gate.id,
+              'approve',
+              `已将单次预算上限上调至 $${updated.maxBudgetUsd.toFixed(2)}（当前累计成本 $${latestRun.estimatedCostUsd.toFixed(4)}），自动解除预算熔断并继续执行`,
+              actor
+            );
+          } else if (['GATE_0_PRD', 'GATE_1_SPEC', 'GATE_1B_TESTS', 'GATE_2_RELEASE'].includes(gate.gateKey) && !this.isGateRequiredByProject(updated, gate.gateKey)) {
+            this.resolveGate(gate.id, 'approve', '已在项目运行配置中关闭该人工卡点，自动放行继续推进', actor);
+          }
+        }
+      }
     }
     return updated;
   }
@@ -213,6 +242,8 @@ export class PipelineOrchestrator extends EventEmitter {
   streamTerminalExportArchive(runId: string, res: ServerResponse, securityHeaders: Record<string, string>): Promise<void> { return streamTerminalExportArchiveOp(this.host, runId, res, securityHeaders); }
   getProjectDesign(projectId: string) { return getProjectDesignOp(this.host, projectId); }
   updateProjectDesign(projectId: string, input: DesignUploadInput, actor = 'human-operator') { return updateProjectDesignOp(this.host, projectId, input, actor); }
+  captureProjectFigmaScene(projectId: string, options?: { force?: boolean; includeMobile?: boolean }) { return captureProjectFigmaSceneOp(this.host, projectId, options); }
+  importFigmaUrlToProject(projectId: string, params: { figmaUrl: string; accessToken: string }, actor = 'human-operator') { return importFigmaUrlToProjectOp(this.host, projectId, params, actor); }
   readProjectDesignArtifact(projectId: string, kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md', options?: { raw?: boolean; rawDownload?: boolean }) { return readProjectDesignArtifactOp(this.host, projectId, kind, options); }
   readProjectDesignReference(projectId: string, filename: string) { return readProjectDesignReferenceOp(this.host, projectId, filename); }
   readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean }): string { return readDesignPrototypeHtmlForRunOp(this.host, runId, directionId, topology, options); }
@@ -273,7 +304,11 @@ export class PipelineOrchestrator extends EventEmitter {
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (this.activeExecutions.has(runId)) return run;
     if (!['interrupted', 'failed', 'cancelled'].includes(run.status)) throw new Error(`当前状态 (${run.status}) 不可断点续跑`);
-    this.db.updateRun(runId, { status: 'queued', errorMessage: null, finishedAt: null });
+    const project = this.db.getProject(run.projectId);
+    this.db.updateRun(runId, {
+      status: 'queued', errorMessage: null, finishedAt: null,
+      ...(project ? { maxBudgetUsd: Math.max(run.maxBudgetUsd, project.maxBudgetUsd), maxRepairAttempts: project.maxRepairAttempts } : {}),
+    });
     this.db.updateProject(run.projectId, { status: 'queued', latestRunId: runId });
     this.recordAudit(run, 'run_resumed', run.currentStage, actor, `从断点阶段 ${run.currentStage} 恢复执行`, {});
     this.emitStream('run_updated', run.projectId, runId, { status: 'queued', currentStage: run.currentStage });
@@ -302,12 +337,15 @@ export class PipelineOrchestrator extends EventEmitter {
     if (gate.status !== 'pending') throw new Error(`Gate ${gateId} already resolved (${gate.status})`);
     const run = this.db.getRun(gate.runId);
     if (!run) throw new Error(`Run not found: ${gate.runId}`);
+    const project = this.db.getProject(run.projectId)!;
+    const syncedRun = this.reconcileRunLimitsWithProject(run, project, 'ceiling_sync');
 
     const cleanNote = note?.trim() || null;
     const targetStatus = action === 'approve' ? 'approved' : action === 'changes_requested' ? 'changes_requested' : 'rejected';
     const updatedGate = this.db.resolveGate(gateId, targetStatus, cleanNote, actor)!;
     void this.previewManager?.stopPreview(run.id);
-    this.recordAudit(run, 'gate_resolved', gate.stageId, actor, `人工卡点「${gate.title}」决策：${targetStatus}${cleanNote ? ` — 批注：${cleanNote}` : ''}`, { gateId, action, note: cleanNote });
+    this.recordAudit(syncedRun, 'gate_resolved', gate.stageId, actor, `人工卡点「${gate.title}」决策：${targetStatus}${cleanNote ? ` — 批注：${cleanNote}` : ''}`, { gateId, action, note: cleanNote });
+    this.appendLiveLog(syncedRun, gate.stageId, 'system:pipeline', 'stdout', `▶ 人工卡点「${gate.title}」已${action === 'approve' ? '确认放行，继续推进后续阶段' : action === 'changes_requested' ? '提交修订意见，回退重新生成' : '终止运行'}${cleanNote ? `（批注：${cleanNote}）` : ''}\n`, project.workspacePath);
     this.emitStream('gate_resolved', run.projectId, run.id, { gate: updatedGate });
 
     if (action === 'reject') {
@@ -318,7 +356,6 @@ export class PipelineOrchestrator extends EventEmitter {
     }
 
     if (action === 'changes_requested') {
-      const project = this.db.getProject(run.projectId)!;
       const fbPath = path.join(project.workspacePath, '.pipeline/human-feedback.md');
       fs.mkdirSync(path.dirname(fbPath), { recursive: true });
       fs.appendFileSync(fbPath, `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`, 'utf8');
@@ -337,18 +374,48 @@ export class PipelineOrchestrator extends EventEmitter {
       return updatedGate;
     }
 
-    const resumeSame = ['GATE_CIRCUIT_BREAKER', 'GATE_LOOP_GUARD', 'GATE_BUDGET_EXCEEDED', 'GATE_FREEZE_WINDOW', 'GATE_DESTRUCTIVE_SQL'].includes(gate.gateKey);
-    if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') this.db.updateRun(run.id, { errorMessage: null });
-    const nextStage = resumeSame ? gate.stageId : this.getNextStage(gate.stageId);
+    let nextStage: StageId | null;
+    let effectiveBudgetOverride: number | undefined;
+    if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') {
+      const baseBudget = Math.max(syncedRun.maxBudgetUsd, project.maxBudgetUsd);
+      const effectiveBudget = baseBudget > syncedRun.estimatedCostUsd
+        ? baseBudget
+        : Number((syncedRun.estimatedCostUsd + Math.max(5, project.maxBudgetUsd * 0.5)).toFixed(2));
+      effectiveBudgetOverride = effectiveBudget;
+      this.db.updateRun(run.id, { maxBudgetUsd: effectiveBudget, maxRepairAttempts: project.maxRepairAttempts, errorMessage: null });
+      if (effectiveBudget > baseBudget) {
+        this.recordAudit(syncedRun, 'budget_headroom_granted', gate.stageId, actor, `人工放行预算熔断，已自动为本轮运行扩容至 $${effectiveBudget.toFixed(2)}（当前累计成本 $${syncedRun.estimatedCostUsd.toFixed(4)}）`, { previousBudgetUsd: baseBudget, effectiveBudgetUsd: effectiveBudget });
+      }
+      const stageRecord = this.db.listStageRuns(run.id).find((s) => s.stageId === gate.stageId);
+      if (stageRecord?.status === 'completed') {
+        const stageMeta = PIPELINE_STAGES.find((s) => s.id === gate.stageId);
+        const gateSpec = stageMeta?.gateAfter;
+        const alreadyApproved = gateSpec
+          ? this.db.listGates(run.id).some((g) => g.gateKey === gateSpec.id && g.stageId === gate.stageId && g.status === 'approved')
+          : false;
+        if (gateSpec && this.isGateRequiredByProject(project, gateSpec.id) && !alreadyApproved) {
+          this.pauseAtGate(this.db.getRun(run.id)!, gate.stageId, gateSpec.id, gateSpec.title, gateSpec.description);
+          return updatedGate;
+        }
+        nextStage = this.getNextStage(gate.stageId);
+      } else {
+        nextStage = gate.stageId;
+      }
+    } else {
+      const resumeSame = ['GATE_CIRCUIT_BREAKER', 'GATE_LOOP_GUARD', 'GATE_FREEZE_WINDOW', 'GATE_DESTRUCTIVE_SQL'].includes(gate.gateKey);
+      nextStage = resumeSame ? gate.stageId : this.getNextStage(gate.stageId);
+    }
+
     if (!nextStage) {
-      this.db.updateRun(run.id, { status: 'completed', finishedAt: new Date().toISOString() });
-      this.db.updateProject(run.projectId, { status: 'completed' });
-      this.emitStream('run_updated', run.projectId, run.id, { status: 'completed' });
+      this.finalizeCompletedRun(run.id);
       return updatedGate;
     }
     this.db.updateRun(run.id, { status: 'queued', currentStage: nextStage, errorMessage: null });
     this.db.updateProject(run.projectId, { status: 'queued' });
-    this.emitStream('run_updated', run.projectId, run.id, { status: 'queued', currentStage: nextStage });
+    this.emitStream('run_updated', run.projectId, run.id, {
+      status: 'queued', currentStage: nextStage,
+      ...(effectiveBudgetOverride !== undefined ? { maxBudgetUsd: effectiveBudgetOverride } : {}),
+    });
     this.scheduleExecution(run.id, nextStage, cleanNote);
     return updatedGate;
   }
@@ -356,10 +423,11 @@ export class PipelineOrchestrator extends EventEmitter {
   async waitForRunIdle(runId: string): Promise<void> { await this.activeExecutions.get(runId); }
 
   getRunDetail(runId: string): RunDetail | null {
-    const run = this.db.getRun(runId);
-    if (!run) return null;
-    const project = this.db.getProject(run.projectId);
+    const rawRun = this.db.getRun(runId);
+    if (!rawRun) return null;
+    const project = this.db.getProject(rawRun.projectId);
     if (!project) return null;
+    const run = this.reconcileRunLimitsWithProject(rawRun, project, 'ceiling_sync');
     const ws = project.workspacePath;
     const stages = this.db.listStageRuns(runId).map((s) =>
       s.status !== 'running' ? s : run.status === 'failed' ? { ...s, status: 'failed' as const } : (run.status === 'cancelled' || run.status === 'interrupted') ? { ...s, status: 'blocked' as const } : s
@@ -451,16 +519,20 @@ export class PipelineOrchestrator extends EventEmitter {
       this.upsertStage(run, { stageId: stageMeta.id, status: 'completed', summary: outcome.summary, commitSha, artifactFiles: outcome.artifacts, startedAt: stageStartIso, finishedAt: new Date().toISOString() });
       this.recordAudit(run, 'stage_completed', stageMeta.id, 'orchestrator', `完成阶段 ${stageMeta.label}（${(elapsedMs / 1000).toFixed(2)}s, Commit: ${commitSha?.slice(0, 7) ?? 'none'}）`, { summary: outcome.summary, commitSha, elapsedMs, artifacts: outcome.artifacts });
 
-      const updatedRun = this.db.getRun(runId)!;
+      const latestProject = this.db.getProject(project.id) ?? project;
+      const updatedRun = this.reconcileRunLimitsWithProject(this.db.getRun(runId)!, latestProject, 'ceiling_sync');
       if (updatedRun.estimatedCostUsd > updatedRun.maxBudgetUsd) {
         this.pauseAtGate(updatedRun, stageMeta.id, 'GATE_BUDGET_EXCEEDED', `成本预算熔断：当前 $${updatedRun.estimatedCostUsd.toFixed(4)} 超出上限 $${updatedRun.maxBudgetUsd.toFixed(2)}`, '为防止异常循环烧毁预算，流水线已自动暂停。确认可继续放行或直接终止。');
         return;
       }
       const gateSpec = stageMeta.gateAfter;
-      const shouldPause = gateSpec && ((gateSpec.id === 'GATE_0_PRD' && project.requirePrdGate) || (gateSpec.id === 'GATE_1_SPEC' && project.requireGate1) || (gateSpec.id === 'GATE_1B_TESTS' && project.requireTestGate) || (gateSpec.id === 'GATE_2_RELEASE' && project.requireGate2));
-      if (gateSpec && shouldPause) { this.pauseAtGate(updatedRun, stageMeta.id, gateSpec.id, gateSpec.title, gateSpec.description); return; }
+      if (gateSpec && this.isGateRequiredByProject(latestProject, gateSpec.id)) { this.pauseAtGate(updatedRun, stageMeta.id, gateSpec.id, gateSpec.title, gateSpec.description); return; }
     }
 
+    this.finalizeCompletedRun(runId);
+  }
+
+  private finalizeCompletedRun(runId: string): void {
     const doneRun = this.db.getRun(runId)!, finishedAt = new Date().toISOString();
     this.db.updateRun(runId, { status: 'completed', finishedAt });
     this.db.updateProject(doneRun.projectId, { status: 'completed', updatedAt: finishedAt });
@@ -473,6 +545,23 @@ export class PipelineOrchestrator extends EventEmitter {
     this.recordAudit(doneRun, 'run_completed', 'S6_DEPLOY_VERIFY', 'orchestrator', `迭代 v${doneRun.iterationNo} 全部 6 个阶段完成，已发布、验证并留痕。`, { releaseTag: doneRun.releaseTag });
     this.emitStream('run_updated', doneRun.projectId, runId, { status: 'completed', finishedAt });
     void this.notify(doneRun, 'run_completed', '软件交付完成', `迭代 v${doneRun.iterationNo} 全部门禁通过，Release Tag: ${doneRun.releaseTag ?? 'none'}`);
+  }
+
+  private isGateRequiredByProject(project: ProjectRecord, gateKey: string): boolean {
+    if (gateKey === 'GATE_0_PRD') return project.requirePrdGate;
+    if (gateKey === 'GATE_1_SPEC') return project.requireGate1;
+    if (gateKey === 'GATE_1B_TESTS') return project.requireTestGate;
+    if (gateKey === 'GATE_2_RELEASE') return project.requireGate2;
+    return false;
+  }
+
+  private reconcileRunLimitsWithProject(run: RunRecord, project: ProjectRecord, mode: 'explicit_save' | 'ceiling_sync'): RunRecord {
+    if (run.status === 'completed') return run;
+    const nextBudget = mode === 'explicit_save' ? project.maxBudgetUsd : Math.max(run.maxBudgetUsd, project.maxBudgetUsd);
+    const nextRepairs = project.maxRepairAttempts;
+    if (nextBudget === run.maxBudgetUsd && nextRepairs === run.maxRepairAttempts) return run;
+    this.db.updateRun(run.id, { maxBudgetUsd: nextBudget, maxRepairAttempts: nextRepairs });
+    return this.db.getRun(run.id)!;
   }
 
   private dispatchStage(project: ProjectRecord, run: RunRecord, stageId: StageId, humanFeedback: string | null, signal: AbortSignal): Promise<StageOutcome> {
@@ -488,23 +577,25 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   private async invokeRunner(project: ProjectRecord, run: RunRecord, ctx: Omit<AgentTaskContext, 'iterationNo' | 'changeRequest' | 'onLog'>): Promise<AgentTaskResult> {
-    const runner = this.runners.get(project.runnerId);
+    const liveProject = this.db.getProject(project.id) ?? project;
+    const runner = this.runners.get(liveProject.runnerId);
     const res = await runner.runTask({
-      ...ctx, stackPreferences: ctx.stackPreferences ?? project.stackPreferences ?? null,
+      ...ctx, stackPreferences: ctx.stackPreferences ?? liveProject.stackPreferences ?? null,
       iterationNo: run.iterationNo, changeRequest: run.changeRequest,
-      onLog: (chunk, stream) => this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, stream, chunk, project.workspacePath),
+      onLog: (chunk, stream) => this.appendLiveLog(run, ctx.stageId, `${liveProject.runnerId}:${ctx.role}`, stream, chunk, liveProject.workspacePath),
     });
-    this.wsStore.invalidateWorkspaceView(project.workspacePath);
-    if (res.rawOutput && runner.info.kind === 'builtin') this.appendLiveLog(run, ctx.stageId, `${project.runnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`, project.workspacePath);
+    this.wsStore.invalidateWorkspaceView(liveProject.workspacePath);
+    if (res.rawOutput && runner.info.kind === 'builtin') this.appendLiveLog(run, ctx.stageId, `${liveProject.runnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`, liveProject.workspacePath);
     if (res.usage) this.db.addRunUsage(run.id, { inputTokens: res.usage.inputTokens, outputTokens: res.usage.outputTokens, estimatedCostUsd: res.usage.estimatedCostUsd, durationMs: 0 });
     return res;
   }
 
   private async runProfileCommand(project: ProjectRecord, run: RunRecord, stageId: StageId, label: string, command: string, signal?: AbortSignal): Promise<{ ok: boolean; output: string }> {
-    const env = { ...loadProjectEnv(project.workspacePath), ...buildFeatureFlagEnv(project.workspacePath) };
-    const onLog = (chunk: string, stream: 'stdout' | 'stderr') => this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, project.workspacePath);
-    this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, project.workspacePath);
-    const exec = () => runInSandbox({ mode: project.sandboxMode, cwd: project.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: project.sandboxImage ?? undefined, onLog });
+    const liveProject = this.db.getProject(project.id) ?? project;
+    const env = { ...loadProjectEnv(liveProject.workspacePath), ...buildFeatureFlagEnv(liveProject.workspacePath) };
+    const onLog = (chunk: string, stream: 'stdout' | 'stderr') => this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, liveProject.workspacePath);
+    this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, liveProject.workspacePath);
+    const exec = () => runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? undefined, onLog });
     let result = await exec();
     if (!result.ok && isLikelyTransientFlake(result.output) && !signal?.aborted) {
       this.recordAudit(run, 'flake_retry', stageId, 'anti-loop-guard', `检测到疑似环境瞬态抖动 (${label})，300ms 后自动重试一次以防假性修复循环`, {});
@@ -516,12 +607,13 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   private resolveBrownfieldContext(project: ProjectRecord, profile: StackProfile): BrownfieldExecContext {
-    const baseline = loadBrownfieldBaseline(project.workspacePath);
+    const liveProject = this.db.getProject(project.id) ?? project;
+    const baseline = loadBrownfieldBaseline(liveProject.workspacePath);
     const isBrownfield = Boolean(baseline?.isBrownfield);
     return {
       isBrownfield,
-      changedFilesOnly: isBrownfield ? getChangedFilesSinceBase(project.workspacePath, baseline?.baseCommitSha ?? null) : null,
-      commands: resolveEffectiveCommands({ workspacePath: project.workspacePath, profile, customCommands: project.customCommands, isBrownfield }),
+      changedFilesOnly: isBrownfield ? getChangedFilesSinceBase(liveProject.workspacePath, baseline?.baseCommitSha ?? null) : null,
+      commands: resolveEffectiveCommands({ workspacePath: liveProject.workspacePath, profile, customCommands: liveProject.customCommands, isBrownfield }),
     };
   }
 
@@ -554,6 +646,7 @@ export class PipelineOrchestrator extends EventEmitter {
     this.db.updateRun(run.id, { status: 'waiting_gate', currentStage: stageId });
     this.db.updateProject(run.projectId, { status: 'waiting_gate' });
     this.recordAudit(run, 'gate_paused', stageId, 'orchestrator', `流水线暂停，等待人工确认：${title}`, { gateId: gate.id, gateKey });
+    this.appendLiveLog(run, stageId, 'system:pipeline', gateKey.includes('LOOP') || gateKey.includes('CIRCUIT') || gateKey.includes('BUDGET') ? 'stderr' : 'stdout', `⏸ 等待人工审阅确认：${title}\n`);
     this.emitStream('gate_created', run.projectId, run.id, { gate });
     this.emitStream('run_updated', run.projectId, run.id, { status: 'waiting_gate', currentStage: stageId });
     void this.notify(run, gateKey === 'GATE_LOOP_GUARD' ? 'loop_stopped' : 'gate_paused', title, description);
@@ -594,10 +687,7 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   private loadTaskSlices(ws: string): TaskSlice[] {
-    const parsed = readJsonFileSafe<{ tasks?: TaskSlice[] }>(ws, '.pipeline/03-tasks.json');
-    if (!parsed) throw new Error('Missing .pipeline/03-tasks.json from S3_TASKS_TESTS');
-    if (!Array.isArray(parsed.tasks) || !parsed.tasks.length) throw new Error('.pipeline/03-tasks.json contains no task slices');
-    return parsed.tasks;
+    return loadNormalizedTaskSlices(ws);
   }
 
   private loadTestLock(ws: string): TestLockManifest {

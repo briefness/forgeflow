@@ -6,6 +6,7 @@ import { normalizeDesignMode, saveImportedDesignAssets, type DesignUploadInput }
 import { validateRepoUrl } from '../git.js';
 import { normalizeMobileTestTarget, validateMobileDeviceEndpoint } from '../mobile-verifier.js';
 import { normalizeStackPreferences } from '../profiles/framework-catalog.js';
+import { normalizeVerificationPolicy } from '../qa/verification-plan.js';
 import type { StackProfile } from '../profiles/types.js';
 import type { RunnerRegistry } from '../runners/registry.js';
 import { validateExternalHttpUrl } from '../security.js';
@@ -45,6 +46,7 @@ export function prepareProjectRecord(
     canaryEnabled: Boolean(input.canaryEnabled), freezeWindows: input.freezeWindows?.trim() || null,
     mobileTestTarget, mobileDeviceEndpoint: validateMobileDeviceEndpoint(mobileTestTarget, input.mobileDeviceEndpoint),
     mobileStrictRealDevice: Boolean(input.mobileStrictRealDevice),
+    verificationPolicy: normalizeVerificationPolicy(input.verificationPolicy),
     deployTarget, deployEndpoint: validateDeployEndpoint(deployTarget, input.deployEndpoint),
     appStartCommand: input.appStartCommand?.trim() ? sanitizeStartCommand(input.appStartCommand) : null,
     appHealthPath: input.appHealthPath?.trim() ? sanitizeHealthPath(input.appHealthPath) : null,
@@ -88,6 +90,7 @@ export function buildProjectSettingsPatch(
     mobileTestTarget: input.mobileTestTarget !== undefined ? nextMobile : undefined,
     mobileDeviceEndpoint: input.mobileDeviceEndpoint !== undefined ? validateMobileDeviceEndpoint(nextMobile, input.mobileDeviceEndpoint) : input.mobileTestTarget !== undefined ? validateMobileDeviceEndpoint(nextMobile, existing.mobileDeviceEndpoint) : undefined,
     mobileStrictRealDevice: input.mobileStrictRealDevice,
+    verificationPolicy: input.verificationPolicy !== undefined ? normalizeVerificationPolicy(input.verificationPolicy) : undefined,
     deployTarget: input.deployTarget !== undefined ? nextDeploy : undefined,
     deployEndpoint: input.deployEndpoint !== undefined ? validateDeployEndpoint(nextDeploy, input.deployEndpoint) : input.deployTarget !== undefined ? validateDeployEndpoint(nextDeploy, existing.deployEndpoint) : undefined,
     appStartCommand: input.appStartCommand !== undefined ? (input.appStartCommand?.trim() ? sanitizeStartCommand(input.appStartCommand) : null) : undefined,

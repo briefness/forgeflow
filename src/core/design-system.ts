@@ -97,6 +97,26 @@ export {
 } from './design/figma-export.js';
 
 export {
+  renderFigmaSceneToSvg,
+  validateFigmaSceneBundle,
+  type FigmaArtboard,
+  type FigmaSceneBundle,
+  type FigmaSceneNode,
+} from './design/figma-scene.js';
+
+export {
+  capturePrototypeToFigmaScene,
+  DESIGN_FIGMA_SCENE_REL,
+} from './design/figma-capture.js';
+
+export {
+  compileFigmaSceneToPrototype,
+  fetchFigmaSceneFromUrl,
+  parseFigmaShareUrl,
+  type CompiledFigmaPrototype,
+} from './design/figma-to-html.js';
+
+export {
   attachVisualDnaToDesignSpec,
   ensureDesignArtifactsForS2,
   renderFigmaSvgForDirection,

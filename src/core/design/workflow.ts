@@ -34,6 +34,9 @@ import {
   type MotionPresetId,
 } from './catalog.js';
 import { buildFigmaExportSvg, buildFigmaVariablesJson, writeDesignContractFiles } from './figma-export.js';
+import { DESIGN_FIGMA_SCENE_REL } from './figma-capture.js';
+import { validateFigmaSceneBundle } from './figma-scene.js';
+import { compileFigmaSceneToPrototype } from './figma-to-html.js';
 import { buildInteractivePrototypeHtml } from './prototype-html.js';
 import {
   BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS,
@@ -112,6 +115,41 @@ export function saveImportedDesignAssets(
   }
 
   let importedFigmaSvg = false;
+  let importedFigmaScene = false;
+  let compiledSceneTokensCss: string | null = null;
+  if (input.figmaSceneJson?.trim()) {
+    const rawSceneText = input.figmaSceneJson.trim();
+    if (Buffer.byteLength(rawSceneText, 'utf8') > 14 * 1024 * 1024) throw new Error('导入的 Figma 1:1 场景包超过 14MB 上限');
+    let parsedRaw: unknown;
+    try { parsedRaw = JSON.parse(rawSceneText); } catch { throw new Error('Figma 场景包不是合法的 JSON 格式'); }
+    const bundle = validateFigmaSceneBundle(parsedRaw);
+    const compiled = compileFigmaSceneToPrototype(bundle);
+    const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+    const svgAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
+    const sceneAbs = path.join(workspacePath, DESIGN_FIGMA_SCENE_REL);
+    fs.mkdirSync(path.dirname(protoAbs), { recursive: true });
+    fs.writeFileSync(protoAbs, compiled.prototypeHtml, 'utf8');
+    fs.writeFileSync(svgAbs, compiled.figmaSvg, 'utf8');
+    fs.writeFileSync(sceneAbs, `${JSON.stringify(compiled.bundle, null, 2)}\n`, 'utf8');
+    compiledSceneTokensCss = compiled.tokensCss;
+    importedPrototypeHtml = true;
+    importedFigmaSvg = true;
+    importedFigmaScene = true;
+    if (compiled.referenceImageDataUrl && savedRefs.length < MAX_DESIGN_IMAGES) {
+      const refB64 = compiled.referenceImageDataUrl.replace(/^data:image\/(?:png|jpeg|jpg|webp);base64,/i, '').replace(/\s+/g, '');
+      const refBuf = Buffer.from(refB64, 'base64');
+      const det = refBuf.length > 0 && refBuf.length <= MAX_DESIGN_IMAGE_BYTES ? detectImageMimeFromBuffer(refBuf) : null;
+      if (det) {
+        const used = new Set(savedRefs.map((r) => r.filename));
+        let seq = savedRefs.length + 1, filename = `ref-${seq}-figma-artboard.${det.ext}`;
+        while (used.has(filename)) filename = `ref-${++seq}-figma-artboard.${det.ext}`;
+        if (isAllowedDesignRefFilename(filename)) {
+          fs.writeFileSync(path.join(refsDir, filename), refBuf);
+          savedRefs.push({ filename, label: `Figma 1:1 画板 (${bundle.artboards[0]?.name ?? 'Frame'})`.slice(0, 60), mimeType: det.mimeType, bytes: refBuf.length, uploadedAt: now });
+        }
+      }
+    }
+  }
   if (input.figmaSvg?.trim()) {
     const svgAbs = path.join(workspacePath, DESIGN_FIGMA_SVG_REL);
     fs.mkdirSync(path.dirname(svgAbs), { recursive: true });
@@ -121,7 +159,7 @@ export function saveImportedDesignAssets(
 
   const designNotes = input.designNotes !== undefined ? input.designNotes?.trim().slice(0, 8000) || null : existingSpec?.designNotes ?? null;
   const referenceKind = input.referenceKind !== undefined ? normalizeDesignReferenceKind(input.referenceKind) : existingSpec?.referenceKind ?? 'exact-mockup';
-  const hasCustomTokens = Boolean(input.designTokensJson?.trim());
+  const hasCustomTokens = Boolean(input.designTokensJson?.trim() || compiledSceneTokensCss);
   const requestedMode = input.designMode ?? context.requestedMode;
   const effectiveMode = resolveEffectiveDesignMode({
     requestedMode, isBrownfield: context.isBrownfield, targetType: context.targetType,
@@ -132,15 +170,17 @@ export function saveImportedDesignAssets(
   const selectedDirectionId = existingSpec?.selectedDirectionId ?? candidates[0]!.id;
   const topology = existingSpec?.topology ?? detectInteractionTopology(context.requirement);
   let tokens = extractedProtoTokensCss ? mergeCustomTokens(existingSpec?.tokens ?? candidates[0]!.tokens, extractedProtoTokensCss) : (existingSpec?.tokens ?? candidates[0]!.tokens);
-  if (hasCustomTokens) tokens = mergeCustomTokens(tokens, input.designTokensJson);
+  if (compiledSceneTokensCss) tokens = mergeCustomTokens(tokens, compiledSceneTokensCss);
+  if (input.designTokensJson?.trim()) tokens = mergeCustomTokens(tokens, input.designTokensJson);
   const existingStyle = context.isBrownfield ? scanExistingProjectStyle(workspacePath) : null;
   const customPrototypeImported = importedPrototypeHtml || Boolean(existingSpec?.customPrototypeImported);
   const customFigmaSvgImported = importedFigmaSvg || Boolean(existingSpec?.customFigmaSvgImported);
-  const hasUserEdit = importedPrototypeHtml || importedFigmaSvg || hasCustomTokens;
+  const hasUserEdit = importedPrototypeHtml || importedFigmaSvg || importedFigmaScene || hasCustomTokens;
 
   const importedParts = [
-    ...(importedPrototypeHtml || (customPrototypeImported && hasDesignPrototype(workspacePath)) ? ['自定义 HTML 原型'] : []),
-    ...(importedFigmaSvg || customFigmaSvgImported ? ['Figma 矢量稿 (.svg)'] : []),
+    ...(importedFigmaScene ? ['Figma 1:1 场景稿 (已编译为像素级 HTML 原型)'] : []),
+    ...(!importedFigmaScene && (importedPrototypeHtml || (customPrototypeImported && hasDesignPrototype(workspacePath))) ? ['自定义 HTML 原型'] : []),
+    ...(!importedFigmaScene && (importedFigmaSvg || customFigmaSvgImported) ? ['Figma 矢量稿 (.svg)'] : []),
     ...(hasCustomTokens ? [`Design Tokens (${tokens.primaryColor})`] : []),
     ...(savedRefs.length ? [`${savedRefs.length} 张参考图`] : []),
     ...(designNotes ? ['设计规范说明'] : []),

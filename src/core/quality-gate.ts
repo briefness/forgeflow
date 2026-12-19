@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { inspectPrototypeStaticIntegrity, runAntiSlopAudit } from './design-system.js';
+import { loadNormalizedTaskSlicesOptional } from './orchestration/task-slices.js';
 import type { TargetType } from './types.js';
 
 export interface QualityIssue {
@@ -80,21 +81,15 @@ function checkAcTraceability(ws: string, allFiles: string[]) {
   const verText = [...testFiles.map((f) => fs.readFileSync(f, 'utf8')), fs.existsSync(scenPath) ? fs.readFileSync(scenPath, 'utf8') : ''].join('\n');
 
   const taskMapped = new Set<string>();
-  const tasksPath = path.join(ws, '.pipeline/03-tasks.json');
-  if (fs.existsSync(tasksPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(tasksPath, 'utf8')) as { tasks?: { acceptanceCriteria?: string[]; testFiles?: string[] }[] };
-      for (const task of parsed.tasks ?? []) {
-        const hasValid = (task.testFiles ?? []).some((rel) => {
-          const clean = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
-          const abs = path.resolve(ws, clean);
-          if (!clean || !abs.startsWith(path.resolve(ws) + path.sep) || !fs.existsSync(abs)) return false;
-          const src = fs.readFileSync(abs, 'utf8');
-          return /\b(?:test|it)\s*\(/.test(src) && !/\b(?:test|it|describe)\.(?:skip|only)\s*\(/.test(src);
-        });
-        if (hasValid) for (const line of task.acceptanceCriteria ?? []) for (const m of String(line).match(/\bAC-\d+\b/gi) ?? []) taskMapped.add(m.toUpperCase());
-      }
-    } catch { /* ignore */ }
+  for (const task of loadNormalizedTaskSlicesOptional(ws)) {
+    const hasValid = task.testFiles.some((rel) => {
+      const clean = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      const abs = path.resolve(ws, clean);
+      if (!clean || !abs.startsWith(path.resolve(ws) + path.sep) || !fs.existsSync(abs)) return false;
+      const src = fs.readFileSync(abs, 'utf8');
+      return /\b(?:test|it)\s*\(/.test(src) && !/\b(?:test|it|describe)\.(?:skip|only)\s*\(/.test(src);
+    });
+    if (hasValid) for (const line of task.acceptanceCriteria) for (const m of String(line).match(/\bAC-\d+\b/gi) ?? []) taskMapped.add(m.toUpperCase());
   }
 
   const hasMig = allFiles.some((f) => path.relative(ws, f).includes('migrate'));

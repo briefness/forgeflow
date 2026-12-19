@@ -162,6 +162,23 @@ export function buildTerminalExportFiles(input: TerminalExportInput): TerminalEx
       ...a.files.map((f) => f.path.endsWith('/MainActivity.kt') ? { ...f, content: buildAndroidInteractiveActivity(a.androidPkg, screenCtx) } : f),
       { path: `app/src/main/java/${a.pkgPath}/domain/Models.kt`, content: buildModels(tables, 'kotlin', a.androidPkg) },
     ];
+  } else if (input.terminalFormFactor === 'hybrid-mobile') {
+    files = [
+      { path: 'capacitor.config.ts', content: `import type { CapacitorConfig } from '@capacitor/cli';\nconst config: CapacitorConfig = {\n  appId: 'com.forgeflow.${pkg.replace(/-/g, '')}',\n  appName: ${JSON.stringify(input.projectName)},\n  webDir: 'dist',\n  server: { androidScheme: 'https', allowNavigation: ['api.example.com'] },\n};\nexport default config;\n` },
+      { path: 'src/bridge/native-bridge.ts', content: `const ALLOWED_ORIGINS = new Set(['https://app.example.com', 'capacitor://localhost']);\nexport function listenNativeMessage(handler: (payload: unknown) => void): () => void {\n  const onMsg = (ev: MessageEvent) => { if (!ALLOWED_ORIGINS.has(ev.origin)) return; handler(ev.data); };\n  window.addEventListener('message', onMsg);\n  return () => window.removeEventListener('message', onMsg);\n}\n` },
+      ...buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f),
+    ];
+  } else if (input.terminalFormFactor === 'desktop') {
+    const desktopExtra: TerminalExportFile[] = input.frontendFramework === 'tauri-desktop'
+      ? [
+          { path: 'src-tauri/tauri.conf.json', content: json({ productName: input.projectName, version: '0.1.0', identifier: `com.forgeflow.${pkg.replace(/-/g, '')}`, build: { frontendDist: '../dist' }, app: { windows: [{ title: input.projectName, width: 1280, height: 800, minWidth: 1024, minHeight: 680 }], security: { csp: "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" } } }) },
+          { path: 'src-tauri/capabilities/default.json', content: json({ identifier: 'default', description: 'Least-privilege desktop capability', windows: ['main'], permissions: ['core:default'] }) },
+        ]
+      : [
+          { path: 'electron/main.ts', content: `import { app, BrowserWindow, shell } from 'electron';\nimport path from 'node:path';\nfunction createWindow() {\n  const win = new BrowserWindow({ width: 1280, height: 800, minWidth: 1024, minHeight: 680, webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true } });\n  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:|^mailto:/i.test(url)) void shell.openExternal(url); return { action: 'deny' }; });\n  void win.loadFile(path.join(__dirname, '../dist/index.html'));\n}\napp.whenReady().then(createWindow);\napp.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });\napp.on('before-quit', () => { /* flush local DB cleanly */ });\n` },
+          { path: 'electron/preload.ts', content: `import { contextBridge, ipcRenderer } from 'electron';\ncontextBridge.exposeInMainWorld('desktopAPI', Object.freeze({ getVersion: () => ipcRenderer.invoke('app:version') }));\n` },
+        ];
+    files = [...desktopExtra, ...buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f)];
   } else if (input.terminalFormFactor === 'web') {
     files = buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f);
   } else {

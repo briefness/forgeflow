@@ -183,25 +183,32 @@ export async function runBuildAndSelfHealStage(
   if (rawTasks.length > 3 && !progress.draftedSlices.length && !progress.verifiedSlices.length) {
     tasks = coalesceExcessTaskSlices(rawTasks, 3);
     try { fs.writeFileSync(path.join(ws, '.pipeline/03-tasks.json'), `${JSON.stringify({ iterationNo: run.iterationNo, tasks }, null, 2)}\n`, 'utf8'); } catch { /* non-fatal */ }
+    host.appendLiveLog(run, 'S4_BUILD_HEAL', 'system:pipeline', 'stdout', `ⓘ 已将 ${rawTasks.length} 个细碎子任务合并为 ${tasks.length} 个高内聚开发里程碑，减少跨文件反复改写\n`, ws);
     host.recordAudit(run, 'slices_coalesced', 'S4_BUILD_HEAL', 'orchestrator', `检测到任务切片过碎（${rawTasks.length} 个微切片），已自动收敛合并为 ${tasks.length} 个高内聚垂直里程碑，防止跨切片反复覆盖路由与状态引发冗余修复循环`, { originalCount: rawTasks.length, coalescedCount: tasks.length });
   }
 
   const allGates = host.db.listGates(run.id);
   const lgApproved = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
   const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
-  const maxSliceAttempts = run.maxRepairAttempts * (1 + overrides);
-  const maxRunRepairs = Math.min(14, Math.max(run.maxRepairAttempts + 4, run.maxRepairAttempts * 2)) + overrides * run.maxRepairAttempts;
   const lgLimits = lgApproved ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 } : undefined;
+  const computeRepairCaps = (curRun: RunRecord) => {
+    const baseCap = Math.max(1, curRun.maxRepairAttempts);
+    const maxSliceAttempts = baseCap * (1 + overrides);
+    const maxRunRepairs = Math.min(24, Math.max(baseCap + 4, baseCap * 2)) + overrides * baseCap;
+    return { baseCap, maxSliceAttempts, maxRunRepairs };
+  };
 
   for (let sliceIdx = 0; sliceIdx < tasks.length; sliceIdx++) {
     const slice = tasks[sliceIdx]!;
     if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
     if (progress.verifiedSlices.includes(slice.id)) continue;
 
+    const sliceProject = host.db.getProject(project.id) ?? project;
+    const sliceRun = host.db.getRun(run.id) ?? run;
     const isInter = sliceIdx < tasks.length - 1;
     const verOpts = { compileAndMigrateOnly: isInter };
     if (!progress.draftedSlices.includes(slice.id)) {
-      const buildRes = await host.invokeRunner(project, run, { role: 'fullstack-coder', stageId: 'S4_BUILD_HEAL', projectName: project.name, slug: project.slug, requirement: project.requirement, profile, workspacePath: ws, humanFeedback, slice, lockedTestFiles, signal });
+      const buildRes = await host.invokeRunner(sliceProject, sliceRun, { role: 'fullstack-coder', stageId: 'S4_BUILD_HEAL', projectName: sliceProject.name, slug: sliceProject.slug, requirement: sliceProject.requirement, profile, workspacePath: ws, humanFeedback, slice, lockedTestFiles, signal });
       allArtifacts.push(...buildRes.filesWritten);
       const tamperMsg = await checkTestLockOrPause(host, ws, run, lockManifest, lockedTestFiles);
       if (tamperMsg) return { summary: tamperMsg, artifacts: allArtifacts, pausedForGate: true };
@@ -224,9 +231,12 @@ export async function runBuildAndSelfHealStage(
       const tamperMsg = await checkTestLockOrPause(host, ws, run, lockManifest, lockedTestFiles);
       if (tamperMsg) return { summary: tamperMsg, artifacts: allArtifacts, pausedForGate: true };
 
-      const fail: GateFailureInfo | null = currentFailure ?? (await runVerificationGates(host, project, run, profile, signal, verOpts));
+      const curProject = host.db.getProject(project.id) ?? project;
+      const curRun = host.db.getRun(run.id) ?? run;
+      const fail: GateFailureInfo | null = currentFailure ?? (await runVerificationGates(host, curProject, curRun, profile, signal, verOpts));
       if (!fail) {
         if (!progress.verifiedSlices.includes(slice.id)) { progress.verifiedSlices.push(slice.id); saveS4Progress(ws, progress); }
+        host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `✓ 里程碑 ${sliceIdx + 1}/${tasks.length} [${slice.id}] 静态安全、SQL 迁移保护与门禁校验通过\n`, ws);
         host.recordAudit(run, 'slice_verified', 'S4_BUILD_HEAL', 'verifier', isInter ? `切片 ${slice.id} (${sliceIdx + 1}/${tasks.length}) 通过 L1 安全/静态语法/质量门禁与数据库迁移校验（全量验收测试将在末位切片完成后统一执行）` : `切片 ${slice.id} 通过安全/迁移扫描、L1/L2/L3 门禁与测试锁校验`, { sliceId: slice.id, repairRounds: attempt, compileAndMigrateOnly: isInter });
         break;
       }
@@ -251,30 +261,32 @@ export async function runBuildAndSelfHealStage(
       const fp = !seeded ? guard.recordInitialFailure(fail.layer, fail.output) : normalizeErrorFingerprint(fail.layer, fail.output);
       seeded = true;
       attempt++;
+      const { baseCap, maxSliceAttempts, maxRunRepairs } = computeRepairCaps(curRun);
       const totalSoFar = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId !== 'S5_VERIFY').length;
       const canExtend = attempt > maxSliceAttempts && attempt <= maxSliceAttempts + 3 && totalSoFar + 1 <= maxRunRepairs && guard.isMakingMonotonicProgress();
       if (canExtend) {
-        host.recordAudit(run, 'repair_budget_auto_extended', 'S4_BUILD_HEAL', 'orchestrator', `切片 ${slice.id} 处于单调收敛进展（每轮均解决不同错误指纹且无死循环），按进展感知策略自动顺延至第 ${attempt} 轮继续收口（免人工中断）`, { sliceId: slice.id, attempt, baseSliceCap: maxSliceAttempts, errorFingerprint: fp });
+        host.recordAudit(curRun, 'repair_budget_auto_extended', 'S4_BUILD_HEAL', 'orchestrator', `切片 ${slice.id} 处于单调收敛进展（每轮均解决不同错误指纹且无死循环），按进展感知策略自动顺延至第 ${attempt} 轮继续收口（免人工中断）`, { sliceId: slice.id, attempt, baseSliceCap: maxSliceAttempts, errorFingerprint: fp });
       } else if (attempt > maxSliceAttempts || totalSoFar + 1 > maxRunRepairs) {
         const hitGlobal = attempt <= maxSliceAttempts + 3 && totalSoFar + 1 > maxRunRepairs;
         const salient = extractSalientErrorExcerpt(fail.output, 280);
         const msg = hitGlobal ? `本轮流水线累计自动修复已达全局防无限循环上限 (${maxRunRepairs} 轮)，已自动熔断转人工介入（当前切片 ${slice.id}，最近报错指纹 ${fp}）：${salient}` : `切片 ${slice.id} 达到最大自动修复上限 (${maxSliceAttempts} 轮)，已自动熔断转人工介入。最近报错指纹 ${fp}：${salient}`;
-        host.recordAudit(run, 'circuit_breaker_triggered', 'S4_BUILD_HEAL', 'orchestrator', msg, { sliceId: slice.id, gateLayer: fail.layer, errorFingerprint: fp, hitGlobalCap: hitGlobal });
-        host.pauseAtGate(run, 'S4_BUILD_HEAL', 'GATE_CIRCUIT_BREAKER', hitGlobal ? `全局修复上限熔断：累计自动修复已达 ${maxRunRepairs} 轮` : `自动修复熔断：切片 ${slice.id} 达到最大轮次上限`, msg);
+        host.recordAudit(curRun, 'circuit_breaker_triggered', 'S4_BUILD_HEAL', 'orchestrator', msg, { sliceId: slice.id, gateLayer: fail.layer, errorFingerprint: fp, hitGlobalCap: hitGlobal });
+        host.pauseAtGate(curRun, 'S4_BUILD_HEAL', 'GATE_CIRCUIT_BREAKER', hitGlobal ? `全局修复上限熔断：累计自动修复已达 ${maxRunRepairs} 轮` : `自动修复熔断：切片 ${slice.id} 达到最大轮次上限`, msg);
         return { summary: msg, artifacts: allArtifacts, pausedForGate: true };
       }
 
-      const curRun = host.db.getRun(run.id)!;
-      if (curRun.estimatedCostUsd > curRun.maxBudgetUsd) {
-        host.pauseAtGate(curRun, 'S4_BUILD_HEAL', 'GATE_BUDGET_EXCEEDED', `修复循环成本熔断：$${curRun.estimatedCostUsd.toFixed(4)} / $${curRun.maxBudgetUsd.toFixed(2)}`, `切片 ${slice.id} 在第 ${attempt} 轮修复前超出成本预算，已暂停等待人工确认。`);
+      const effectiveMaxBudget = Math.max(curRun.maxBudgetUsd, curProject.maxBudgetUsd);
+      if (curRun.estimatedCostUsd > effectiveMaxBudget) {
+        host.pauseAtGate(curRun, 'S4_BUILD_HEAL', 'GATE_BUDGET_EXCEEDED', `修复循环成本熔断：$${curRun.estimatedCostUsd.toFixed(4)} / $${effectiveMaxBudget.toFixed(2)}`, `切片 ${slice.id} 在第 ${attempt} 轮修复前超出成本预算，已暂停等待人工确认。`);
         return { summary: '超出预算已熔断', artifacts: allArtifacts, pausedForGate: true };
       }
 
-      const strategy = selectRepairStrategy(((attempt - 1) % Math.max(1, run.maxRepairAttempts)) + 1);
-      host.recordAudit(run, 'repair_started', 'S4_BUILD_HEAL', 'repair-engineer', `[${fail.layer} · fp=${fp} · ${strategy.strategy}] 启动第 ${attempt}/${maxSliceAttempts} 轮根因自愈（全局累计 ${totalSoFar + 1}/${maxRunRepairs}）`, { sliceId: slice.id, errorFingerprint: fp, strategy: strategy.strategy, error: fail.output.slice(0, 600) });
+      const strategy = selectRepairStrategy(((attempt - 1) % baseCap) + 1);
+      host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `↻ 门禁 [${fail.layer}] 未通过，启动第 ${attempt}/${maxSliceAttempts} 轮自动根因修复（策略：${strategy.strategy}）\n`, ws);
+      host.recordAudit(curRun, 'repair_started', 'S4_BUILD_HEAL', 'repair-engineer', `[${fail.layer} · fp=${fp} · ${strategy.strategy}] 启动第 ${attempt}/${maxSliceAttempts} 轮根因自愈（全局累计 ${totalSoFar + 1}/${maxRunRepairs}）`, { sliceId: slice.id, errorFingerprint: fp, strategy: strategy.strategy, error: fail.output.slice(0, 600) });
 
-      const repairRes = await host.invokeRunner(project, run, {
-        role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: project.name, slug: project.slug, requirement: project.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
+      const repairRes = await host.invokeRunner(curProject, curRun, {
+        role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
         repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory() },
       });
       const postLock = verifyTestLock(ws, lockManifest);
@@ -282,7 +294,7 @@ export async function runBuildAndSelfHealStage(
       const diff = redactSecrets(await getWorkingDiffAsync(ws));
       if (!postLock.valid) await restoreFilesFromHeadAsync(ws, lockedTestFiles);
 
-      const recheck: GateFailureInfo | null = postLock.valid ? await runVerificationGates(host, project, run, profile, signal, verOpts) : { layer: fail.layer, output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}` };
+      const recheck: GateFailureInfo | null = postLock.valid ? await runVerificationGates(host, curProject, curRun, profile, signal, verOpts) : { layer: fail.layer, output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}` };
       const ev = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: fail.output.includes('GOD_FILE_MONOLITH') });
 
       const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid')
@@ -301,6 +313,7 @@ export async function runBuildAndSelfHealStage(
         await commitAllAsync(ws, `fix(s4): verified repair round ${attempt} for ${slice.id}`);
         host.invalidateWorkspaceView(ws);
         if (!progress.verifiedSlices.includes(slice.id)) { progress.verifiedSlices.push(slice.id); saveS4Progress(ws, progress); }
+        host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `✓ 第 ${attempt} 轮自动修复验证通过，回归测试全绿\n`, ws);
         host.recordAudit(run, 'repair_succeeded', 'S4_BUILD_HEAL', 'repair-engineer', `第 ${attempt} 轮自动修复成功，安全/迁移扫描与门禁回归通过`, { repairId: rec.id, rootCause: rec.rootCause });
         break;
       }
@@ -333,6 +346,7 @@ export async function runBuildAndSelfHealStage(
       if (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid') {
         await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
         host.invalidateWorkspaceView(ws);
+        host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stderr', `↺ 第 ${attempt} 轮补丁引发回归或治标嗅探，已自动回滚至干净快照：${ev.reason}\n`, ws);
         host.recordAudit(run, ev.verdict === 'revert_band_aid' ? 'band_aid_reverted' : 'regression_reverted', 'S4_BUILD_HEAL', 'anti-loop-guard', ev.reason, { sliceId: slice.id, attemptNo: attempt, verdict: ev.verdict });
         currentFailure = fail;
       } else {

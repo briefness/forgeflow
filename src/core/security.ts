@@ -23,7 +23,7 @@ export function redactObject<T>(value: T): T {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = /(secret|password|token|api[_-]?key)/i.test(k) && typeof v === 'string' ? '[REDACTED]' : redactObject(v);
+      out[k] = /(secret|password|passwd|token|api[_-]?key|private[_-]?key|mnemonic|seed[_-]?phrase|cvv|cvc|pay[_-]?pwd|pay[_-]?password)/i.test(k) && typeof v === 'string' ? '[REDACTED]' : redactObject(v);
     }
     return out as T;
   }
@@ -46,7 +46,45 @@ const CODE_RULES: { rule: string; severity: 'high' | 'medium'; mode: 'raw' | 'co
   { rule: 'HARDCODED_SECRET_KEY', severity: 'high', mode: 'raw', regex: /\b(sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z\-_]{30,}|ghp_[A-Za-z0-9]{30,})\b/, detail: '检测到疑似硬编码的第三方 API 密钥，请改用环境变量注入' },
   { rule: 'HARDCODED_PRIVATE_KEY', severity: 'high', mode: 'raw', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/, detail: '检测到私钥 PEM 内容直接写入源码仓库' },
   { rule: 'UNSAFE_EVAL', severity: 'high', mode: 'code_only', regex: /\b(?:eval|new\s+Function)\s*\(/, detail: '检测到动态代码执行 (eval / new Function)，存在代码注入风险' },
+  { rule: 'TLS_VERIFY_DISABLED', severity: 'high', mode: 'raw', regex: /(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]|\brejectUnauthorized\s*:\s*false\b)/, detail: '检测到禁用 TLS 证书校验（中间人攻击 MITM 高危风险）' },
+  { rule: 'JWT_ALG_NONE', severity: 'high', mode: 'raw', regex: /\balgorithms\s*:\s*\[\s*['"]none['"]/i, detail: '检测到 JWT 允许 none 无签名算法，存在任意伪造身份高危漏洞' },
+  { rule: 'SENSITIVE_STORAGE_LEAK', severity: 'high', mode: 'raw', regex: /\b(?:localStorage|sessionStorage)\.setItem\s*\(\s*['"][^'"]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|cvv|pay[_-]?password|card[_-]?number)[^'"]*['"]/i, detail: '严禁将私钥、助记词、CVV 或支付密码明文写入浏览器 localStorage / sessionStorage' },
+  { rule: 'WEAK_PASSWORD_HASH', severity: 'high', mode: 'raw', regex: /\bcreateHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)[\s\S]{0,80}(?:password|passwd|payPassword|pay_password)/i, detail: '检测到使用弱哈希算法 (MD5/SHA1) 处理密码，请改用 scrypt / argon2 / bcrypt' },
 ];
+
+const MIDDLEWARE_PORT_RE = /(?:^|[\s"'\[,])(?:(?:0\.0\.0\.0|\[::\]):)?(?:5432|3306|6379|27017|5672|9092):(?:5432|3306|6379|27017|5672|9092)\b/;
+const COMPOSE_FILE_RE = /^(?:docker-compose(?:\.[a-z0-9_-]+)?|compose)\.ya?ml$/i;
+
+function scanContextualSecurity(rel: string, fileName: string, content: string, findings: SecurityFinding[]): void {
+  const hasWildcardOrigin = /(?:['"]access-control-allow-origin['"]\s*[,:]\s*['"]\*['"]|\borigin\s*:\s*['"]\*['"])/i.test(content);
+  const hasCredentialsTrue = /(?:['"]access-control-allow-credentials['"]\s*[,:]\s*['"]?true['"]?|\bcredentials\s*:\s*true\b)/i.test(content);
+  if (hasWildcardOrigin && hasCredentialsTrue) {
+    findings.push({ file: rel, rule: 'CORS_WILDCARD_CREDENTIALS', severity: 'high', detail: '高危 CORS 配置：同时开启通配符 Origin (*) 与 Credentials=true，可能导致跨域凭据劫持' });
+  }
+  if (COMPOSE_FILE_RE.test(fileName)) {
+    if (/\bprivileged\s*:\s*true\b/i.test(content) || /\/var\/run\/docker\.sock/i.test(content) || /\bnetwork_mode\s*:\s*['"]?host['"]?/i.test(content)) {
+      findings.push({ file: rel, rule: 'DOCKER_PRIVILEGED_OR_SOCKET', severity: 'high', detail: '容器逃逸高危风险：docker-compose 启用了 privileged、host 网络或挂载了宿主机 docker.sock' });
+    }
+    const exposedPorts = content.split('\n').filter((line) => !line.trimStart().startsWith('#') && !line.includes('127.0.0.1:') && !line.includes('localhost:') && MIDDLEWARE_PORT_RE.test(line));
+    if (exposedPorts.length > 0) {
+      findings.push({ file: rel, rule: 'MIDDLEWARE_EXPOSED_OR_NO_AUTH', severity: 'high', detail: '中间件端口裸露风险：数据库/Redis/MQ 端口未限定绑定 127.0.0.1 或内网隔离' });
+    }
+    if (/^\s*redis\s*:/m.test(content) && !/(?:--requirepass|REDIS_PASSWORD)/i.test(content)) {
+      findings.push({ file: rel, rule: 'MIDDLEWARE_EXPOSED_OR_NO_AUTH', severity: 'high', detail: 'Redis 中间件未配置密码认证（缺少 --requirepass / REDIS_PASSWORD），存在未授权访问与 RCE 风险' });
+    }
+  }
+  if (/^Dockerfile(?:\.[a-z0-9_-]+)?$/i.test(fileName)) {
+    const activeLines = content.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    const userLines = activeLines.filter((l) => /^USER\s+/i.test(l));
+    const lastUser = userLines.at(-1);
+    if (lastUser && /^USER\s+(?:root|0)(?:\s|$|:)/i.test(lastUser)) {
+      findings.push({ file: rel, rule: 'DOCKER_RUN_AS_ROOT', severity: 'high', detail: 'Dockerfile 最终运行阶段以 root 用户执行，违反最小权限原则' });
+    }
+    if (activeLines.some((l) => /^COPY\s+.*\.env(?:\s|$)/i.test(l) && !/\.env\.example/i.test(l))) {
+      findings.push({ file: rel, rule: 'DOCKER_COPY_ENV_SECRET', severity: 'high', detail: 'Dockerfile 疑似将本地 .env 密钥文件打包进镜像层' });
+    }
+  }
+}
 
 export function stripCommentsStringsAndRegex(source: string, ext = '.js'): string {
   const isHash = HASH_COMMENT_EXTS.has(ext);
@@ -154,13 +192,17 @@ export function scanWorkspaceSecurity(
       if (entry.name === '.env.local' || entry.name === '.env.example') continue;
       if (changedSet && !changedSet.has(rel)) continue;
       const ext = path.extname(entry.name).toLowerCase();
-      if (!SCANNED_EXTS.has(ext) || fs.statSync(abs).size > 512 * 1024) continue;
+      const isDockerfile = /^Dockerfile(?:\.[a-z0-9_-]+)?$/i.test(entry.name);
+      if ((!SCANNED_EXTS.has(ext) && !isDockerfile) || fs.statSync(abs).size > 512 * 1024) continue;
       const content = fs.readFileSync(abs, 'utf8');
-      let codeOnly: string | null = null;
-      for (const rule of CODE_RULES) {
-        const text = rule.mode === 'code_only' ? (codeOnly ??= stripCommentsStringsAndRegex(content, ext)) : content;
-        if (rule.regex.test(text)) findings.push({ file: rel, rule: rule.rule, severity: rule.severity, detail: rule.detail });
+      if (!isDockerfile) {
+        let codeOnly: string | null = null;
+        for (const rule of CODE_RULES) {
+          const text = rule.mode === 'code_only' ? (codeOnly ??= stripCommentsStringsAndRegex(content, ext)) : content;
+          if (rule.regex.test(text)) findings.push({ file: rel, rule: rule.rule, severity: rule.severity, detail: rule.detail });
+        }
       }
+      scanContextualSecurity(rel, entry.name, content, findings);
     }
   };
   walk(workspacePath);
