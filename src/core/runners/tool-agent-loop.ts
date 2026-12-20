@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { extractSalientErrorExcerpt } from '../anti-loop.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 import {
   buildAnthropicMessagesUrl, fetchWithRetry, isAnthropicProtocolUrl, normalizeOpenAiCompatibleBaseUrl,
@@ -90,6 +91,66 @@ function computeLineDelta(prev: string, next: string): { added: number; removed:
   return { added, removed };
 }
 
+/** Preserves both start and tail on complete line boundaries so top errors aren't cut mid-line. */
+export function clipCommandOutputPreservingHeadAndTail(raw: string, maxChars = 6000): string {
+  const text = redactSecrets(raw).trim();
+  if (text.length <= maxChars) return text;
+  const headBudget = Math.floor(maxChars * 0.36);
+  const tailBudget = Math.floor(maxChars * 0.6);
+  const headSlice = text.slice(0, headBudget);
+  const headEnd = headSlice.lastIndexOf('\n');
+  const head = headEnd > headBudget * 0.5 ? headSlice.slice(0, headEnd) : headSlice;
+  const tailRaw = text.slice(-tailBudget);
+  const tailStart = tailRaw.indexOf('\n');
+  const tail = tailStart >= 0 && tailStart < tailBudget * 0.3 ? tailRaw.slice(tailStart + 1) : tailRaw;
+  return `${head}\n... [middle output omitted] ...\n${tail}`;
+}
+
+function hasPackageTypecheckScript(workspacePath: string): boolean {
+  const pkgAbs = path.join(workspacePath, 'package.json');
+  if (!fs.existsSync(pkgAbs)) return false;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { scripts?: Record<string, unknown> };
+    return typeof pkg.scripts?.typecheck === 'string' && pkg.scripts.typecheck.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const CHECK_NOISE_RE = /^(?:EXIT NON-ZERO:?$|Command failed:|>\s+|TAP version\b|1\.\.\d+$|✔\s+|✓\s+|ok\s+\d+\b|ℹ\s+|#\s*(?:Subtest|tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|✖\s*failing tests:?$|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|at\s+|\(?file:\/\/.*:\d+:\d+\)?$|test at\s+|(?:duration_ms|type|failureType|location|stack|error|code|operator):\s*|[{}[\]();,:'"`+-]+$|\.\.\.\s+\d+\s+more characters)/i;
+
+/** Extracts a concise, user-meaningful failure reason from run_check output (never npm banners or internal stack tails). */
+export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): string {
+  const rawLines = rawOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cleaned = rawLines.filter((l) => !CHECK_NOISE_RE.test(l) && !/\bnode:internal\//.test(l));
+  let failedTest = '';
+  let errorLine = '';
+  let errorIdx = -1;
+  for (let i = 0; i < cleaned.length; i++) {
+    const l = cleaned[i]!;
+    if (!failedTest) {
+      const tm = l.match(/^(?:✖|✕|×|not ok\s+\d+\s*-|FAIL\b)\s*(.+)/);
+      if (tm?.[1] && !/^failing tests:?$/i.test(tm[1].trim())) failedTest = tm[1].trim();
+    }
+    if (!errorLine && /(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_[A-Z0-9_]+\b|BLOCKED:|^\S*Error\b)/i.test(l)) {
+      errorLine = l;
+      errorIdx = i;
+    }
+  }
+  const clip = (s: string) => (s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s);
+  if (failedTest && errorLine && !errorLine.includes(failedTest)) {
+    return clip(`${failedTest} — ${errorLine}`);
+  }
+  if (errorLine) {
+    const prev = errorIdx > 0 ? cleaned[errorIdx - 1]! : '';
+    const loc = prev.match(/([A-Za-z0-9_./-]+\.(?:tsx?|jsx?|m?js):\d+(?::\d+)?)/)?.[1];
+    return clip(loc && !errorLine.includes(loc) ? `${loc}: ${errorLine}` : errorLine);
+  }
+  if (failedTest) return clip(failedTest);
+  if (cleaned.length > 0) return clip(extractSalientErrorExcerpt(cleaned.join('\n'), maxChars));
+  return '';
+}
+
 function formatToolActionLog(name: string, args: Record<string, unknown>, out: string): string {
   const fp = String(args.path ?? '');
   if (name === 'read_file') return `📖 读取文件：${fp}\n`;
@@ -111,14 +172,14 @@ function formatToolActionLog(name: string, args: Record<string, unknown>, out: s
     return `⚠ 写入文件未生效 (${fp})：${out.slice(0, 120)}\n`;
   }
   if (name === 'run_check') {
-    const label = args.kind === 'syntax' && args.path
-      ? `node --check ${String(args.path)}`
+    const isTsLikeSyntax = args.kind === 'syntax' && /\.(?:tsx?|jsx)$/i.test(fp);
+    const label = args.kind === 'syntax' && fp
+      ? (isTsLikeSyntax ? 'npm run typecheck' : `node --check ${fp}`)
       : args.kind === 'test' || args.kind === 'typecheck'
         ? `npm run ${String(args.kind)}`
         : String(args.command ?? 'npm run typecheck').trim();
     const ok = out.startsWith('OK (exit 0)');
-    const detailLines = out.split('\n').map((l) => l.trim()).filter(Boolean);
-    const reason = !ok ? (detailLines.length > 1 ? detailLines[1]! : detailLines[0] ?? '').slice(0, 160) : '';
+    const reason = !ok ? extractToolCheckFailureReason(out, 160) : '';
     return ok ? `$ ${label}\n✓ 命令校验通过\n` : `$ ${label}\n⚠ 命令校验未通过${reason ? `：${reason}` : ''}\n`;
   }
   return `ⓘ 工具 ${name}：${out.slice(0, 100)}\n`;
@@ -233,8 +294,13 @@ export async function executeWorkspaceTool(
         let argv: string[] = ['run', 'typecheck'];
         if (args.kind === 'syntax' && typeof args.path === 'string' && args.path.trim()) {
           const { rel } = resolveInWorkspace(workspacePath, args.path.trim());
-          bin = 'node';
-          argv = ['--check', rel];
+          if (/\.(?:tsx?|jsx)$/i.test(rel) && hasPackageTypecheckScript(workspacePath)) {
+            bin = 'npm';
+            argv = ['run', 'typecheck'];
+          } else {
+            bin = 'node';
+            argv = ['--check', rel];
+          }
         } else if (args.kind === 'test' || args.kind === 'typecheck') {
           bin = 'npm';
           argv = ['run', args.kind];
@@ -256,10 +322,11 @@ export async function executeWorkspaceTool(
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
           });
-          return `OK (exit 0):\n${redactSecrets(out).slice(-6000)}`;
+          return `OK (exit 0):\n${clipCommandOutputPreservingHeadAndTail(out, 6000)}`;
         } catch (err: unknown) {
           const e = err as { stdout?: string; stderr?: string; message?: string };
-          return `EXIT NON-ZERO:\n${redactSecrets(`${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.message ?? ''}`).slice(-6000)}`;
+          const combined = [e.stdout, e.stderr].filter((s) => typeof s === 'string' && s.trim().length > 0).join('\n').trim() || (e.message ?? '');
+          return `EXIT NON-ZERO:\n${clipCommandOutputPreservingHeadAndTail(combined, 6000)}`;
         }
       }
       case '__truncated_args__': {

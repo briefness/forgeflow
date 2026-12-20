@@ -27,6 +27,7 @@ export interface CliRunnerOptions {
 const CONTEXT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
 const CONTEXT_SKIPPED_PIPELINE_FILES = new Set([
   '.pipeline/design-spec.json', '.pipeline/design-tokens.figma.json', '.pipeline/design.figma.svg',
+  '.pipeline/design-prototype-lock.json',
   '.pipeline/test-lock.json', '.pipeline/quality-scorecard.json', '.pipeline/quality-report.json',
   '.pipeline/code-review.json', '.pipeline/verification-report.json', '.pipeline/brownfield-baseline.json',
   '.pipeline/s4-progress.json', '.pipeline/stack.json',
@@ -40,8 +41,8 @@ const DOC_STAGE_PRIORITY = [
 const CODE_STAGE_PRIORITY = [
   'package.json', '.pipeline/03-tasks.json', '.pipeline/acceptance-scenarios.json',
   '.pipeline/lessons-learned.md', '.pipeline/human-feedback.md', '.pipeline/changelog-requests.md',
-  '.pipeline/schema.sql', 'DESIGN.md', '.pipeline/design-tokens.css', '.pipeline/02-spec.md',
-  '.pipeline/01-prd.md', '.pipeline/design-prototype.html',
+  '.pipeline/schema.sql', 'DESIGN.md', '.pipeline/design-tokens.css', '.pipeline/design-prototype.html',
+  '.pipeline/02-spec.md', '.pipeline/01-prd.md',
 ];
 
 export function detectCliFailureFromOutput(runnerName: string, exitCode: number | null, rawOutput: string): string | null {
@@ -130,16 +131,46 @@ export class CliAgentRunner implements AgentRunner {
   }
 }
 
+function compactPrototypeNonStructuralLiterals(html: string): string {
+  return html.replace(
+    /const\s+ICON_PATHS\s*=\s*\{[\s\S]*?\};/g,
+    'const ICON_PATHS = { /* SVG path literals omitted for context brevity */ };'
+  );
+}
+
 function clipDesignPrototypePreservingBody(html: string, maxChars: number): string {
   if (html.length <= maxChars) return html;
-  const bodyIdx = html.search(/<body\b/i);
-  if (bodyIdx === -1) return `${html.slice(0, maxChars)}\n/* ...truncated... */`;
-  const head = html.slice(0, bodyIdx);
-  const body = html.slice(bodyIdx);
-  const bodyBudget = Math.min(body.length, Math.max(Math.floor(maxChars * 0.72), maxChars - 12_000));
+  let compacted = compactPrototypeNonStructuralLiterals(html);
+  if (compacted.length > maxChars) {
+    compacted = compacted.replace(
+      /(<path\b[^>]*\bd=")([^"]{80,})(")/gi,
+      (_m, pre: string, d: string, post: string) => `${pre}${d.slice(0, 32)}...${post}`
+    );
+  }
+  if (compacted.length <= maxChars) return compacted;
+
+  const bodyIdx = compacted.search(/<body\b/i);
+  if (bodyIdx === -1) return `${compacted.slice(0, maxChars)}\n/* ...truncated... */`;
+  const head = compacted.slice(0, bodyIdx);
+  const bodyFull = compacted.slice(bodyIdx);
+
+  const scriptIdx = bodyFull.search(/<script\b(?![^>]*\bsrc=)/i);
+  if (scriptIdx !== -1) {
+    const bodyMarkup = bodyFull.slice(0, scriptIdx);
+    const bodyScript = bodyFull.slice(scriptIdx);
+    const scriptBudget = Math.min(bodyScript.length, Math.max(16_000, Math.floor(maxChars * 0.36)));
+    const headBudget = Math.min(head.length, Math.max(4_000, Math.floor(maxChars * 0.24)));
+    const markupBudget = Math.max(4_000, maxChars - scriptBudget - headBudget - 160);
+    const cHead = head.length > headBudget ? `${head.slice(0, headBudget)}\n/* ...<head> truncated... */\n</head>\n` : head;
+    const cMarkup = bodyMarkup.length > markupBudget ? `${bodyMarkup.slice(0, markupBudget)}\n<!-- ...<body> markup truncated... -->\n` : bodyMarkup;
+    const cScript = bodyScript.length > scriptBudget ? `${bodyScript.slice(0, scriptBudget)}\n/* ...<script> tail truncated... */\n</script>` : bodyScript;
+    return cHead + cMarkup + cScript;
+  }
+
+  const bodyBudget = Math.min(bodyFull.length, Math.max(Math.floor(maxChars * 0.72), maxChars - 12_000));
   const headBudget = Math.max(2000, maxChars - bodyBudget - 80);
   const cHead = head.length > headBudget ? `${head.slice(0, headBudget)}\n/* ...<head> truncated... */\n</head>\n` : head;
-  const cBody = body.length > bodyBudget ? `${body.slice(0, bodyBudget)}\n<!-- ...<body> tail truncated... -->` : body;
+  const cBody = bodyFull.length > bodyBudget ? `${bodyFull.slice(0, bodyBudget)}\n<!-- ...<body> tail truncated... -->` : bodyFull;
   return cHead + cBody;
 }
 
@@ -172,7 +203,7 @@ export function buildWorkspaceContextSnapshot(
     allFiles.forEach((f) => {
       if (priority.has(f)) return;
       if (/^(src|backend\/src|frontend\/src|app)\//.test(f)) priority.set(f, -500);
-      else if (/^public\/(index\.html|app\.js|state\.js|js\/)/.test(f)) priority.set(f, -400);
+      else if (/^public\/(index\.html|app\.js|prototype-runtime\.js|prototype-module\.js|state\.js|ui\/|js\/)/.test(f)) priority.set(f, -400);
       else if (/^tests\//.test(f)) priority.set(f, -300);
     });
   }
@@ -187,7 +218,7 @@ export function buildWorkspaceContextSnapshot(
     if (used >= maxChars - 256) break;
     let raw: string;
     try { raw = redactSecrets(fs.readFileSync(path.join(workspacePath, rel), 'utf8')); } catch { continue; }
-    const limit = rel === '.pipeline/design-prototype.html' ? 32_000 : isCode && /^(src|public|backend|frontend|app)\//.test(rel) ? 24_000 : 14_000;
+    const limit = rel === '.pipeline/design-prototype.html' ? 54_000 : isCode && /^(src|public|backend|frontend|app)\//.test(rel) ? 24_000 : 14_000;
     const clipped = rel === '.pipeline/design-prototype.html'
       ? clipDesignPrototypePreservingBody(raw, limit)
       : (raw.length > limit ? `${raw.slice(0, limit)}\n/* ... truncated (${raw.length - limit} chars) ... */` : raw);
@@ -218,8 +249,9 @@ function loadUrlStyleDna(ws: string): ExtractedUrlStyleDna | null {
 function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof resolveFrameworkPlan>): string {
   const protoAbs = path.join(ctx.workspacePath, '.pipeline/design-prototype.html');
   const hasApprovedProto = fs.existsSync(protoAbs);
-  const protoContract = hasApprovedProto && ctx.profile.targetType === 'web'
-    ? extractApprovedPrototypeContract(readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 120_000))
+  const isUiTarget = ctx.profile.targetType === 'web' || ctx.profile.targetType === 'mobile';
+  const protoContract = hasApprovedProto && isUiTarget
+    ? extractApprovedPrototypeContract(readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 120_000), { terminalFormFactor: stackPlan.terminalFormFactor })
     : '';
   const isStaticMock = stackPlan.backend.id === 'static-mock';
 
@@ -231,6 +263,7 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
       requirement: ctx.requirement,
       designNotes: spec?.designNotes ?? ctx.humanFeedback,
       workspacePath: ctx.workspacePath,
+      terminalFormFactor: stackPlan.terminalFormFactor,
       usesBuiltinUiKit: stackPlan.usesBuiltinUiKit,
       uiLibraryName: stackPlan.uiLibrary.name,
       cssLibraryName: stackPlan.cssLibrary.name,
@@ -277,33 +310,42 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
         `ROLE: QA & Delivery Engineer (${ctx.role}).`,
         'Write `.pipeline/03-tasks.json` using the EXACT JSON schema `{ "tasks": [{ "id": "SLICE-1", "title": "...", "scope": "database|backend|frontend|mobile|integration", "description": "...", "acceptanceCriteria": ["AC-1: ..."], "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices.',
         'Create executable `tests/acceptance.test.mjs` covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`) and update `.pipeline/acceptance-scenarios.json` with browser & `api_assert` scenarios.',
-        hasApprovedProto && ctx.profile.targetType === 'web'
-          ? 'CRITICAL DOM ALIGNMENT: `public/index.html` and `public/styles.css` were seeded 1:1 from the approved `.pipeline/design-prototype.html`. Anchor EVERY browser selector (`#id`, `[data-testid]`, links, buttons, sections) in `.pipeline/acceptance-scenarios.json` to existing elements in `public/index.html`.'
+        hasApprovedProto && isUiTarget
+          ? ctx.profile.targetType === 'mobile'
+            ? 'CRITICAL MOBILE/MINI-PROGRAM SINGLE-SOURCE UI ALIGNMENT: Anchor acceptance assertions to the real mobile client (`app/App.tsx` / `app/src/**` reusing `app/src/design/tokens.ts` + `PrototypeIcons.tsx`, or `pages/**/*.wxml` + `styles/design-tokens.wxss`). DO NOT demand duplicate Web DOM classes inside `public/index.html`.'
+            : 'CRITICAL DOM ALIGNMENT: `public/index.html` and `public/styles.css` were seeded 1:1 from the approved `.pipeline/design-prototype.html`. Anchor EVERY browser selector (`#id`, `[data-testid]`, links, buttons, sections) in `.pipeline/acceptance-scenarios.json` to existing elements in `public/index.html`.'
           : '',
         protoContract,
         isStaticMock
           ? 'Static/Mock Frontend Scope: keep `tests/acceptance.test.mjs` focused on frontend domain/mock logic and HTTP static/health serving instead of demanding heavy SQLite/Outbox backend pipelines.'
           : '',
-        'IMMUTABLE BUILT-IN KIT FILES & TEST HYGIENE: `public/motion-kit.js`, `public/motion-kit.css`, `public/ui-kit.js`, `public/ui-kit.css`, `public/webgl-stage.js`, `public/globe-3d.js` are read-only platform kits (DOM-only/canvas-managed); NEVER call `read()` / `readFileSync()` / `readFile()` on those kit files, NEVER write source-text regex assertions against kit internals, and NEVER assert internal DPR/devicePixelRatio constants or modify kit internals — only test project/business files, HTML script tags, or HTTP serving. For path-traversal security checks in `.pipeline/acceptance-scenarios.json`, test encoded `/%2e%2e/src/server.mjs` and accept 400 or 404.',
+        'IMMUTABLE BUILT-IN KIT FILES & TEST HYGIENE: `public/motion-kit.js`, `public/motion-kit.css`, `public/ui-kit.js`, `public/ui-kit.css`, `public/webgl-stage.js`, `public/globe-3d.js` are read-only platform kits (DOM-only/canvas-managed); NEVER call `read()` / `readFileSync()` / `readFile()` on those kit files, NEVER write source-text regex assertions against kit internals, and NEVER assert internal DPR/devicePixelRatio constants or modify kit internals — only test project/business files, HTML script tags, or HTTP serving. For path-traversal security checks in `.pipeline/acceptance-scenarios.json`, test encoded `/%2e%2e/src/server.mjs` and accept 400 or 404. For TypeScript syntax checks in `scripts/typecheck.mjs`, use `stripTypeScriptTypes` from `node:module` (mode: `strip`) instead of naive word-boundary regexes like `/\\bnamespace\\b/` that falsely match ordinary variable/parameter names such as `namespace: string`.',
       ].filter(Boolean).join('\n');
     case 'S4_BUILD_HEAL': {
       if (ctx.role === 'repair-engineer') {
         const locked = ctx.repairContext?.lockedTestFiles ?? [];
+        const sliceScope = ctx.slice ? `ACTIVE SLICE CONTEXT: ${ctx.slice.id} (${ctx.slice.scope}) — ${ctx.slice.title}` : '';
         return [
           'ROLE: Principal Self-Heal Repair Engineer (repair-engineer).',
+          sliceScope,
           locked.length ? `LOCKED TEST FILES (DO NOT EDIT): ${locked.join(', ')}` : 'NEVER edit locked acceptance tests or `.pipeline/acceptance-scenarios.json`.',
           protoContract,
+          `STRICT SURGICAL REPAIR SCOPE: Fix ONLY the failing check reported in REPAIR ATTEMPT (${ctx.repairContext?.gateLayer ?? 'active gate'}) with minimal file edits. NEVER pre-implement future slices from .pipeline/03-tasks.json or scaffold unrelated feature directories during a repair turn.`,
           'MANDATORY 4-Step Root-Cause Protocol: (1) Trace upstream origin rather than masking downstream symptoms; (2) Align SQL/domain/route/UI contracts at the source; (3) NEVER add `@ts-ignore`, empty `catch {}`, `setTimeout` sleep hacks, or `// TODO`; (4) Keep minimal blast radius, preserve 1:1 `.pipeline/design-prototype.html` parity & read-only built-in kit files, and include `ROOT_CAUSE: <one-line upstream cause & fix>`.',
         ].filter(Boolean).join('\n');
       }
       const acList = Array.isArray(ctx.slice?.acceptanceCriteria) ? ctx.slice.acceptanceCriteria : [];
       const parts = [
         `ROLE: Fullstack Engineer (${ctx.role}).`,
-        ctx.slice ? `ACTIVE SLICE: ${ctx.slice.id} — ${ctx.slice.title}\nDescription: ${ctx.slice.description}\nAC: ${acList.join('; ')}` : 'Implement full runnable application passing all tests and quality gates.',
+        ctx.slice ? `ACTIVE SLICE: ${ctx.slice.id} (${ctx.slice.scope}) — ${ctx.slice.title}\nDescription: ${ctx.slice.description}\nAC: ${acList.join('; ')}\nSLICE DISCIPLINE: Focus strictly on deliverables required for ${ctx.slice.id} (${ctx.slice.scope}) and leave modules belonging exclusively to later slices in \`.pipeline/03-tasks.json\` for their dedicated slice turns.` : 'Implement full runnable application passing all tests and quality gates.',
         isStaticMock ? 'Static/Mock Showcase Priority: implement deterministic mock adapters in `public/adapters/mock-*-repository.js` and keep server lightweight/static.' : '',
       ];
-      if (hasApprovedProto && ctx.profile.targetType === 'web') {
-        parts.push(`Approved Visual Shell Freeze: \`.pipeline/design-prototype.html\` is already approved and promoted into \`public/\`. Preserve its exact visual shell, tokens, layout, and 3D stage mode; only wire interactive logic & data bindings.\n${protoContract}`);
+      if (hasApprovedProto && isUiTarget) {
+        parts.push(
+          ctx.profile.targetType === 'mobile'
+            ? `Approved Mobile Visual Shell Freeze: \`.pipeline/design-prototype.html\` is approved and deterministically compiled into \`app/src/design/\` (or \`styles/design-tokens.wxss\` for mini-program). Build the real UI 1:1 inside that single client runtime using \`DESIGN_TOKENS\`, \`<PrototypeIcon>\`, and \`<PrototypeSparkline>\`; DO NOT create a duplicate Web frontend in \`public/\`.\n${protoContract}`
+            : `Approved Visual Shell Freeze: \`.pipeline/design-prototype.html\` is already approved and promoted into \`public/\`. Preserve its exact visual shell, tokens, layout, and 3D stage mode; only wire interactive logic & data bindings.\n${protoContract}`
+        );
       } else if (ctx.profile.targetType === 'web') {
         const dyn = resolveDynamicAestheticBlueprint(ctx.requirement);
         parts.push(dyn.promptBlock);
@@ -357,6 +399,7 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
     ? [
         `REPAIR ATTEMPT #${ctx.repairContext.attemptNo} (${ctx.repairContext.gateLayer} | ${ctx.repairContext.errorFingerprint}):`,
         ctx.repairContext.strategyInstruction ?? '',
+        ctx.repairContext.maxFilesBudget ? `SURGICAL BLAST-RADIUS BUDGET: Touch ONLY files directly needed for these failures (budget <= ${ctx.repairContext.maxFilesBudget} files / <= ${ctx.repairContext.maxLinesBudget ?? 800} changed lines).` : '',
         extractFocusedFailureLog(ctx.repairContext.errorOutput, 4000),
         diagnoseCausalFaultContext(ctx.workspacePath, ctx.repairContext.gateLayer, ctx.repairContext.errorOutput),
         ctx.repairContext.previousAttemptsDigest ? `PREVIOUS ATTEMPTS:\n${ctx.repairContext.previousAttemptsDigest}` : '',

@@ -153,8 +153,46 @@ export function scanExistingProjectStyle(workspacePath: string): ExistingStylePr
   };
 }
 
+export const READONLY_PLATFORM_KIT_FILES = new Set([
+  'public/motion-kit.js',
+  'public/motion-kit.css',
+  'public/ui-kit.js',
+  'public/ui-kit.css',
+  'public/webgl-stage.js',
+  'public/globe-3d.js',
+]);
+
+const PLATFORM_GENERATED_DESIGN_FILES = new Set([
+  'app/src/design/tokens.ts',
+  'app/src/design/PrototypeIcons.tsx',
+  'styles/design-tokens.wxss',
+  'utils/design-tokens.js',
+  'public/prototype-runtime.js',
+  'public/prototype-module.js',
+]);
+
+/** Identifies read-only platform kits, deterministically compiled design modules, or inactive Web snapshots on pure mobile repos. */
+export function isPlatformGeneratedDesignFile(relPath: string, workspacePath?: string): boolean {
+  const rel = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (READONLY_PLATFORM_KIT_FILES.has(rel) || PLATFORM_GENERATED_DESIGN_FILES.has(rel)) return true;
+  if (workspacePath && rel.startsWith('public/')) {
+    const isPureMobile = fs.existsSync(path.join(workspacePath, 'app/App.tsx'))
+      || fs.existsSync(path.join(workspacePath, 'app/App.jsx'))
+      || fs.existsSync(path.join(workspacePath, 'project.config.json'));
+    if (isPureMobile) return true;
+  }
+  return false;
+}
+
 const FRONTEND_EXTS = new Set(['.vue', '.tsx', '.jsx', '.html', '.css', '.scss']);
 const AUDIT_IGNORED = new Set(['.git', 'node_modules', 'dist', 'build', 'data', '.pipeline']);
+
+function stripInteractiveCssBlocks(css: string): string {
+  // Ignore on-demand interaction rules (:hover/:focus/:active) so only always-on resting will-change layers are counted.
+  return css.replace(/([^{}]+)\{[^{}]*\}/g, (block, selector: string) =>
+    /:(?:hover|focus(?:-visible|-within)?|active)\b/i.test(selector) ? '' : block
+  );
+}
 
 export function runAntiSlopAudit(workspacePath: string, options?: { onlyFiles?: string[] }): AntiSlopFinding[] {
   if (!fs.existsSync(workspacePath)) return [];
@@ -178,9 +216,10 @@ export function runAntiSlopAudit(workspacePath: string, options?: { onlyFiles?: 
 
   const findings: AntiSlopFinding[] = [];
   for (const abs of files) {
+    const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+    if (isPlatformGeneratedDesignFile(rel, workspacePath)) continue;
     let content: string;
     try { content = fs.readFileSync(abs, 'utf8'); } catch { continue; }
-    const rel = path.relative(workspacePath, abs);
     for (const r of ANTI_SLOP_RULES) if (r.regex.test(content)) findings.push({ file: rel, rule: r.rule, detail: r.detail });
     const ext = path.extname(abs).toLowerCase();
     if (ext !== '.css' && ext !== '.scss') {
@@ -190,8 +229,9 @@ export function runAntiSlopAudit(workspacePath: string, options?: { onlyFiles?: 
         findings.push({ file: rel, rule: 'SLOP_EXCESSIVE_MOTION_OVERLOAD', detail: `检测到“圣诞树式”动效堆砌（data-ff-beam=${beams} 处 / data-ff-marquee=${marquees} 处）；单页流光边框 <= 2 处、跑马灯 <= 1 处` });
       }
     }
-    const wc = content.match(/\bwill-change\s*:\s*(?!auto\b)/gi)?.length ?? 0;
-    if (wc > 6) findings.push({ file: rel, rule: 'PERF_WILL_CHANGE_OVERALLOCATION', detail: `单文件存在 ${wc} 处 will-change 图层提升声明（>6 处），易耗尽 GPU 显存，请仅在交互态按需提升` });
+    const wcSource = (ext === '.css' || ext === '.scss') ? stripInteractiveCssBlocks(content) : content;
+    const wc = wcSource.match(/\bwill-change\s*:\s*(?!auto\b)/gi)?.length ?? 0;
+    if (wc > 6) findings.push({ file: rel, rule: 'PERF_WILL_CHANGE_OVERALLOCATION', detail: `单文件存在 ${wc} 处常驻 will-change 图层提升声明（>6 处），易耗尽 GPU 显存，请仅在交互态按需提升` });
   }
   return findings;
 }

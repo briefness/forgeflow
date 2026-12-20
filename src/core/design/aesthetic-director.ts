@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { TerminalFormFactor } from '../profiles/terminal-standards.js';
+import { formatTerminalTypographyDirective } from '../profiles/terminal-typography.js';
 
 export type HeroCompositionId = 'apple-centered-stage' | 'linear-product-window' | 'editorial-asymmetric-spread' | 'direct-interactive-workbench' | 'swiss-indexed-grid' | 'mobile-native-card-stream';
 export type SurfaceArchetypeId = 'hairline-flat' | 'optical-soft-shadow' | 'archival-framed' | 'tactile-elevated';
@@ -172,9 +174,10 @@ const stableHash = (s: string) => { let h = 2166136261; for (let i = 0; i < s.le
 
 export function synthesizeDynamicAestheticDirection(input: {
   projectName: string; requirement: string; designNotes?: string | null; workspacePath: string;
-  isMobileTerminal: boolean; motionBudgetTier: 'showcase-3d' | 'functional-product' | 'precision-minimal';
+  isMobileTerminal: boolean; terminalFormFactor?: TerminalFormFactor; motionBudgetTier: 'showcase-3d' | 'functional-product' | 'precision-minimal';
   siblingWorkspacePaths?: readonly string[];
 }): SynthesizedAestheticDirection {
+  const formFactor: TerminalFormFactor = input.terminalFormFactor ?? (input.isMobileTerminal ? 'mobile-cross' : 'web');
   const constraints = extractExplicitUserConstraints(input.requirement, input.designNotes);
   const combined = `${input.projectName}\n${input.requirement}\n${input.designNotes ?? ''}`, lower = combined.toLowerCase();
   const seed = stableHash(`${input.projectName}::${input.requirement}`);
@@ -209,9 +212,12 @@ export function synthesizeDynamicAestheticDirection(input: {
   let surfaceArchetype: SurfaceArchetypeId = input.isMobileTerminal ? 'tactile-elevated' : surfPool[(seed >> 2) % surfPool.length]!;
   if (!input.isMobileTerminal && usedSurfaces.has(surfaceArchetype)) surfaceArchetype = surfPool.find((s) => !usedSurfaces.has(s)) ?? surfaceArchetype;
 
-  const typographyVoice: TypographyVoiceId = /杂志|画册|书店|咖啡|茶|酒店|香氛|建筑|画廊|家居|文学|摄影|出版|editorial|aesop|monocle/i.test(lower) ? 'editorial-serif-display'
+  let typographyVoice: TypographyVoiceId = /杂志|画册|书店|咖啡|茶|酒店|香氛|建筑|画廊|家居|文学|摄影|出版|editorial|aesop|monocle/i.test(lower) ? 'editorial-serif-display'
     : /财务|对账|交易|运维|监控|erp|终端|分析|量化|api|ledger|terminal/i.test(lower) ? 'tabular-instrument-mono'
       : /创意|工作室|音乐|潮牌|活动|展厅|艺术|作品集|festival|studio|portfolio/i.test(lower) ? 'expressive-studio-contrast' : 'geometric-precision-sans';
+  if (formFactor !== 'web' && formFactor !== 'api' && (typographyVoice === 'editorial-serif-display' || typographyVoice === 'expressive-studio-contrast')) {
+    typographyVoice = /财务|对账|交易|运维|监控|erp|终端|分析|量化|api|ledger|terminal/i.test(lower) ? 'tabular-instrument-mono' : 'geometric-precision-sans';
+  }
 
   let motionLevel: PurposefulMotionLevel = 'micro-functional', spatial3dModality: Spatial3dModality = 'none';
   let spatial3dRationale = 'Pure 2D typographic & layout clarity — zero 3D needed.';
@@ -249,7 +255,7 @@ export function synthesizeDynamicAestheticDirection(input: {
     constraints.isAestheticPivot ? '   - **AESTHETIC PIVOT**: Flip polarity cleanly, shift primary hue >=45°, switch hero & motion.' : '',
     `   - **Unified Polarity & 90-8-2 Tokens**: Polarity=\`${preferredPolarity}\`${constraints.polarity ? ' (locked)' : ''}${constraints.explicitHex ? ` + locked \`${constraints.explicitHex}\`` : ''}. Canonical \`--ff-color-bg/surface/text/text-muted/primary/on-primary/accent/border\` in \`:root\` (WCAG AA >= 4.5:1).${avoidHueRangesLabel ? ` Avoid recent hues [${avoidHueRangesLabel}] (>=40° away).` : ''}`,
     `   - **Skeleton & Surface**: ${HERO_DESC[heroComposition]} | ${SURFACE_DESC[surfaceArchetype]}`,
-    `   - **Typography**: ${TYPE_DESC[typographyVoice]} (CJK H1 \`line-height: 1.22–1.28\`; marquee \`white-space: nowrap\`).`,
+    `   - **Typography (${formFactor})**: ${formatTerminalTypographyDirective(formFactor, TYPE_DESC[typographyVoice])}`,
     `   - **Centerpiece & 3D Modality (\`${spatial3dModality}\`)**: ${domainFocalVisualPrompt}`,
     `   - **Purposeful Motion (\`${motionLevel}\`)**: ${motionJustificationRule}`,
     '   - **Pre-Code Manifesto**: Start `DESIGN.md` with a 6-line `## Aesthetic Direction Decision` before writing HTML.',

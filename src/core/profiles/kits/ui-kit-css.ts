@@ -222,6 +222,8 @@ select option, select optgroup { background-color: var(--ff-color-surface, #1113
 }
 .ff-cmdk-item:hover, .ff-cmdk-item.is-active { background: color-mix(in srgb, var(--ff-color-primary, #38bdf8) 14%, transparent); color: var(--ff-color-primary, #38bdf8); }
 
+:where([class*="feedback"], [class*="empty-state"]):empty { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   .ff-btn, .ff-toast, .ff-drawer-backdrop, .ff-drawer-panel, .ff-modal-backdrop, .ff-modal-panel, .ff-select-menu { transition: none !important; }
 }

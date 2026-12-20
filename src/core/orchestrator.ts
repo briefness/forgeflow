@@ -41,6 +41,7 @@ import { clearS4Progress, runBuildAndSelfHealStage } from './orchestration/stage
 import { readJsonFileSafe, type BrownfieldExecContext, type OrchestratorHost, type StageOutcome } from './orchestration/types.js';
 import { WorkspaceLogStore } from './orchestration/workspace-logs.js';
 import type { LivePreviewInfo, LivePreviewManager } from './preview-manager.js';
+import { resolveFrameworkPlan } from './profiles/framework-catalog.js';
 import { getProfileById, recommendProfile } from './profiles/registry.js';
 import type { StackProfile } from './profiles/types.js';
 import type { QualityScorecard } from './quality-gate.js';
@@ -107,8 +108,11 @@ export class PipelineOrchestrator extends EventEmitter {
   async startPreviewForRun(runId: string): Promise<LivePreviewInfo> {
     if (!this.previewManager) throw new Error('实时预览管理器未初始化');
     const { run, project } = this.requireRunAndProject(runId);
+    const profile = this.resolveProjectProfile(project);
+    const stackPlan = resolveFrameworkPlan({ requirement: project.requirement, targetType: profile.targetType, preferences: project.stackPreferences ?? null });
     const info = await this.previewManager.startPreview({
-      runId, workspacePath: project.workspacePath, targetType: this.resolveProjectProfile(project).targetType,
+      runId, workspacePath: project.workspacePath, targetType: profile.targetType,
+      terminalFormFactor: stackPlan.terminalFormFactor, projectName: project.name,
       boot: { startCommand: project.appStartCommand, healthPath: project.appHealthPath, sandboxMode: project.sandboxMode, dockerImage: project.sandboxImage },
     });
     this.recordAudit(run, 'live_preview_started', run.currentStage, 'preview-manager', `已启动临时在线实时预览环境：${info.previewUrl}（有效期至 ${info.expiresAt}）`, { previewUrl: info.previewUrl, port: info.port });

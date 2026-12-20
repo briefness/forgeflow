@@ -247,6 +247,7 @@ export class DirectApiAgentRunner implements AgentRunner {
         const tr = await runToolUseCodingLoop({
           protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama', apiKey, baseUrl: eff.baseUrl, model: eff.model,
           systemPrompt: '', userPrompt: toolUserPrompt, workspacePath: ctx.workspacePath, lockedFiles: lockedSet, reasoningEffort,
+          maxTurns: process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS ? undefined : (ctx.role === 'fullstack-coder' ? 22 : 14),
           checkMissingDeliverables: () => inspectMissingStageDeliverables(ctx),
           signal: ctx.signal, onLog: ctx.onLog, label: this.config.id,
         });
@@ -431,7 +432,7 @@ export class DirectApiAgentRunner implements AgentRunner {
     const retryPrompt = [
       `You are role "${ctx.role}" in stage "${ctx.stageId}" for project "${ctx.projectName}".`,
       ctx.slice ? `Active Slice: ${ctx.slice.id} — ${ctx.slice.title}\n${ctx.slice.description}` : '',
-      ctx.repairContext ? `Active Repair (${ctx.repairContext.gateLayer}):\n${extractFocusedFailureLog(ctx.repairContext.errorOutput, 3000)}` : '',
+      ctx.repairContext ? `Active Repair (${ctx.repairContext.gateLayer}):${ctx.repairContext.maxFilesBudget ? `\nSURGICAL BLAST-RADIUS BUDGET: Touch ONLY files directly needed for these failures (budget <= ${ctx.repairContext.maxFilesBudget} files / <= ${ctx.repairContext.maxLinesBudget ?? 800} changed lines).` : ''}\n${extractFocusedFailureLog(ctx.repairContext.errorOutput, 3000)}` : '',
       lockedSet.size ? `LOCKED FILES (DO NOT OUTPUT): ${[...lockedSet].join(', ')}` : '',
       '\n[SYSTEM PATCH AUTO-CORRECTION]: Integrate your changes cleanly and output COMPLETE updated file(s) using `<<<FILE: path>>>...<<<END_FILE>>>`.',
       snaps.join('\n\n'),

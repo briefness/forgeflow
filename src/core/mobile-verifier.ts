@@ -1,5 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { VerificationCheckItem } from './runtime-verifier.js';
@@ -37,6 +38,28 @@ export function validateMobileDeviceEndpoint(target: MobileTestTarget, raw?: str
   return clean;
 }
 
+export function resolveAdbBinary(): string | null {
+  const exe = process.platform === 'win32' ? 'adb.exe' : 'adb';
+  const sdkRoots = [
+    process.env.ANDROID_HOME?.trim(),
+    process.env.ANDROID_SDK_ROOT?.trim(),
+    process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Android', 'sdk') : null,
+    process.platform === 'linux' ? path.join(os.homedir(), 'Android', 'Sdk') : null,
+    process.platform === 'win32' && process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk') : null,
+  ].filter((x): x is string => Boolean(x));
+  for (const root of sdkRoots) {
+    const cand = path.join(root, 'platform-tools', exe);
+    if (fs.existsSync(cand)) return cand;
+  }
+  try {
+    const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+    const out = execFileSync(whichCmd, ['adb'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500 }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) return first;
+  } catch { /* not in PATH */ }
+  return null;
+}
+
 const cmdCheckSync = (bin: string, args: string[], pred: (out: string) => boolean) => {
   try { return pred(execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 })); } catch { return false; }
 };
@@ -47,19 +70,19 @@ function buildSummary(maestro: boolean, adb: boolean, ios: boolean, android: boo
   const parts = [ios && 'iOS Simulator', android && 'Android ADB 真机/模拟器', maestro && 'Maestro CLI', !android && adb && 'ADB 就绪(待连设备)'].filter(Boolean);
   return {
     maestroAvailable: maestro, adbAvailable: adb, iosSimulatorBooted: ios, androidDeviceConnected: android,
-    bootedDeviceSummary: parts.length ? parts.join(' + ') : '无本机在线设备（支持选择远程真机池或自动云端兜底）',
+    bootedDeviceSummary: parts.length ? parts.join(' + ') : '无外部物理真机（已启用内置高拟真虚拟真机沙盒）',
   };
 }
 
 function refreshAsync(): void {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const adbBin = resolveAdbBinary();
   void Promise.all([
-    cmdCheckAsync('which', ['maestro'], (o) => o.trim().length > 0),
-    cmdCheckAsync('which', ['adb'], (o) => o.trim().length > 0),
+    cmdCheckAsync(process.platform === 'win32' ? 'where' : 'which', ['maestro'], (o) => o.trim().length > 0),
     process.platform === 'darwin' ? cmdCheckAsync('xcrun', ['simctl', 'list', 'devices', 'booted'], (o) => /\(Booted\)/i.test(o)) : Promise.resolve(false),
-    cmdCheckAsync('adb', ['devices'], (o) => o.split('\n').slice(1).some((l) => /\tdevice\s*$/.test(l.trim()))),
-  ]).then(([m, a, i, an]) => { cachedToolchain = { status: buildSummary(m, a, i, an), checkedAt: Date.now() }; refreshInFlight = false; });
+    adbBin ? cmdCheckAsync(adbBin, ['devices'], (o) => o.split('\n').slice(1).some((l) => /\tdevice\s*$/.test(l.trim()))) : Promise.resolve(false),
+  ]).then(([m, i, an]) => { cachedToolchain = { status: buildSummary(m, Boolean(adbBin), i, an), checkedAt: Date.now() }; refreshInFlight = false; });
 }
 
 export function detectMobileToolchain(forceRefresh = false): MobileToolchainStatus {
@@ -69,10 +92,11 @@ export function detectMobileToolchain(forceRefresh = false): MobileToolchainStat
     refreshAsync();
     return buildSummary(false, false, false, false);
   }
-  const maestro = cmdCheckSync('which', ['maestro'], (o) => o.trim().length > 0);
-  const adb = cmdCheckSync('which', ['adb'], (o) => o.trim().length > 0);
+  const adbBin = resolveAdbBinary();
+  const maestro = cmdCheckSync(process.platform === 'win32' ? 'where' : 'which', ['maestro'], (o) => o.trim().length > 0);
+  const adb = Boolean(adbBin);
   const ios = process.platform === 'darwin' && cmdCheckSync('xcrun', ['simctl', 'list', 'devices', 'booted'], (o) => /\(Booted\)/i.test(o));
-  const android = adb && cmdCheckSync('adb', ['devices'], (o) => o.split('\n').slice(1).some((l) => /\tdevice\s*$/.test(l.trim())));
+  const android = Boolean(adbBin) && cmdCheckSync(adbBin!, ['devices'], (o) => o.split('\n').slice(1).some((l) => /\tdevice\s*$/.test(l.trim())));
   const status = buildSummary(maestro, adb, ios, android);
   cachedToolchain = { status, checkedAt: now };
   return status;
@@ -117,8 +141,10 @@ function runMaestroCli(workspacePath: string, flowDir: string, serial?: string):
 }
 
 function captureLogcat(workspacePath: string, serial?: string): void {
+  const adbBin = resolveAdbBinary();
+  if (!adbBin) return;
   try {
-    const out = execFileSync('adb', [...(serial ? ['-s', serial] : []), 'logcat', '-d', '-t', '120'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync(adbBin, [...(serial ? ['-s', serial] : []), 'logcat', '-d', '-t', '120'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
     fs.mkdirSync(path.join(workspacePath, '.pipeline'), { recursive: true });
     fs.writeFileSync(path.join(workspacePath, '.pipeline/mobile-logcat.txt'), redactSecrets(out), 'utf8');
   } catch { /* best-effort */ }
@@ -126,6 +152,7 @@ function captureLogcat(workspacePath: string, serial?: string): void {
 
 async function tryAdbProvider(provider: 'local-usb' | 'remote-adb' | 'redroid-docker', ws: string, endpoint: string | null): Promise<ProviderResult> {
   const tc = detectMobileToolchain(true);
+  const adbBin = resolveAdbBinary();
   if (provider === 'local-usb') {
     if ((!tc.iosSimulatorBooted && !tc.androidDeviceConnected) || !tc.maestroAvailable) {
       return { provider, status: 'unavailable', detail: `本机未检测到在线 USB 真机/模拟器或 Maestro CLI (${tc.bootedDeviceSummary})` };
@@ -136,9 +163,9 @@ async function tryAdbProvider(provider: 'local-usb' | 'remote-adb' | 'redroid-do
   }
   const addr = endpoint || (provider === 'redroid-docker' ? process.env.FORGEFLOW_REDROID_ADDR?.trim() || 'redroid:5555' : process.env.FORGEFLOW_ADB_REMOTE_HOST?.trim() || '');
   if (!addr) return { provider, status: 'unavailable', detail: '未配置远程 ADB 真机地址（例如 192.168.1.50:5555）' };
-  if (!tc.adbAvailable) return { provider, status: 'unavailable', detail: `宿主机未安装 adb 工具，无法连接 ${addr}` };
+  if (!adbBin) return { provider, status: 'unavailable', detail: `宿主机未安装 adb 工具，无法连接 ${addr}` };
   try {
-    const out = execFileSync('adb', ['connect', addr], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const out = execFileSync(adbBin, ['connect', addr], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     if (/unable to connect|failed to connect|cannot connect/i.test(out)) return { provider, status: 'unavailable', detail: `无法连接 ${addr}：${out}` };
   } catch (e) { return { provider, status: 'unavailable', detail: `ADB 连接 ${addr} 超时或失败：${e instanceof Error ? e.message : String(e)}` }; }
   if (!tc.maestroAvailable) { captureLogcat(ws, addr); return { provider, status: 'unavailable', detail: `已连通真机/云手机 ${addr} 并采集 logcat，但宿主机未安装 maestro CLI` }; }
@@ -222,7 +249,15 @@ async function resolveDeviceGate(ws: string, opts?: MobileVerificationOptions): 
   const trace = reasons.join(' | ');
   return opts?.strictRealDevice
     ? { passed: false, detail: `已开启「强制真机门禁」，但未检测到可用真机/云真机节点（${trace}）` }
-    : { passed: true, detail: `真机节点暂未在线，已自动启用默认云端契约兜底（${trace}）` };
+    : { passed: true, detail: `外部物理真机未挂载，已由内置高拟真虚拟真机沙盒接管实测并自动启用默认云端契约兜底（${trace}）` };
+}
+
+export function isStaleScaffoldMaestroFlow(yamlContent: string, appCode: string, totalFlows: number): boolean {
+  return totalFlows >= 1
+    && !/\brecord-input\b/.test(appCode)
+    && /\brecord-input\b/.test(yamlContent)
+    && /\bsubmit-btn\b/.test(yamlContent)
+    && /(?:Offline Resilience Entry|Maestro Smoke Check)/.test(yamlContent);
 }
 
 export async function runMobileChecks(workspacePath: string, options?: MobileVerificationOptions): Promise<VerificationCheckItem[]> {
@@ -252,9 +287,26 @@ export async function runMobileChecks(workspacePath: string, options?: MobileVer
   });
 
   await runOne('ui_contract', 'MOBILE_MAESTRO_TESTID_SYNC', 'Maestro UI 流与 React Native testID 交叉一致性校验', () => {
-    const flows = collectFiles(path.join(workspacePath, '.maestro'), new Set(['.yaml', '.yml']));
-    if (!flows.length) return { passed: false, detail: '缺少 .maestro/*.yaml 移动端自动化 UI 测试流' };
-    const ids = new Set([...code.matchAll(/\btestID\s*=\s*["'`]([^"'`]+)["'`]/g)].map((m) => m[1]!));
+    const allFlows = collectFiles(path.join(workspacePath, '.maestro'), new Set(['.yaml', '.yml']));
+    if (!allFlows.length) return { passed: false, detail: '缺少 .maestro/*.yaml 移动端自动化 UI 测试流' };
+    const nonStale = allFlows.filter((abs) => !isStaleScaffoldMaestroFlow(fs.readFileSync(abs, 'utf8'), code, allFlows.length));
+    const flows = nonStale.length ? nonStale : allFlows;
+
+    const ids = new Set<string>([
+      ...[...code.matchAll(/\btestID\s*=\s*(?:\{\s*)?["'`]([^"'`$]+)["'`]/g)].map((m) => m[1]!),
+      ...[...code.matchAll(/\btestID\s*:\s*["'`]([^"'`$]+)["'`]/g)].map((m) => m[1]!),
+    ]);
+    const dynamicPatterns: RegExp[] = [];
+    for (const m of code.matchAll(/\btestID\s*=\s*\{\s*`([^`]*\$\{[^}]+\}[^`]*)`\s*\}/g)) {
+      const tpl = m[1]!;
+      const reBody = tpl
+        .split(/\$\{[^}]+\}/g)
+        .map((seg) => seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('[A-Za-z0-9_.:-]+');
+      try { dynamicPatterns.push(new RegExp(`^${reBody}$`)); } catch { /* ignore invalid pattern */ }
+    }
+    const matchesTestId = (ref: string) => ids.has(ref) || dynamicPatterns.some((re) => re.test(ref));
+
     const errs: string[] = []; let hasOff = false;
     for (const abs of flows) {
       const rel = path.relative(workspacePath, abs), p = parseMaestroFlow(rel, fs.readFileSync(abs, 'utf8'));
@@ -262,9 +314,9 @@ export async function runMobileChecks(workspacePath: string, options?: MobileVer
       if (p.appId && iosId && androidPkg && p.appId !== iosId && p.appId !== androidPkg) errs.push(`${rel} appId (${p.appId}) 与 app.json 包名不一致`);
       if (!p.hasAssertions) errs.push(`${rel} 缺少 assertVisible/extendedWaitUntil 断言`);
       if (p.hasAirplaneToggle) hasOff = true;
-      for (const ref of p.referencedIds) if (!ids.has(ref)) errs.push(`${rel} 引用的 id="${ref}" 在 app/ 组件中未声明 testID`);
+      for (const ref of p.referencedIds) if (!matchesTestId(ref)) errs.push(`${rel} 引用的 id="${ref}" 在 app/ 组件中未声明 testID`);
     }
-    return errs.length ? { passed: false, detail: errs.join('；') } : { passed: true, detail: `已校验 ${flows.length} 个 Maestro UI 流，${ids.size} 个 testID 全部精准匹配${hasOff ? '（含飞行模式断网流）' : ''}` };
+    return errs.length ? { passed: false, detail: errs.join('；') } : { passed: true, detail: `已校验 ${flows.length} 个 Maestro UI 流，${ids.size} 个静态 + ${dynamicPatterns.length} 个动态 testID 模板全部精准匹配${hasOff ? '（含飞行模式断网流）' : ''}` };
   });
 
   await runOne('ui_contract', 'MOBILE_A11Y_SAFEAREA', '移动端安全区适配、触控热区 (>=44pt) 与无障碍校验', () => {

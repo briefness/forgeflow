@@ -331,7 +331,13 @@ export function assertSafeWorkspaceRelativeWrite(
   rawRelPath: string,
   lockedFiles: Iterable<string> = []
 ): { normalized: string; absPath: string } {
-  const normalized = path.normalize(rawRelPath).replace(/^(\.\.[/\\])+/, '');
+  const wsPosix = path.resolve(workspacePath).replace(/\\/g, '/').replace(/\/+$/, '');
+  const wsNoSlash = wsPosix.replace(/^\/+/, '');
+  let cleanedRaw = rawRelPath.trim();
+  const candidatePosix = cleanedRaw.replace(/\\/g, '/');
+  if (candidatePosix.startsWith(`${wsPosix}/`)) cleanedRaw = candidatePosix.slice(wsPosix.length + 1);
+  else if (wsNoSlash && candidatePosix.startsWith(`${wsNoSlash}/`)) cleanedRaw = candidatePosix.slice(wsNoSlash.length + 1);
+  const normalized = path.normalize(cleanedRaw).replace(/^(\.\.[/\\])+/, '');
   const posixRel = normalized.replace(/\\/g, '/').replace(/^\.\//, '');
   if (!posixRel || posixRel === '.' || posixRel.split('/').includes('.git')) {
     throw new Error(`SECURITY_BLOCKED: 禁止直接写入受保护的 .git 元数据目录 (${rawRelPath})`);

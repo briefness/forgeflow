@@ -152,25 +152,49 @@ ${buildPerLayerStandardsCharterBlock({
 export function buildRecursiveTypecheckScript(scanDirs: string[]): string {
   return `import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import * as nodeModule from 'node:module';
 import path from 'node:path';
 
 const SCAN_DIRS = ${JSON.stringify(scanDirs)};
 const CHECK_EXTS = new Set(['.mjs', '.js', '.cjs']);
 const targets = [];
+const tsTargets = [];
+const stripTs = typeof nodeModule.stripTypeScriptTypes === 'function' ? nodeModule.stripTypeScriptTypes : null;
 
-function walk(dir) {
+function walk(dir, opts = {}) {
   if (!fs.existsSync(dir)) return;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
     const abs = path.join(dir, e.name);
-    if (e.isDirectory()) walk(abs);
-    else if (e.isFile() && CHECK_EXTS.has(path.extname(e.name).toLowerCase())) targets.push(abs);
+    if (e.isDirectory()) walk(abs, opts);
+    else if (e.isFile()) {
+      const ext = path.extname(e.name).toLowerCase();
+      if (!opts.tsOnly && CHECK_EXTS.has(ext)) targets.push(abs);
+      else if (ext === '.ts' && !e.name.toLowerCase().endsWith('.d.ts')) tsTargets.push(abs);
+    }
   }
 }
 
 for (const rel of SCAN_DIRS) walk(path.resolve(process.cwd(), rel));
+walk(path.resolve(process.cwd(), 'miniprogram'), { tsOnly: true });
 for (const file of targets) execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
-console.log(\`[typecheck] Verified \${targets.length} module(s) cleanly\`);
+for (const file of tsTargets) {
+  const source = fs.readFileSync(file, 'utf8');
+  if (stripTs) {
+    const stripped = stripTs(source, { mode: 'strip', sourceUrl: file });
+    execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '--check'], { input: stripped, stdio: ['pipe', 'inherit', 'inherit'] });
+  } else {
+    let balance = 0;
+    const code = source.replace(/'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*"|\`(?:\\\\.|[^\`\\\\])*\`|\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\//g, '');
+    for (const ch of code) {
+      if (ch === '{') balance += 1;
+      else if (ch === '}') balance -= 1;
+      if (balance < 0) throw new Error(\`Unbalanced TypeScript braces: \${path.relative(process.cwd(), file)}\`);
+    }
+    if (balance !== 0) throw new Error(\`Unbalanced TypeScript braces: \${path.relative(process.cwd(), file)}\`);
+  }
+}
+console.log(\`[typecheck] Verified \${targets.length} JS/MJS module(s) and \${tsTargets.length} TypeScript module(s) cleanly\`);
 `;
 }
 

@@ -2,9 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  computeAdaptiveBlastRadiusLimits,
   computeWorkspaceStateHash,
+  detectBandAidPatchSmells,
   extractSalientErrorExcerpt,
+  formatBlastRadiusSummary,
   hasGateLayerProgressed,
+  measureDiffBlastRadius,
   normalizeErrorFingerprint,
   RepairLoopGuard,
   selectRepairStrategy,
@@ -190,7 +194,7 @@ export async function runBuildAndSelfHealStage(
   const allGates = host.db.listGates(run.id);
   const lgApproved = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
   const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
-  const lgLimits = lgApproved ? { maxFilesPerRepair: 16, maxLinesPerRepair: 2400 } : undefined;
+  const lgLimits = computeAdaptiveBlastRadiusLimits(ws, { approvedOverride: lgApproved });
   const computeRepairCaps = (curRun: RunRecord) => {
     const baseCap = Math.max(1, curRun.maxRepairAttempts);
     const maxSliceAttempts = baseCap * (1 + overrides);
@@ -287,7 +291,7 @@ export async function runBuildAndSelfHealStage(
 
       const repairRes = await host.invokeRunner(curProject, curRun, {
         role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
-        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory() },
+        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair },
       });
       const postLock = verifyTestLock(ws, lockManifest);
       await host.flushRunLogWrites(run.id);
@@ -295,7 +299,22 @@ export async function runBuildAndSelfHealStage(
       if (!postLock.valid) await restoreFilesFromHeadAsync(ws, lockedTestFiles);
 
       const recheck: GateFailureInfo | null = postLock.valid ? await runVerificationGates(host, curProject, curRun, profile, signal, verOpts) : { layer: fail.layer, output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}` };
-      const ev = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: fail.output.includes('GOD_FILE_MONOLITH') });
+      const rawEv = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: fail.output.includes('GOD_FILE_MONOLITH') });
+      const blast = measureDiffBlastRadius(diff);
+      const existingUnitsChanged = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;
+      const autoAcceptCleanPass =
+        rawEv.verdict === 'stop_blast_radius' &&
+        postLock.valid &&
+        recheck === null &&
+        existingUnitsChanged <= lgLimits.maxFilesPerRepair &&
+        blast.linesChanged <= lgLimits.maxLinesPerRepair * 2 &&
+        detectBandAidPatchSmells(diff).length === 0;
+      const ev = autoAcceptCleanPass
+        ? { ...rawEv, verdict: 'continue' as const, errorFingerprint: 'PASSED', reason: `本轮修复已通过全部门禁（${formatBlastRadiusSummary(blast)}），现有代码影响可控，已自动保留并推进后续切片` }
+        : rawEv;
+      if (autoAcceptCleanPass) {
+        host.recordAudit(curRun, 'blast_radius_auto_accepted', 'S4_BUILD_HEAL', 'orchestrator', ev.reason, { sliceId: slice.id, attemptNo: attempt, blast });
+      }
 
       const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid')
         ? `[REVERTED ${ev.verdict} -> ${recheck?.layer ?? fail.layer}] ${extractSalientErrorExcerpt(recheck?.output || ev.reason, 900)}` : fail.output;

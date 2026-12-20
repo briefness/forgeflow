@@ -7,6 +7,27 @@ import type { LiveLogEntry, RunRecord, StageId, WorkspaceFileEntry } from '../ty
 import { isAllowedScreenshotName } from './incident-parser.js';
 
 const IGNORED_TREE_DIRS = new Set(['.git', 'node_modules', 'dist', 'data']);
+const IGNORED_TREE_FILES = new Set(['.DS_Store', 'Thumbs.db', '.eslintcache', '.test-output.txt', '.env', '.env.local']);
+const IGNORED_BINARY_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico',
+  '.sqlite', '.sqlite-wal', '.sqlite-shm', '.db',
+  '.woff', '.woff2', '.ttf', '.eot',
+  '.zip', '.tar', '.gz',
+]);
+const IGNORED_PIPELINE_FILES = new Set(['run-log.jsonl', 's4-progress.json', 'test-lock.json']);
+const IGNORED_PIPELINE_SUFFIXES = ['-lock.json', '-trace.json', '-baseline.json'];
+
+function isHiddenWorkspaceTreeEntry(relPosix: string, name: string): boolean {
+  if (IGNORED_TREE_FILES.has(name)) return true;
+  if (IGNORED_BINARY_EXTS.has(path.extname(name).toLowerCase())) return true;
+  if (relPosix === '.pipeline/logs' || relPosix.startsWith('.pipeline/logs/')) return true;
+  if (relPosix.startsWith('.pipeline/')) {
+    const base = path.posix.basename(relPosix);
+    if (IGNORED_PIPELINE_FILES.has(base)) return true;
+    if (IGNORED_PIPELINE_SUFFIXES.some((suf) => base.endsWith(suf))) return true;
+  }
+  return false;
+}
 const MAX_LIVE_LOG_RUN_BUCKETS = 32;
 const WORKSPACE_VIEW_CACHE_TTL_MS = 1500;
 
@@ -174,10 +195,16 @@ export class WorkspaceLogStore {
     const results: WorkspaceFileEntry[] = [];
     const walk = (dir: string) => {
       for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (IGNORED_TREE_DIRS.has(e.name) || e.name === '.env' || e.name === '.env.local') continue;
-        const abs = path.join(dir, e.name), rel = path.relative(ws, abs);
-        if (e.isDirectory()) walk(abs);
-        else if (e.isFile()) results.push({ path: rel, size: fs.statSync(abs).size, category: rel.startsWith('.pipeline/') ? 'pipeline' : 'source' });
+        if (IGNORED_TREE_DIRS.has(e.name)) continue;
+        const abs = path.join(dir, e.name);
+        const rel = path.relative(ws, abs).replace(/\\/g, '/');
+        if (e.isDirectory()) {
+          if (rel === '.pipeline/logs') continue;
+          walk(abs);
+        } else if (e.isFile()) {
+          if (isHiddenWorkspaceTreeEntry(rel, e.name)) continue;
+          results.push({ path: rel, size: fs.statSync(abs).size, category: rel.startsWith('.pipeline/') ? 'pipeline' : 'source' });
+        }
       }
     };
     walk(ws);

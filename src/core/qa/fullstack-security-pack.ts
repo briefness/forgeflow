@@ -153,8 +153,25 @@ export async function runFullStackSecurityPack(
       }
     }
     if (app) {
+      const probeFetch = async (url: string, init: RequestInit, label: string): Promise<Response> => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const headers = attempt === 1
+              ? { ...(init.headers as Record<string, string> | undefined), connection: 'close' }
+              : init.headers;
+            return await fetch(url, { ...init, headers, signal: AbortSignal.timeout(5000) });
+          } catch (err) {
+            const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+            const retryable = /timeout|abort|reset|socket|econnreset|closed/i.test(msg);
+            if (attempt === 0 && retryable) continue;
+            throw new Error(`${label} 请求超时或连接中断 (${url})`);
+          }
+        }
+        throw new Error(`${label} 请求超时或连接中断 (${url})`);
+      };
       const evilOrigin = 'https://evil.attacker.invalid';
-      const corsRes = await fetch(`${app.baseUrl}${app.healthPath}`, { headers: { Origin: evilOrigin }, signal: AbortSignal.timeout(5000) });
+      const corsRes = await probeFetch(`${app.baseUrl}${app.healthPath}`, { headers: { Origin: evilOrigin } }, 'CORS 安全头探测');
+      await corsRes.text().catch(() => '');
       const acao = corsRes.headers.get('access-control-allow-origin') ?? '';
       const acac = (corsRes.headers.get('access-control-allow-credentials') ?? '').toLowerCase();
       if (acac === 'true' && (acao === '*' || acao === evilOrigin)) {
@@ -163,16 +180,17 @@ export async function runFullStackSecurityPack(
       if (!corsRes.headers.get('referrer-policy')) {
         issues.push('缺少 Referrer-Policy 安全响应头');
       }
-      const probe404 = await fetch(`${app.baseUrl}/api/__ff_nonexistent_probe__`, { signal: AbortSignal.timeout(5000) });
+      const probe404 = await probeFetch(`${app.baseUrl}/api/__ff_nonexistent_probe__`, {}, '异常路由堆栈泄露探测');
       const body404 = await probe404.text();
       if (STACK_LEAK_RE.test(body404)) issues.push('异常路由响应体泄露了服务端调用堆栈信息');
       if (!opts.isStaticMockOnly) {
-        const badRes = await fetch(`${app.baseUrl}${app.collectionPath}`, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"__proto__":{"polluted":true}', signal: AbortSignal.timeout(5000),
-        });
+        const badRes = await probeFetch(`${app.baseUrl}${app.collectionPath}`, {
+          method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: '{"__proto__":{"polluted":true}',
+        }, '畸形 JSON 原型污染探测');
         const badBody = await badRes.text();
         if (STACK_LEAK_RE.test(badBody)) issues.push('畸形 JSON 错误响应泄露了服务端调用堆栈或内部路径');
-        const colRes = await fetch(`${app.baseUrl}${app.collectionPath}`, { signal: AbortSignal.timeout(5000) });
+        const colRes = await probeFetch(`${app.baseUrl}${app.collectionPath}`, {}, '业务接口缓存头探测');
+        await colRes.text().catch(() => '');
         const cc = (colRes.headers.get('cache-control') ?? '').toLowerCase();
         if (cc.includes('public') && cc.includes('max-age=')) {
           issues.push(`业务 API (${app.collectionPath}) 违规设置 Cache-Control: ${cc}，存在敏感数据被共享代理缓存风险`);

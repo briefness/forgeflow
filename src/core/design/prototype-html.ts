@@ -1,3 +1,5 @@
+import { inferTerminalFormFactor, isMobileLikeTerminal } from '../profiles/terminal-standards.js';
+import { buildMobileInteractivePrototypeHtml } from './prototype-mobile-html.js';
 import {
   buildDomainSampleRecords,
   computeConcentricInnerRadius,
@@ -27,6 +29,10 @@ export function buildInteractivePrototypeHtml(params: {
   directionOverride?: DesignDirectionCandidate | null; topologyOverride?: InteractionTopologyId | null;
 }): string {
   const { projectName, requirement, spec, directionOverride, topologyOverride } = params;
+  const formFactor = inferTerminalFormFactor({ requirement, targetType: spec.targetType });
+  if (isMobileLikeTerminal(formFactor)) {
+    return buildMobileInteractivePrototypeHtml({ projectName, requirement, spec, formFactor, directionOverride });
+  }
   const activeDir = directionOverride ?? spec.candidates.find((c) => c.id === spec.selectedDirectionId) ?? spec.candidates[0] ?? null;
   const tokens = directionOverride?.tokens ?? spec.tokens ?? activeDir?.tokens;
   const archetypeId = activeDir?.id ?? 'calm-utility';

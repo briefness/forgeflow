@@ -301,7 +301,7 @@ function evaluatePerformance(input: RealEnvEvaluationInput): RealEnvEvaluationRe
   memScore = clamp(memScore);
 
   // 6. Terminal real render, 120fps compositor & live prod/shadow calibration (14%)
-  const renderChecks = perfChecks.filter((c) => /WEB_FRONTEND_PERF_BUDGET|WEB_BUNDLE_BUDGET|MP_PACKAGE_BUDGET_AND_CONFIG/.test(c.id));
+  const renderChecks = perfChecks.filter((c) => /WEB_FRONTEND_PERF_BUDGET|WEB_BUNDLE_BUDGET|MP_PACKAGE_BUDGET_AND_CONFIG|VDEV_CPU_CALIBRATED_FLUIDITY/.test(c.id));
   const hasWatchdog = Boolean(input.watchdogStatus && input.watchdogStatus.lastLatencyMs !== null);
   const hasShadow = Boolean(input.shadowReplay);
   const termActive = renderChecks.length > 0 || hasWatchdog || hasShadow;

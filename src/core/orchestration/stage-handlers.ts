@@ -5,16 +5,19 @@ import path from 'node:path';
 import { ACCEPTANCE_SCENARIOS_FILE } from '../acceptance-runner.js';
 import { extractLiveWebsiteStyleDna, findFirstPublicHttpsReferenceUrl } from '../aesthetic-intelligence.js';
 import {
+  computeAdaptiveBlastRadiusLimits,
   computeWorkspaceStateHash,
   detectBandAidPatchSmells,
   extractSalientErrorExcerpt,
+  formatBlastRadiusSummary,
+  isBlastRadiusExceeded,
   measureDiffBlastRadius,
   normalizeErrorFingerprint,
   RepairLoopGuard,
   selectRepairStrategy,
 } from '../anti-loop.js';
 import { captureBrownfieldBaseline, hasExistingCodebase, loadBrownfieldBaseline } from '../brownfield.js';
-import { buildCodeReviewReport, type CodeReviewReport } from '../code-reviewer.js';
+import { buildCodeReviewReport, isBlockingReviewFinding, type CodeReviewReport } from '../code-reviewer.js';
 import { executeDeployAdapter } from '../deploy-adapter.js';
 import {
   DESIGN_PROTOTYPE_REL,
@@ -23,6 +26,8 @@ import {
   hasDesignPrototype,
   inspectPrototypeStaticIntegrity,
   loadDesignSpec,
+  promoteDesignPrototypeToExpoRn,
+  promoteDesignPrototypeToMiniProgram,
   promoteDesignPrototypeToPublic,
 } from '../design-system.js';
 import {
@@ -40,7 +45,7 @@ import {
 import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import { recommendProfile } from '../profiles/registry.js';
 import type { StackProfile } from '../profiles/types.js';
-import { evaluateWorkspaceQuality, type QualityScorecard } from '../quality-gate.js';
+import { evaluateWorkspaceQuality, formatQualityGateFailure, type QualityScorecard } from '../quality-gate.js';
 import { evaluateFreezeWindow } from '../release-policy.js';
 import { runRuntimeVerification, type RuntimeVerificationReport } from '../runtime-verifier.js';
 import { loadProjectEnv, redactSecrets, scanWorkspaceSecurity } from '../security.js';
@@ -147,9 +152,10 @@ export async function runS2ArchDesign(
     creativeFiles.push(...(await host.invokeRunner(project, run, { ...baseCtx, role: 'creative-director' })).filesWritten);
     snapBest(0);
 
+    const s2FormFactor = resolveFrameworkPlan({ requirement: project.requirement, targetType: profile.targetType, preferences: project.stackPreferences ?? null }).terminalFormFactor;
     for (let pass = 1; pass <= 2; pass++) {
-      host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `${pass === 1 ? '▶ 任务目标：S2 设计原型无头浏览器实测与交互体检\n' : ''}🖥 正在启动无头浏览器渲染设计原型（第 ${pass} 轮：校验双端视口、排版对比度、3D 舞台与交互状态）…\n`, ws);
-      const critique = await captureAndCritiqueDesignPrototype(ws, project.requirement);
+      host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `${pass === 1 ? '▶ 任务目标：S2 设计原型无头浏览器实测与交互体检\n' : ''}🖥 正在启动${s2FormFactor === 'miniprogram' ? '小程序虚拟真机' : s2FormFactor === 'web' || s2FormFactor === 'desktop' ? '无头浏览器' : '移动端虚拟真机'}渲染设计原型（第 ${pass} 轮）…\n`, ws);
+      const critique = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor });
       if (!critique) break;
       ranUnverified = false;
       snapBest(critique.aestheticScore);
@@ -172,7 +178,7 @@ export async function runS2ArchDesign(
           host.recordAudit(run, 'design_prototype_rollback', stageId, 'design-system', `最终打磨轮次产出了截断或语法异常的 HTML，已自动回滚至先前通过校验的最佳版本（评分 ${bestScore}/100）`, { reason: finalIntegrity.violations.slice(0, 3) });
         }
       } else if (ranUnverified && !signal.aborted) {
-        const fc = await captureAndCritiqueDesignPrototype(ws, project.requirement);
+        const fc = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor });
         if (fc && fc.aestheticScore < bestScore && (fc.deterministicViolations?.length ?? 0) > 0) {
           fs.writeFileSync(protoAbs, bestHtml, 'utf8');
           host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `↺ 打磨轮次出现退化（${fc.aestheticScore} < ${bestScore}），已自动保留先前最佳设计稿\n`, ws);
@@ -221,11 +227,28 @@ export async function runS3TasksAndTests(
     host.recordAudit(run, 'profile_scaffolded', stageId, 'orchestrator', `已初始化 ${profile.id} 基础契约骨架（${scaffoldFiles.length} 个文件）`, { profileId: profile.id, files: scaffoldFiles });
     const ds = loadDesignSpec(ws);
     if ((profile.targetType === 'web' || profile.targetType === 'mobile') && ds?.mode !== 'preserve-existing' && hasDesignPrototype(ws) && (host.runners.get(project.runnerId).info.kind !== 'builtin' || ds?.authoredBy === 'user-edited')) {
-      const promoted = promoteDesignPrototypeToPublic(ws);
-      if (promoted.promoted) {
-        scaffoldFiles.push(...promoted.filesWritten);
-        host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `🎨 已将确认后的 S2 设计稿 1:1 注入前端预览骨架（${promoted.filesWritten.join(', ')}）\n`, ws);
-        host.recordAudit(run, 'design_prototype_promoted', stageId, 'design-system', `已将确认后的 S2 设计稿 1:1 注入前端预览骨架（${promoted.filesWritten.join(', ')}），确保 Web / 移动端预览与设计稿像素级同源`, { files: promoted.filesWritten });
+      const s3FormFactor = resolveFrameworkPlan({ requirement: project.requirement, targetType: profile.targetType, preferences: project.stackPreferences ?? null }).terminalFormFactor;
+      if (s3FormFactor === 'miniprogram') {
+        const promoted = promoteDesignPrototypeToMiniProgram(ws);
+        if (promoted.promoted) {
+          scaffoldFiles.push(...promoted.filesWritten);
+          host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `🎨 已将确认后的 S2 设计稿令牌编译至小程序样式层（${promoted.filesWritten.join(', ')}）\n`, ws);
+          host.recordAudit(run, 'design_prototype_promoted', stageId, 'design-system', `已将确认后的 S2 设计稿令牌确定性编译至小程序单源样式层（${promoted.filesWritten.join(', ')}），避免双端撕裂`, { terminalFormFactor: s3FormFactor, files: promoted.filesWritten });
+        }
+      } else if (s3FormFactor === 'mobile-cross' || s3FormFactor === 'native-ios' || s3FormFactor === 'native-android') {
+        const promoted = promoteDesignPrototypeToExpoRn(ws, { overwriteAppEntry: true });
+        if (promoted.promoted) {
+          scaffoldFiles.push(...promoted.filesWritten);
+          host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `🎨 已将确认后的 S2 设计稿令牌与 ${promoted.symbolCount} 个 SVG 矢量图标确定性编译至 RN 源码（${promoted.filesWritten.join(', ')}）\n`, ws);
+          host.recordAudit(run, 'design_prototype_promoted', stageId, 'design-system', `已将确认后的 S2 设计稿令牌与 ${promoted.symbolCount} 个矢量图标编译至 \`app/src/design/\`，避免移动端维护两套重复前端`, { terminalFormFactor: s3FormFactor, symbolCount: promoted.symbolCount, files: promoted.filesWritten });
+        }
+      } else {
+        const promoted = promoteDesignPrototypeToPublic(ws, { terminalFormFactor: s3FormFactor });
+        if (promoted.promoted) {
+          scaffoldFiles.push(...promoted.filesWritten);
+          host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `🎨 已将确认后的 S2 设计稿 1:1 注入前端预览骨架（${promoted.filesWritten.join(', ')}）\n`, ws);
+          host.recordAudit(run, 'design_prototype_promoted', stageId, 'design-system', `已将确认后的 S2 设计稿 1:1 注入前端预览骨架（${promoted.filesWritten.join(', ')}），确保预览与设计稿像素级同源`, { terminalFormFactor: s3FormFactor, files: promoted.filesWritten });
+        }
       }
     }
   }
@@ -319,6 +342,30 @@ export async function runS3TasksAndTests(
   return { summary: res.summary, artifacts: [...scaffoldFiles, ...res.filesWritten, lockRel] };
 }
 
+/** Computes canonical S5 failure fingerprint; includes quality warnings when score fails with 0 blockers. */
+export function computeS5FailureFingerprint(
+  v: RuntimeVerificationReport,
+  sc: QualityScorecard,
+  cr: CodeReviewReport
+): { keyCount: number; fp: string } {
+  const qualityIssuesForFp = !sc.passed
+    ? (sc.blockers.length > 0 ? sc.blockers : sc.warnings)
+    : [];
+  const keys = [
+    ...v.checks.filter((c) => !c.passed).map((c) => `chk:${c.id}`),
+    ...v.scenarioResults.filter((s) => !s.passed).map((s) => `scn:${s.id}@${s.forensics?.failedStepIndex ?? 0}`),
+    ...qualityIssuesForFp.map((b) => `q:${b.rule}@${b.file}`),
+    ...cr.findings.filter(isBlockingReviewFinding).map((f) => `cr:${f.category}@${f.file}`),
+  ].sort();
+  if ((!v.passed || !sc.passed || !cr.approved) && keys.length === 0) {
+    keys.push(`gate:${!v.passed ? 'verify' : ''}:${!sc.passed ? `qual-${sc.overallScore}` : ''}:${!cr.approved ? 'review' : ''}`);
+  }
+  return {
+    keyCount: keys.length,
+    fp: crypto.createHash('sha256').update(keys.join('|') || 'none').digest('hex').slice(0, 16),
+  };
+}
+
 export async function runS5StageVerify(
   host: OrchestratorHost,
   project: ProjectRecord,
@@ -340,8 +387,8 @@ export async function runS5StageVerify(
   const allGates = host.db.listGates(run.id);
   const approvedLg = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
   const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
-  const maxFiles = approvedLg ? 16 : 8, maxLines = approvedLg ? 2400 : 800;
-  const guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), approvedLg ? { maxFilesPerRepair: maxFiles, maxLinesPerRepair: maxLines } : undefined);
+  const { maxFilesPerRepair: maxFiles, maxLinesPerRepair: maxLines } = computeAdaptiveBlastRadiusLimits(ws, { approvedOverride: approvedLg });
+  const guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), { maxFilesPerRepair: maxFiles, maxLinesPerRepair: maxLines });
   const persisted = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId === 'S5_VERIFY');
   guard.hydrateFromPersistedAttempts(persisted, { clearTerminalBlockForHumanOverride: overrides > 0 });
   const lockManifest = fs.existsSync(path.join(ws, '.pipeline/test-lock.json')) ? host.loadTestLock(ws) : null;
@@ -350,19 +397,13 @@ export async function runS5StageVerify(
   const verifyRel = '.pipeline/verification-report.json', qualRel = '.pipeline/quality-report.json', revRel = '.pipeline/code-review.json';
   let verification: RuntimeVerificationReport | null = null, scorecard: QualityScorecard | null = null, codeReview: CodeReviewReport | null = null;
   let seeded = false, reusePreRevert = false, prevMutationPassed = false, prevReviewApproved = false;
+  let pendingS5CommitMsg: string | null = null;
   const visitedS5States = new Set<string>([computeWorkspaceStateHash(ws)]);
   const seenS5Fingerprints = new Set<string>();
   let prevFailedCount: number | null = null;
   const getMaxS5Repairs = (curRun: RunRecord) => Math.min(2, Math.max(0, curRun.maxRepairAttempts)) + overrides * 2;
-  const buildCanonicalS5Fp = (v: RuntimeVerificationReport, sc: QualityScorecard, cr: CodeReviewReport) => {
-    const keys = [
-      ...v.checks.filter((c) => !c.passed).map((c) => `chk:${c.id}`),
-      ...v.scenarioResults.filter((s) => !s.passed).map((s) => `scn:${s.id}@${s.forensics?.failedStepIndex ?? 0}`),
-      ...sc.blockers.map((b) => `q:${b.rule}@${b.file}`),
-      ...cr.findings.filter((f) => f.severity === 'critical').map((f) => `cr:${f.category}@${f.file}`),
-    ].sort();
-    return { keyCount: keys.length, fp: crypto.createHash('sha256').update(keys.join('|') || 'none').digest('hex').slice(0, 16) };
-  };
+  const buildCanonicalS5Fp = (v: RuntimeVerificationReport, sc: QualityScorecard, cr: CodeReviewReport) =>
+    computeS5FailureFingerprint(v, sc, cr);
   const logS5 = (curRun: RunRecord, text: string, stream: 'stdout' | 'stderr' = 'stdout') =>
     host.appendLiveLog(curRun, stageId, 'verifier:s5', stream, `${text}\n`, ws);
   const pauseS5Circuit = (curRun: RunRecord, key: 'GATE_LOOP_GUARD' | 'GATE_CIRCUIT_BREAKER', title: string, reason: string): StageOutcome => {
@@ -384,7 +425,14 @@ export async function runS5StageVerify(
       for (const [k, label] of [['build', '构建失败'], ['e2e', '预发 E2E 冒烟失败']] as const) {
         if (liveBf.commands[k]) {
           const r = await host.runProfileCommand(curProject, curRun, stageId, k, liveBf.commands[k]!, signal);
-          if (!r.ok) throw new Error(`${label}：${r.output}`);
+          if (!r.ok) {
+            if (pendingS5CommitMsg) {
+              await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
+              pendingS5CommitMsg = null;
+              host.invalidateWorkspaceView(ws);
+            }
+            throw new Error(`${label}：${r.output}`);
+          }
         }
       }
       verification = await runRuntimeVerification(ws, profile.targetType, {
@@ -423,12 +471,18 @@ export async function runS5StageVerify(
     }
     reusePreRevert = false;
     if (verification.passed && scorecard.passed && codeReview.approved) {
+      if (pendingS5CommitMsg) {
+        await host.flushRunLogWrites(curRun.id);
+        await commitAllAsync(ws, pendingS5CommitMsg);
+        pendingS5CommitMsg = null;
+        host.invalidateWorkspaceView(ws);
+      }
       logS5(curRun, `✓ 阶段生成完成：S5 全维度验收通过（综合 ${verification.overallScore}/100 · 安全 ${verification.dimensions.securityDast.score} · 性能基线 ${verification.dimensions.performanceBaseline.score} · 弱网韧性 ${verification.dimensions.networkResilience.score} · 体验 ${verification.dimensions.uiContract.score}）`);
       break;
     }
 
     const failureParts: string[] = [];
-    if (!codeReview.approved) failureParts.push(`独立对抗式代码审查拦截高危问题：${codeReview.findings.filter((f) => f.severity === 'critical').map((f) => `[${f.category}] ${f.file}: ${f.title} — ${f.detail}`).join('; ') || codeReview.summary}`);
+    if (!codeReview.approved) failureParts.push(`独立对抗式代码审查拦截高危问题：${codeReview.findings.filter(isBlockingReviewFinding).map((f) => `[${f.category}] ${f.file}: ${f.title} — ${f.detail}`).join('; ') || codeReview.summary}`);
     if (!verification.passed) {
       failureParts.push(`四维运行时验证门禁未通过：${verification.checks.filter((c) => !c.passed).map((c) => `[${c.id}] ${c.detail}`).join('; ')}`);
       for (const sc of verification.scenarioResults.filter((s) => !s.passed && s.forensics)) {
@@ -436,7 +490,7 @@ export async function runS5StageVerify(
         failureParts.push(`剧本[${sc.id}]失败现场：Step #${f.failedStepIndex}, URL=${f.currentUrl ?? 'unknown'}, pageExceptions=${f.pageExceptions.join(' | ') || 'none'}, consoleErrors=${f.consoleErrors.join(' | ') || 'none'}, failedAPI=${f.failedNetworkRequests.map((r) => `${r.method} ${r.url} -> ${r.status}`).join(', ') || 'none'}`);
       }
     }
-    if (!scorecard.passed) failureParts.push(`质量门禁未通过（评分 ${scorecard.overallScore}/100，阻塞项 ${scorecard.blockers.length}）：${scorecard.blockers.map((b) => `[${b.rule}] ${b.file}: ${b.detail}`).join('; ')}`);
+    if (!scorecard.passed) failureParts.push(formatQualityGateFailure(scorecard));
     const combinedError = failureParts.join('\n');
     if (signal.aborted) throw new Error('RUN_CANCELLED');
 
@@ -448,12 +502,24 @@ export async function runS5StageVerify(
     // Anti-Loop Guard 1 & 2 apply only on fresh post-commit S5 verification runs (not after a rolled-back patch reuses the pre-revert snapshot)
     if (!reusedSnapshot) {
       if (seenS5Fingerprints.has(canonicalFp)) {
+        if (pendingS5CommitMsg) {
+          await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
+          pendingS5CommitMsg = null;
+          host.invalidateWorkspaceView(ws);
+        }
         return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈未收敛已自动熔断 (stop_duplicate_error)', `连续修复后仍出现完全相同的失败集合 (fp=${canonicalFp} · ${curFailedCount} 项未通过)，立即停止循环并转人工拍板：${extractSalientErrorExcerpt(combinedError, 260)}`);
       }
       if (prevFailedCount !== null && curFailedCount > prevFailedCount) {
         await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
+        pendingS5CommitMsg = null;
         host.invalidateWorkspaceView(ws);
         return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈引发失败项激增已回滚熔断', `修复后失败项从 ${prevFailedCount} 项恶化至 ${curFailedCount} 项，已自动回滚并熔断停止无休止修补。`);
+      }
+      if (pendingS5CommitMsg) {
+        await host.flushRunLogWrites(latestRun.id);
+        await commitAllAsync(ws, pendingS5CommitMsg);
+        pendingS5CommitMsg = null;
+        host.invalidateWorkspaceView(ws);
       }
       seenS5Fingerprints.add(canonicalFp);
       prevFailedCount = curFailedCount;
@@ -478,7 +544,7 @@ export async function runS5StageVerify(
 
     const repairRes = await host.invokeRunner(latestProject, latestRun, {
       role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: latestProject.name, slug: latestProject.slug, requirement: latestProject.requirement, profile, workspacePath: ws, signal,
-      repairContext: { attemptNo, gateLayer: 'L3_E2E', errorFingerprint: failureFp, errorOutput: combinedError, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory() },
+      repairContext: { attemptNo, gateLayer: 'L3_E2E', errorFingerprint: failureFp, errorOutput: combinedError, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: maxFiles, maxLinesBudget: maxLines },
     });
     await host.flushRunLogWrites(run.id);
     const postLock = lockManifest ? verifyTestLock(ws, lockManifest) : { valid: true, tamperedFiles: [] as string[] };
@@ -504,9 +570,10 @@ export async function runS5StageVerify(
     }
     const blast = measureDiffBlastRadius(diff);
     const allowSplit = combinedError.includes('GOD_FILE_MONOLITH');
-    if (blast.filesChanged > (allowSplit ? Math.max(maxFiles, 12) : maxFiles) || blast.linesChanged > (allowSplit ? Math.max(maxLines, 1600) : maxLines)) {
+    const effMaxFiles = allowSplit ? Math.max(maxFiles, 16) : maxFiles, effMaxLines = allowSplit ? Math.max(maxLines, 1600) : maxLines;
+    if (isBlastRadiusExceeded(blast, { maxFiles: effMaxFiles, maxLines: effMaxLines })) {
       await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']); host.invalidateWorkspaceView(ws);
-      return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈爆炸半径熔断 (stop_blast_radius)', `单轮改动过大（${blast.filesChanged} 文件 / ${blast.linesChanged} 行），已回滚防止越修越烂。`);
+      return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈爆炸半径熔断 (stop_blast_radius)', `单轮改动过大（${formatBlastRadiusSummary(blast)}，上限 ${effMaxFiles} 文件 / ${effMaxLines} 行），已回滚防止越修越烂。`);
     }
     const bandAidSmells = detectBandAidPatchSmells(diff);
     if (bandAidSmells.length) {
@@ -545,9 +612,7 @@ export async function runS5StageVerify(
       reusePreRevert = true;
       continue;
     }
-    await host.flushRunLogWrites(run.id);
-    await commitAllAsync(ws, `fix(s5-verify): automated repair round ${attemptNo} for ${canonicalFp}`);
-    host.invalidateWorkspaceView(ws);
+    pendingS5CommitMsg = `fix(s5-verify): verified repair round ${attemptNo} for ${canonicalFp}`;
   }
 
   const res = await host.invokeRunner(project, run, { role: 'release-verifier', stageId, projectName: project.name, slug: project.slug, requirement: project.requirement, profile, workspacePath: ws, humanFeedback, signal });

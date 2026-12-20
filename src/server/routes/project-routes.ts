@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -6,6 +8,7 @@ import {
 import { canManageUsers } from '../../core/auth.js';
 import { listAllAestheticElements, listAllInteractionTopologies, listAllMotionPresets } from '../../core/design-system.js';
 import { detectMobileToolchain } from '../../core/mobile-verifier.js';
+import { captureAdbScreenPng, dispatchAdbTouchOrKey, getAdbMirrorStatus } from '../../core/qa/adb-screen-bridge.js';
 import {
   BACKEND_FRAMEWORKS, CSS_LIBRARIES, DATABASE_CHOICES, FRONTEND_FRAMEWORKS, UI_LIBRARIES,
 } from '../../core/profiles/framework-catalog.js';
@@ -92,6 +95,46 @@ export function registerProjectAndRunRoutes(api: Hono<AppEnv>, deps: ServerRoute
   api.post('/runs/:runId/preview/stop', async (c) => {
     needWrite(c, '权限不足：viewer 角色不可停止临时预览环境');
     return json(c, { stopped: await orchestrator.stopPreviewForRun(c.req.param('runId')) });
+  });
+
+  api.get('/runs/:runId/virtual-device/trace', (c) => {
+    const run = db.getRun(c.req.param('runId'));
+    const project = run ? db.getProject(run.projectId) : null;
+    if (!run || !project) return json(c, { error: 'Run not found' }, 404);
+    const tracePath = path.join(project.workspacePath, '.pipeline/virtual-device-trace.json');
+    if (!fs.existsSync(tracePath)) return json(c, { steps: [] });
+    try { return json(c, JSON.parse(fs.readFileSync(tracePath, 'utf8'))); } catch { return json(c, { steps: [] }); }
+  });
+  api.get('/runs/:runId/virtual-device/adb-status', (c) => {
+    const run = db.getRun(c.req.param('runId'));
+    const project = run ? db.getProject(run.projectId) : null;
+    if (!run || !project) return json(c, { error: 'Run not found' }, 404);
+    return json(c, getAdbMirrorStatus(project.mobileDeviceEndpoint));
+  });
+  api.get('/runs/:runId/virtual-device/adb-frame', async (c) => {
+    const run = db.getRun(c.req.param('runId'));
+    const project = run ? db.getProject(run.projectId) : null;
+    if (!run || !project) return json(c, { error: 'Run not found' }, 404);
+    const png = await captureAdbScreenPng(project.mobileDeviceEndpoint);
+    if (!png) return json(c, { error: '无可用在线 Android 真机画面' }, 404);
+    return new Response(new Uint8Array(png), { headers: { ...SECURITY_HEADERS, 'content-type': 'image/png', 'cache-control': 'no-store' } });
+  });
+  const AdbInputSchema = z.object({
+    kind: z.enum(['tap', 'swipe', 'longPress', 'back', 'home']),
+    xRatio: z.number().min(0).max(1).optional(),
+    yRatio: z.number().min(0).max(1).optional(),
+    endXRatio: z.number().min(0).max(1).optional(),
+    endYRatio: z.number().min(0).max(1).optional(),
+  });
+  api.post('/runs/:runId/virtual-device/adb-input', async (c) => {
+    needWrite(c, '权限不足：viewer 角色不可操作远程真机');
+    const run = db.getRun(c.req.param('runId'));
+    const project = run ? db.getProject(run.projectId) : null;
+    if (!run || !project) return json(c, { error: 'Run not found' }, 404);
+    const parsed = AdbInputSchema.safeParse(await readContextJson(c, maxBodyBytes));
+    if (!parsed.success) return json(c, { error: '无效的触控指令参数' }, 400);
+    const st = getAdbMirrorStatus(project.mobileDeviceEndpoint);
+    return json(c, await dispatchAdbTouchOrKey({ ...parsed.data, serial: st.serial, width: st.width, height: st.height }));
   });
 
   api.get('/runs/:runId', (c) => {

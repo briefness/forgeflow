@@ -5,7 +5,9 @@ import { parseMaestroFlow, runMobileChecks, type MobileVerificationOptions } fro
 import type { VerificationCheckItem } from '../runtime-verifier.js';
 import { stripCommentsStringsAndRegex } from '../security.js';
 import { detectBrowserToolchain, withPlaywrightPage } from '../web-browser-verifier.js';
+import { runAppStoreAndPrivacyComplianceChecks, runMiniProgramPlatformBaselineChecks } from './mobile-store-compliance.js';
 import type { ResolvedVerificationPlan } from './verification-plan.js';
+import { runVirtualDeviceVerification } from './virtual-device-runner.js';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'data', '.pipeline', 'tests', 'test', '__tests__']);
 const MB = 1024 * 1024;
@@ -83,7 +85,7 @@ function checkMaestroSyntaxIfPresent(ws: string): VerificationCheckItem | null {
   };
 }
 
-export async function runMiniProgramVerification(ws: string, appBaseUrl: string | null): Promise<VerificationCheckItem[]> {
+export async function runMiniProgramVerification(ws: string, appBaseUrl: string | null, opts?: { plan?: ResolvedVerificationPlan; projectName?: string; requirement?: string }): Promise<VerificationCheckItem[]> {
   const clientFiles = [
     ...walkFiles(path.join(ws, 'src'), new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss'])),
     ...walkFiles(path.join(ws, 'pages'), new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss'])),
@@ -170,18 +172,28 @@ export async function runMiniProgramVerification(ws: string, appBaseUrl: string 
     }
     return { passed: true, detail: '胶囊按钮动态避让与底部安全区契约校验通过' };
   }));
+
+  checks.push(...await runMiniProgramPlatformBaselineChecks(ws, clientFiles, opts?.requirement));
+  if (opts?.plan) {
+    checks.push(...await runVirtualDeviceVerification(ws, appBaseUrl, { plan: opts.plan, projectName: opts.projectName }));
+  }
   return checks;
 }
 
 export async function runMobileAndHybridVerification(
   ws: string,
-  _appBaseUrl: string | null,
-  opts: { plan: ResolvedVerificationPlan; mobile?: MobileVerificationOptions }
+  appBaseUrl: string | null,
+  opts: { plan: ResolvedVerificationPlan; mobile?: MobileVerificationOptions; projectName?: string; requirement?: string }
 ): Promise<VerificationCheckItem[]> {
   const fw = opts.plan.frontendFramework;
   const isHybrid = opts.plan.activePackIds.includes('terminal-hybrid-app') || fw === 'capacitor-hybrid'
     || ['capacitor.config.ts', 'capacitor.config.js', 'capacitor.config.json'].some((r) => fs.existsSync(path.join(ws, r)));
-  if (fw === 'expo-rn' && !isHybrid) return runMobileChecks(ws, opts.mobile);
+  if (fw === 'expo-rn' && !isHybrid) {
+    const base = await runMobileChecks(ws, opts.mobile);
+    const compliance = await runAppStoreAndPrivacyComplianceChecks(ws, { frontendFramework: fw, requirement: opts.requirement });
+    const vdev = await runVirtualDeviceVerification(ws, appBaseUrl, { plan: opts.plan, projectName: opts.projectName });
+    return [...base, ...compliance, ...vdev];
+  }
 
   const checks: VerificationCheckItem[] = [];
   if (isHybrid) {
@@ -247,8 +259,10 @@ export async function runMobileAndHybridVerification(
     }));
   }
 
+  checks.push(...await runAppStoreAndPrivacyComplianceChecks(ws, { frontendFramework: fw, requirement: opts.requirement }));
   const maestro = checkMaestroSyntaxIfPresent(ws);
   if (maestro) checks.push(maestro);
+  checks.push(...await runVirtualDeviceVerification(ws, appBaseUrl, { plan: opts.plan, projectName: opts.projectName }));
   return checks;
 }
 

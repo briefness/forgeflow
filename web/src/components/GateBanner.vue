@@ -18,6 +18,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   resolve: [gateId: string, action: GateAction, note: string];
   startPreview: [];
+  openVirtualDevice: [];
   openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs'];
   updateDesign: [payload: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }];
 }>();
@@ -31,7 +32,8 @@ const QUICK_FEEDBACK_CHIPS = [
 
 const note = ref(''), noteInputRef = ref<HTMLTextAreaElement | null>(null);
 const terminalSpec = computed(() => getTerminalProfileSpec(props.terminalFormFactor ?? 'web'));
-const protoViewport = ref<'desktop' | 'mobile'>(isMobileLikeTerminal(props.terminalFormFactor ?? 'web') ? 'mobile' : 'desktop');
+const isMobileTerminal = computed(() => isMobileLikeTerminal(props.terminalFormFactor ?? 'web'));
+const protoViewport = ref<'desktop' | 'mobile'>(isMobileTerminal.value ? 'mobile' : 'desktop');
 watch(() => props.terminalFormFactor, (n) => { if (n) protoViewport.value = isMobileLikeTerminal(n) ? 'mobile' : 'desktop'; });
 
 const activeDirectionId = ref<string | null>(props.designSpec?.selectedDirectionId ?? null);
@@ -204,16 +206,17 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
     <div class="flex-1 min-h-0 flex-col ff-dot-canvas overflow-hidden" :class="mobileStudioPane === 'preview' ? 'flex' : 'hidden lg:flex'">
       <div class="shrink-0 h-10 px-3 sm:px-4 ff-hairline-b bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
-          <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06]">
+          <div v-if="!isMobileTerminal" class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06]">
             <button v-for="vp in (['desktop', 'mobile'] as const)" :key="vp" type="button" class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-press" :class="protoViewport === vp ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="protoViewport = vp">{{ vp === 'desktop' ? 'Desktop' : 'Mobile' }}</button>
           </div>
+          <span v-else class="inline-flex items-center h-6 px-2.5 rounded-md text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">虚拟真机预览</span>
           <span class="hidden sm:inline text-[11px] font-mono text-[var(--text-muted)] truncate">{{ protoViewport === 'mobile' ? terminalSpec.shortBadge : 'Desktop 1280px' }}</span>
         </div>
         <div class="flex items-center gap-1 shrink-0">
           <button v-if="canExportFigma" type="button" :disabled="figmaCopyStatus === 'copying'" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="copySvgForFigma">{{ figmaCopyStatus === 'copied' ? '✓ 已复制' : '复制至 Figma' }}</button>
           <a v-if="figmaSvgDownloadUrl" :href="figmaSvgDownloadUrl" download class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">.svg</a>
           <a v-if="prototypeDownloadUrl" :href="prototypeDownloadUrl" download class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">.html</a>
-          <a v-if="prototypeUrl" :href="prototypeUrl" target="_blank" rel="noopener noreferrer" title="新窗口打开交互原型" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">新窗口 ↗</a>
+          <a v-if="prototypeUrl && !isMobileTerminal" :href="prototypeUrl" target="_blank" rel="noopener noreferrer" title="新窗口打开交互原型" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">新窗口 ↗</a>
         </div>
       </div>
       <div v-if="figmaCopyHint" class="shrink-0 px-4 py-1 text-[11px] ff-hairline-b bg-[var(--bg-surface)]" :class="figmaCopyStatus === 'error' ? 'text-rose-500' : 'text-emerald-600 dark:text-emerald-400'">{{ figmaCopyHint }}</div>
@@ -271,7 +274,8 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
         <div v-if="gate.gateKey === 'GATE_2_RELEASE' && gateDigest?.releaseSummary" class="space-y-3 text-xs">
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium">S5 预发验收摘要</span>
-            <a v-if="livePreview?.active && livePreview.previewUrl" :href="livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center">打开实时预发 ↗</a>
+            <button v-if="isMobileTerminal" type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center disabled:opacity-50" @click="emit('openVirtualDevice')">{{ previewBusy ? '启动虚拟真机中…' : '打开虚拟真机' }}</button>
+            <a v-else-if="livePreview?.active && livePreview.previewUrl" :href="livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center">打开实时预发 ↗</a>
             <button v-else type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('startPreview')">{{ previewBusy ? '启动中…' : '启动预发试玩' }}</button>
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">

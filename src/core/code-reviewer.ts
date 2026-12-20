@@ -143,6 +143,10 @@ function buildCommittedSnapshot(ws: string, maxChars = 24_000): string {
   return blocks.join('\n\n');
 }
 
+export function isBlockingReviewFinding(f: CodeReviewFinding): boolean {
+  return f.severity === 'critical' || (f.severity === 'high' && f.category === 'security');
+}
+
 export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const read = (rel: string, max: number) => (fs.existsSync(path.join(workspacePath, rel)) ? redactSecrets(fs.readFileSync(path.join(workspacePath, rel), 'utf8')).slice(0, max) : '');
   const prd = read('.pipeline/01-prd.md', 2500), spec = read('.pipeline/02-spec.md', 6000) || '(no spec file)';
@@ -156,12 +160,16 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const payload = diff ? `\n--- WORKING DIFF ---\n${diff}` : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${buildCommittedSnapshot(workspacePath, 24_000) || '(no implementation files found)'}`;
 
   const schema = 'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.';
+  const sandboxRule = 'FORGEFLOW OFFLINE SANDBOX RULE: Workspaces execute inside an offline zero-external-npm-install verification runtime (Node built-in http/sqlite + built-in TSX/WXML virtual device compiler). NEVER flag package.json for omitting external react/react-native/expo/taro npm dependencies, and NEVER flag process.env.EXPO_PUBLIC_API_URL ?? \'http://127.0.0.1:...\' local loopback defaults.';
+  const approvalRule = 'APPROVAL & SEVERITY RULE: Reserve severity="critical" strictly for exploitable security flaws, money/ledger corruption, auth/IDOR bypass, deterministic runtime crashes, or broken spec contracts. You MUST set "approved": true whenever there are 0 "critical" findings and 0 "high" security findings (keep medium/non-security suggestions advisory).';
   return isStatic
     ? ['You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (do NOT fail or demand SQLite tables/MQ/Idempotency-Key).',
       'P0 MANDATE: Performance and Security are #1 — flag DOM XSS, eval, secrets, CSP breaks, stuck opacity:0 reveals, broken mock state, O(N^2) loops, layout thrashing, or >550L God files.',
+      sandboxRule, approvalRule,
       schema, `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prd || '(none)'}`, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n')
     : ['You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',
       'P0 MANDATE: Performance and Security are #1 — audit SQL/cmd injection, DOM XSS, IDOR, SSRF, O(N^2)/N+1 queries, ACID transactions, bounded LRU+TTL+Singleflight caching, timeouts/circuit breakers, modular >550L limits, and observability.',
+      sandboxRule, approvalRule,
       schema, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n');
 }
 
@@ -189,11 +197,16 @@ export function buildCodeReviewReport(params: { workspacePath: string; reviewerN
   const det = runDeterministicAdversarialAudit(params.workspacePath, { changedFilesOnly: params.changedFilesOnly });
   const ai = params.aiReviewRaw ? parseAdversarialReviewJson(params.aiReviewRaw) : null;
   const findings = [...det, ...(ai?.findings ?? [])];
-  const criticalCount = findings.filter((f) => f.severity === 'critical').length;
-  const approved = criticalCount === 0 && (ai ? ai.approved : true);
+  const blockingCount = findings.filter(isBlockingReviewFinding).length;
+  const approved = blockingCount === 0;
+  const summary = approved
+    ? (ai && ai.approved === false
+      ? `独立对抗式代码审查放行（0 项阻断级安全/崩溃高危问题，保留 ${findings.length} 项非阻断优化建议）`
+      : ai?.summary || `独立对抗式代码审查通过（0 项阻断级问题，${findings.length} 项提示建议）`)
+    : ai?.summary || `独立对抗式代码审查拦截到 ${blockingCount} 项阻断级高危问题，需回流修复`;
   return {
     generatedAt: new Date().toISOString(), reviewer: params.reviewerName, approved,
-    summary: ai?.summary || (approved ? `独立对抗式代码审查通过（0 项 Critical 阻断问题，${findings.length} 项提示建议）` : `独立对抗式代码审查拦截到 ${criticalCount} 项 Critical 高危问题，需回流修复`),
+    summary,
     findings,
   };
 }

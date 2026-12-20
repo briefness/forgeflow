@@ -295,7 +295,7 @@ async function handleSave() {
           </div>
           <div v-if="hasAnyExportable" class="flex flex-wrap items-center gap-2">
             <button v-if="hasDesignPrototype || hasFigmaSvg" type="button" class="h-8 px-3 rounded-xl text-xs font-semibold ff-press" :class="showInlinePreview ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900' : 'bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10'" @click="showInlinePreview = !showInlinePreview; if (showInlinePreview && !hasDesignPrototype && hasFigmaSvg) previewKind = 'svg'">{{ showInlinePreview ? '收起内嵌预览' : '展开实时预览' }}</button>
-            <a v-if="hasDesignPrototype" :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev })" target="_blank" rel="noopener noreferrer" class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-primary inline-flex items-center">新窗口预览 ↗</a>
+            <a v-if="hasDesignPrototype && defaultPreviewViewport !== 'mobile'" :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev })" target="_blank" rel="noopener noreferrer" class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-primary inline-flex items-center">新窗口预览 ↗</a>
             <a v-if="hasDesignPrototype" :href="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev, download: true })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">下载 HTML 原型 (.html)</a>
             <button v-if="hasDesignPrototype || hasFigmaSvg" type="button" :disabled="figmaCopyStatus === 'copying'" class="h-8 px-3 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="handleCopySvgToFigma">{{ figmaCopyStatus === 'copied' ? '✓ 已复制 1:1（去 Figma 按 ⌘V）' : figmaCopyStatus === 'copying' ? '1:1 渲染捕获中...' : '复制 1:1 到 Figma (⌘V)' }}</button>
             <a v-if="hasDesignPrototype" :href="api.projectFigmaSceneUrl(project.id, { download: true, mobile: true, rev: artifactRev })" download class="h-8 px-3 rounded-xl text-xs font-medium bg-[var(--surface)] ring-1 ring-slate-500/20 hover:bg-slate-500/10 ff-press inline-flex items-center">导出 1:1 场景包 (.json)</a>
@@ -312,9 +312,10 @@ async function handleSave() {
                 <button v-if="hasDesignPrototype" type="button" class="h-7 px-2.5 rounded-lg text-[11px] font-medium" :class="previewKind === 'prototype' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'" @click="previewKind = 'prototype'">交互原型预览</button>
                 <button v-if="hasFigmaSvg" type="button" class="h-7 px-2.5 rounded-lg text-[11px] font-medium" :class="previewKind === 'svg' ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'" @click="previewKind = 'svg'">Figma 矢量画板</button>
               </div>
-              <div v-if="previewKind === 'prototype' && hasDesignPrototype" class="flex items-center gap-1">
+              <div v-if="previewKind === 'prototype' && hasDesignPrototype && defaultPreviewViewport !== 'mobile'" class="flex items-center gap-1">
                 <button v-for="vp in (['desktop', 'mobile'] as const)" :key="vp" type="button" class="h-7 px-2 rounded-lg text-[11px] font-medium" :class="previewViewport === vp ? 'ff-btn-primary' : 'surface-subtle text-[var(--text-muted)]'" @click="previewViewport = vp">{{ vp === 'desktop' ? 'Desktop' : 'Mobile' }}</button>
               </div>
+              <span v-else-if="previewKind === 'prototype' && hasDesignPrototype" class="text-[11px] font-mono text-[var(--text-muted)]">移动端 390px 预览</span>
             </div>
             <div v-if="previewKind === 'prototype' && hasDesignPrototype" class="flex justify-center bg-slate-950/5 dark:bg-black/25 rounded-lg p-2">
               <iframe :src="api.projectDesignArtifactUrl(project.id, 'prototype', { rev: artifactRev })" title="当前保存的交互设计原型预览" sandbox="allow-scripts" class="rounded-lg bg-white ff-img-outline" :class="previewViewport === 'mobile' ? 'w-[390px] h-[360px]' : 'w-full h-[360px]'"></iframe>

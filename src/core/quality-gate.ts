@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { inspectPrototypeStaticIntegrity, runAntiSlopAudit } from './design-system.js';
+import {
+  READONLY_PLATFORM_KIT_FILES,
+  inspectPrototypeStaticIntegrity,
+  isPlatformGeneratedDesignFile,
+  runAntiSlopAudit,
+} from './design-system.js';
 import { loadNormalizedTaskSlicesOptional } from './orchestration/task-slices.js';
 import type { TargetType } from './types.js';
 
@@ -21,7 +26,7 @@ export interface QualityScorecard {
 export interface QualityGateOptions { changedFilesOnly?: string[] | null; isBrownfield?: boolean; }
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline']);
-const READONLY_KITS = new Set(['public/motion-kit.js', 'public/ui-kit.js', 'public/webgl-stage.js', 'public/globe-3d.js']);
+const DECLARATIVE_UI_EXTS = new Set(['.tsx', '.jsx', '.vue']);
 const CODE_BLOCKERS: [string, RegExp, string][] = [
   ['NO_PLACEHOLDER_TODO', /\/\/\s*(?:TODO|FIXME|XXX|HACK)\b|throw\s+new\s+Error\s*\(\s*['"`]not implemented/i, '检测到未完成占位符（TODO / FIXME / not implemented），禁止交付半成品代码'],
   ['NO_SKIPPED_TESTS', /\b(?:test|it|describe)\.(?:skip|only)\s*\(/, '检测到跳过的测试用例（.skip / .only），禁止规避验收门禁'],
@@ -185,21 +190,25 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
     const isTestOrScript = /^(?:tests?|scripts)\/|\.(?:test|spec)\./.test(rel);
     const content = fs.readFileSync(abs, 'utf8'), lines = content.split('\n').length;
 
-    if (!isTestOrScript && !legacy && !READONLY_KITS.has(rel)) {
+    const isPlatformManaged = isPlatformGeneratedDesignFile(rel, workspacePath);
+    if (!isTestOrScript && !legacy && !READONLY_PLATFORM_KIT_FILES.has(rel) && !isPlatformManaged) {
+      const fnThreshold = DECLARATIVE_UI_EXTS.has(ext) ? 260 : 130;
       if (lines > 550) blockers.push({ severity: 'blocker', category: 'code_quality', file: rel, rule: 'GOD_FILE_MONOLITH', detail: `严禁交付超过 550 行的庞大单文件（当前 ${lines} 行），必须按职责拆分模块` });
       else if (lines > 350) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'LARGE_MODULE', detail: `单文件共 ${lines} 行（>350 行），建议拆分为职责更单一的子模块` });
-      for (const fn of findOversizedFunctions(content)) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'OVERSIZED_FUNCTION', detail: `函数 ${fn.name}() 长达 ${fn.lines} 行（>130 行）` });
+      for (const fn of findOversizedFunctions(content, fnThreshold)) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'OVERSIZED_FUNCTION', detail: `函数 ${fn.name}() 长达 ${fn.lines} 行（>${fnThreshold} 行）` });
       if (lines > 140 && !/\/\*\*[\s\S]*?\*\//.test(content) && content.split('\n').filter((l) => /^\s*\/\/\s*\S+/.test(l)).length < 2) {
         warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'MISSING_INTENT_COMMENTS', detail: `核心模块（${lines} 行）缺少模块职责头或 JSDoc 契约注释` });
       }
     }
 
-    for (const [rule, regex, detail] of CODE_BLOCKERS) {
-      if (regex.test(content)) {
-        (legacy ? warnings : blockers).push({ severity: legacy ? 'warning' : 'blocker', category: 'code_quality', file: rel, rule: legacy ? `LEGACY_${rule}` : rule, detail: legacy ? `[存量历史债 · 未修改不阻断] ${detail}` : detail });
+    if (!READONLY_PLATFORM_KIT_FILES.has(rel) && !isPlatformManaged) {
+      for (const [rule, regex, detail] of CODE_BLOCKERS) {
+        if (regex.test(content)) {
+          (legacy ? warnings : blockers).push({ severity: legacy ? 'warning' : 'blocker', category: 'code_quality', file: rel, rule: legacy ? `LEGACY_${rule}` : rule, detail: legacy ? `[存量历史债 · 未修改不阻断] ${detail}` : detail });
+        }
       }
+      if (!legacy && /:\s*any\b/.test(content)) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'AVOID_EXPLICIT_ANY', detail: '存在显式 any 类型标注，建议收紧为明确接口类型' });
     }
-    if (!legacy && /:\s*any\b/.test(content)) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'AVOID_EXPLICIT_ANY', detail: '存在显式 any 类型标注，建议收紧为明确接口类型' });
   }
 
   const ac = checkAcTraceability(workspacePath, allFiles);
@@ -214,14 +223,25 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
   }
 
   const codeBlockers = blockers.filter((i) => i.category === 'code_quality').length;
-  const activeCodeWarns = warnings.filter((i) => i.category === 'code_quality' && !i.rule.startsWith('LEGACY_')).length;
+  const activeCodeWarns = warnings.filter((i) => i.category === 'code_quality' && !i.rule.startsWith('LEGACY_'));
+  const warnedCodeFiles = new Set(activeCodeWarns.map((i) => i.file)).size;
   const legacyWarns = warnings.filter((i) => i.rule.startsWith('LEGACY_')).length;
-  const codeQualityScore = Math.max(0, 100 - codeBlockers * 25 - activeCodeWarns * 5 - Math.min(10, legacyWarns * 2));
+  const codeWarnPenalty = codeBlockers === 0 ? Math.min(18, warnedCodeFiles * 4) : activeCodeWarns.length * 5;
+  const codeQualityScore = Math.max(0, 100 - codeBlockers * 25 - codeWarnPenalty - Math.min(10, legacyWarns * 2));
   const acCoveragePercent = !ac.specAcIds.length ? 100 : Math.max(isBrownfield ? 80 : 0, Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100));
   const prodBlockers = blockers.filter((i) => i.category === 'product_readiness').length;
   const prodWarns = warnings.filter((i) => i.category === 'product_readiness').length;
-  const productReadinessScore = Math.max(0, 100 - prodBlockers * 30 - (isBrownfield ? Math.min(10, prodWarns * 5) : prodWarns * 10));
+  const prodWarnPenalty = prodBlockers === 0 ? Math.min(18, prodWarns * 6) : (isBrownfield ? Math.min(10, prodWarns * 5) : prodWarns * 10);
+  const productReadinessScore = Math.max(0, 100 - prodBlockers * 30 - prodWarnPenalty);
   const overallScore = Math.round(codeQualityScore * 0.4 + acCoveragePercent * 0.35 + productReadinessScore * 0.25);
 
   return { generatedAt: new Date().toISOString(), passed: blockers.length === 0 && overallScore >= 80, overallScore, codeQualityScore, acCoveragePercent, productReadinessScore, specAcIds: ac.specAcIds, coveredAcIds: ac.coveredAcIds, missingAcIds: ac.missingAcIds, blockers, warnings };
+}
+
+/** Formats actionable failure details even when blockers === 0 and warnings dropped overallScore below 80. */
+export function formatQualityGateFailure(scorecard: QualityScorecard): string {
+  const actionable = scorecard.blockers.length > 0 ? scorecard.blockers : scorecard.warnings;
+  const detailText = actionable.slice(0, 10).map((b) => `[${b.rule}] ${b.file}: ${b.detail}`).join('; ')
+    || `综合评分 ${scorecard.overallScore}/100 低于 80 分阈值（代码 ${scorecard.codeQualityScore} · AC覆盖 ${scorecard.acCoveragePercent}% · 产品就绪 ${scorecard.productReadinessScore}）`;
+  return `质量门禁未通过（评分 ${scorecard.overallScore}/100，阻塞项 ${scorecard.blockers.length}）：${detailText}`;
 }

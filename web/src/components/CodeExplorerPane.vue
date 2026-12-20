@@ -1,8 +1,22 @@
 <script setup lang="ts">
-import { computed, h, ref, type FunctionalComponent } from 'vue';
+import { computed, h, ref, watch, type FunctionalComponent } from 'vue';
 import type { TerminalProfileSpec } from '../../../src/core/profiles/terminal-standards.js';
 import type { RunDetail } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
+import {
+  buildWorkspaceFileTree,
+  classifySourceDomain,
+  collectAllDirPaths,
+  computeSmartCollapsedDirs,
+  describeFileLanguage,
+  detectSourceDomainChips,
+  flattenVisibleFileTree,
+  formatFileSize,
+  getAncestorDirPaths,
+  isDocsOrPipelineFile,
+  type ExplorerSection,
+  type SourceDomainId,
+} from '../lib/file-tree.js';
 import type { InlineSpan, MarkdownBlock } from '../lib/markdown.js';
 
 const props = defineProps<{
@@ -31,16 +45,14 @@ const emit = defineEmits<{
   openDesignStudio: [tab: 'prototype' | 'svg' | 'tokens'];
 }>();
 
+const activeSection = ref<ExplorerSection>('source');
+const activeDomain = ref<SourceDomainId>('all');
 const fileFilter = ref('');
 const collapsedDirs = ref<Set<string>>(new Set());
+const smartInitRunId = ref<string | null>(null);
+const wrapLines = ref(false);
 const copied = ref(false);
 
-const EXT_DOT: Record<string, string> = {
-  ts: 'bg-blue-500', tsx: 'bg-blue-500', js: 'bg-amber-400', mjs: 'bg-amber-400', jsx: 'bg-amber-400',
-  vue: 'bg-emerald-500', html: 'bg-emerald-500', css: 'bg-sky-400', scss: 'bg-sky-400',
-  json: 'bg-orange-400', yaml: 'bg-orange-400', yml: 'bg-orange-400', sql: 'bg-purple-400',
-  md: 'bg-zinc-400', svg: 'bg-pink-400',
-};
 const TOKEN_CLASS: Record<TokenKind, string> = {
   comment: 'text-zinc-400 dark:text-zinc-500 italic',
   string: 'text-emerald-700 dark:text-emerald-400',
@@ -71,29 +83,93 @@ const MdSpans: FunctionalComponent<{ spans: InlineSpan[]; smallCode?: boolean }>
       : sp.value
   );
 
-const groupedFiles = computed(() => {
+const allFiles = computed(() => props.runDetail?.workspaceFiles ?? []);
+const sourceFiles = computed(() => allFiles.value.filter((f) => !isDocsOrPipelineFile(f.path)));
+const docsFiles = computed(() => allFiles.value.filter((f) => isDocsOrPipelineFile(f.path)));
+const hasMiniProgramRoot = computed(() => sourceFiles.value.some((f) => /(?:^|\/)(?:project\.config\.json|app\.json)$|\.(?:wxml|wxss|wxs)$/i.test(f.path)));
+const domainChips = computed(() => detectSourceDomainChips(allFiles.value));
+const isFiltering = computed(() => fileFilter.value.trim().length > 0);
+
+const visibleSourceFiles = computed(() => {
+  const base = activeSection.value === 'source' ? sourceFiles.value : docsFiles.value;
   const q = fileFilter.value.trim().toLowerCase();
-  const list = (props.runDetail?.workspaceFiles ?? []).filter((f) => !q || f.path.toLowerCase().includes(q));
-  const map = new Map<string, Array<{ path: string; name: string; size: number; ext: string }>>();
-  for (const f of list) {
-    const slash = f.path.lastIndexOf('/');
-    const dir = slash === -1 ? '/' : f.path.slice(0, slash);
-    const name = slash === -1 ? f.path : f.path.slice(slash + 1);
-    const dot = name.lastIndexOf('.');
-    const bucket = map.get(dir) ?? [];
-    bucket.push({ path: f.path, name, size: f.size, ext: dot === -1 ? '' : name.slice(dot + 1).toLowerCase() });
-    map.set(dir, bucket);
+  if (q) return allFiles.value.filter((f) => f.path.toLowerCase().includes(q));
+  if (activeSection.value === 'source' && activeDomain.value !== 'all') {
+    return base.filter((f) => {
+      const d = classifySourceDomain(f.path, { hasMiniProgramRoot: hasMiniProgramRoot.value });
+      return d === activeDomain.value || d === 'config';
+    });
   }
-  const rank = (d: string) => (d === '.pipeline' ? 0 : d === '/' ? 1 : 2);
-  return [...map.entries()]
-    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(([dir, files]) => ({ dir, files: files.sort((a, b) => a.name.localeCompare(b.name)) }));
+  return base;
 });
 
-function toggleDir(dir: string) {
+const treeNodes = computed(() => buildWorkspaceFileTree(visibleSourceFiles.value, { compactFolders: true }));
+const allDirPaths = computed(() => collectAllDirPaths(treeNodes.value));
+const visibleRows = computed(() => flattenVisibleFileTree(treeNodes.value, collapsedDirs.value, isFiltering.value));
+const allCollapsed = computed(() => allDirPaths.value.length > 0 && allDirPaths.value.every((p) => collapsedDirs.value.has(p)));
+
+watch(() => props.runDetail?.run.id, (runId) => {
+  if (!runId || smartInitRunId.value === runId) return;
+  activeDomain.value = 'all';
+  if (props.selectedFilePath) activeSection.value = isDocsOrPipelineFile(props.selectedFilePath) ? 'docs' : 'source';
+  else activeSection.value = sourceFiles.value.length > 0 ? 'source' : 'docs';
+  collapsedDirs.value = computeSmartCollapsedDirs(treeNodes.value, props.selectedFilePath);
+  smartInitRunId.value = runId;
+}, { immediate: true });
+
+watch(() => props.selectedFilePath, (nextPath) => {
+  if (!nextPath) return;
+  const targetSection: ExplorerSection = isDocsOrPipelineFile(nextPath) ? 'docs' : 'source';
+  if (activeSection.value !== targetSection && !isFiltering.value) activeSection.value = targetSection;
+  const ancestors = getAncestorDirPaths(treeNodes.value, nextPath);
+  if (!ancestors.size) return;
+  const updated = new Set(collapsedDirs.value);
+  let changed = false;
+  for (const a of ancestors) if (updated.delete(a)) changed = true;
+  if (changed) collapsedDirs.value = updated;
+});
+
+const selectedBreadcrumbs = computed(() => {
+  if (!props.selectedFilePath) return { dirs: [] as string[], name: '' };
+  const parts = props.selectedFilePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  return { dirs: parts.slice(0, -1), name: parts.at(-1) ?? props.selectedFilePath };
+});
+
+const selectedFileMeta = computed(() => {
+  if (!props.selectedFilePath) return null;
+  const entry = allFiles.value.find((f) => f.path === props.selectedFilePath);
+  const name = selectedBreadcrumbs.value.name;
+  const dot = name.lastIndexOf('.');
+  const ext = dot <= 0 ? '' : name.slice(dot + 1).toLowerCase();
+  const lang = describeFileLanguage(ext, name);
+  const lineCount = props.fileContent ? props.fileContent.split('\n').length : 0;
+  return { langLabel: lang.label, lineCount, sizeLabel: entry ? formatFileSize(entry.size) : '' };
+});
+
+function toggleDir(dirPath: string) {
   const next = new Set(collapsedDirs.value);
-  if (next.has(dir)) next.delete(dir); else next.add(dir);
+  if (next.has(dirPath)) next.delete(dirPath); else next.add(dirPath);
   collapsedDirs.value = next;
+}
+
+function toggleAllDirs() {
+  collapsedDirs.value = allCollapsed.value ? new Set() : new Set(allDirPaths.value);
+}
+
+function switchSection(sec: ExplorerSection) {
+  activeSection.value = sec;
+  activeDomain.value = 'all';
+}
+
+function downloadCurrentFile() {
+  if (!props.fileContent || !selectedBreadcrumbs.value.name) return;
+  const blob = new Blob([props.fileContent], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = selectedBreadcrumbs.value.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function copySource() {
@@ -150,32 +226,73 @@ const highlightedLines = computed(() => {
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[var(--bg-surface)]">
-    <aside class="w-full lg:w-[252px] xl:w-[272px] shrink-0 max-h-56 lg:max-h-none lg:h-full ff-hairline-b lg:border-b-0 lg:ff-hairline-r flex flex-col overflow-hidden bg-[var(--bg-surface)]">
-      <div class="shrink-0 p-2 ff-hairline-b">
-        <input v-model="fileFilter" type="search" aria-label="筛选工作区文件" placeholder="筛选文件…" class="ff-input !h-7 !py-0 !px-2.5 !text-[11px]" />
-      </div>
-      <div v-if="groupedFiles.length === 0" class="p-4 text-xs text-[var(--text-muted)] text-center">{{ (runDetail?.workspaceFiles.length ?? 0) === 0 ? '暂无生成文件' : '无匹配文件' }}</div>
-      <div v-else class="flex-1 min-h-0 overflow-y-auto scroller p-1.5 space-y-1">
-        <div v-for="group in groupedFiles" :key="group.dir" class="space-y-0.5">
-          <button type="button" class="w-full px-2 py-1 rounded-md text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04] flex items-center justify-between gap-1.5 transition-colors" @click="toggleDir(group.dir)">
-            <span class="inline-flex items-center gap-1.5 truncate font-mono"><span class="text-[9px] opacity-65 transition-transform" :class="collapsedDirs.has(group.dir) ? '-rotate-90' : ''">▾</span><span class="truncate">{{ group.dir === '/' ? '根目录' : group.dir }}</span></span>
-            <span class="text-[10px] tabular-nums opacity-60 shrink-0">{{ group.files.length }}</span>
+    <aside class="w-full lg:w-[276px] xl:w-[296px] shrink-0 max-h-64 lg:max-h-none lg:h-full ff-hairline-b lg:border-b-0 lg:ff-hairline-r flex flex-col overflow-hidden bg-[var(--bg-surface)]">
+      <div class="shrink-0 p-2 space-y-2 ff-hairline-b">
+        <div role="tablist" aria-label="文件分类" class="grid grid-cols-2 p-0.5 rounded-xl bg-black/[0.045] dark:bg-white/[0.06]">
+          <button type="button" role="tab" :aria-selected="activeSection === 'source'" class="h-6 rounded-[10px] text-[11px] font-medium tabular-nums transition-colors duration-150 inline-flex items-center justify-center gap-1" :class="activeSection === 'source' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="switchSection('source')">
+            <span>项目源码</span><span class="text-[10px] opacity-60">{{ sourceFiles.length }}</span>
           </button>
-          <ul v-if="!collapsedDirs.has(group.dir)" class="space-y-0.5 pl-2">
-            <li v-for="f in group.files" :key="f.path">
-              <button type="button" class="w-full text-left px-2 py-1.5 rounded-md text-xs font-mono flex items-center justify-between gap-2 transition-colors" :class="selectedFilePath === f.path ? 'bg-black/[0.07] dark:bg-white/[0.09] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'" @click="emit('selectFile', f.path)">
-                <span class="inline-flex items-center gap-2 min-w-0"><span class="h-1.5 w-1.5 rounded-full shrink-0" :class="EXT_DOT[f.ext] ?? 'bg-zinc-500/60'"></span><span class="truncate" :title="f.path">{{ f.name }}</span></span>
-                <span class="text-[10px] opacity-60 shrink-0 tabular-nums">{{ (f.size / 1024).toFixed(1) }}K</span>
-              </button>
-            </li>
-          </ul>
+          <button type="button" role="tab" :aria-selected="activeSection === 'docs'" class="h-6 rounded-[10px] text-[11px] font-medium tabular-nums transition-colors duration-150 inline-flex items-center justify-center gap-1" :class="activeSection === 'docs' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="switchSection('docs')">
+            <span>设计与文档</span><span class="text-[10px] opacity-60">{{ docsFiles.length }}</span>
+          </button>
         </div>
+
+        <div v-if="activeSection === 'source' && domainChips.length >= 2 && !isFiltering" class="flex flex-wrap gap-1">
+          <button type="button" class="h-5 px-2 rounded-md text-[10px] font-medium tabular-nums transition-colors duration-150" :class="activeDomain === 'all' ? 'bg-[var(--text-primary)] text-[var(--bg-surface)]' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeDomain = 'all'">全部</button>
+          <button v-for="chip in domainChips" :key="chip.id" type="button" class="h-5 px-2 rounded-md text-[10px] font-medium tabular-nums transition-colors duration-150" :class="activeDomain === chip.id ? 'bg-[var(--text-primary)] text-[var(--bg-surface)]' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeDomain = chip.id">{{ chip.label }} {{ chip.count }}</button>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <div class="relative flex-1 min-w-0">
+            <input v-model="fileFilter" type="search" aria-label="筛选工作区文件" placeholder="筛选文件名或路径…" class="ff-input !h-7 !py-0 !pl-2.5 !pr-6 !text-[11px]" />
+            <button v-if="fileFilter" type="button" aria-label="清空筛选" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" @click="fileFilter = ''">×</button>
+          </div>
+          <button v-if="allDirPaths.length > 0 && !isFiltering" type="button" class="h-7 px-2 rounded-lg text-[10px] font-medium shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)] bg-black/[0.035] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors duration-150" @click="toggleAllDirs">{{ allCollapsed ? '展开' : '折叠' }}</button>
+        </div>
+      </div>
+
+      <div v-if="visibleRows.length === 0" class="p-4 text-xs text-[var(--text-muted)] text-center">{{ allFiles.length === 0 ? '暂无生成文件' : '无匹配文件' }}</div>
+      <div v-else class="flex-1 min-h-0 overflow-y-auto scroller py-1.5 px-1.5 space-y-px" role="tree" aria-label="工作区文件树">
+        <template v-for="row in visibleRows" :key="row.key">
+          <button v-if="row.kind === 'dir'" type="button" role="treeitem" :aria-expanded="!row.collapsed" class="relative w-full text-left pr-2 py-1 rounded-md text-[11.5px] font-medium text-[var(--text-primary)]/85 hover:text-[var(--text-primary)] hover:bg-black/[0.035] dark:hover:bg-white/[0.045] flex items-center justify-between gap-1.5 transition-colors duration-150" :style="{ paddingLeft: `${8 + row.depth * 13}px` }" @click="toggleDir(row.path)">
+            <span v-if="row.depth > 0" aria-hidden="true" class="absolute top-0 bottom-0 w-px bg-black/[0.07] dark:bg-white/[0.08]" :style="{ left: `${10 + (row.depth - 1) * 13}px` }" />
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              <span class="text-[9px] text-[var(--text-muted)] shrink-0 transition-transform duration-150" :class="row.collapsed ? '-rotate-90' : ''">▾</span>
+              <svg viewBox="0 0 16 16" class="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]/80" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true"><path d="M1.75 4.25A1.25 1.25 0 0 1 3 3h3l1.4 1.6H13a1.25 1.25 0 0 1 1.25 1.25v5.9A1.25 1.25 0 0 1 13 13H3a1.25 1.25 0 0 1-1.25-1.25Z" /></svg>
+              <span class="truncate font-mono" :title="row.path">{{ row.name }}</span>
+              <span v-if="row.badge" class="px-1.5 py-px rounded text-[9.5px] font-sans font-medium bg-black/[0.045] dark:bg-white/[0.07] text-[var(--text-muted)] shrink-0">{{ row.badge }}</span>
+            </span>
+            <span class="text-[10px] tabular-nums text-[var(--text-muted)]/60 shrink-0">{{ row.fileCount }}</span>
+          </button>
+
+          <button v-else type="button" role="treeitem" :aria-selected="selectedFilePath === row.path" class="relative w-full text-left pr-2 py-1 rounded-md text-[11.5px] font-mono flex items-center justify-between gap-2 transition-colors duration-150" :class="selectedFilePath === row.path ? 'bg-black/[0.07] dark:bg-white/[0.09] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'" :style="{ paddingLeft: `${18 + row.depth * 13}px` }" @click="emit('selectFile', row.path)">
+            <span v-if="row.depth > 0" aria-hidden="true" class="absolute top-0 bottom-0 w-px bg-black/[0.07] dark:bg-white/[0.08]" :style="{ left: `${10 + (row.depth - 1) * 13}px` }" />
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="describeFileLanguage(row.ext, row.name).dotClass" />
+              <span class="truncate" :title="row.path">{{ row.name }}</span>
+              <span v-if="row.hint" class="truncate text-[10px] font-sans font-normal text-[var(--text-muted)]/75">{{ row.hint }}</span>
+            </span>
+            <span class="text-[10px] opacity-60 shrink-0 tabular-nums">{{ formatFileSize(row.size) }}</span>
+          </button>
+        </template>
       </div>
     </aside>
 
     <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
       <div v-if="selectedFilePath" class="shrink-0 h-10 px-3 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
-        <span class="font-mono text-xs text-[var(--text-muted)] truncate min-w-0" :title="selectedFilePath">{{ selectedFilePath }}</span>
+        <div class="flex items-center gap-2 min-w-0">
+          <nav aria-label="文件路径面包屑" class="font-mono text-[11.5px] truncate min-w-0 flex items-center gap-1">
+            <template v-for="(seg, sIdx) in selectedBreadcrumbs.dirs" :key="`${seg}-${sIdx}`">
+              <span class="text-[var(--text-muted)]/70 hidden sm:inline truncate">{{ seg }}</span>
+              <span class="text-[var(--text-muted)]/40 hidden sm:inline">›</span>
+            </template>
+            <span class="text-[var(--text-primary)] font-semibold truncate" :title="selectedFilePath">{{ selectedBreadcrumbs.name }}</span>
+          </nav>
+          <span v-if="selectedFileMeta" class="hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+            {{ selectedFileMeta.langLabel }}<template v-if="selectedFileMeta.lineCount"> · {{ selectedFileMeta.lineCount }} 行</template><template v-if="selectedFileMeta.sizeLabel"> · {{ selectedFileMeta.sizeLabel }}</template>
+          </span>
+        </div>
+
         <div class="flex items-center gap-1 shrink-0">
           <template v-if="(isDesignPrototypeFile || isDesignFigmaSvgFile) && runDetail">
             <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] mr-1">
@@ -184,7 +301,7 @@ const highlightedLines = computed(() => {
             </div>
             <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" :class="isDesignPrototypeFile ? 'hidden sm:inline-flex items-center' : ''" @click="emit('copyFigma', runDetail.run.id)">{{ isDesignPrototypeFile ? 'Figma ⌘V' : '复制至 Figma' }}</button>
             <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', isDesignPrototypeFile ? 'prototype' : 'svg')">调整</button>
-            <a v-if="isDesignPrototypeFile" :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">↗</a>
+            <a v-if="isDesignPrototypeFile && !isMobileTerminalPreview" :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">↗</a>
           </template>
           <template v-else-if="isDesignTokensFile && projectId">
             <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', 'tokens')">编辑 Tokens</button>
@@ -194,6 +311,10 @@ const highlightedLines = computed(() => {
             <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', true)">阅读</button>
             <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="!previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', false)">原文</button>
           </div>
+          <template v-if="fileContent && !((isDesignPrototypeFile || isDesignFigmaSvgFile) && previewDesignProto) && !(isMarkdownFile && previewMarkdown)">
+            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" :class="wrapLines ? 'text-[var(--text-primary)] bg-black/[0.05] dark:bg-white/[0.08]' : ''" @click="wrapLines = !wrapLines">换行</button>
+            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" @click="downloadCurrentFile">下载</button>
+          </template>
           <button v-if="fileContent && !((isDesignPrototypeFile || isDesignFigmaSvgFile) && previewDesignProto)" type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium ff-btn-ghost" @click="copySource">{{ copied ? '✓ 已复制' : '复制' }}</button>
         </div>
       </div>
@@ -233,8 +354,8 @@ const highlightedLines = computed(() => {
           <table class="w-full border-collapse">
             <tbody>
               <tr v-for="ln in highlightedLines" :key="ln.no" class="hover:bg-black/[0.025] dark:hover:bg-white/[0.03]">
-                <td class="w-12 pr-3 pl-3 text-right select-none text-[11px] text-[var(--text-muted)]/50 tabular-nums align-top">{{ ln.no }}</td>
-                <td class="pr-4 whitespace-pre-wrap break-words align-top"><span v-for="(tok, tIdx) in ln.tokens" :key="tIdx" :class="TOKEN_CLASS[tok.kind]">{{ tok.text }}</span><template v-if="ln.tokens.length === 0">&nbsp;</template></td>
+                <td class="w-12 pr-3 pl-3 text-right select-none text-[11px] text-[var(--text-muted)]/50 tabular-nums align-top ff-hairline-r sticky left-0 bg-[var(--bg-canvas)]">{{ ln.no }}</td>
+                <td class="pl-3.5 pr-4 align-top" :class="wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'"><span v-for="(tok, tIdx) in ln.tokens" :key="tIdx" :class="TOKEN_CLASS[tok.kind]">{{ tok.text }}</span><template v-if="ln.tokens.length === 0">&nbsp;</template></td>
               </tr>
             </tbody>
           </table>

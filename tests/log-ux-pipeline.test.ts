@@ -9,6 +9,7 @@ import { buildUiKitJs } from '../src/core/profiles/kits/ui-kit-runtime.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
 import { LiveStreamLogBuffer } from '../src/core/runners/llm-transport.js';
+import { clipCommandOutputPreservingHeadAndTail, extractToolCheckFailureReason } from '../src/core/runners/tool-agent-loop.js';
 import type { RunRecord, StageId } from '../src/core/types.js';
 import { parseActivityLog, summarizeParsedActivity } from '../web/src/lib/log-parser.js';
 import { formatLogSourceLabel, normalizeLogText, stripBenignRuntimeWarnings } from '../web/src/lib/workspace-helpers.js';
@@ -211,5 +212,61 @@ describe('Pipeline Log UX Optimization', () => {
     expect(seenStages).toEqual(new Set(['S1_PRD_STACK', 'S2_ARCH_DB', 'S3_TASKS_TESTS', 'S4_BUILD_HEAL']));
     expect(logs.some((l) => l.text.includes('post-restart line'))).toBe(true);
     expect(logs.some((l) => l.text.includes('S1_PRD_STACK line 0'))).toBe(true);
+  });
+
+  it('extracts real run_check failure reasons instead of npm banners or internal stack tails and converges self-checks cleanly', () => {
+    const typecheckFail = [
+      'EXIT NON-ZERO:',
+      '> app-2592@0.1.0 typecheck',
+      '> node scripts/typecheck.mjs',
+      "app/src/screens/MarketsScreen.tsx(42,9): error TS2322: Type 'number' is not assignable to type 'string'.",
+    ].join('\n');
+    const tcReason = extractToolCheckFailureReason(typecheckFail);
+    expect(tcReason).toContain('MarketsScreen.tsx(42,9): error TS2322');
+    expect(tcReason).not.toContain('> app-2592@0.1.0 typecheck');
+
+    const longPadding = Array.from({ length: 180 }, (_, i) => `✔ AC-${i + 1}: baseline assertion ok (${i}ms)`).join('\n');
+    const testFailRaw = [
+      '> app-2592@0.1.0 test',
+      '> node --test tests/acceptance.test.mjs',
+      longPadding,
+      '✖ AC-18: executable delivery scripts',
+      '  AssertionError [ERR_ASSERTION]: missing script',
+      '  at Test.run (node:internal/test_runner/test:1047:25)',
+      '  at async Test.processPendingSubtests (node:internal/test_runner/test:744:7)',
+    ].join('\n');
+    expect(testFailRaw.length).toBeGreaterThan(6000);
+    const clipped = clipCommandOutputPreservingHeadAndTail(testFailRaw, 6000);
+    expect(clipped).toContain('... [middle output omitted] ...');
+    expect(clipped).toContain('AssertionError [ERR_ASSERTION]: missing script');
+    const testReason = extractToolCheckFailureReason(`EXIT NON-ZERO:\n${clipped}`);
+    expect(testReason).toContain('AC-18: executable delivery scripts');
+    expect(testReason).toContain('AssertionError [ERR_ASSERTION]: missing script');
+    expect(testReason).not.toContain('node:internal/');
+
+    const streamLog = [
+      '🛠 启动多轮 Tool-Use Coding Agent 模式',
+      '$ npm run typecheck',
+      '⚠ 命令校验未通过：> app-2592@0.1.0 typecheck',
+      '$ npm run test',
+      '⚠ 命令校验未通过：(node:internal/test_runner/test:1047:25)',
+      '$ npm run typecheck',
+      '✓ 命令校验通过',
+    ].join('\n');
+    const parsed = parseActivityLog(streamLog);
+    expect(parsed.terminalLines).toEqual([]);
+    expect(parsed.checks).toHaveLength(2);
+    expect(parsed.checks[0]).toMatchObject({
+      passed: true,
+      category: '自检命令',
+      title: 'npm run typecheck',
+      detail: '自检发现问题后已自动修正并通过',
+    });
+    expect(parsed.checks[1]).toMatchObject({
+      passed: false,
+      category: '自检命令',
+      title: 'npm run test',
+      detail: '自检未通过，Agent 正在读取报错并自动修复…',
+    });
   });
 });

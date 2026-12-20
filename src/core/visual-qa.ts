@@ -4,7 +4,14 @@ import http from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
+import { allowsMandatoryLoginGate } from './qa/mobile-store-compliance.js';
 import { auditPrototypeToProductionParity, comparePrototypeToProductionPixels } from './qa/pixel-parity.js';
+import {
+  CAPTURE_PROTOTYPE_DOM_LOCK_JS,
+  WAIT_FOR_ASYNC_UI_SETTLE_JS,
+  savePrototypeDomLock,
+  type PrototypeDomLock,
+} from './qa/prototype-dom-lock.js';
 import {
   DESIGN_PROTOTYPE_REL, DESIGN_TOKENS_CSS_REL, inspectPrototypeStaticIntegrity,
   listDesignReferences, loadDesignSpec, prepareSandboxedPrototypeHtml, readDesignReferenceBuffer,
@@ -13,6 +20,7 @@ import { fetchWithRetry, isAnthropicProtocolUrl } from './runners/api-runner.js'
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { decryptSecretValue, redactSecrets } from './security.js';
 import { inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from './profiles/terminal-standards.js';
+import { getTerminalTypographySpec } from './profiles/terminal-typography.js';
 import { detectBrowserToolchain, withPlaywrightPage } from './web-browser-verifier.js';
 
 export { auditPrototypeToProductionParity, comparePrototypeToProductionPixels };
@@ -143,7 +151,7 @@ function collectScreenshots(workspacePath: string): string[] {
   const dir = path.join(workspacePath, '.pipeline');
   if (!fs.existsSync(dir)) return [];
   const all = fs.readdirSync(dir).filter((f) => f.endsWith('.png') && !f.startsWith('failure-') && !f.startsWith('design-prototype-'));
-  const pref = ['web-desktop-screenshot.png', 'web-mobile-screenshot.png', 'mobile-device-screenshot.png'].filter((p) => all.includes(p));
+  const pref = ['miniprogram-device-screenshot.png', 'mobile-device-screenshot.png', 'web-desktop-screenshot.png', 'web-mobile-screenshot.png'].filter((p) => all.includes(p));
   return [...pref, ...all.sort().filter((f) => !pref.includes(f))].slice(0, 3);
 }
 
@@ -199,7 +207,7 @@ export async function runVisualQa(workspacePath: string): Promise<{ report: Visu
   const prdSnippet = fs.existsSync(prdPath) ? redactSecrets(fs.readFileSync(prdPath, 'utf8')).slice(0, 1200) : '(no PRD summary)';
   const prompt = [
     'Inspect these real screenshots captured during staging verification. Check strictly for: (1) blank/crash screens or stuck opacity:0 gaps; (2) broken/oversized typography or crushed CJK text; (3) layout overlap, floating badges covering underlying metrics/text, clipped card/badge edges inside overflow:hidden frames, misaligned double card borders, or occluded buttons; (4) missing primary UI controls/sections.',
-    hasProtoShot ? 'STRICT 1:1 FIDELITY: Compare web-desktop-screenshot.png against [APPROVED_DESIGN_PROTOTYPE] for nav items, brand, hero KPIs, palette, and section structure; flag major divergence as category="design_mismatch".' : '',
+    hasProtoShot ? `STRICT 1:1 FIDELITY: Compare ${shotNames[0]} against [APPROVED_DESIGN_PROTOTYPE] for nav items, brand, hero KPIs, palette, icons/sparklines, and section structure; flag major divergence as category="design_mismatch".` : '',
     refAssets.length ? (designSpec?.referenceKind === 'style-moodboard' ? 'Compare against [DESIGN_REFERENCE] style moodboards for cohesive palette/typography/spacing.' : 'Compare against [DESIGN_REFERENCE] exact mockups for layout hierarchy, palette, and sections.') : '',
     designSpec?.mode === 'preserve-existing' ? 'BROWNFIELD LEGACY PROJECT: Preserve existing style; focus only on real regressions.' : '',
     designSpec?.designNotes ? `Design Notes: ${redactSecrets(designSpec.designNotes).slice(0, 500)}` : '',
@@ -269,7 +277,11 @@ export async function extractDesignVisualDnaWithVlm(workspacePath: string): Prom
   return null;
 }
 
-const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
+function buildProtoDomAuditScript(formFactor: TerminalFormFactor): string {
+  const bounds = getTerminalTypographySpec(formFactor).auditBounds;
+  return `(async () => {
+  const bounds = ${JSON.stringify(bounds)};
+  const formFactor = ${JSON.stringify(formFactor)};
   const lv = [], iv = []; let verified = 0;
   const push = (arr, m) => { if (m && !arr.includes(m) && arr.length < 10) arr.push(m); };
   const rgba = (s) => { const m = String(s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null; };
@@ -344,6 +356,7 @@ const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
     if (hit && hit.tagName === 'CANVAS') { push(lv, '3D/动效 <canvas> 遮罩在按钮上方拦截了点击事件'); break; }
   }
   const h1 = document.querySelector('h1');
+  let h1Fs = 0;
   if (h1 && vis(h1)) {
     const r = h1.getBoundingClientRect();
     if (r.top >= 0 && r.bottom <= window.innerHeight) {
@@ -351,8 +364,31 @@ const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
       if (hit && hit.tagName === 'CANVAS') push(lv, '3D/特效 <canvas> 直接遮罩在首屏 H1 主标题上方');
     }
     const st = getComputedStyle(h1), fs = parseFloat(st.fontSize)||0, lh = parseFloat(st.lineHeight)||fs*1.2;
+    h1Fs = fs;
+    if (fs > bounds.h1MaxPx || fs < bounds.h1MinPx) {
+      push(lv, \`终端字号失配 (\${formFactor} 主标题 H1 实测 \${fs.toFixed(1)}px，该终端规范区间为 \${bounds.h1MinPx}px~\${bounds.h1MaxPx}px，请使用 var(--ff-text-h1) 适配当前终端)\`);
+    }
     if (/[\\u4e00-\\u9fff]/.test(h1.textContent||'') && fs >= 28 && r.height > fs*1.8 && lh/fs < 1.08) {
       push(lv, \`中文主标题 H1 行高过紧（line-height/font-size=\${(lh/fs).toFixed(2)}）\`);
+    }
+  }
+  if (h1Fs > 0) {
+    let maxH2 = 0;
+    for (const h2 of Array.from(document.querySelectorAll('h2')).filter(vis).slice(0, 6)) {
+      const px = parseFloat(getComputedStyle(h2).fontSize) || 0;
+      if (px > maxH2) maxH2 = px;
+    }
+    if (maxH2 > h1Fs + 1) {
+      push(lv, \`标题字阶倒挂 (H2 \${maxH2.toFixed(1)}px 大于 H1 \${h1Fs.toFixed(1)}px)\`);
+    }
+  }
+  if (bounds.inputMinPx >= 16) {
+    for (const inp of Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea')).filter(vis).slice(0, 8)) {
+      const inpFs = parseFloat(getComputedStyle(inp).fontSize) || 0;
+      if (inpFs > 0 && inpFs < 15.5) {
+        push(lv, \`移动端/小程序输入框字号过小 (\${inpFs.toFixed(1)}px < 16px)，在 iOS 真机 WebKit 点击聚焦时会触发页面强制放大抖动，请设置 font-size >= 16px (var(--ff-text-input))\`);
+        break;
+      }
     }
   }
   for (const c of Array.from(document.querySelectorAll('body, main, section')).slice(0, 12)) {
@@ -412,6 +448,7 @@ const PROTO_DOM_AUDIT_SCRIPT = `(async () => {
   }
   return { layoutViolations: lv, interactionViolations: iv, verifiedInteractions: verified };
 })()`;
+}
 
 export async function auditInteractiveDesignPrototype(
   workspacePath: string,
@@ -465,9 +502,10 @@ export async function auditInteractiveDesignPrototype(
       page.on('pageerror', (e) => pageErrs.push(e.message || String(e)));
 
       await page.goto(`http://127.0.0.1:${addr.port}/`, { waitUntil: 'load', timeout: 10_000 });
-      await page.waitForTimeout(450);
+      await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
+      await page.waitForTimeout(100);
 
-      const res = await page.evaluate(PROTO_DOM_AUDIT_SCRIPT) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
+      const res = await page.evaluate(buildProtoDomAuditScript(formFactor)) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
       const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
       layoutViolations.push(...res.layoutViolations, ...geoIssues);
       interactionViolations.push(...res.interactionViolations);
@@ -479,11 +517,72 @@ export async function auditInteractiveDesignPrototype(
       await page.waitForTimeout(80);
       const mob = await page.evaluate('({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })') as { sw: number; iw: number };
       if (mob.sw > mob.iw + 4) layoutViolations.push(`390px 移动视口存在横向溢出截断 (scrollWidth=${mob.sw}px > ${mob.iw}px)`);
+      if (isMobile) {
+        const checkCap = formFactor === 'miniprogram';
+        const effectiveReq = options?.requirement || (fs.existsSync(path.join(workspacePath, '.pipeline/01-prd.md')) ? fs.readFileSync(path.join(workspacePath, '.pipeline/01-prd.md'), 'utf8').slice(0, 2000) : '');
+        const allowLoginGate = allowsMandatoryLoginGate(effectiveReq);
+        const mobShellIssues = await page.evaluate(`(() => {
+          const out = [];
+          const vis = (el) => {
+            if (!el || el.hidden || el.closest('[hidden]')) return false;
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          };
+          const hdrLinks = Array.from(document.querySelectorAll('header nav a, header nav button')).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          if (hdrLinks.length >= 4) out.push('移动端/小程序设计稿禁止渲染桌面端多链接横排顶栏 (' + hdrLinks.length + ' 项)，请改为底部 TabBar');
+          if (${JSON.stringify(checkCap)}) {
+            const cap = { left: 291, top: 48, right: 378, bottom: 80 };
+            for (const el of Array.from(document.querySelectorAll('header a, header button, nav a, nav button'))) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && !(r.right <= cap.left || r.left >= cap.right || r.bottom <= cap.top || r.top >= cap.bottom)) {
+                out.push('顶栏控件 "' + ((el.textContent || '').trim().slice(0, 14) || el.tagName) + '" 与微信 87×32px 胶囊区重叠遮挡');
+                break;
+              }
+            }
+          }
+          if (!${JSON.stringify(allowLoginGate)}) {
+            const pwdInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(vis);
+            if (pwdInputs.length > 0) {
+              const contentItems = Array.from(document.querySelectorAll('article, [role="tab"], .tab-btn, .kpi, .row-card, .card, .bento-card')).filter((el) => {
+                if (!vis(el)) return false;
+                return !el.querySelector('input[type="password"]');
+              });
+              if (contentItems.length < 2) {
+                out.push('首屏存在强制密码登录墙（可见业务内容项 < 2），违反微信 5.17 / App Store 5.1.1 游客先浏览原则');
+              }
+            }
+          }
+          for (const cb of Array.from(document.querySelectorAll('input[type="checkbox"]'))) {
+            const ctx = [
+              cb.id || '',
+              cb.name || '',
+              cb.getAttribute('aria-label') || '',
+              cb.closest('label')?.textContent || '',
+              cb.parentElement?.textContent || '',
+            ].join(' ');
+            if (/(privacy|terms|agreement|consent|隐私|协议|条款)/i.test(ctx) && (cb.checked || cb.hasAttribute('checked'))) {
+              out.push('隐私政策/用户协议勾选框默认处于已勾选状态，违反工信部与商店合规要求');
+              break;
+            }
+          }
+          return out;
+        })()`) as string[];
+        layoutViolations.push(...mobShellIssues);
+      }
 
       await page.setViewportSize(primaryVp);
       await page.waitForTimeout(60);
       await page.screenshot({ path: outPng });
       screenshotCaptured = inspectPngIntegrity(outPng).valid;
+      try {
+        const domLock = await page.evaluate(CAPTURE_PROTOTYPE_DOM_LOCK_JS) as PrototypeDomLock;
+        if (domLock && Array.isArray(domLock.sectionIds)) savePrototypeDomLock(workspacePath, domLock);
+      } catch { /* non-fatal */ }
     });
   } catch (err) {
     interactionViolations.push(`原型无头浏览器实测异常：${err instanceof Error ? err.message : String(err)}`);
@@ -497,10 +596,12 @@ export async function auditInteractiveDesignPrototype(
   };
 }
 
-export async function captureAndCritiqueDesignPrototype(workspacePath: string, requirement: string): Promise<PrototypeVisualCritiqueResult | null> {
+export async function captureAndCritiqueDesignPrototype(workspacePath: string, requirement: string, opts?: { terminalFormFactor?: TerminalFormFactor }): Promise<PrototypeVisualCritiqueResult | null> {
   if (!fs.existsSync(path.join(workspacePath, DESIGN_PROTOTYPE_REL))) return null;
   const vqaDisabled = process.env.FORGEFLOW_VISUAL_QA === 'false';
-  const det = await auditInteractiveDesignPrototype(workspacePath, { skipBrowser: vqaDisabled, requirement });
+  const formFactor = opts?.terminalFormFactor ?? inferTerminalFormFactor({ requirement });
+  const isMobile = isMobileLikeTerminal(formFactor);
+  const det = await auditInteractiveDesignPrototype(workspacePath, { skipBrowser: vqaDisabled, requirement, terminalFormFactor: formFactor });
   const detViolations = [...det.staticViolations, ...det.layoutViolations, ...det.interactionViolations];
   if (vqaDisabled && !detViolations.length) return null;
 
@@ -513,7 +614,8 @@ export async function captureAndCritiqueDesignPrototype(workspacePath: string, r
     const images = [{ name: 'design-prototype-preview.png', base64: fs.readFileSync(outPng).toString('base64'), mimeType: 'image/png' }];
     if (fs.existsSync(refShot)) images.push({ name: 'reference-url-desktop.png', base64: fs.readFileSync(refShot).toString('base64'), mimeType: 'image/png' });
     const prompt = [
-      'You are a Principal Creative Art Director reviewing an S2 UI prototype screenshot before client handoff.',
+      `You are a Principal Creative Art Director reviewing an S2 ${isMobile ? (formFactor === 'miniprogram' ? '390×844 WeChat Mini-Program' : '390×844 Mobile App') : 'UI'} prototype screenshot before client handoff.`,
+      isMobile ? 'Judge STRICTLY as a mobile/mini-program screen (compact mobile header, bottom TabBar, >=44px touch targets, WeChat capsule clearance if mini-program, ZERO desktop top navbar).' : '',
       fs.existsSync(refShot) ? 'Compare Image #1 directly against Image #2 (`reference-url-desktop.png` benchmark) on polarity, accent, nav bar, Hero split, and visual craft.' : '',
       'Evaluate taste/restraint (90-8-2 neutral palette, zero AI slop), purposeful choreography/3D integration, balanced typography, and zero layout/padding/clipping/overlap defects (explicitly flag any floating badge/overlay covering underlying text or sliced by a parent overflow:hidden border, or misaligned double card frames).',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,

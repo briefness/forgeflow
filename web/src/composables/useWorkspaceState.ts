@@ -6,6 +6,7 @@ import type {
 import { resolveFrameworkPlan } from '../../../src/core/profiles/framework-catalog.js';
 import { getTerminalProfileSpec, isMobileLikeTerminal, type TerminalFormFactor } from '../../../src/core/profiles/terminal-standards.js';
 import { api, type AuthStatePayload, type MetaPayload } from '../lib/api.js';
+import { pickPreferredInitialWorkspaceFile } from '../lib/file-tree.js';
 import { parseMarkdownBlocks } from '../lib/markdown.js';
 import { isTransientRetryChunk, parseActivityLog, summarizeParsedActivity } from '../lib/log-parser.js';
 import { normalizeLogText, stripBenignRuntimeWarnings, type ActiveTab, type MergedLogSection, type ThemePreference, type WorkspaceTabItem } from '../lib/workspace-helpers.js';
@@ -34,6 +35,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   const gateBusy = ref(false);
   const actionBusy = ref(false);
   const previewBusy = ref(false);
+  const virtualDeviceOpen = ref(false);
   const toastMessage = ref<string | null>(null);
   const preferredRunnerId = ref<string | null>(typeof localStorage !== 'undefined' ? localStorage.getItem('ff-preferred-runner') : null);
   const sseConnected = ref(false);
@@ -317,7 +319,9 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     }
     if (pinned) replayStep.value = detail.events.length;
     if (detail.workspaceFiles.length) {
-      const nextFile = detail.workspaceFiles.some((f) => f.path === selectedFilePath.value) ? selectedFilePath.value! : detail.workspaceFiles[0]!.path;
+      const nextFile = detail.workspaceFiles.some((f) => f.path === selectedFilePath.value)
+        ? selectedFilePath.value!
+        : (pickPreferredInitialWorkspaceFile(detail.workspaceFiles) ?? detail.workspaceFiles[0]!.path);
       if (options?.reloadFile || loadedFileRunKey !== `${targetRunId}::${nextFile}`) await openWorkspaceFile(nextFile, { silent: options?.silentFile });
     } else { selectedFilePath.value = null; fileContent.value = ''; loadedFileRunKey = null; }
   }
@@ -451,11 +455,25 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     }, '上报事故失败');
   const handleStartHotfix = (id: string) => runBusyAction(async () => { const res = await api.startHotfix(id); selectedRunId.value = res.run.id; await refreshProjectsAndRun(); return `已发起 AI 热修流水线 v${res.run.iterationNo}（含回归测试锁）`; }, '发起热修失败');
   const handleResolveIncident = (id: string) => runBusyAction(async () => { await api.resolveIncident(id, '值班人员确认线上恢复'); await refreshProjectsAndRun(); return '事故已标记为闭环解决'; }, '关闭事故失败');
-  const handleStartPreview = () => runDetail.value && runBusyAction(async () => {
-    const { preview } = await api.startPreview(runDetail.value!.run.id); await refreshSelectedRun();
-    window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
-    return `临时实时预览已就绪：${preview.previewUrl}`;
-  }, '启动预览失败', previewBusy);
+  const handleStartPreview = (silent?: boolean | Event) => {
+    const isSilent = silent === true;
+    return runDetail.value && runBusyAction(async () => {
+      const { preview } = await api.startPreview(runDetail.value!.run.id); await refreshSelectedRun();
+      if (isMobileTerminalPreview.value) {
+        if (!isSilent) virtualDeviceOpen.value = true;
+        return `内置虚拟真机已就绪：${activeTerminalSpec.value.shortBadge}`;
+      }
+      if (!isSilent) window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
+      return `临时实时预览已就绪：${preview.previewUrl}`;
+    }, '启动预览失败', previewBusy);
+  };
+  const openVirtualDevicePreview = () => {
+    if (!runDetail.value) return;
+    virtualDeviceOpen.value = true;
+    if (isAppCodeBuiltForPreview.value && !runDetail.value.livePreview?.active && canWrite.value && !previewBusy.value) {
+      void handleStartPreview(true);
+    }
+  };
   const handleStopPreview = () => runDetail.value && runBusyAction(async () => { await api.stopPreview(runDetail.value!.run.id); await refreshSelectedRun(); return '已回收临时预览进程'; }, '关闭预览失败', previewBusy);
   const handleAddFlag = (p: { key: string; description: string }) => selectedProject.value && p.key.trim() && runBusyAction(async () => {
     await api.upsertFlag(selectedProject.value!.id, { key: p.key.trim(), enabled: true, rolloutPercent: 100, description: p.description.trim() }); await refreshSelectedRun();
@@ -519,7 +537,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   return {
     authState, loginError, meta, projects, selectedProjectId, selectedRunId, runDetail,
     selectedFilePath, fileContent, fileLoading, liveLogs, replayStep,
-    submitting, settingsSaving, gateBusy, actionBusy, previewBusy, toastMessage,
+    submitting, settingsSaving, gateBusy, actionBusy, previewBusy, virtualDeviceOpen, toastMessage,
     preferredRunnerId, sseConnected, sseDisconnected, browserOnline, confirmDialogState,
     themePreference, themeLabel, requiresLogin, canWrite, isAdmin,
     selectedProject, selectedProjectRunnerInfo, selectedProjectStackPlan,
@@ -535,7 +553,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     handleResolveGate, handleSaveSecret, handleDeleteSecret, handleUpdateDesignComposition,
     handleDesignStudioSaved, handleSaveProjectSettings, handleProbeProduction,
     handleInstantRollback, handleReportIncident, handleStartHotfix, handleResolveIncident,
-    handleStartPreview, handleStopPreview, handleAddFlag, handleToggleFlag, handleDeleteFlag,
+    handleStartPreview, handleStopPreview, openVirtualDevicePreview, handleAddFlag, handleToggleFlag, handleDeleteFlag,
     handleAddLesson, handleDeleteLesson, handleDeleteProject, handleCopyDesignToFigma,
   };
 }

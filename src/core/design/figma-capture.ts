@@ -894,10 +894,20 @@ export async function capturePrototypeToFigmaScene(
   let capturedTokens: Record<string, string> = {};
   let referenceImageDataUrl: string | undefined;
 
-  const viewports: Array<{ name: string; width: number; height: number; isMobile: boolean }> = [
-    { name: `${projectName} · Desktop 1440`, width: 1440, height: 900, isMobile: false },
-    ...(options?.includeMobile ? [{ name: `${projectName} · Mobile 390`, width: 390, height: 844, isMobile: true }] : []),
-  ];
+  let formFactorHint = '';
+  try {
+    const rawStack = fs.readFileSync(path.join(workspacePath, '.pipeline/stack.json'), 'utf8');
+    const st = JSON.parse(rawStack) as { targetType?: string; frontendFramework?: string };
+    formFactorHint = `${st.targetType ?? ''}:${st.frontendFramework ?? ''}`;
+  } catch { /* ignore */ }
+  const isMiniProg = /miniprogram/i.test(formFactorHint) || /data-ff-terminal=["']miniprogram["']/i.test(rawHtml);
+  const isMobileOnly = isMiniProg || /^(?:mobile):/i.test(formFactorHint) || /expo-rn|flutter-mobile|capacitor-hybrid|ios-swiftui|android-compose/i.test(formFactorHint) || /data-ff-terminal=["'](?:mobile-cross|hybrid-mobile|native-ios|native-android)["']/i.test(rawHtml);
+  const viewports: Array<{ name: string; width: number; height: number; isMobile: boolean }> = isMobileOnly
+    ? [{ name: `${projectName} · ${isMiniProg ? 'MiniProgram' : 'Mobile'} 390`, width: 390, height: 844, isMobile: true }]
+    : [
+        { name: `${projectName} · Desktop 1440`, width: 1440, height: 900, isMobile: false },
+        ...(options?.includeMobile ? [{ name: `${projectName} · Mobile 390`, width: 390, height: 844, isMobile: true }] : []),
+      ];
 
   for (const vp of viewports) {
     const res = await withPlaywrightPage(

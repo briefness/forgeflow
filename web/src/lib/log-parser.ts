@@ -79,6 +79,15 @@ function cleanRetryNotice(line: string): string {
   return line;
 }
 
+function sanitizeSelfCheckReason(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  if (/^>\s+|\bnode:internal\/|^(?:[A-Za-z0-9_$.<>]+\s*)?\((?:file:\/\/|node:)|^'testCodeFailure'$|^[{}[\]();,:'"`/\\+-]{1,8}$/i.test(s)) {
+    return '';
+  }
+  return s;
+}
+
 export function isTransientRetryChunk(text: string): boolean {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   return lines.length > 0 && lines.every((l) => RETRY_LINE_RE.test(l));
@@ -106,6 +115,8 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
   const fileMap = new Map<string, ParsedFileChange>();
   const noticeSet = new Set<string>();
   const milestoneSet = new Set<string>();
+  let activeCommand: string | null = null;
+  const selfCheckIndexByCmd = new Map<string, number>();
 
   const upsertFile = (rawPath: string, kind: FileChangeKind, detailOverride?: string) => {
     const { path: fp, detail: parsedDetail } = splitPathAndDetail(rawPath);
@@ -207,7 +218,9 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     if (line === '💭 模型已完成方案推演') continue;
 
     if (line.startsWith('$ ')) {
-      if (!result.command) result.command = line.slice(2).trim();
+      const cmd = line.slice(2).trim();
+      activeCommand = cmd || activeCommand;
+      if (!result.command) result.command = cmd;
       continue;
     }
 
@@ -288,7 +301,39 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       continue;
     }
     if (line === '✓ 命令校验通过') {
-      result.checks.push({ passed: true, category: '自检命令', title: result.command ?? '命令校验通过' });
+      const cmdTitle = activeCommand ?? result.command ?? '命令校验通过';
+      const prevIdx = selfCheckIndexByCmd.get(cmdTitle);
+      if (prevIdx !== undefined && result.checks[prevIdx]) {
+        const wasFailed = !result.checks[prevIdx]!.passed;
+        result.checks[prevIdx] = {
+          passed: true,
+          category: '自检命令',
+          title: cmdTitle,
+          ...(wasFailed ? { detail: '自检发现问题后已自动修正并通过' } : {}),
+        };
+      } else {
+        selfCheckIndexByCmd.set(cmdTitle, result.checks.length);
+        result.checks.push({ passed: true, category: '自检命令', title: cmdTitle });
+      }
+      continue;
+    }
+    const failChk = line.match(/^⚠\s*命令校验未通过(?:[：:]\s*(.*))?$/);
+    if (failChk) {
+      const cmdTitle = activeCommand ?? result.command ?? '命令自检';
+      const cleanReason = sanitizeSelfCheckReason(failChk[1] ?? '');
+      const entry: ParsedCheckResult = {
+        passed: false,
+        category: '自检命令',
+        title: cmdTitle,
+        detail: cleanReason || '自检未通过，Agent 正在读取报错并自动修复…',
+      };
+      const prevIdx = selfCheckIndexByCmd.get(cmdTitle);
+      if (prevIdx !== undefined && result.checks[prevIdx]) {
+        result.checks[prevIdx] = entry;
+      } else {
+        selfCheckIndexByCmd.set(cmdTitle, result.checks.length);
+        result.checks.push(entry);
+      }
       continue;
     }
     if (MILESTONE_LINE_RE.test(line)) {

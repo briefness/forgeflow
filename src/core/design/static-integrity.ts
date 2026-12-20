@@ -13,6 +13,7 @@ export const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] 
   { rule: 'SLOP_HOSTILE_CONTROL_MOTION', regex: /<(?:form|table|thead|tbody|tr|input|textarea|select)\b[^>]*\bdata-ff-(?:tilt|magnetic)\b|<button\b[^>]*\bdata-ff-magnetic\b[^>]*>[^<]*(?:删除|移除|清空|注销|取消|delete|remove|destroy|cancel)/i, detail: '检测到在表单/表格/输入框或危险操作按钮上滥用 3D 倾斜或磁吸动效' },
   { rule: 'PERF_NON_COMPOSITED_ANIMATION', regex: /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{(?:\s*(?:from|to|\d+%)\s*\{[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:|[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:)/im, detail: '检测到 CSS 动画直接驱动非 GPU 合成属性（width/height/top/left/margin/padding/filter），请改用 transform 与 opacity' },
   { rule: 'PERF_WILL_CHANGE_ABUSE', regex: /\bwill-change\s*:\s*all\b|\*\s*\{[^}]*\bwill-change\s*:/i, detail: '检测到滥用 will-change: all 或全局通配符 will-change' },
+  { rule: 'OFFLINE_EXTERNAL_WEBFONT_CDN', regex: /fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net|@import\s+url\(\s*['"]?https?:\/\/[^)'"]*font/i, detail: '检测到引入外链 WebFont CDN（Google Fonts / Typekit），违反离线沙盒 CSP 与小程序包体规范，请改用 .pipeline/design-tokens.css 中的终端原生系统字体栈 (--ff-font-sans / --ff-font-heading / --ff-font-numeric)' },
 ];
 
 export interface PrototypeStaticIntegrityReport { valid: boolean; hasFatalSyntaxOrTagError: boolean; violations: string[]; }

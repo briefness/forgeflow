@@ -66,8 +66,10 @@ export {
 } from './design/catalog.js';
 
 export {
+  READONLY_PLATFORM_KIT_FILES,
   detectImageMimeFromBuffer,
   hasDesignPrototype,
+  isPlatformGeneratedDesignFile,
   listDesignReferences,
   loadDesignSpec,
   readDesignFigmaSvgRaw,
@@ -86,6 +88,15 @@ export {
   stripSandboxedPrototypeInjections,
   surgicallyHealAgentPrototype,
 } from './design/prototype-sandbox.js';
+
+export {
+  buildMobilePrototypeFidelityContract,
+  extractPrototypeDesignSystem,
+  extractPrototypeDesignSystemFromStrings,
+  promoteDesignPrototypeToExpoRn,
+  promoteDesignPrototypeToMiniProgram,
+  type ExtractedPrototypeDesignSystem,
+} from './design/mobile-prototype-promotion.js';
 
 export { buildInteractivePrototypeHtml } from './design/prototype-html.js';
 

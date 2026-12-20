@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildInlineMotionKitBundleJs, buildMotionKitCss } from '../profiles/motion-kit-template.js';
 import { buildInlineUiKitBundleJs, buildUiKitCss, buildUiKitJs } from '../profiles/ui-kit-template.js';
+import { inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from '../profiles/terminal-standards.js';
+import { buildTerminalTypographyCssVars } from '../profiles/terminal-typography.js';
 import { relativeLuminance } from './aesthetic-director.js';
 import { MAX_DESIGN_TEXT_BYTES } from './catalog.js';
 import { liftInlineStylesToClasses } from './static-integrity.js';
 import { readDesignPrototypeHtml, readDesignTokensCss } from './storage.js';
+import { buildMobilePrototypeFidelityContract } from './mobile-prototype-promotion.js';
 
 export const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root { --ff-space-section: clamp(56px, 7vw, 88px); --ff-space-card: 24px; --ff-radius: 14px; --ff-radius-inner: 8px; --ff-duration-fast: 140ms; --ff-duration-base: 220ms; --ff-duration-slow: 420ms; --ff-ease: cubic-bezier(0.22, 1, 0.36, 1); --ff-press-scale: 0.97; }`;
 
@@ -140,18 +143,34 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
 }
 
 export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean }): string {
-  const baseHtml = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))).html;
+  let baseHtml = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))).html;
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
+  let stackTarget = 'web', stackFw = '';
+  try {
+    const rawStack = fs.readFileSync(path.join(workspacePath, '.pipeline/stack.json'), 'utf8');
+    const st = JSON.parse(rawStack) as { targetType?: string; frontendFramework?: string };
+    stackTarget = st.targetType ?? 'web'; stackFw = st.frontendFramework ?? '';
+  } catch { /* ignore */ }
+  const htmlTerminalMatch = baseHtml.match(/data-ff-terminal=["'](web|miniprogram|mobile-cross|hybrid-mobile|native-ios|native-android|desktop|api)["']/i)?.[1] as TerminalFormFactor | undefined;
+  const resolvedFormFactor: TerminalFormFactor = htmlTerminalMatch ?? inferTerminalFormFactor({ targetType: stackTarget, frontendFramework: stackFw });
+  const isMobileProto = isMobileLikeTerminal(resolvedFormFactor);
+  if (isMobileProto && /\b100vh\b/i.test(baseHtml)) {
+    baseHtml = baseHtml.replace(/(<style\b[^>]*>[\s\S]*?<\/style>)/gi, (blk) => blk.replace(/\b100vh\b/gi, '100dvh'));
+  }
+  const mobileFrameCss = isMobileProto && !/max-width\s*:\s*(?:390|400|412|420|430)px/i.test(baseHtml)
+    ? '\n<style id="ff-mobile-proto-frame">html,body{background:#090a0d;}body{max-width:430px;min-height:100dvh;margin:0 auto;overflow-x:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.35);}</style>'
+    : '';
   const usesMotionKit = /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(baseHtml);
   const usesUiKit = /<select\b|\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/i.test(baseHtml);
 
   const kitCss = [
     tokensCss ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>` : '',
     buildBrandTokenAliasCss(tokensCss, baseHtml),
+    mobileFrameCss,
     usesUiKit ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
     usesMotionKit ? `\n<style id="ff-motion-kit-css">\n${buildMotionKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
   ].join('');
-  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n}\n</style>`;
+  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n:root {\n${buildTerminalTypographyCssVars(resolvedFormFactor)}\n}\n${isMobileProto ? '* { -webkit-tap-highlight-color: transparent; }\nbutton, [role="tab"] { -webkit-user-select: none; user-select: none; }\ninput, textarea, select { font-size: max(16px, 1em); }\n' : ''}}\n</style>`;
   const headStart = [fallbackBlock, options?.includeStorageShim === false ? '' : SANDBOX_STORAGE_SHIM_SCRIPT, kitCss].filter(Boolean).join('\n');
 
   const lifted = liftInlineStylesToClasses(
@@ -191,7 +210,53 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
   return outputHtml;
 }
 
-export function extractApprovedPrototypeContract(rawHtml: string): string {
+function extractStyleAndScriptClassContract(rawHtml: string): { dynamicStyledClasses: string[]; feedbackIds: string[] } {
+  const styleBlocks = [...rawHtml.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1] ?? '').join('\n');
+  const scriptBlocks = [...rawHtml.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1] ?? '').join('\n');
+
+  const definedStyleClasses = new Set<string>();
+  for (const m of styleBlocks.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+    if (m[1]) definedStyleClasses.add(m[1]);
+  }
+
+  const ignored = new Set(['sr-only', 'ff-btn', 'ff-btn-primary', 'ff-btn-outline', 'ff-btn-ghost', 'ff-card', 'ff-input', 'ff-select', 'ff-kbd', 'is-visible', 'is-active', 'is-open', 'is-done', 'is-current', 'is-drawn', 'is-scrolled', 'is-paused', 'is-revealed', 'in']);
+  const scriptClasses = new Set<string>();
+  const addTokens = (raw: string) => {
+    const cleaned = raw.replace(/\$\{[^}]*\}/g, ' ');
+    for (const tok of cleaned.split(/\s+/)) {
+      const c = tok.trim();
+      if (/^[a-zA-Z][a-zA-Z0-9_-]{2,}$/.test(c) && !ignored.has(c) && !/^(?:is|has|js|ff-p)-/.test(c)) {
+        scriptClasses.add(c);
+      }
+    }
+  };
+  for (const m of scriptBlocks.matchAll(/\bh\(\s*['"][a-z0-9-]+['"]\s*,\s*(['"`])([\s\S]*?)\1/gi)) addTokens(m[2] ?? '');
+  for (const m of scriptBlocks.matchAll(/\.className\s*=\s*(['"`])([\s\S]*?)\1/g)) addTokens(m[2] ?? '');
+  for (const m of scriptBlocks.matchAll(/setAttribute\(\s*['"]class['"]\s*,\s*(['"`])([\s\S]*?)\1/gi)) addTokens(m[2] ?? '');
+  for (const m of scriptBlocks.matchAll(/classList\.add\(([^)]+)\)/g)) {
+    for (const sm of (m[1] ?? '').matchAll(/(['"`])([^'"`]+)\1/g)) addTokens(sm[2] ?? '');
+  }
+  if (/changeTone|\bpositive\b/.test(scriptBlocks) && definedStyleClasses.has('positive')) scriptClasses.add('positive');
+  if (/changeTone|\bnegative\b/.test(scriptBlocks) && definedStyleClasses.has('negative')) scriptClasses.add('negative');
+  if (/changeTone|\bflat\b/.test(scriptBlocks) && definedStyleClasses.has('flat')) scriptClasses.add('flat');
+
+  const dynamicStyledClasses = [...scriptClasses].filter((c) => definedStyleClasses.has(c));
+
+  const feedbackIds = new Set<string>();
+  for (const m of rawHtml.matchAll(/\bid=["']([a-z0-9_-]*(?:feedback|empty|state|loading|error)[a-z0-9_-]*)["']/gi)) {
+    if (m[1]) feedbackIds.add(m[1]);
+  }
+  for (const m of rawHtml.matchAll(/<div[^>]*\bid=["']([^"']+)["'][^>]*\bhidden\b/gi)) {
+    if (m[1]) feedbackIds.add(m[1]);
+  }
+  return { dynamicStyledClasses, feedbackIds: [...feedbackIds] };
+}
+
+export function extractApprovedPrototypeContract(rawHtml: string, opts?: { terminalFormFactor?: string }): string {
+  const ff = opts?.terminalFormFactor as TerminalFormFactor | undefined;
+  if (ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'miniprogram') {
+    return buildMobilePrototypeFidelityContract(rawHtml, ff);
+  }
   const hasWebglCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?webgl\b/i.test(rawHtml);
   const hasGlobeCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?globe\b/i.test(rawHtml);
   const hasAnyCanvas = /<canvas\b/i.test(rawHtml);
@@ -206,8 +271,10 @@ export function extractApprovedPrototypeContract(rawHtml: string): string {
         ? 'PURE_CSS_3D_ZERO_CANVAS'
         : 'STATIC_OR_2D';
   const desktopHiddenToggles = /\.(?:nav-toggle|menu-toggle|hamburger)\s*\{[^}]*display\s*:\s*none\b/i.test(rawHtml);
+  const { dynamicStyledClasses, feedbackIds } = extractStyleAndScriptClassContract(rawHtml);
+  const isMobile = opts?.terminalFormFactor ? isMobileLikeTerminal(opts.terminalFormFactor as Parameters<typeof isMobileLikeTerminal>[0]) : false;
   const lines = [
-    `APPROVED PROTOTYPE 1:1 FIDELITY CONTRACT (mode=${mode}, canvasCount=${canvasCount}${webglPreset ? `, webglPreset=${webglPreset}` : ''}):`,
+    `APPROVED PROTOTYPE 1:1 FIDELITY CONTRACT (mode=${mode}, canvasCount=${canvasCount}${webglPreset ? `, webglPreset=${webglPreset}` : ''}${isMobile ? `, terminal=${opts?.terminalFormFactor}` : ''}):`,
     mode === 'PURE_CSS_3D_ZERO_CANVAS'
       ? '- 3D STAGE LOCK: Prototype uses pure CSS 3D (0 `<canvas>`). Do NOT introduce `webgl-stage.js` / `globe-3d.js` `<canvas>` overlays, do NOT add `isolation: isolate` onto `preserve-3d` stages, and preserve exact CSS 3D DOM/classes + `data-ff-3d-stage`/`data-ff-3d-card`.'
       : mode === 'DECLARATIVE_WEBGL_OR_GLOBE'
@@ -218,17 +285,29 @@ export function extractApprovedPrototypeContract(rawHtml: string): string {
     desktopHiddenToggles
       ? '- RESPONSIVE NAV LOCK: `.nav-toggle` MUST stay `display: none` on desktop (`> 820px`) and only become `display: inline-flex` inside mobile `@media`; keep all its classes (`btn btn-ghost icon-btn nav-toggle`).'
       : '',
-    '- TOOLBAR & ICON PARITY: Keep `mountIcons` placeholder replacement (`<i data-ff-icon="...">` replaced directly by `<svg>`), keep toolbar inputs/selects/buttons strictly equal height on one horizontal midline, and do NOT force `min-height` mismatches.',
+    '- TOOLBAR & SEGMENTED PILL PARITY: Keep `mountIcons` direct `<svg>` replacement on `<i data-ff-icon="...">`. Align top-level toolbar controls (`.search-box`, outer segmented group `.filter-group`/`[role="group"]`, standalone `.icon-btn`) vertically via `align-items: center`, NEVER strip the outer border/background/padding of a segmented control (`.filter-group`, `.range-tabs`, `[role="group"]`, `[role="tablist"]`), NEVER add individual borders or full toolbar height onto nested buttons inside a segmented pill, and NEVER inject extra counter badges onto tabs that did not have them in the prototype.',
+    dynamicStyledClasses.length
+      ? `- DYNAMIC DOM CLASS & POLARITY LOCK: When modularizing prototype scripts into \`public/\`, you MUST reuse the exact styled classes already in \`public/styles.css\` (${dynamicStyledClasses.slice(0, 24).map((c) => `\`.${c}\``).join(', ')}). NEVER invent unstyled replacement class names for table/list rows, badges, titles/subtitles, or sparklines, and ALWAYS preserve dynamic polarity modifier classes (\`.positive\` / \`.negative\` / \`.flat\`) on trend charts/sparklines and pills.`
+      : '',
+    feedbackIds.length
+      ? `- EMPTY / FEEDBACK CONTAINER COLLAPSE LOCK: Always set \`el.hidden = true\` on inactive feedback/empty/loading containers (${feedbackIds.map((id) => `\`#${id}\``).join(', ')}) whenever normal data rows are displayed so \`min-height\` placeholders never render blank gaps.`
+      : '',
     '- TEST HYGIENE: Write CSS-class regexes flexibly (e.g. `class="[^"]*\\bnav-toggle\\b"`) instead of banning utility classes, and never write tests that contradict the approved 3D mode above.',
   ].filter(Boolean);
   return lines.join('\n');
 }
 
-export function promoteDesignPrototypeToPublic(workspacePath: string): { promoted: boolean; filesWritten: string[] } {
+export function promoteDesignPrototypeToPublic(
+  workspacePath: string,
+  opts?: { terminalFormFactor?: TerminalFormFactor }
+): { promoted: boolean; filesWritten: string[] } {
   const rawProto = readDesignPrototypeHtml(workspacePath);
   if (!rawProto?.trim()) return { promoted: false, filesWritten: [] };
 
   let html = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawProto))).html;
+  if (opts?.terminalFormFactor === 'hybrid-mobile' && !/\bdata-ff-terminal=/i.test(html)) {
+    html = html.replace(/<html\b/i, '<html data-ff-terminal="hybrid-mobile"');
+  }
   const styleBlocks: string[] = [];
   html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>\s*/gi, (_m, css: string) => {
     if (css.trim()) styleBlocks.push(css.trim());
@@ -297,9 +376,22 @@ export function promoteDesignPrototypeToPublic(workspacePath: string): { promote
     ...(tokensCss ? [`/* Embedded single-source design tokens (.pipeline/design-tokens.css) */\n${tokensCss}`] : []),
     ...(styleBlocks.length ? [`/* Promoted 1:1 from approved .pipeline/design-prototype.html */\n${styleBlocks.join('\n\n')}`] : []),
   ];
-  const mergedCss = (cssParts.length ? `${cssParts.join('\n\n')}\n` : '/* Promoted from approved .pipeline/design-prototype.html */\n')
+  let mergedCss = (cssParts.length ? `${cssParts.join('\n\n')}\n` : '/* Promoted from approved .pipeline/design-prototype.html */\n')
     .replace(/(^|[\n}])\s*\[data-ff-reveal\]\s*(\{[^}]*opacity\s*:\s*0(?:\.0+)?[^}]*\})/gi, '$1html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible)$2')
     .replace(/\[data-ff-reveal\]:not\(\.in\)(?!:not\(\.is-revealed\))/gi, '[data-ff-reveal]:not(.in):not(.is-revealed)');
+  const emptyCollapseRules: string[] = [];
+  for (const m of mergedCss.matchAll(/(?:^|[\n}])\s*(\.[a-zA-Z0-9_-]*(?:feedback|empty-state|empty-panel|state-slot|loading-box|error-box)[a-zA-Z0-9_-]*)\s*\{([^}]*)\}/gi)) {
+    const sel = m[1]!;
+    const body = m[2] ?? '';
+    const minH = body.match(/\bmin-height\s*:\s*(\d+(?:\.\d+)?)px\b/i)?.[1];
+    if (minH && Number(minH) >= 64 && !new RegExp(`${sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:empty\\b`, 'i').test(mergedCss)) {
+      const rule = `${sel}:empty { display: none; }`;
+      if (!emptyCollapseRules.includes(rule)) emptyCollapseRules.push(rule);
+    }
+  }
+  if (emptyCollapseRules.length) {
+    mergedCss += `\n/* Auto-collapse tall empty status/feedback placeholders */\n${emptyCollapseRules.join('\n')}\n`;
+  }
   writePub('styles.css', mergedCss);
 
   writePub('app.js', `${hasUiKit ? "import { initUiKit } from './ui-kit.js';\n" : ''}import * as MotionKit from './motion-kit.js';
@@ -318,10 +410,10 @@ else bootMotion();
     src.replace(/\bcatch\s*(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\))?\s*\{\s*\}/g, (_m, v?: string) => `catch (${v || '_err'}) { console.warn('[prototype]', ${v || '_err'}); }`);
 
   if (classicScriptBlocks.length) {
-    writePub('prototype-runtime.js', `/* Extracted from approved .pipeline/design-prototype.html (CSP compliant) */\n${classicScriptBlocks.map((b) => `(function(){\n${fixEmptyCatch(b)}\n})();`).join('\n\n')}\n`);
+    writePub('prototype-runtime.js', `/** Extracted from approved .pipeline/design-prototype.html (CSP compliant) */\n${classicScriptBlocks.map((b) => `(function(){\n${fixEmptyCatch(b)}\n})();`).join('\n\n')}\n`);
   }
   if (moduleScriptBlocks.length) {
-    writePub('prototype-module.js', `/* Extracted ESM scripts from approved .pipeline/design-prototype.html */\n${moduleScriptBlocks.map(fixEmptyCatch).join('\n\n')}\n`);
+    writePub('prototype-module.js', `/** Extracted ESM scripts from approved .pipeline/design-prototype.html */\n${moduleScriptBlocks.map(fixEmptyCatch).join('\n\n')}\n`);
   }
   return { promoted: true, filesWritten };
 }

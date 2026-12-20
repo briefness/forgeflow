@@ -204,23 +204,200 @@ export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: Gat
   return sections.length > 1 ? sections.join('\n\n') : '';
 }
 
-export function measureDiffBlastRadius(gitDiff: string): { filesChanged: number; linesChanged: number } {
-  let filesChanged = 0, linesChanged = 0;
-  for (const line of gitDiff.split('\n')) {
-    if (line.startsWith('diff --git ')) filesChanged++;
-    else if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) linesChanged++;
+export function computeAdaptiveBlastRadiusLimits(
+  workspacePath: string,
+  opts?: { approvedOverride?: boolean }
+): { maxFilesPerRepair: number; maxLinesPerRepair: number } {
+  const BUILTIN_KITS = new Set([
+    'public/motion-kit.js', 'public/motion-kit.css',
+    'public/ui-kit.js', 'public/ui-kit.css',
+    'public/webgl-stage.js', 'public/globe-3d.js',
+  ]);
+  const SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.wxml', '.wxss', '.css', '.scss', '.sql', '.py', '.go', '.swift', '.kt', '.dart']);
+  let srcCount = 0;
+  if (fs.existsSync(workspacePath)) {
+    const walk = (dir: string) => {
+      let entries: fs.Dirent[];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        if (IGNORED_STATE_DIRS.has(e.name) || e.name === 'tests' || e.name === '__tests__') continue;
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) walk(abs);
+        else if (e.isFile() && SRC_EXTS.has(path.extname(e.name).toLowerCase())) {
+          const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+          if (!BUILTIN_KITS.has(rel)) srcCount++;
+        }
+      }
+    };
+    walk(workspacePath);
   }
-  return { filesChanged, linesChanged };
+  const baseFiles = Math.min(20, Math.max(8, Math.ceil(srcCount * 0.3)));
+  return opts?.approvedOverride
+    ? { maxFilesPerRepair: Math.max(28, baseFiles * 2), maxLinesPerRepair: 2400 }
+    : { maxFilesPerRepair: baseFiles, maxLinesPerRepair: 800 };
+}
+
+export interface DiffBlastRadiusMetrics {
+  filesChanged: number;
+  linesChanged: number;
+  modifiedExistingFiles?: number;
+  createdNewFiles?: number;
+  modifiedExistingLines?: number;
+  createdNewLines?: number;
+  modifiedExistingUnits?: number;
+  createdNewUnits?: number;
+}
+
+const MP_MARKUP_EXTS = new Set(['.wxml', '.wxss', '.wxs', '.axml', '.acss', '.ttml', '.ttss', '.swan']);
+const MP_BUNDLE_EXTS = new Set([...MP_MARKUP_EXTS, '.json', '.ts', '.js', '.mjs']);
+
+function parseDiffBlockTargetPath(headerLine: string): string {
+  const quoted = headerLine.match(/^diff --git "(?:a\/)?[^"]*" "(?:b\/)?([^"]+)"\s*$/);
+  if (quoted?.[1]) return quoted[1].replace(/\\/g, '/').replace(/^\.\//, '');
+  const plain = headerLine.match(/^diff --git a\/.+ b\/(.+)\s*$/);
+  if (plain?.[1]) return plain[1].replace(/\\/g, '/').replace(/^\.\//, '');
+  return '';
+}
+
+function getPathDirAndStem(relPath: string): { stemKey: string; ext: string } {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  const base = path.posix.basename(relPath, ext);
+  const dir = path.posix.dirname(relPath);
+  return { stemKey: dir === '.' ? base : `${dir}/${base}`, ext };
+}
+
+export function formatBlastRadiusSummary(blast: DiffBlastRadiusMetrics): string {
+  if ((blast.createdNewFiles ?? 0) > 0) {
+    return `修改现有 ${blast.modifiedExistingFiles ?? 0} 个文件 / 新增 ${blast.createdNewFiles ?? 0} 个文件 · 共 ${blast.linesChanged} 行`;
+  }
+  return `修改 ${blast.filesChanged} 个文件 / ${blast.linesChanged} 行`;
+}
+
+export function isBlastRadiusExceeded(
+  blast: DiffBlastRadiusMetrics,
+  limits: { maxFiles: number; maxLines: number }
+): boolean {
+  if (blast.linesChanged > limits.maxLines) return true;
+  const existingUnits = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;
+  const existingLines = blast.modifiedExistingLines ?? blast.linesChanged;
+  const existingOk =
+    existingUnits <= limits.maxFiles ||
+    (
+      limits.maxFiles >= 8 &&
+      existingUnits <= limits.maxFiles + 8 &&
+      blast.linesChanged <= Math.floor(limits.maxLines * 0.85) &&
+      existingLines / Math.max(1, existingUnits) <= 45
+    );
+  if (!existingOk) return true;
+  const newUnits = blast.createdNewUnits ?? blast.createdNewFiles ?? 0;
+  if (newUnits > Math.max(limits.maxFiles * 3, 48)) return true;
+  return false;
+}
+
+export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics {
+  const allLines = gitDiff.split('\n');
+  if (!allLines.some((line) => line.startsWith('diff --git '))) {
+    let linesChanged = 0;
+    for (const line of allLines) {
+      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) linesChanged++;
+    }
+    return {
+      filesChanged: 0,
+      linesChanged,
+      modifiedExistingFiles: 0,
+      createdNewFiles: 0,
+      modifiedExistingLines: linesChanged,
+      createdNewLines: 0,
+      modifiedExistingUnits: 0,
+      createdNewUnits: 0,
+    };
+  }
+
+  const blocks: Array<{ relPath: string; isNewFile: boolean; linesChanged: number }> = [];
+  let current: { relPath: string; isNewFile: boolean; linesChanged: number; inHeader: boolean } | null = null;
+  const flush = () => {
+    if (!current) return;
+    if (current.relPath !== '.pipeline' && !current.relPath.startsWith('.pipeline/')) {
+      blocks.push({ relPath: current.relPath, isNewFile: current.isNewFile, linesChanged: current.linesChanged });
+    }
+    current = null;
+  };
+
+  for (const line of allLines) {
+    if (line.startsWith('diff --git ')) {
+      flush();
+      current = { relPath: parseDiffBlockTargetPath(line), isNewFile: false, linesChanged: 0, inHeader: true };
+      continue;
+    }
+    if (!current) continue;
+    if (current.inHeader) {
+      if (line.startsWith('@@ ')) {
+        current.inHeader = false;
+        continue;
+      }
+      if (line.startsWith('new file mode ') || line === '--- /dev/null') {
+        current.isNewFile = true;
+        continue;
+      }
+      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+        current.inHeader = false;
+        current.linesChanged++;
+      }
+      continue;
+    }
+    if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+      current.linesChanged++;
+    }
+  }
+  flush();
+
+  const mpStems = new Set<string>();
+  for (const b of blocks) {
+    const { stemKey, ext } = getPathDirAndStem(b.relPath);
+    if (MP_MARKUP_EXTS.has(ext)) mpStems.add(stemKey);
+  }
+
+  let modifiedExistingFiles = 0;
+  let createdNewFiles = 0;
+  let modifiedExistingLines = 0;
+  let createdNewLines = 0;
+  const existingUnits = new Set<string>();
+  const newUnits = new Set<string>();
+
+  for (const b of blocks) {
+    const { stemKey, ext } = getPathDirAndStem(b.relPath);
+    const unitKey = mpStems.has(stemKey) && MP_BUNDLE_EXTS.has(ext) ? `mp:${stemKey}` : `file:${b.relPath}`;
+    if (b.isNewFile) {
+      createdNewFiles++;
+      createdNewLines += b.linesChanged;
+      newUnits.add(unitKey);
+    } else {
+      modifiedExistingFiles++;
+      modifiedExistingLines += b.linesChanged;
+      existingUnits.add(unitKey);
+    }
+  }
+
+  return {
+    filesChanged: blocks.length,
+    linesChanged: modifiedExistingLines + createdNewLines,
+    modifiedExistingFiles,
+    createdNewFiles,
+    modifiedExistingLines,
+    createdNewLines,
+    modifiedExistingUnits: existingUnits.size,
+    createdNewUnits: newUnits.size,
+  };
 }
 
 export const isLikelyTransientFlake = (err: string): boolean =>
   /\b(EADDRINUSE|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up)\b/i.test(err);
 
 export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): string {
-  const noiseLineRe = /^(?:TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|duration_ms:\s*[\d.]+|type:\s*'(?:test|suite)'|failureType:\s*|location:\s*|stack:\s*\|?-?$|error:\s*\|-?$|'[/*\s]|"\s*\+|\.\.\.\s+\d+\s+more characters)/i;
+  const noiseLineRe = /^(?:EXIT NON-ZERO:?$|Command failed:\s*|>\s+\S+@\S+\s+\S+|>\s+(?:node|npm|pnpm|npx|tsc|vitest)\b|TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|✔\s+|ℹ\s+|✖\s+failing tests:?$|\(?node:internal\/|at\s+.*\((?:node:internal\/|node:async_hooks)|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|duration_ms:\s*[\d.]+|type:\s*'(?:test|suite)'|failureType:\s*|location:\s*|stack:\s*\|?-?$|error:\s*\|-?$|'[/*\s]|"\s*\+|\.\.\.\s+\d+\s+more characters|[{}[\]();,:'"`]+$)/i;
   const lines = rawError.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !noiseLineRe.test(l));
   if (!lines.length) return rawError.replace(/\s+/g, ' ').trim().slice(0, maxChars);
-  const idx = lines.findIndex((l) => /^(?:not ok \d+\b|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|Error:|\[[A-Z0-9_-]+\])/i.test(l));
+  const idx = lines.findIndex((l) => /^(?:not ok \d+\b|✖\s+(?!failing tests)|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|Error:|\[[A-Z0-9_-]+\])|error TS\d+:|\(\d+,\d+\):\s*error\b|:\d+:\d+\s*-\s*error\b|\bERR_[A-Z0-9_]+\b/i.test(l));
   const start = idx > 0 && !lines[idx - 1]!.startsWith('# Subtest:') ? Math.max(0, idx - 1) : Math.max(0, idx);
   return lines.slice(start, start + 8).join(' | ').slice(0, maxChars);
 }
@@ -325,9 +502,9 @@ export class RepairLoopGuard {
     const maxF = p.allowModularRefactorSplit ? Math.max(this.maxFilesPerRepair, 12) : this.maxFilesPerRepair;
     const maxL = p.allowModularRefactorSplit ? Math.max(this.maxLinesPerRepair, 1600) : this.maxLinesPerRepair;
     const blast = measureDiffBlastRadius(diff);
-    if (blast.filesChanged > maxF || blast.linesChanged > maxL) {
+    if (isBlastRadiusExceeded(blast, { maxFiles: maxF, maxLines: maxL })) {
       const fp = p.nextLayer ? normalizeErrorFingerprint(p.nextLayer, p.nextError ?? '') : 'BLAST_RADIUS';
-      return record('stop_blast_radius', fp, `单次修复改动爆炸半径超标（修改 ${blast.filesChanged} 个文件 / ${blast.linesChanged} 行，上限 ${maxF} 文件 / ${maxL} 行），已拦截回滚防止补丁膨胀破坏架构。`);
+      return record('stop_blast_radius', fp, `单次修复改动爆炸半径超标（${formatBlastRadiusSummary(blast)}，上限 ${maxF} 文件 / ${maxL} 行），已拦截回滚防止补丁膨胀破坏架构。`);
     }
 
     const smells = detectBandAidPatchSmells(diff);

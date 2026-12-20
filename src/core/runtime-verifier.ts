@@ -237,7 +237,7 @@ export async function runRuntimeVerification(
       if (!bootErr && (options?.isBrownfield || isClientOnlyPack) && !options?.boot?.startCommand?.trim()) {
         const d = isClientOnlyPack ? '纯客户端工程无内置 HTTP 入口，已执行对应终端静态/安全/体积专项验收' : '存量仓库未配置自定义起服命令 (appStartCommand)，已跳过动态 HTTP 探针';
         emit(`↳ ${d}`);
-        if (plan.activePackIds.includes('terminal-miniprogram')) pushChecks(await runMiniProgramVerification(workspacePath, null));
+        if (plan.activePackIds.includes('terminal-miniprogram')) pushChecks(await runMiniProgramVerification(workspacePath, null, { plan }));
         else if (plan.activePackIds.includes('terminal-desktop')) pushChecks(await runDesktopVerification(workspacePath, null));
         else if (plan.activePackIds.includes('terminal-mobile-app') || plan.activePackIds.includes('terminal-hybrid-app')) {
           pushChecks(await runMobileAndHybridVerification(workspacePath, null, { plan, mobile: options?.mobile }));
@@ -284,10 +284,16 @@ export async function runRuntimeVerification(
           return { passed: ok, detail: ok ? 'XSS 载荷未在 HTML 中裸露执行，接口严格以 application/json 输出' : `接口 Content-Type 异常 (${ct})，存在 MIME 混淆 XSS 风险` };
         });
         await check('security_dast', 'DAST_MALFORMED_OVERSIZED', '畸形 JSON 与超大包 DoS 防御测试', async () => {
-          const bad = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
+          const bad = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
+          await bad.text().catch(() => '');
           let hugeStatus = 413;
-          try { hugeStatus = (await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload('X'.repeat(300 * 1024))), signal: AbortSignal.timeout(5000) })).status; } catch { hugeStatus = 413; }
+          try {
+            const hugeRes = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(app!.createPayload('X'.repeat(300 * 1024))), signal: AbortSignal.timeout(5000) });
+            hugeStatus = hugeRes.status;
+            await hugeRes.text().catch(() => '');
+          } catch { hugeStatus = 413; }
           const alive = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
+          await alive.text().catch(() => '');
           const ok = app!.isCustomCommand ? bad.status < 500 && hugeStatus < 500 && alive.status < 500 : bad.status === 400 && (hugeStatus === 413 || hugeStatus === 400) && alive.status === 200;
           return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 300KB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
         });
@@ -389,7 +395,7 @@ export async function runRuntimeVerification(
         pushChecks(await runRealWebBrowserChecks(workspacePath, app.baseUrl, { isBrownfield: options?.isBrownfield }));
         pushChecks(await runWebExtendedVerification(workspacePath, app.baseUrl, plan));
       } else if (plan.activePackIds.includes('terminal-miniprogram')) {
-        pushChecks(await runMiniProgramVerification(workspacePath, app.baseUrl));
+        pushChecks(await runMiniProgramVerification(workspacePath, app.baseUrl, { plan }));
       } else if (plan.activePackIds.includes('terminal-desktop')) {
         pushChecks(await runDesktopVerification(workspacePath, app.baseUrl));
         pushChecks(await runRealWebBrowserChecks(workspacePath, app.baseUrl, { isBrownfield: options?.isBrownfield }));

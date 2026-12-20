@@ -192,6 +192,13 @@ export const api = {
   selectDesignDirection: (runId: string, p: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }) =>
     post<{ designSpec: DesignSpec }>(`/api/runs/${enc(runId)}/design-direction`, p),
   designRefUrl: (runId: string, filename: string) => `/api/runs/${enc(runId)}/design-refs/${enc(filename)}`,
+  getVirtualDeviceTrace: (runId: string) =>
+    request<{ generatedAt?: string; viewport?: { width: number; height: number }; steps: Array<{ stepIndex: number; flowFile: string; action: string; label: string; xRatio: number; yRatio: number; endXRatio?: number; endYRatio?: number; passed: boolean; durationMs: number }> }>(`/api/runs/${enc(runId)}/virtual-device/trace`),
+  getAdbMirrorStatus: (runId: string) =>
+    request<{ available: boolean; serial: string | null; model: string | null; width: number; height: number; summary: string }>(`/api/runs/${enc(runId)}/virtual-device/adb-status`),
+  adbFrameUrl: (runId: string, ts: number) => withQs(`/api/runs/${enc(runId)}/virtual-device/adb-frame`, { ts }),
+  sendAdbInput: (runId: string, p: { kind: 'tap' | 'swipe' | 'longPress' | 'back' | 'home'; xRatio?: number; yRatio?: number; endXRatio?: number; endYRatio?: number }) =>
+    post<{ ok: boolean; detail: string }>(`/api/runs/${enc(runId)}/virtual-device/adb-input`, p),
 
   subscribeEvents(onEvent: (event: PipelineStreamEvent) => void, onConnectionChange?: (connected: boolean, reconnected: boolean) => void): () => void {
     const es = new EventSource('/api/events', { withCredentials: true });

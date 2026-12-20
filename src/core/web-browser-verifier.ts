@@ -5,6 +5,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
 import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
+import { buildProductionLockAuditJs, loadPrototypeDomLock, WAIT_FOR_ASYNC_UI_SETTLE_JS } from './qa/prototype-dom-lock.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { buildSafeSubprocessEnv } from './security.js';
 
@@ -19,7 +20,20 @@ const MAC_CHROME = [
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
 ];
-const BIN_CHROME = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+const LINUX_CHROME = [
+  '/usr/bin/chromium-browser',
+  '/usr/bin/chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+];
+const getWinChromeCandidates = (): string[] => {
+  const roots = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter((x): x is string => Boolean(x));
+  return roots.flatMap((r) => [
+    path.join(r, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ]);
+};
+const BIN_CHROME = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'msedge'];
 const MAX_BROWSER_SLOTS = Math.max(1, Math.min(6, Number(process.env.FORGEFLOW_MAX_BROWSER_CONCURRENCY ?? 2) || 2));
 const SLOT_STALE_MS = 90_000;
 
@@ -77,7 +91,12 @@ const makeStatus = (exe: string | null): BrowserToolchainStatus => ({
 function findLocalChromePath(): string | null {
   const env = process.env.FORGEFLOW_CHROME_PATH?.trim();
   if (env && fs.existsSync(env)) return env;
-  return MAC_CHROME.find((p) => fs.existsSync(p)) ?? null;
+  const candidates = process.platform === 'win32'
+    ? getWinChromeCandidates()
+    : process.platform === 'darwin'
+      ? MAC_CHROME
+      : LINUX_CHROME;
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
 function findChromeBinarySync(): string | null {
@@ -126,6 +145,10 @@ export async function withPlaywrightPage<T>(
     viewport?: { width: number; height: number };
     deviceScaleFactor?: number;
     isMobile?: boolean;
+    hasTouch?: boolean;
+    permissions?: string[];
+    geolocation?: { latitude: number; longitude: number; accuracy?: number };
+    useFakeMediaDevices?: boolean;
   },
   fn: (page: Page, context: BrowserContext) => Promise<T>
 ): Promise<T> {
@@ -135,6 +158,9 @@ export async function withPlaywrightPage<T>(
     '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
     '--disable-extensions', '--disable-background-networking',
   ];
+  if (options.useFakeMediaDevices) {
+    args.push('--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream');
+  }
   if (options.allowPublicNetwork) {
     args.push('--disable-blink-features=AutomationControlled');
   } else {
@@ -151,6 +177,9 @@ export async function withPlaywrightPage<T>(
       viewport: options.viewport ?? { width: 1280, height: 800 },
       deviceScaleFactor: options.deviceScaleFactor ?? 1,
       isMobile: options.isMobile ?? false,
+      hasTouch: options.hasTouch ?? Boolean(options.isMobile),
+      ...(options.permissions?.length ? { permissions: options.permissions } : {}),
+      ...(options.geolocation ? { geolocation: options.geolocation } : {}),
       ...(options.allowPublicNetwork
         ? { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
         : {}),
@@ -361,11 +390,19 @@ export async function runRealWebBrowserChecks(
       });
 
       await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 15_000 });
+      await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
 
       const tLayout = performance.now();
       const layoutAudit = await page.evaluate(LAYOUT_AUDIT_SCRIPT) as { violations: string[]; metricsSummary: string };
       const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
       if (geoIssues.length) layoutAudit.violations.push(...geoIssues);
+      if (!options?.isBrownfield) {
+        const protoLock = loadPrototypeDomLock(workspacePath);
+        if (protoLock) {
+          const lockIssues = await page.evaluate(buildProductionLockAuditJs(protoLock)).catch(() => []) as string[];
+          if (lockIssues.length) layoutAudit.violations.push(...lockIssues);
+        }
+      }
       if (failedSubresources.length) layoutAudit.violations.unshift(`静态样式/脚本子资源加载失败 (${failedSubresources.slice(0, 4).join(', ')})`);
       checks.push({
         dimension: 'ui_contract', id: 'WEB_LAYOUT_TYPOGRAPHY_AUDIT', title: '真实浏览器排版字号、首屏构图、对比度与盒模型几何验收',

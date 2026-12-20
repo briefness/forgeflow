@@ -292,16 +292,93 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
           break;
         }
       }
-      const ctrls = Array.from(bar.querySelectorAll('input:not([type="hidden"]), .ff-select-wrap, select:not(.ff-select-native-proxy), button')).filter((el) => isShown(el) && el.getBoundingClientRect().height >= 28 && el.getBoundingClientRect().height <= 64);
+      const ctrls = Array.from(bar.querySelectorAll('input:not([type="hidden"]), .ff-select-wrap, select:not(.ff-select-native-proxy), [role="group"], [role="tablist"], [class*="filter-group"], [class*="segment"], button')).filter((el) => {
+        if (!isShown(el)) return false;
+        if (el.tagName === 'BUTTON') {
+          const grp = el.closest('[role="group"], [role="tablist"], [class*="filter-group"], [class*="range-tabs"], [class*="segment"], [class*="tabs"]');
+          if (grp && bar.contains(grp) && grp !== bar) return false;
+        }
+        const h = el.getBoundingClientRect().height;
+        return h >= 28 && h <= 64;
+      });
       if (ctrls.length >= 2) {
         const centers = ctrls.map((el) => { const r = el.getBoundingClientRect(); return { el, cy: r.top + r.height / 2, top: r.top, bot: r.bottom }; });
         const maxDelta = Math.max(...centers.map((c) => c.cy)) - Math.min(...centers.map((c) => c.cy));
         const hasOverlapRow = centers.every((c) => c.top < centers[0].bot && c.bot > centers[0].top);
         if (hasOverlapRow && maxDelta > 8) {
-          add(\`水平工具栏同行控件垂直未对齐（中心线最大偏差 \${Math.round(maxDelta)}px > 8px），请统一输入框、下拉框与按钮高度及对齐方式\`);
+          add(\`水平工具栏顶层控件垂直中心线未对齐（最大偏差 \${Math.round(maxDelta)}px > 8px），请在工具栏容器启用 align-items: center（保持分段胶囊内部无边框子按钮结构不变）\`);
           break;
         }
       }
+    }
+  }
+  // 7. Phantom empty void containers (uncollapsed min-height feedback/empty placeholders)
+  for (const el of Array.from(document.querySelectorAll('main div, main section, main aside')).slice(0, 180)) {
+    if (!isShown(el) || el.closest('[aria-hidden="true"]')) continue;
+    const st = getComputedStyle(el);
+    if (st.position === 'fixed' || st.position === 'absolute') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 180 || r.height < 88) continue;
+    const idAndCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+    if (/(?:visual|canvas|stage|ambient|chart|donut|ring|orb|globe|spacer|backdrop|divider|skeleton)/i.test(idAndCls)) continue;
+    if ((el.innerText || '').trim().length > 0) continue;
+    if (el.querySelector('svg, canvas, img, video, picture, iframe, input, button, select, textarea, table, hr')) continue;
+    const hasVisibleChild = Array.from(el.children).some((ch) => {
+      const cr = ch.getBoundingClientRect();
+      return cr.width >= 8 && cr.height >= 8;
+    });
+    if (!hasVisibleChild) {
+      const label = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '');
+      add(\`检测到空白占位容器 (\${label}, \${Math.round(r.width)}×\${Math.round(r.height)}px) 无任何内容却撑开大面积空白，反馈/空状态容器在无内容时必须设置 hidden 或 :empty { display: none }\`);
+      break;
+    }
+  }
+  // 8a. Jammed inline sibling text with 0-1px gap between distinct hierarchy tokens
+  const leadPunctRe = /^[\\s·•|/,:;—–\\-()（）【】\\[\\]°%/+]/;
+  const trailPunctRe = /[\\s·•|/,:;—–\\-()（）【】\\[\\]°%+↑↓↗↘→]$/;
+  jamLoop: for (const box of Array.from(document.querySelectorAll('td, li, [class*="cell"], [class*="copy"], [class*="name"], [class*="ident"], [class*="item"]')).slice(0, 140)) {
+    if (!isShown(box) || box.closest('h1, h2, .brand, [class*="logo"], [aria-hidden="true"]')) continue;
+    const kids = Array.from(box.children).filter((ch) => /^(?:STRONG|SPAN|B|EM|SMALL|A)$/.test(ch.tagName) && isShown(ch));
+    if (kids.length < 2) continue;
+    for (let i = 0; i < kids.length - 1; i++) {
+      const a = kids[i], b = kids[i + 1];
+      let hasTextBetween = false;
+      for (let n = a.nextSibling; n && n !== b; n = n.nextSibling) {
+        if (n.nodeType === 3 && (n.textContent || '').trim().length > 0) { hasTextBetween = true; break; }
+      }
+      if (hasTextBetween) continue;
+      const ta = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+      const tb = (b.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (ta.length < 2 || tb.length < 2 || trailPunctRe.test(ta) || leadPunctRe.test(tb)) continue;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      if (Math.abs(ra.top - rb.top) >= 8 || rb.left - ra.right >= 2 || rb.left < ra.left) continue;
+      const sa = getComputedStyle(a), sb = getComputedStyle(b);
+      const diffWeight = Math.abs((parseFloat(sa.fontWeight) || 400) - (parseFloat(sb.fontWeight) || 400)) >= 150;
+      const diffColor = sa.color !== sb.color;
+      const diffSize = Math.abs((parseFloat(sa.fontSize) || 14) - (parseFloat(sb.fontSize) || 14)) >= 1.5;
+      if (diffWeight || diffColor || diffSize) {
+        add(\`检测到主副层级文本紧贴粘连无间距 ("\${ta.slice(0, 14)}" 与 "\${tb.slice(0, 16)}" 间距 0px)，请使用 display:block 上下分行或 flex + gap 分隔\`);
+        break jamLoop;
+      }
+    }
+  }
+  // 8b. Broken display:block stacked media badge cell in tables
+  for (const td of Array.from(document.querySelectorAll('td')).slice(0, 60)) {
+    if (!isShown(td)) continue;
+    const tdr = td.getBoundingClientRect();
+    if (tdr.width < 150) continue;
+    const wrap = Array.from(td.children).find((ch) => ch.tagName === 'DIV' && isShown(ch) && ch.children.length === 2);
+    if (!wrap) continue;
+    const wst = getComputedStyle(wrap);
+    if (wst.display !== 'block') continue;
+    const badge = wrap.children[0], txtEl = wrap.children[1];
+    if (!isShown(badge) || !isShown(txtEl)) continue;
+    const br = badge.getBoundingClientRect(), tr = txtEl.getBoundingClientRect();
+    const bTxt = (badge.textContent || '').trim(), tTxt = (txtEl.textContent || '').trim();
+    if (br.width >= 18 && br.width <= 56 && br.height >= 18 && br.height <= 56 && bTxt.length <= 5 && tTxt.length >= 4 && br.bottom <= tr.top + 4) {
+      const wrapLabel = 'div' + (typeof wrap.className === 'string' && wrap.className.trim() ? '.' + wrap.className.trim().split(/\\s+/)[0] : '');
+      add(\`表格单元格内的图标徽标与标题容器 (\${wrapLabel}) 为 display:block，导致徽标与文字上下错位堆叠，请改为 display:flex; align-items:center; gap:10px~12px（或直接复用设计稿类名）\`);
+      break;
     }
   }
   return issues;

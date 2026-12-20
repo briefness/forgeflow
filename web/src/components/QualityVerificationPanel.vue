@@ -1,13 +1,36 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
+import type { TerminalProfileSpec } from '../../../src/core/profiles/terminal-standards.js';
 import type { RunDetail } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
 import { buildQualityModuleBreakdown, type QualityModuleKey } from '../lib/quality-modules.js';
 import QualityExecutiveHero from './QualityExecutiveHero.vue';
 import QualityModuleCheckGroup from './QualityModuleCheckGroup.vue';
 import QualityPerformanceCockpit from './QualityPerformanceCockpit.vue';
+import VirtualDeviceEmulator from './VirtualDeviceEmulator.vue';
 
-const props = defineProps<{ runDetail: RunDetail | null }>();
+const props = defineProps<{
+  runDetail: RunDetail | null;
+  isMobileTerminal?: boolean;
+  terminalSpec?: TerminalProfileSpec | null;
+  livePreview?: LivePreviewInfo | null;
+  previewBusy?: boolean;
+  canWrite?: boolean;
+  isAppBuilt?: boolean;
+}>();
+const emit = defineEmits<{ startPreview: [silent?: boolean]; stopPreview: [] }>();
+const autoBootedRuns = new Set<string>();
+watch(
+  () => [props.runDetail?.run.id, props.isMobileTerminal, props.isAppBuilt, props.livePreview?.active, props.canWrite] as const,
+  ([runId, isMob, built, active, writable]) => {
+    if (runId && isMob && built && !active && writable && !props.previewBusy && !autoBootedRuns.has(runId)) {
+      autoBootedRuns.add(runId);
+      emit('startPreview', true);
+    }
+  },
+  { immediate: true }
+);
 const activeModule = ref<QualityModuleKey>('all');
 const expandAllPassed = ref(false);
 const routingOpen = ref(false);
@@ -21,7 +44,7 @@ const badge = (ok: boolean) => ok ? 'bg-emerald-500/15 text-emerald-700 dark:tex
 const tabCls = (key: QualityModuleKey) => activeModule.value === key
   ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
   : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)]';
-const shotTag = (s: string) => s.startsWith('failure-') ? '失败现场取证' : s.startsWith('scenario-') ? '业务节点截图' : s.includes('desktop') ? 'Desktop 1280×800' : s.includes('mobile') ? 'Mobile 390×844' : 'Device';
+const shotTag = (s: string) => s.startsWith('failure-') ? '失败现场取证' : s.startsWith('scenario-') ? '业务节点截图' : s.includes('miniprogram-device') ? '小程序虚拟真机 390×844' : s.includes('mobile-device') ? 'App 虚拟真机 393×852' : s.includes('desktop') ? 'Desktop 1280×800' : s.includes('mobile') ? 'Mobile 390×844' : 'Device';
 
 const openLightbox = (url: string, title: string, tag: string) => {
   lightboxItem.value = { url, title, tag };
@@ -35,6 +58,16 @@ const onLightboxBackdrop = (e: MouseEvent) => {
 
 <template>
   <div class="space-y-4">
+    <VirtualDeviceEmulator
+      v-if="isMobileTerminal && terminalSpec && runDetail"
+      :run-detail="runDetail"
+      :terminal-spec="terminalSpec"
+      :live-preview="livePreview"
+      :preview-busy="previewBusy"
+      :can-write="canWrite"
+      @start-preview="emit('startPreview', false)"
+      @stop-preview="emit('stopPreview')"
+    />
     <div v-if="!runDetail?.qualityScorecard && !runDetail?.verificationReport" class="surface-subtle rounded-2xl p-6 text-center text-sm text-[var(--text-muted)]">
       质量评分卡与实时验收报告将在 S5 预发验收阶段自动生成，涵盖安全一票否决评估、6 维真实环境性能打分与多端体验验收。
     </div>

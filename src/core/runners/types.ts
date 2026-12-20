@@ -36,6 +36,8 @@ export interface AgentTaskContext {
     lockedTestFiles: string[];
     strategyInstruction?: string;
     previousAttemptsDigest?: string;
+    maxFilesBudget?: number;
+    maxLinesBudget?: number;
   };
 }
 

@@ -171,7 +171,8 @@ export function createForgeFlowServer(options?: {
       const previewMatch = pathname.match(/^\/preview\/([^/]+)(\/.*)?$/);
       if (previewMatch) {
         const runId = decodeURIComponent(previewMatch[1]!);
-        if (auth.isTeamAuthActive() && method !== 'OPTIONS' && !auth.authenticate(req) && !previewManager.hasValidPreviewAccessKey(runId, req)) {
+        const actor = auth.isTeamAuthActive() && method !== 'OPTIONS' ? auth.authenticate(req) : null;
+        if (auth.isTeamAuthActive() && method !== 'OPTIONS' && !actor && !previewManager.hasValidPreviewAccessKey(runId, req)) {
           return sendJson(res, 401, { error: '请先登录团队账号后再访问实时预览环境' });
         }
         if (!previewMatch[2]) {
@@ -179,7 +180,16 @@ export function createForgeFlowServer(options?: {
           res.end();
           return;
         }
-        return previewManager.proxyHttpRequest(runId, `${previewMatch[2]}${url.search}`, req, res);
+        const subPath = `${previewMatch[2]}${url.search}`;
+        if (
+          method === 'GET'
+          && (previewMatch[2] === '/' || previewMatch[2] === '/index.html')
+          && !previewManager.getStatus(runId)
+          && (!auth.isTeamAuthActive() || Boolean(actor))
+        ) {
+          try { await orchestrator.startPreviewForRun(runId); } catch { /* fall through to 404 */ }
+        }
+        return previewManager.proxyHttpRequest(runId, subPath, req, res);
       }
 
       if (method === 'GET' && (pathname === '/api/events' || /^\/api\/runs\/[^/]+\/(?:download|export-terminal)$/.test(pathname))) {
