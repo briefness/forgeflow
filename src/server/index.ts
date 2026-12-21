@@ -202,8 +202,16 @@ export function createForgeFlowServer(options?: {
         const actor = auth.authenticate(req);
         if (!actor) return sendJson(res, 401, { error: '未登录或会话已过期，请先登录团队账号' });
         if (pathname === '/api/events') {
-          res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' });
-          res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, actor: `${actor.username} (${actor.role})` })}\n\n`);
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          });
+          req.socket?.setNoDelay?.(true);
+          res.flushHeaders?.();
+          res.write(`retry: 2000\nevent: connected\ndata: ${JSON.stringify({ ok: true, actor: `${actor.username} (${actor.role})` })}\n\n`);
           sseClients.add(res);
           const cleanup = () => { sseClients.delete(res); };
           req.on('close', cleanup); req.on('error', cleanup); res.on('error', cleanup);

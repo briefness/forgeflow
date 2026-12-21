@@ -86,6 +86,14 @@ select option, select optgroup { background-color: var(--ff-color-surface, #1113
   pointer-events: none; user-select: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .ff-select-display.is-placeholder { color: var(--ff-color-text-muted, #94a3b8); }
+.ff-select-display.ff-select-has-custom-caret, .ff-select-display.ff-select-has-kit-caret { background-image: none !important; }
+.ff-select-caret {
+  position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--ff-color-text-muted, currentColor); opacity: 0.78;
+  transition: transform var(--ff-duration-fast, 140ms) var(--ff-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.ff-select-wrap.is-open .ff-select-caret { transform: translateY(-50%) rotate(180deg); }
 .ff-select-wrap:focus-within .ff-select-display, .ff-select-wrap.is-open .ff-select-display {
   border-color: var(--ff-color-primary, #38bdf8);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ff-color-primary, #38bdf8) 18%, transparent);
@@ -122,6 +130,7 @@ select option, select optgroup { background-color: var(--ff-color-surface, #1113
 }
 
 .ff-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16)); border-radius: var(--ff-radius, 12px); }
+table.ff-table { display: table; width: 100%; border-collapse: collapse; font-size: 14px; }
 .ff-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .ff-table th, .ff-table td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.12)); font-variant-numeric: tabular-nums; }
 .ff-table th { font-size: 12px; font-weight: 600; color: var(--ff-color-text-muted, #94a3b8); letter-spacing: 0.04em; }
@@ -136,6 +145,7 @@ select option, select optgroup { background-color: var(--ff-color-surface, #1113
 
 .ff-icon { display: inline-block; width: 1em; height: 1em; vertical-align: -0.125em; flex-shrink: 0; }
 [data-ff-icon], [data-icon] { display: inline-flex; align-items: center; justify-content: center; vertical-align: -0.125em; line-height: 1; flex-shrink: 0; }
+[data-ff-icon] > svg, [data-icon] > svg { display: block; flex-shrink: 0; max-width: 100%; max-height: 100%; }
 [data-ff-icon]::before, [data-ff-icon]::after, [data-icon]::before, [data-icon]::after { content: none !important; display: none !important; border: 0 !important; }
 
 .ff-toast-stack { position: fixed; right: 18px; bottom: 18px; z-index: 160; display: grid; gap: 10px; width: min(360px, calc(100vw - 32px)); pointer-events: none; }

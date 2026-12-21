@@ -53,12 +53,27 @@ export function mountIcons(root = document) {
     host.dataset.ffIconBound = '1';
     const name = (host.dataset.ffIcon || host.dataset.icon || host.getAttribute('aria-label') || 'sparkles').trim();
     const clsSize = String(host.getAttribute('class') || '').match(/\\bicon-(12|14|16|18|20|24|28|32)\\b/);
-    const size = Number(host.dataset.ffSize || host.dataset.size || (clsSize ? clsSize[1] : 18)) || 18;
+    const hostStyle = typeof getComputedStyle === 'function' ? getComputedStyle(host) : null;
+    const styledW = hostStyle ? parseFloat(hostStyle.width) : NaN;
+    const styledH = hostStyle ? parseFloat(hostStyle.height) : NaN;
+    const explicitStyleSize = (Number.isFinite(styledW) && styledW >= 10 && styledW <= 64 && (!Number.isFinite(styledH) || styledH < 4 || Math.abs(styledW - styledH) <= 4))
+      ? Math.round(styledW)
+      : 0;
+    const size = Number(host.dataset.ffSize || host.dataset.size || (clsSize ? clsSize[1] : (explicitStyleSize || 18))) || 18;
     const svg = ffIcon(name, { size, label: host.getAttribute('aria-label') || '' });
+    const hasTagScopedStyle = Boolean(
+      hostStyle && (
+        (hostStyle.position && hostStyle.position !== 'static')
+        || hostStyle.pointerEvents === 'none'
+        || (hostStyle.transform && hostStyle.transform !== 'none')
+        || (hostStyle.transitionDuration && hostStyle.transitionDuration !== '0s')
+      )
+    );
     const isEmptyPlaceholder =
       (host.tagName === 'I' || (host.tagName === 'SPAN' && !(host.textContent || '').trim()))
       && !host.hasAttribute('data-ff-copy')
-      && !host.matches('button, a, [role="button"], [tabindex]');
+      && !host.matches('button, a, [role="button"], [tabindex]')
+      && !hasTagScopedStyle;
     if (isEmptyPlaceholder) {
       if (host.classList?.length) svg.classList.add(...host.classList);
       if (host.id) svg.id = host.id;
@@ -66,6 +81,10 @@ export function mountIcons(root = document) {
       if (title) svg.setAttribute('title', title);
       const inlineStyle = host.getAttribute('style');
       if (inlineStyle) svg.setAttribute('style', inlineStyle);
+      const parentStyle = host.parentElement && typeof getComputedStyle === 'function' ? getComputedStyle(host.parentElement) : null;
+      if (hostStyle?.color && parentStyle?.color && hostStyle.color !== parentStyle.color) {
+        svg.style.color = hostStyle.color;
+      }
       if (host.hasAttribute('data-ff-icon')) svg.setAttribute('data-ff-icon', name);
       if (host.hasAttribute('data-icon')) svg.setAttribute('data-icon', name);
       if (host.dataset.ffSize) svg.setAttribute('data-ff-size', host.dataset.ffSize);
@@ -260,12 +279,23 @@ export function mountThemedSelects(root = document) {
     const pSt = parent ? getComputedStyle(parent) : null;
     const rect = select.getBoundingClientRect();
     const pRect = parent ? parent.getBoundingClientRect() : null;
-    const isInline = select.classList.contains('ff-select-compact') || st.display.startsWith('inline') ||
-      Boolean(pSt && pSt.display.includes('flex') && pSt.flexDirection !== 'column' && pRect && rect.width > 0 && rect.width < pRect.width * 0.85);
+    const siblingControls = parent
+      ? Array.from(parent.children).filter((ch) => ch !== select && ch.matches?.('input:not([type="hidden"]), select, textarea, button, [role="tablist"], [role="group"]'))
+      : [];
+    const isDedicatedSelectWrapper = Boolean(
+      parent && (parent.tagName === 'LABEL' || parent.matches?.('[class*="select"]')) && siblingControls.length === 0
+    );
+    const isInline = !isDedicatedSelectWrapper && (
+      select.classList.contains('ff-select-compact') || st.display.startsWith('inline') ||
+      Boolean(pSt && pSt.display.includes('flex') && pSt.flexDirection !== 'column' && pRect && rect.width > 0 && rect.width < pRect.width * 0.85)
+    );
 
     const wrap = document.createElement('div');
     wrap.className = isInline ? 'ff-select-wrap ff-select-wrap-inline' : 'ff-select-wrap';
     wrap.style.verticalAlign = 'middle';
+    if (isDedicatedSelectWrapper && pSt && pSt.display.includes('flex')) {
+      wrap.style.flex = '1 1 auto';
+    }
     const effH = Math.max(Math.round(rect.height || 0), Math.round(parseFloat(st.minHeight) || 0));
     if (effH >= 24) wrap.style.setProperty('--ff-sel-h', \`\${effH}px\`);
     if (st.borderRadius && st.borderRadius !== '0px') wrap.style.setProperty('--ff-sel-r', st.borderRadius);
@@ -274,14 +304,46 @@ export function mountThemedSelects(root = document) {
     if (st.color) wrap.style.setProperty('--ff-sel-fg', st.color);
     if (st.fontSize) wrap.style.setProperty('--ff-sel-fs', st.fontSize);
 
+    const authorCaret = parent
+      ? Array.from(parent.children).find((ch) =>
+          ch !== select
+          && !ch.classList?.contains('sr-only')
+          && !ch.classList?.contains('ff-sr-only')
+          && (ch.matches?.('[data-ff-icon], [data-icon], svg, i, [class*="chevron"], [class*="caret"], [class*="arrow"]')
+            || Boolean(ch.querySelector?.('svg, [data-ff-icon], [data-icon]')))
+        ) || null
+      : null;
+
     const display = document.createElement('div');
     const inheritedClasses = String(select.className || '').split(/\\s+/).filter((c) => c && c !== 'ff-select-native-proxy');
-    display.className = [...new Set(['ff-select', ...inheritedClasses, 'ff-select-display'])].join(' ');
+    display.className = [
+      ...new Set([
+        'ff-select',
+        ...inheritedClasses,
+        'ff-select-display',
+        authorCaret ? 'ff-select-has-custom-caret' : 'ff-select-has-kit-caret',
+      ]),
+    ].join(' ');
     display.setAttribute('aria-hidden', 'true');
+    if (st.paddingLeft && st.paddingLeft !== '0px') display.style.paddingLeft = st.paddingLeft;
+    if (st.paddingRight && st.paddingRight !== '0px') display.style.paddingRight = st.paddingRight;
     const labelSpan = document.createElement('span');
     labelSpan.style.overflow = 'hidden';
     labelSpan.style.textOverflow = 'ellipsis';
     display.appendChild(labelSpan);
+
+    if (authorCaret) {
+      if (typeof getComputedStyle === 'function' && getComputedStyle(authorCaret).position !== 'static') {
+        authorCaret.style.zIndex = '3';
+        authorCaret.style.pointerEvents = 'none';
+      }
+    } else {
+      const kitCaret = document.createElement('span');
+      kitCaret.className = 'ff-select-caret';
+      kitCaret.setAttribute('aria-hidden', 'true');
+      kitCaret.appendChild(ffIcon('chevron-down', { size: 15 }));
+      display.appendChild(kitCaret);
+    }
 
     if (parent) parent.insertBefore(wrap, select);
     wrap.appendChild(display);

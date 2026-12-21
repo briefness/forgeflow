@@ -203,14 +203,96 @@ export const api = {
     post<{ ok: boolean; detail: string }>(`/api/runs/${enc(runId)}/virtual-device/adb-input`, p),
 
   subscribeEvents(onEvent: (event: PipelineStreamEvent) => void, onConnectionChange?: (connected: boolean, reconnected: boolean) => void): () => void {
-    const es = new EventSource('/api/events', { withCredentials: true });
+    let disposed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
     let hadDisconnect = false;
+    let attempt = 0;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; }
+    };
+
     const onPipeline = (ev: MessageEvent) => { try { onEvent(JSON.parse(ev.data) as PipelineStreamEvent); } catch { /* ignore */ } };
-    const onConnected = () => { onConnectionChange?.(true, hadDisconnect); hadDisconnect = false; };
-    const onError = () => { hadDisconnect = true; onConnectionChange?.(false, false); };
-    es.addEventListener('pipeline', onPipeline);
-    es.addEventListener('connected', onConnected);
-    es.addEventListener('error', onError);
-    return () => { es.removeEventListener('pipeline', onPipeline); es.removeEventListener('connected', onConnected); es.removeEventListener('error', onError); es.close(); };
+    const onConnected = () => {
+      if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; }
+      attempt = 0;
+      const reconnected = hadDisconnect;
+      hadDisconnect = false;
+      onConnectionChange?.(true, reconnected);
+    };
+
+    const detachEs = (target: EventSource | null) => {
+      if (!target) return;
+      target.removeEventListener('pipeline', onPipeline);
+      target.removeEventListener('connected', onConnected);
+      target.removeEventListener('error', onError);
+      target.close();
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const base = Math.min(10_000, 1000 * 2 ** Math.min(attempt, 4));
+      const delay = Math.round(base * (0.85 + Math.random() * 0.3));
+      attempt += 1;
+      detachEs(es);
+      es = null;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    function onError() {
+      if (disposed) return;
+      hadDisconnect = true;
+      onConnectionChange?.(false, false);
+      const current = es;
+      if (!current || current.readyState === EventSource.CLOSED) {
+        scheduleReconnect();
+        return;
+      }
+      if (stallTimer === null) {
+        stallTimer = setTimeout(() => {
+          stallTimer = null;
+          if (!disposed && es === current && current.readyState !== EventSource.OPEN) {
+            detachEs(current);
+            es = null;
+            scheduleReconnect();
+          }
+        }, 12_000);
+      }
+    }
+
+    const connect = () => {
+      if (disposed) return;
+      if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; }
+      detachEs(es);
+      const current = new EventSource('/api/events', { withCredentials: true });
+      es = current;
+      current.addEventListener('pipeline', onPipeline);
+      current.addEventListener('connected', onConnected);
+      current.addEventListener('error', onError);
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !disposed && (!es || es.readyState === EventSource.CLOSED)) {
+        if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        connect();
+      }
+    };
+
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+    connect();
+
+    return () => {
+      disposed = true;
+      clearTimers();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      detachEs(es);
+      es = null;
+    };
   },
 };

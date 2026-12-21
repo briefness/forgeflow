@@ -57,9 +57,31 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let sidebarRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let liveClockTimer: ReturnType<typeof setInterval> | undefined;
+  let fallbackSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let fallbackSyncBusy = false;
+  let refreshSeq = 0;
+  let inFlightLogBuffer: { runId: string; chunks: LiveLogEntry[] } | null = null;
   let colorSchemeMedia: MediaQueryList | null = null;
   let loadedRunLogsId: string | null = null;
   let loadedFileRunKey: string | null = null;
+
+  function appendLiveLogEntry(list: LiveLogEntry[], entry: LiveLogEntry): void {
+    const last = list.at(-1);
+    const startsNewRound = /^\s*▶\s*任务目标：/.test(entry.text);
+    if (
+      last
+      && last.stageId === entry.stageId
+      && last.source === entry.source
+      && last.stream === entry.stream
+      && !startsNewRound
+      && last.text.length + entry.text.length <= 24_000
+    ) {
+      last.text += entry.text;
+    } else {
+      list.push({ ...entry });
+      if (list.length > 800) list.splice(0, list.length - 800);
+    }
+  }
 
   const requiresLogin = computed(() => Boolean(authState.value?.teamAuthActive && !authState.value?.user));
   const currentRole = computed(() => meta.value?.currentUser.role ?? authState.value?.user?.role);
@@ -240,11 +262,11 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       const activeRunId = selectedRunId.value ?? runDetail.value?.run.id ?? null;
       if (event.type === 'log_chunk') {
         const entry = event.data.entry as LiveLogEntry | undefined;
-        if (entry && entry.runId === activeRunId) {
-          const last = liveLogs.value.at(-1);
-          const startsNewRound = /^\s*▶\s*任务目标：/.test(entry.text);
-          if (last && last.stageId === entry.stageId && last.source === entry.source && last.stream === entry.stream && !startsNewRound && last.text.length + entry.text.length <= 24_000) last.text += entry.text;
-          else { liveLogs.value.push({ ...entry }); if (liveLogs.value.length > 800) liveLogs.value.splice(0, liveLogs.value.length - 800); }
+        if (entry) {
+          if (inFlightLogBuffer && entry.runId === inFlightLogBuffer.runId) {
+            inFlightLogBuffer.chunks.push({ ...entry });
+          }
+          if (entry.runId === activeRunId) appendLiveLogEntry(liveLogs.value, entry);
         }
         return;
       }
@@ -277,7 +299,6 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       sseConnected.value = connected; sseDisconnected.value = !connected;
       if (reconnected) { showToast(t('实时连接已恢复，已自动同步最新流水线状态', 'Live stream reconnected — pipeline state synced')); void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true }); }
     });
-    sseConnected.value = true;
   }
 
   async function handleTeamLogin(payload: { username: string; password: string }) {
@@ -302,30 +323,53 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
 
   async function refreshSelectedRun(options?: { reloadLogs?: boolean; reloadFile?: boolean; silentFile?: boolean }) {
     let targetRunId = selectedRunId.value ?? selectedProject.value?.latestRunId ?? null;
-    if (!targetRunId) { runDetail.value = null; selectedFilePath.value = null; fileContent.value = ''; loadedRunLogsId = loadedFileRunKey = null; return; }
-    const needLogs = Boolean(options?.reloadLogs || loadedRunLogsId !== targetRunId);
-    const inFlightStartIds = new Set(liveLogs.value.map((x) => x.id));
-    let detail: RunDetail;
-    try {
-      detail = await api.getRunDetail(targetRunId);
-    } catch {
-      const fallback = selectedProject.value?.latestRunId ?? null;
-      if (!fallback || fallback === targetRunId) return;
-      targetRunId = fallback;
-      selectedRunId.value = fallback;
-      detail = await api.getRunDetail(targetRunId);
+    if (!targetRunId) {
+      refreshSeq += 1;
+      inFlightLogBuffer = null;
+      runDetail.value = null; selectedFilePath.value = null; fileContent.value = ''; liveLogs.value = []; loadedRunLogsId = loadedFileRunKey = null;
+      return;
     }
-    const logsRes = needLogs ? await api.getRunLogs(targetRunId).catch(() => null) : null;
+    const switchingRun = loadedRunLogsId !== targetRunId;
+    if (switchingRun) liveLogs.value = [];
+    const needLogs = Boolean(options?.reloadLogs || switchingRun);
+    const seq = ++refreshSeq;
+    const buf = needLogs ? { runId: targetRunId, chunks: [] as LiveLogEntry[] } : null;
+    if (buf) inFlightLogBuffer = buf;
+    let detail: RunDetail;
+    let logsRes: { logs: LiveLogEntry[] } | null = null;
+    try {
+      try {
+        detail = await api.getRunDetail(targetRunId);
+      } catch {
+        const fallback = selectedProject.value?.latestRunId ?? null;
+        if (!fallback || fallback === targetRunId) return;
+        targetRunId = fallback;
+        selectedRunId.value = fallback;
+        if (buf) { buf.runId = fallback; buf.chunks.length = 0; }
+        detail = await api.getRunDetail(targetRunId);
+      }
+      logsRes = needLogs ? await api.getRunLogs(targetRunId).catch(() => null) : null;
+    } finally {
+      if (buf && inFlightLogBuffer === buf) inFlightLogBuffer = null;
+    }
+    if (seq !== refreshSeq) return;
     const pinned = !runDetail.value || runDetail.value.run.id !== targetRunId || replayStep.value >= runDetail.value.events.length;
     runDetail.value = detail;
     if (logsRes !== null) {
-      const merged = [...logsRes.logs];
+      const merged = logsRes.logs.map((x) => ({ ...x }));
       const existingIds = new Set(merged.map((x) => x.id));
-      const lastTs = merged.at(-1)?.timestamp ?? '';
-      for (const item of liveLogs.value) {
-        if (item.runId === targetRunId && !inFlightStartIds.has(item.id) && !existingIds.has(item.id) && item.timestamp >= lastTs) {
-          merged.push(item);
-        }
+      for (const chunk of buf?.chunks ?? []) {
+        if (chunk.runId !== targetRunId || existingIds.has(chunk.id)) continue;
+        const last = merged.at(-1);
+        const alreadyTrailing = Boolean(
+          last
+          && last.stageId === chunk.stageId
+          && last.source === chunk.source
+          && last.stream === chunk.stream
+          && chunk.text.length > 0
+          && last.text.endsWith(chunk.text)
+        );
+        if (!alreadyTrailing) appendLiveLogEntry(merged, chunk);
       }
       liveLogs.value = merged;
       loadedRunLogsId = targetRunId;
@@ -391,6 +435,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     const { run } = await api.startRun(selectedProject.value!.id, changeText.trim() || undefined);
     onStarted?.();
     await refreshSidebarOnly(); selectedRunId.value = run.id;
+    if (selectedProject.value?.runnerId && selectedProject.value.runnerId !== 'builtin-sandbox') activeTab.value = 'logs';
     return changeText.trim()
       ? t(`已启动迭代 v${run.iterationNo}（增量变更）`, `Started iteration v${run.iterationNo} (incremental change)`)
       : t(`已启动第 v${run.iterationNo} 轮全量运行`, `Started full run v${run.iterationNo}`);
@@ -535,7 +580,22 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     if (active && !liveClockTimer) { liveClockMs.value = Date.now(); liveClockTimer = setInterval(() => { liveClockMs.value = Date.now(); }, 1000); }
     else if (!active && liveClockTimer) { clearInterval(liveClockTimer); liveClockTimer = undefined; }
   }
+  function syncFallbackPolling() {
+    const status = runDetail.value?.run.status;
+    const needPoll = (status === 'running' || status === 'queued') && (!sseConnected.value || sseDisconnected.value) && !requiresLogin.value;
+    if (needPoll && !fallbackSyncTimer) {
+      fallbackSyncTimer = setInterval(() => {
+        if (fallbackSyncBusy || requiresLogin.value) return;
+        fallbackSyncBusy = true;
+        void refreshProjectsAndRun({ reloadLogs: true, silentFile: true }).finally(() => { fallbackSyncBusy = false; });
+      }, 3000);
+    } else if (!needPoll && fallbackSyncTimer) {
+      clearInterval(fallbackSyncTimer);
+      fallbackSyncTimer = undefined;
+    }
+  }
   watch(() => runDetail.value?.run.status, syncLiveClockTicker, { immediate: true });
+  watch(() => [runDetail.value?.run.status, sseConnected.value, sseDisconnected.value, requiresLogin.value], syncFallbackPolling, { immediate: true });
   watch(() => pendingGate.value?.id ?? null, (next, prev) => {
     if (next && canWrite.value && next !== prev) activeTab.value = 'gate';
     else if (!next && activeTab.value === 'gate') activeTab.value = canCancel.value ? 'logs' : 'files';
@@ -549,13 +609,14 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     colorSchemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)') ?? null;
     colorSchemeMedia?.addEventListener?.('change', handleSystemThemeChange);
     window.addEventListener('online', onOnline); window.addEventListener('offline', onOffline);
-    syncLiveClockTicker(); void bootApp();
+    syncLiveClockTicker(); syncFallbackPolling(); void bootApp();
   });
   onBeforeUnmount(() => {
     colorSchemeMedia?.removeEventListener?.('change', handleSystemThemeChange);
     window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline);
     unsubscribeSse?.(); clearTimeout(refreshTimer); clearTimeout(sidebarRefreshTimer);
     if (liveClockTimer) clearInterval(liveClockTimer);
+    if (fallbackSyncTimer) clearInterval(fallbackSyncTimer);
   });
 
   return {

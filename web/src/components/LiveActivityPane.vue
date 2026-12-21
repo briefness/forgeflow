@@ -43,7 +43,8 @@ const seenAutoIds = new Set<string>();
 const seenErrorIds = new Set<string>();
 const thoughtToggleMap = ref<Record<string, boolean>>({});
 const feedScrollRef = ref<HTMLElement | null>(null);
-const { pinned: autoFollowPinned, hasUnread, notifyContentChanged, jumpToBottom } = useStickyAutoScroll(feedScrollRef);
+const feedContentRef = ref<HTMLElement | null>(null);
+const { pinned: autoFollowPinned, hasUnread, notifyContentChanged, jumpToBottom } = useStickyAutoScroll(feedScrollRef, feedContentRef);
 
 watch(() => props.stageFilter, (val) => {
   if (val !== undefined) localStageFilter.value = val;
@@ -73,12 +74,13 @@ const parsedSections = computed(() =>
 );
 
 const stageChips = computed(() => {
-  const counts = new Map<StageId, { count: number; hasFail: boolean }>();
+  const counts = new Map<StageId, { count: number; hasFail: boolean; isRunning: boolean }>();
   for (const item of parsedSections.value) {
-    const prev = counts.get(item.sec.stageId) ?? { count: 0, hasFail: false };
+    const prev = counts.get(item.sec.stageId) ?? { count: 0, hasFail: false, isRunning: false };
     counts.set(item.sec.stageId, {
       count: prev.count + 1,
       hasFail: prev.hasFail || item.sec.stream === 'stderr' || item.failedChecksCount > 0,
+      isRunning: prev.isRunning || (props.canCancel && item.isLatestRunning),
     });
   }
   return [...counts.entries()].map(([stageId, meta]) => ({ stageId, ...meta }));
@@ -121,9 +123,16 @@ watch(parsedSections, (list) => {
 watch(() => props.runId, () => {
   seenAutoIds.clear();
   seenErrorIds.clear();
+  thoughtToggleMap.value = {};
   onlyIssues.value = false;
+  localStageFilter.value = 'ALL';
+  emit('update:stageFilter', 'ALL');
   const last = props.sections.at(-1);
   expandedIds.value = last ? new Set([last.id]) : new Set();
+  nextTick(() => {
+    jumpToBottom(true);
+    followActiveNestedBoxes({ force: true, instant: true });
+  });
 });
 
 function followActiveNestedBoxes(options?: { force?: boolean; instant?: boolean }) {
@@ -143,8 +152,10 @@ function handleJumpToLatest() {
 
 const liveStreamSignature = computed(() => {
   const len = filteredSections.value.length;
-  const last = filteredSections.value[len - 1]?.sec;
-  return `${props.runId ?? ''}:${localStageFilter.value}:${onlyIssues.value}:${len}:${last?.id ?? ''}:${last?.text.length ?? 0}:${viewMode.value}`;
+  const lastItem = filteredSections.value[len - 1];
+  const last = lastItem?.sec;
+  const lp = lastItem?.parsed;
+  return `${props.runId ?? ''}:${localStageFilter.value}:${onlyIssues.value}:${len}:${last?.id ?? ''}:${last?.text.length ?? 0}:${lp?.thoughts.length ?? 0}:${lp?.terminalLines.length ?? 0}:${lp?.fileChanges.length ?? 0}:${expandedIds.value.size}:${viewMode.value}`;
 });
 
 watch(liveStreamSignature, (_next, prev) => {
@@ -171,8 +182,8 @@ function toggleSection(id: string) {
   expandedIds.value = next;
 }
 function collapseAll() { expandedIds.value = new Set(); }
-const isThoughtsExpanded = (id: string) => Boolean(thoughtToggleMap.value[id]);
-const toggleThoughts = (id: string) => { thoughtToggleMap.value = { ...thoughtToggleMap.value, [id]: !thoughtToggleMap.value[id] }; };
+const isThoughtsExpanded = (id: string, isLatestRunning: boolean) => thoughtToggleMap.value[id] ?? isLatestRunning;
+const toggleThoughts = (id: string, isLatestRunning: boolean) => { thoughtToggleMap.value = { ...thoughtToggleMap.value, [id]: !isThoughtsExpanded(id, isLatestRunning) }; };
 const isActivelyThinking = (parsed: ParsedActivityLog, isLatestRunning: boolean) =>
   isLatestRunning && !parsed.fileChanges.some((f) => f.kind === 'writing' || f.kind === 'created' || f.kind === 'modified' || f.kind === 'patched');
 
@@ -230,7 +241,8 @@ function fileBadgeClass(kind: FileChangeKind): string {
         :class="!onlyIssues && localStageFilter === chip.stageId ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] font-medium' : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)]'"
         @click="setStageFilter(localStageFilter === chip.stageId ? 'ALL' : chip.stageId)"
       >
-        <span v-if="chip.hasFail" class="h-1.5 w-1.5 rounded-full bg-rose-500"></span>
+        <span v-if="chip.isRunning" class="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse"></span>
+        <span v-else-if="chip.hasFail" class="h-1.5 w-1.5 rounded-full bg-rose-500"></span>
         <span>{{ formatStageLabel(chip.stageId) }}</span>
         <span class="opacity-65">{{ chip.count }}</span>
       </button>
@@ -248,7 +260,7 @@ function fileBadgeClass(kind: FileChangeKind): string {
         <div v-if="!filteredSections.length" class="max-w-2xl mx-auto py-16 text-center text-xs text-[var(--text-muted)]">
           {{ sections.length ? t('当前筛选条件下没有匹配的步骤记录。', 'No steps match the current filter.') : t('暂无执行记录。启动流水线或提交增量迭代后，AI 思考过程、文件修改记录与自动化校验结果将按步骤实时呈现在此。', 'No execution logs yet. Start a run to stream AI reasoning, file edits, and verification results step by step.') }}
         </div>
-        <div v-else class="max-w-4xl mx-auto space-y-3">
+        <div v-else ref="feedContentRef" class="max-w-4xl mx-auto space-y-3">
           <article v-for="({ sec, parsed, isLatestRunning, changedCount, failedChecksCount }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
             <button type="button" class="w-full px-3.5 py-2.5 flex items-start justify-between gap-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" @click="toggleSection(sec.id)">
               <div class="min-w-0 flex-1 space-y-1">
@@ -304,18 +316,18 @@ function fileBadgeClass(kind: FileChangeKind): string {
               <LiveLogCheckList v-if="parsed.checks.length" :checks="parsed.checks" />
 
               <div v-if="parsed.thoughts.length" class="rounded-lg border border-black/[0.05] dark:border-white/[0.07] bg-black/[0.016] dark:bg-white/[0.018] overflow-hidden">
-                <button type="button" class="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer" :aria-expanded="isThoughtsExpanded(sec.id)" @click="toggleThoughts(sec.id)">
+                <button type="button" class="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer" :aria-expanded="isThoughtsExpanded(sec.id, isLatestRunning)" @click="toggleThoughts(sec.id, isLatestRunning)">
                   <div class="flex items-center gap-2 min-w-0 flex-1">
                     <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'bg-blue-500 animate-pulse' : 'bg-[var(--text-muted)]/45'"></span>
                     <span class="text-[11.5px] shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'">{{ isActivelyThinking(parsed, isLatestRunning) ? t('思考中', 'Thinking') : t('已思考', 'Thought') }}</span>
-                    <Transition v-if="!isThoughtsExpanded(sec.id) && isActivelyThinking(parsed, isLatestRunning)" name="ff-ticker" mode="out-in">
+                    <Transition v-if="!isThoughtsExpanded(sec.id, isLatestRunning) && isActivelyThinking(parsed, isLatestRunning)" name="ff-ticker" mode="out-in">
                       <span :key="parsed.thoughts[parsed.thoughts.length - 1]" class="text-[11.5px] text-[var(--text-muted)] truncate min-w-0 flex-1">{{ parsed.thoughts[parsed.thoughts.length - 1] }}</span>
                     </Transition>
-                    <span v-else-if="!isThoughtsExpanded(sec.id)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ parsed.thoughts.length }} {{ t('步推演', 'steps') }}</span>
+                    <span v-else-if="!isThoughtsExpanded(sec.id, isLatestRunning)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ parsed.thoughts.length }} {{ t('步推演', 'steps') }}</span>
                   </div>
-                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id) ? t('收起 ▴', 'Hide ▴') : isActivelyThinking(parsed, isLatestRunning) ? `${parsed.thoughts.length} ▾` : t('查看 ▾', 'Show ▾') }}</span>
+                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id, isLatestRunning) ? t('收起 ▴', 'Hide ▴') : isActivelyThinking(parsed, isLatestRunning) ? `${parsed.thoughts.length} ▾` : t('查看 ▾', 'Show ▾') }}</span>
                 </button>
-                <ol v-if="isThoughtsExpanded(sec.id)" data-ff-auto-box class="px-3 pb-2.5 pt-0.5 space-y-1.5 max-h-[260px] overflow-y-auto scroller">
+                <ol v-if="isThoughtsExpanded(sec.id, isLatestRunning)" data-ff-auto-box class="px-3 pb-2.5 pt-0.5 space-y-1.5 max-h-[260px] overflow-y-auto scroller">
                   <li v-for="(thought, tIdx) in parsed.thoughts" :key="tIdx" class="pl-3 border-l-2 border-blue-500/25 text-[12px] leading-relaxed text-[var(--text-primary)]/80 break-words">{{ thought }}</li>
                 </ol>
               </div>

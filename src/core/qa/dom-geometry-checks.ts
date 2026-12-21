@@ -381,5 +381,68 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
       break;
     }
   }
+  // 9a. Broken <table> layout (flex/grid override, thead/tbody desync, partial-width empty void)
+  if (window.innerWidth >= 900) {
+    for (const tbl of Array.from(document.querySelectorAll('table')).slice(0, 6)) {
+      if (!isShown(tbl)) continue;
+      const tst = getComputedStyle(tbl);
+      if (tst.display !== 'table') {
+        add(\`表格 <table> 被错误覆盖为 display:\${tst.display}（禁止把 flex/grid 容器类直接套在 <table> 上），会导致表头与表体错列并产生大面积右侧空白\`);
+        break;
+      }
+      const tr = tbl.getBoundingClientRect();
+      const thead = tbl.querySelector('thead');
+      const tbody = tbl.querySelector('tbody');
+      if (thead && tbody && isShown(thead) && isShown(tbody)) {
+        const thr = thead.getBoundingClientRect(), tbr = tbody.getBoundingClientRect();
+        if (Math.abs(thr.width - tbr.width) > 24) {
+          add(\`表格 <thead>（\${Math.round(thr.width)}px）与 <tbody>（\${Math.round(tbr.width)}px）宽度不一致，存在列错位或空白断层\`);
+          break;
+        }
+      }
+      const colCount = Math.max(
+        tbl.querySelectorAll('thead th').length,
+        tbl.querySelector('tbody tr')?.children.length || 0
+      );
+      const pr = tbl.parentElement?.getBoundingClientRect();
+      if (colCount >= 4 && pr && pr.width >= 600 && tr.width < pr.width * 0.72) {
+        add(\`多列表格宽度坍缩（\${Math.round(tr.width)}px / 容器 \${Math.round(pr.width)}px），右侧出现大面积异常留白，请确认表格保持 display: table; width: 100%\`);
+        break;
+      }
+    }
+  }
+  // 9b. Displaced leading search/input icon or orphaned select chevron outside control border
+  for (const wrap of Array.from(document.querySelectorAll('label, [class*="search"], [class*="select"], [class*="input-wrap"], [class*="field"]')).slice(0, 24)) {
+    if (!isShown(wrap)) continue;
+    const inp = wrap.querySelector('input[type="text"], input[type="search"], input[type="email"], input[type="url"], input:not([type])');
+    if (inp && isShown(inp)) {
+      const ist = getComputedStyle(inp);
+      if (parseFloat(ist.paddingLeft) >= 28) {
+        const ir = inp.getBoundingClientRect();
+        for (const ic of Array.from(wrap.querySelectorAll('[data-ff-icon], [data-icon], svg, i')).slice(0, 4)) {
+          if (!isShown(ic) || inp.contains(ic) || ic.closest('.ff-select-caret, .ff-select-wrap')) continue;
+          const icr = ic.getBoundingClientRect();
+          const vOverlap = Math.min(icr.bottom, ir.bottom) - Math.max(icr.top, ir.top);
+          if (vOverlap >= 4 && icr.right <= ir.left + 2) {
+            add('输入框前置图标（如搜索放大镜）被挤出输入框边框外侧，请检查图标定位（position: absolute）及包裹器样式是否被覆盖');
+            break;
+          }
+        }
+      }
+    }
+    const sel = wrap.querySelector('.ff-select-display, select:not(.ff-select-native-proxy)');
+    if (sel && isShown(sel)) {
+      const sr = sel.getBoundingClientRect();
+      for (const ic of Array.from(wrap.querySelectorAll('[data-ff-icon], [data-icon], svg, i')).slice(0, 4)) {
+        if (!isShown(ic) || sel.contains(ic) || ic.closest('.ff-select-caret')) continue;
+        const icr = ic.getBoundingClientRect();
+        const vOverlap = Math.min(icr.bottom, sr.bottom) - Math.max(icr.top, sr.top);
+        if (vOverlap >= 4 && icr.left >= sr.right - 2) {
+          add('下拉框 <select> 右侧箭头图标溢出至控件边框外侧，请确认包裹器与 .ff-select-wrap 宽度及图标绝对定位对齐');
+          break;
+        }
+      }
+    }
+  }
   return issues;
 })()`;
