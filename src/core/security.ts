@@ -55,7 +55,51 @@ const CODE_RULES: { rule: string; severity: 'high' | 'medium'; mode: 'raw' | 'co
 const MIDDLEWARE_PORT_RE = /(?:^|[\s"'\[,])(?:(?:0\.0\.0\.0|\[::\]):)?(?:5432|3306|6379|27017|5672|9092):(?:5432|3306|6379|27017|5672|9092)\b/;
 const COMPOSE_FILE_RE = /^(?:docker-compose(?:\.[a-z0-9_-]+)?|compose)\.ya?ml$/i;
 
+const CLIENT_DIR_RE = /^(?:public|app|miniprogram|pages|web)\//i;
+const BACKEND_SSRF_SINK_RE = /\bfetch\s*\(\s*(?:req\.(?:body|query|params)|body|query|params)\.[A-Za-z0-9_$]+\s*[,)]/;
+const CLIENT_MAP_RE = /\.(?:js|mjs|ts|tsx|css)\.map$/i;
+const CLIENT_EMBEDDED_SECRET_RE = /(?:["']?(?:app_?secret|api_?signing_?secret|hmac_?secret|jwt_?secret)["']?\s*[:=]\s*["'])(?!change_me|your_|example|placeholder)([A-Za-z0-9_\-+/=]{12,})["']/i;
+
 function scanContextualSecurity(rel: string, fileName: string, content: string, findings: SecurityFinding[]): void {
+  const relPosix = rel.replace(/\\/g, '/');
+  if (
+    !CLIENT_DIR_RE.test(relPosix) &&
+    BACKEND_SSRF_SINK_RE.test(content) &&
+    !/(?:safeOutboundFetch|validateExternalHttpUrl)/.test(content)
+  ) {
+    findings.push({ file: rel, rule: 'UNVALIDATED_OUTBOUND_SSRF', severity: 'high', detail: '后端直接用未校验的请求参数发起 fetch() 出站请求（高危 SSRF，可能打穿 169.254.169.254 内网元数据），请改用 safeOutboundFetch()' });
+  }
+  if (CLIENT_DIR_RE.test(relPosix) && CLIENT_EMBEDDED_SECRET_RE.test(content)) {
+    findings.push({ file: rel, rule: 'CLIENT_EMBEDDED_SERVER_SECRET', severity: 'high', detail: '客户端目录严禁硬编码 AppSecret / 签名密钥 / JWT Secret（反编译或解包可秒提取）' });
+  }
+  if (fileName === 'project.config.json') {
+    try {
+      const cfg = JSON.parse(content) as { setting?: { uploadWithSourceMap?: boolean; urlCheck?: boolean } };
+      if (cfg.setting?.uploadWithSourceMap === true || cfg.setting?.urlCheck === false) {
+        findings.push({ file: rel, rule: 'MINIPROGRAM_REVERSE_EXPOSURE', severity: 'high', detail: '小程序配置存在解包/抓包暴露风险：必须设置 uploadWithSourceMap: false 且 urlCheck: true' });
+      }
+    } catch { /* ignore invalid JSON */ }
+  }
+  if (relPosix === 'app/app.json') {
+    try {
+      const cfg = JSON.parse(content) as {
+        expo?: {
+          jsEngine?: string;
+          android?: { allowBackup?: boolean; usesCleartextTraffic?: boolean };
+          ios?: { infoPlist?: { NSAppTransportSecurity?: { NSAllowsArbitraryLoads?: boolean } } };
+        };
+      };
+      const expo = cfg.expo;
+      if (
+        expo?.android?.allowBackup === true ||
+        expo?.android?.usesCleartextTraffic === true ||
+        expo?.ios?.infoPlist?.NSAppTransportSecurity?.NSAllowsArbitraryLoads === true ||
+        expo?.jsEngine === 'jsc'
+      ) {
+        findings.push({ file: rel, rule: 'MOBILE_BINARY_EXPOSURE', severity: 'high', detail: '移动端发布配置存在逆向/备份/明文抓包风险：须启用 Hermes 字节码、禁用 allowBackup 与明文 HTTP' });
+      }
+    } catch { /* ignore invalid JSON */ }
+  }
   const hasWildcardOrigin = /(?:['"]access-control-allow-origin['"]\s*[,:]\s*['"]\*['"]|\borigin\s*:\s*['"]\*['"])/i.test(content);
   const hasCredentialsTrue = /(?:['"]access-control-allow-credentials['"]\s*[,:]\s*['"]?true['"]?|\bcredentials\s*:\s*true\b)/i.test(content);
   if (hasWildcardOrigin && hasCredentialsTrue) {
@@ -191,6 +235,11 @@ export function scanWorkspaceSecurity(
       }
       if (entry.name === '.env.local' || entry.name === '.env.example') continue;
       if (changedSet && !changedSet.has(rel)) continue;
+      const relPosix = rel.replace(/\\/g, '/');
+      if (CLIENT_DIR_RE.test(relPosix) && CLIENT_MAP_RE.test(entry.name)) {
+        findings.push({ file: rel, rule: 'EXPOSED_CLIENT_SOURCEMAP', severity: 'high', detail: '检测到客户端目录暴露生产 SourceMap (.map)，会导致源代码被直接 1:1 还原，请立即移除' });
+        continue;
+      }
       const ext = path.extname(entry.name).toLowerCase();
       const isDockerfile = /^Dockerfile(?:\.[a-z0-9_-]+)?$/i.test(entry.name);
       if ((!SCANNED_EXTS.has(ext) && !isDockerfile) || fs.statSync(abs).size > 512 * 1024) continue;

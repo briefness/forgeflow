@@ -25,7 +25,8 @@ export type SurfaceMaterialId =
   | 'swiss-hairline';
 
 export type WebglStagePresetId =
-  | 'beams' | 'prism' | 'aurora' | 'mesh' | 'cosmos' | 'ribbon' | 'rings' | 'liquid' | 'vortex' | 'silk' | 'globe' | 'none';
+  | 'beams' | 'prism' | 'aurora' | 'mesh' | 'cosmos' | 'ribbon' | 'rings' | 'liquid' | 'vortex' | 'silk' | 'globe'
+  | 'caustics' | 'iridescent' | 'contour' | 'halftone' | 'none';
 
 export interface WebglStagePresetSpec {
   id: Exclude<WebglStagePresetId, 'none'>;
@@ -197,6 +198,10 @@ export const WEBGL_STAGE_PRESETS: readonly WebglStagePresetSpec[] = (
     ['vortex', '螺旋光学能量环面雕塑 (Raymarched Helical Optical Torus)', 'Active Theory · Three.js Creative Demos', '光线步进三折螺旋扭转环面实体 + 流动光丝纹理 + 菲涅尔边光 + 阻尼惯性拖拽，克制而震撼', '流动性协议、高性能交易网络、先锋互动科技产品'],
     ['silk', '各向异性拉丝金属丝绸 (Anisotropic Brushed Metallic Satin)', 'Bottega · Private Wealth · Studio Satin Shader', '法线贴图实时光照流体丝绸褶皱 + 掠射高光与拉丝金属光泽，自动匹配香槟金/赤陶/黑曜等品牌色', '黑金私行金融、主权财富、高奢品牌、时尚科技与高端叙事'],
     ['globe', '明暗自适应建筑级 3D 地球仪 (Polarity-Aware Cobe Globe)', 'shuding/cobe · Stripe Global · Apple Maps', '真实大洲点阵分布 + 自动匹配浅色瓷白/深色黑曜质感 + 跨洲彗星飞线 + 拖拽惯性与事件联动脉冲', '全球交易所、跨境支付、CDN 边缘节点、全球物流与多区域云服务'],
+    ['caustics', '双相光学水波焦散 (Optical Water Caustics)', 'Shadertoy Pure-Math Refraction Field', '纯数学双相干涉焦散波纹 + 柔和色温过渡 + ACES 色调映射与离屏 GPU 休眠', '精品酒店、文旅空间、建筑美学、香氛水疗与创意品牌背景'],
+    ['iridescent', '薄膜干涉虹彩光泽 (Thin-Film Iridescent Sheen)', 'Shadertoy Cosine Spectral Interference', '薄膜干涉余弦光谱流动 + 钛银/珍珠母贝双极质感 + 光标微偏转', '音频产品、先锋科技、创意工作室与数字艺术发布页'],
+    ['contour', '瑞士精密地形等高线 (Swiss Topographic Contours)', 'Shadertoy Architectural Isoline Field', '抗锯齿主/次等高线 + 柔和光标形变 + 精密制图学线条美学', '地理/户外/工业设计、数据研究平台与工程基础设施'],
+    ['halftone', '动态印刷半调网点 (Dynamic Print Halftone Wave)', 'Shadertoy Editorial Dot-Matrix Wave', '波浪驱动半调网点矩阵 + 独立印刷感颗粒抖动，明暗双极克制百搭', '独立出版、Zine 刊物、设计工作室、新粗野与艺术展页面'],
   ] as const
 ).map(([id, name, inspiration, visualSignature, bestDomains]) => ({ id, name, inspiration, visualSignature, bestDomains }));
 
@@ -410,6 +415,10 @@ const WEBGL_KEYWORD_RULES: readonly [RegExp, Exclude<WebglStagePresetId, 'none'>
   [/光束|体积光|光柱|beams|light\s*beam|volumetric\s*light/i, 'beams'],
   [/液态|金属|水银|流体球|liquid|metaball|chrome/i, 'liquid'],
   [/漩涡|涡流|粒子流|环面|vortex|torus/i, 'vortex'],
+  [/焦散|水波|波光|折射纹|caustic/i, 'caustics'],
+  [/虹彩|珍珠母|薄膜干涉|iridescent|pearl/i, 'iridescent'],
+  [/等高线|地图纹|地形线|contour|topographic\s*line/i, 'contour'],
+  [/半调|印刷网点|网点波|halftone|dot[- ]?matrix\s*print/i, 'halftone'],
   [/焦散|绸缎|丝绸波|silk|caustic/i, 'silk'],
   [/地球|全球网络|跨境节点|航线|globe/i, 'globe'],
   [/四极|流体渐变|mesh\s*gradient|stripe\s*gradient/i, 'mesh'],

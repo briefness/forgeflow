@@ -242,8 +242,15 @@ const LAYOUT_AUDIT_SCRIPT = `(async () => {
     if (px > 44 || px < 15) { violations.push(\`H2 章节标题字号失衡 (\${px.toFixed(1)}px，规范区间 15px~44px)\`); break; }
   }
   if (h1Px > 0 && maxH2 > h1Px + 1) violations.push(\`标题层级倒挂 (H2 \${maxH2.toFixed(1)}px 大于 H1 \${h1Px.toFixed(1)}px)\`);
-  const bodyP = Array.from(document.querySelectorAll('main p, body p')).find((p) => vis(p) && (p.textContent || '').trim().length >= 12);
-  let bodyPx = 16;
+  const MICRO_LABEL_SEL = '.eyebrow, .kicker, .caption, .badge, .pill, .tag, .field-error, .form-note, .ff-micro-label, [class*="eyebrow"], [class*="kicker"], [class*="caption"], [class*="meta"], [class*="note"], [class*="badge"], [class*="label"], [class*="sub"]';
+  const bodyCandidates = Array.from(document.querySelectorAll('main p, body p')).filter((p) =>
+    vis(p) && !p.matches(MICRO_LABEL_SEL) && !p.closest('dialog, [role="dialog"], footer, nav, header')
+  );
+  const longBody = bodyCandidates
+    .filter((p) => (p.textContent || '').trim().length >= 24)
+    .sort((a, b) => (b.textContent || '').trim().length - (a.textContent || '').trim().length)[0];
+  const bodyP = longBody || bodyCandidates.find((p) => (p.textContent || '').trim().length >= 12) || null;
+  let bodyPx = parseFloat(getComputedStyle(document.body).fontSize) || 16;
   if (bodyP) {
     bodyPx = parseFloat(getComputedStyle(bodyP).fontSize) || 16;
     if (bodyPx < 12 || bodyPx > 24) violations.push(\`正文字号可读性异常 (\${bodyPx.toFixed(1)}px，规范区间 12px~24px)\`);

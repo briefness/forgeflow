@@ -25,6 +25,7 @@ import type { StackProfile } from '../profiles/types.js';
 import { evaluateWorkspaceQuality } from '../quality-gate.js';
 import { redactSecrets, scanWorkspaceSecurity } from '../security.js';
 import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, TaskSlice } from '../types.js';
+import { inspectSelfContradictoryTestDeadlocks } from './stage-contracts.js';
 import {
   readJsonFileSafe,
   TERMINAL_STOP_VERDICTS,
@@ -33,6 +34,25 @@ import {
   type S4Progress,
   type StageOutcome,
 } from './types.js';
+
+export function trimGateExcerpt(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean.replace(/[。\s]+$/, '');
+  let cut = clean.slice(0, maxLen);
+  const boundary = Math.max(
+    cut.lastIndexOf(' '),
+    cut.lastIndexOf(' | '),
+    cut.lastIndexOf('；'),
+    cut.lastIndexOf(';'),
+    cut.lastIndexOf(','),
+  );
+  if (boundary >= Math.floor(maxLen * 0.6)) cut = cut.slice(0, boundary);
+  cut = cut
+    .replace(/[\s,.;:：；，、([{\-`]+$/, '')
+    .replace(/\s*\([a-zA-Z0-9_./-]*$/, '')
+    .replace(/[\s,.;:：；，、([{\-`]+$/, '');
+  return `${cut}…`;
+}
 
 export function clearS4Progress(ws: string): void {
   try {
@@ -160,7 +180,7 @@ export async function runVerificationGates(
   for (const c of checks) {
     if (!c.command) continue;
     const r = await host.runProfileCommand(project, run, 'S4_BUILD_HEAL', c.name, c.command, signal);
-    if (!r.ok) return { layer: c.layer, output: r.output };
+    if (!r.ok) return { layer: c.layer, output: r.output, command: c.command };
   }
   return null;
 }
@@ -291,7 +311,7 @@ export async function runBuildAndSelfHealStage(
 
       const repairRes = await host.invokeRunner(curProject, curRun, {
         role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
-        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair },
+        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair, gateCommand: fail.command },
       });
       const postLock = verifyTestLock(ws, lockManifest);
       await host.flushRunLogWrites(run.id);
@@ -339,10 +359,23 @@ export async function runBuildAndSelfHealStage(
 
       if (TERMINAL_STOP_VERDICTS.has(ev.verdict)) {
         let gateReason = ev.reason;
+        let gateTitle = `防死循环引擎已提前熔断 (${ev.verdict})`;
         const activeLayer = recheck?.layer ?? fail.layer;
-        const salient = redactSecrets(extractSalientErrorExcerpt(recheck?.output ?? fail.output, 280)).replace(/\s+/g, ' ');
-        if (ev.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length) {
+        const salient = trimGateExcerpt(redactSecrets(extractSalientErrorExcerpt(recheck?.output ?? fail.output, 320)), 280);
+        if (ev.verdict === 'stop_no_op' && repairRes.lockedConstraintReason) {
+          const reasonExcerpt = trimGateExcerpt(redactSecrets(repairRes.lockedConstraintReason), 260);
+          gateTitle = '锁定测试冲突拦截（需回退 S3 修正）';
+          gateReason = `修复工程师检测到锁定测试约束冲突（S4 无权修改锁定测试，强行重试会陷入死锁）：${reasonExcerpt}。失败门禁（${activeLayer}）：${salient}。请点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
+        } else if (ev.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length) {
           gateReason = `检测到只读文件与测试锁死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）以满足被锁定的测试，导致补丁被安全护栏拦截为空改动。失败门禁（${activeLayer}）：${salient}。建议点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
+        } else if (ev.verdict === 'stop_no_op' && lockedTestFiles.length > 0) {
+          const staticDeadlocks = inspectSelfContradictoryTestDeadlocks(ws, lockedTestFiles);
+          if (staticDeadlocks.length > 0) {
+            gateTitle = '锁定测试冲突拦截（需回退 S3 修正）';
+            gateReason = `静态死锁扫描检测到锁定测试存在自相矛盾（S4 无权修改锁定测试，强行重试会陷入死锁）：${trimGateExcerpt(staticDeadlocks[0]!, 260)}。失败门禁（${activeLayer}）：${salient}。请点击下方「+ 回退 S3 修正锁定测试」并打回重跑，以解除死锁。`;
+          } else if (salient) {
+            gateReason = `${ev.reason}（当前失败门禁 ${activeLayer}：${salient}）`;
+          }
         } else if (ev.verdict === 'stop_blast_radius') {
           if (postLock.valid && hasGateLayerProgressed(fail.layer, recheck?.layer ?? null)) {
             await host.flushRunLogWrites(run.id);
@@ -358,7 +391,7 @@ export async function runBuildAndSelfHealStage(
         }
 
         host.recordAudit(run, 'loop_guard_stopped', 'S4_BUILD_HEAL', 'anti-loop-guard', `[防死循环熔断 · ${ev.verdict}] ${gateReason}`, { sliceId: slice.id, attemptNo: attempt, verdict: ev.verdict, errorFingerprint: ev.errorFingerprint });
-        host.pauseAtGate(run, 'S4_BUILD_HEAL', 'GATE_LOOP_GUARD', `防死循环引擎已提前熔断 (${ev.verdict})`, gateReason);
+        host.pauseAtGate(run, 'S4_BUILD_HEAL', 'GATE_LOOP_GUARD', gateTitle, gateReason);
         return { summary: gateReason, artifacts: allArtifacts, pausedForGate: true };
       }
 

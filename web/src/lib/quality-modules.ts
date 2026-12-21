@@ -7,6 +7,9 @@ import {
 } from '../../../src/core/qa/real-env-scoring.js';
 import type { VerificationCheckItem } from '../../../src/core/runtime-verifier.js';
 import type { RunDetail } from '../../../src/core/types.js';
+import { isEn, t } from '../i18n/index.js';
+import { translatePerfFactorLabel } from '../i18n/meta-translations.js';
+import { translatePerfDeductionNote, translatePerfFactorTelemetry } from '../i18n/catalog-translations.js';
 
 export type QualityModuleKey = 'all' | 'security' | 'performance' | 'experience' | 'engineering';
 export type ActionableTargetModule = Exclude<QualityModuleKey, 'all'>;
@@ -98,15 +101,15 @@ export interface QualityModuleBreakdown {
   experience: ExperienceModuleVm;
 }
 
-const TERMINAL_LABELS: Record<string, string> = {
-  web: 'Web 响应式双端',
-  miniprogram: '小程序端',
-  'mobile-cross': '跨端移动 App',
-  'hybrid-mobile': 'Hybrid 混合 App',
-  'native-ios': '原生 iOS',
-  'native-android': '原生 Android',
-  desktop: '桌面客户端',
-  api: 'API 微服务',
+const TERMINAL_LABELS: Record<string, { zh: string; en: string }> = {
+  web: { zh: 'Web 响应式双端', en: 'Responsive Web' },
+  miniprogram: { zh: '小程序端', en: 'Mini-Program' },
+  'mobile-cross': { zh: '跨端移动 App', en: 'Cross-Platform App' },
+  'hybrid-mobile': { zh: 'Hybrid 混合 App', en: 'Hybrid Mobile App' },
+  'native-ios': { zh: '原生 iOS', en: 'Native iOS' },
+  'native-android': { zh: '原生 Android', en: 'Native Android' },
+  desktop: { zh: '桌面客户端', en: 'Desktop Client' },
+  api: { zh: 'API 微服务', en: 'API Microservice' },
 };
 
 const SEC_FRONTEND_IDS = new Set([
@@ -206,11 +209,11 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
     else secDomain.push(c);
   }
   const secGroups = [
-    toGroup('sec-frontend', '前端与终端安全', secFe),
-    toGroup('sec-backend', '后端与密码学安全', secBe),
-    toGroup('sec-middleware', '中间件与容器隔离', secMw),
-    toGroup('sec-database', '数据库与注入防护', secDb),
-    toGroup('sec-domain', '金融资金与权限专项', secDomain),
+    toGroup('sec-frontend', t('前端与终端安全', 'Frontend & Client Security'), secFe),
+    toGroup('sec-backend', t('后端与密码学安全', 'Backend & Cryptography'), secBe),
+    toGroup('sec-middleware', t('中间件与容器隔离', 'Middleware & Sandbox Isolation'), secMw),
+    toGroup('sec-database', t('数据库与注入防护', 'Database & Injection Defense'), secDb),
+    toGroup('sec-domain', t('金融资金与权限专项', 'Financial & Access Control'), secDomain),
   ].filter((g) => g.totalCount > 0);
 
   const reviewSecurityFindings = (runDetail.codeReviewReport?.findings ?? []).filter((f) => f.category === 'security').length;
@@ -239,12 +242,16 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
   const perfBudget = perfChecks.filter((c) => !c.id.startsWith('PERF_'));
 
   const perfGroups = [
-    toGroup('perf-stress', '冷启动、分级并发压测与过载回压', perfStress),
-    toGroup('perf-budget', '前端渲染、FCP 与包体积硬预算', perfBudget),
-    toGroup('perf-resilience', '弱网高延迟、断网离线与混沌故障韧性', resChecks),
+    toGroup('perf-stress', t('冷启动、分级并发压测与过载回压', 'Cold Start, Stress & Backpressure'), perfStress),
+    toGroup('perf-budget', t('前端渲染、FCP 与包体积硬预算', 'Rendering, FCP & Bundle Budgets'), perfBudget),
+    toGroup('perf-resilience', t('弱网高延迟、断网离线与混沌故障韧性', 'Weak Network, Offline & Chaos Resilience'), resChecks),
   ].filter((g) => g.totalCount > 0);
 
   const p95Ms = report?.performance?.p95Ms ?? 0;
+  const localizedFactors = evalRes.performance.factors.map((f) =>
+    translatePerfFactorTelemetry(f, translatePerfFactorLabel(f.id, f.label)),
+  );
+  const localizedDeductionNotes = evalRes.performance.deductionNotes.map(translatePerfDeductionNote);
   const performance: PerformanceModuleVm = {
     score: evalRes.performance.score,
     grade: evalRes.performance.grade,
@@ -255,13 +262,15 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
     totalCount: perfAll.length,
     durationMs: sumMs(perfAll),
     stressTier: (report?.performance?.tier ?? report?.verificationPlan?.stressTier ?? 'fast').toUpperCase(),
-    stressReason: report?.verificationPlan?.stressReason ?? '默认轻快基线压测',
+    stressReason: isEn.value
+      ? t('默认轻快基线压测', 'Adaptive baseline stress tier')
+      : (report?.verificationPlan?.stressReason ?? '默认轻快基线压测'),
     p95BudgetPercent: Math.max(0, Math.min(100, Math.round((p95Ms / 1000) * 100))),
     tailJitterRatio: evalRes.performance.tailJitterRatio,
     coldStartMs: evalRes.performance.coldStartMs,
     clientTelemetry: evalRes.performance.clientTelemetry,
-    factors: evalRes.performance.factors,
-    deductionNotes: evalRes.performance.deductionNotes,
+    factors: localizedFactors,
+    deductionNotes: localizedDeductionNotes,
     groups: perfGroups,
   };
 
@@ -277,14 +286,15 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
     else expFlow.push(c);
   }
   const expGroups = [
-    toGroup('exp-visual', '1:1 视觉还原、排版几何与无障碍', expVisual),
-    toGroup('exp-host', '多终端宿主专属适配契约', expHost),
-    toGroup('exp-flow', '端到端业务剧本与架构演进契约', expFlow),
+    toGroup('exp-visual', t('1:1 视觉还原、排版几何与无障碍', '1:1 Visual Fidelity, Layout & A11y'), expVisual),
+    toGroup('exp-host', t('多终端宿主专属适配契约', 'Host Terminal Adaptation'), expHost),
+    toGroup('exp-flow', t('端到端业务剧本与架构演进契约', 'E2E Scenarios & Architecture'), expFlow),
   ].filter((g) => g.totalCount > 0);
 
   const scenarios = report?.scenarioResults ?? [];
   const layoutChk = expChecks.find((c) => c.id === 'WEB_LAYOUT_TYPOGRAPHY_AUDIT');
   const ffKey = report?.verificationPlan?.terminalFormFactor ?? 'web';
+  const termEntry = TERMINAL_LABELS[ffKey];
 
   const experience: ExperienceModuleVm = {
     score: evalRes.experience.score,
@@ -294,7 +304,7 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
     passedCount: expChecks.filter((c) => c.passed).length,
     totalCount: expChecks.length,
     durationMs: sumMs(expChecks),
-    terminalLabel: TERMINAL_LABELS[ffKey] ?? ffKey,
+    terminalLabel: termEntry ? t(termEntry.zh, termEntry.en) : ffKey,
     scenarioPassed: scenarios.filter((s) => s.passed).length,
     scenarioTotal: scenarios.length,
     visualQaScore: report?.visualQa ? report.visualQa.score : null,
@@ -349,17 +359,38 @@ export function buildQualityModuleBreakdown(runDetail: RunDetail): QualityModule
       severity: 'high',
       rule: `SCENARIO`,
       title: sc.title,
-      detail: sc.forensics ? `Step #${sc.forensics.failedStepIndex} 执行失败（点击定位查看前后对比截图与抓包）` : '业务剧本验收未通过',
+      detail: sc.forensics
+        ? t(`Step #${sc.forensics.failedStepIndex} 执行失败（点击定位查看前后对比截图与抓包）`, `Step #${sc.forensics.failedStepIndex} failed (inspect before/after captures)`)
+        : t('业务剧本验收未通过', 'Scenario verification failed'),
       targetModule: 'experience',
     });
+  }
+
+  let verdictTitle = evalRes.verdictTitle;
+  let verdictSummary = evalRes.verdictSummary;
+  if (isEn.value) {
+    if (evalRes.security.vetoTriggered) {
+      verdictTitle = 'Security Red-Line Veto — Release Blocked';
+      verdictSummary = `${evalRes.security.vetoReasons.length} critical/blocking security issue(s) detected. Release is blocked until resolved.`;
+    } else if (!evalRes.passed) {
+      const fails = checks.filter((c) => !c.passed).length;
+      verdictTitle = 'Verification Failed — Release Held';
+      verdictSummary = `Security clear · Real-env Perf ${evalRes.performance.score} · ${fails > 0 ? `${fails} check(s) failed` : 'quality blocker or scenario requires attention'}.`;
+    } else {
+      verdictTitle = 'Ready for Production Release';
+      const perfPart = report?.performance
+        ? `P95 ${report.performance.p95Ms}ms (${report.performance.rps} rps)`
+        : 'Render & static budgets passed';
+      verdictSummary = `Security 0 vulnerabilities · ${perfPart} · Weak-network & offline passed · Experience ${evalRes.experience.score}`;
+    }
   }
 
   return {
     overallScore: evalRes.overallScore,
     overallGrade: evalRes.overallGrade,
     passed: evalRes.passed,
-    verdictTitle: evalRes.verdictTitle,
-    verdictSummary: evalRes.verdictSummary,
+    verdictTitle,
+    verdictSummary,
     totalChecks: checks.length,
     totalPassedChecks: checks.filter((c) => c.passed).length,
     totalDurationMs: sumMs(checks),

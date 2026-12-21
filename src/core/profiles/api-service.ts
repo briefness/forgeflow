@@ -1,3 +1,4 @@
+import { buildDataTierSecurityModule } from './data-security-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -44,12 +45,14 @@ export const apiServiceProfile: StackProfile = {
       'scripts/migrate.mjs': buildMigrateScript('..', 'data/service.sqlite', 'migrations/001_init.sql', 'api-service'),
       'src/cache.mjs': buildBoundedCacheModule(),
       'src/resilience.mjs': buildResilienceAndObservabilityModule(),
+      'src/data-security.mjs': buildDataTierSecurityModule(),
       'src/repository.mjs': `import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBoundedCache } from './cache.mjs';
+import { appendChainedAuditLog, ensureAuditChainSchema, lockDatabaseFilePermissions } from './data-security.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dbCaches = new WeakMap();
@@ -60,6 +63,8 @@ export function openServiceDb(dbPath = path.resolve(ROOT_DIR, 'data/service.sqli
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   db.exec(fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8'));
+  ensureAuditChainSchema(db);
+  lockDatabaseFilePermissions(dbPath, db);
   return db;
 }
 
@@ -70,6 +75,7 @@ export function createJob(db, name, payload = {}) {
   }
   const id = crypto.randomUUID(), createdAt = new Date().toISOString();
   db.prepare('INSERT INTO jobs (id, name, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?)').run(id, cleanName, 'queued', JSON.stringify(payload), createdAt);
+  appendChainedAuditLog(db, { itemId: id, action: 'JOB_CREATED', createdAt });
   getCache(db).invalidateByPrefix('jobs:');
   return { id, name: cleanName, status: 'queued', payload, createdAt };
 }
@@ -83,25 +89,29 @@ export function listJobs(db) {
 `,
       'src/service.mjs': `import http from 'node:http';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
+import { hardenHttpServerSockets, parseAndSanitizeJsonBody } from './data-security.mjs';
 import { openServiceDb, createJob, listJobs } from './repository.mjs';
-import { createIdempotencyGuard, createObservabilityTracker } from './resilience.mjs';
+import { createIdempotencyGuard, createObservabilityTracker, createRequestIntegrityGuard } from './resilience.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
-const SEC_HEADERS = Object.freeze({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin' });
+const SEC_HEADERS = Object.freeze({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'x-permitted-cross-domain-policies': 'none', 'referrer-policy': 'strict-origin-when-cross-origin' });
 const sendJson = (res, status, data, extra = {}) => { res.writeHead(status, { ...SEC_HEADERS, 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', ...extra }); res.end(JSON.stringify(data)); };
 
 export function createApiService(dbPath) {
   const db = openServiceDb(dbPath);
   const idempotency = createIdempotencyGuard();
+  const integrity = createRequestIntegrityGuard();
   const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
   const server = http.createServer((req, res) => {
     obs.beginRequest(req, res);
     req.on('error', () => {});
     const rawUrl = req.url || '/';
-    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || /^\\/\\.(?:env|git)(?:\\/|$|\\.)/i.test(rawUrl) || /\\.(?:js|mjs|ts|css)\\.map(?:\\?|$)/i.test(rawUrl)) {
       return sendJson(res, 400, { error: 'Invalid request path' });
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
+    const hdrChk = integrity.verifyHeaders(req, res, url.pathname);
+    if (!hdrChk.ok) return sendJson(res, hdrChk.status, { code: hdrChk.code, error: hdrChk.error });
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return sendJson(res, 200, { ok: true, profile: 'api-service', service: '${ctx.slug}', checks: { db: 'up' }, metrics: obs.metrics() });
     }
@@ -125,8 +135,11 @@ export function createApiService(dbPath) {
       });
       req.on('end', () => {
         if (aborted || res.writableEnded) return;
+        const rawBuf = Buffer.concat(chunks);
+        const bodyChk = integrity.verifyBodyIntegrity(req, rawBuf, url.pathname);
+        if (!bodyChk.ok) return sendJson(res, bodyChk.status, { code: bodyChk.code, error: bodyChk.error });
         try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const parsed = parseAndSanitizeJsonBody(rawBuf.toString('utf8') || '{}');
           const body = { job: createJob(db, parsed.name, parsed.payload) };
           idempotency.recordOutcome(idemKey, 201, body);
           sendJson(res, 201, body);
@@ -136,6 +149,7 @@ export function createApiService(dbPath) {
     }
     sendJson(res, 404, { error: 'Not found' });
   });
+  hardenHttpServerSockets(server);
   return { server, db };
 }
 `,

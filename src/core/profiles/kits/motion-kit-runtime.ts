@@ -249,9 +249,17 @@ export function mountStaggerReveals(root = document) {
 }
 
 export function mountSlidingTabs(root = document) {
+  const hasVisibleBg = (st) => {
+    if (st.backgroundImage && st.backgroundImage !== 'none') return true;
+    const m = String(st.backgroundColor || '').match(/^rgba?\\(([^)]+)\\)$/i);
+    if (!m) return false;
+    const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
+    return parts.length < 4 ? true : (parts[3] || 0) > 0.05;
+  };
   for (const bar of root.querySelectorAll('[data-ff-tabs]')) {
     if (bar.dataset.ffTabsBound === '1') continue;
     bar.dataset.ffTabsBound = '1';
+    if (bar.querySelector(':scope > [aria-hidden="true"][class*="pill"], :scope > [aria-hidden="true"][class*="indicator"]:not(.ff-tab-indicator), :scope > [aria-hidden="true"][class*="thumb"], :scope > [aria-hidden="true"][class*="slider"]')) continue;
     let indicator = bar.querySelector(':scope > .ff-tab-indicator');
     if (!indicator) {
       indicator = document.createElement('span');
@@ -263,10 +271,19 @@ export function mountSlidingTabs(root = document) {
     const sync = () => {
       const target = findActive();
       if (!target) { indicator.style.opacity = '0'; return; }
+      const ts = getComputedStyle(target);
+      if (hasVisibleBg(ts)) { indicator.style.opacity = '0'; return; }
       const br = bar.getBoundingClientRect(), tr = target.getBoundingClientRect();
       if (br.width <= 0 || br.height <= 0 || tr.width <= 0) return;
+      const dx = tr.left - br.left - (bar.clientLeft || 0);
+      const dy = tr.top - br.top - (bar.clientTop || 0);
+      const barRadius = parseFloat(getComputedStyle(bar).borderRadius) || 0;
+      const tabRadius = ts.borderRadius;
+      indicator.style.borderRadius = tabRadius && tabRadius !== '0px' ? tabRadius : (barRadius >= 100 ? '999px' : 'var(--ff-radius-inner, 8px)');
+      indicator.style.width = \`\${tr.width.toFixed(1)}px\`;
+      indicator.style.height = \`\${tr.height.toFixed(1)}px\`;
+      indicator.style.transform = \`translate3d(\${dx.toFixed(1)}px, \${dy.toFixed(1)}px, 0)\`;
       indicator.style.opacity = '1';
-      indicator.style.transform = \`translate3d(\${(tr.left - br.left).toFixed(1)}px, \${(tr.top - br.top).toFixed(1)}px, 0) scale(\${(tr.width / br.width).toFixed(4)}, \${(tr.height / br.height).toFixed(4)})\`;
     };
     requestAnimationFrame(sync);
     bar.addEventListener('click', () => requestAnimationFrame(sync), { passive: true });

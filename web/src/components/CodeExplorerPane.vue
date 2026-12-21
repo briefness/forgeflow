@@ -3,6 +3,8 @@ import { computed, h, ref, watch, type FunctionalComponent } from 'vue';
 import type { TerminalProfileSpec } from '../../../src/core/profiles/terminal-standards.js';
 import type { RunDetail } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
+import { t } from '../i18n/index.js';
+import { translateTerminalBadge } from '../i18n/meta-translations.js';
 import {
   buildWorkspaceFileTree,
   classifySourceDomain,
@@ -228,31 +230,31 @@ const highlightedLines = computed(() => {
   <div class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[var(--bg-surface)]">
     <aside class="w-full lg:w-[276px] xl:w-[296px] shrink-0 max-h-64 lg:max-h-none lg:h-full ff-hairline-b lg:border-b-0 lg:ff-hairline-r flex flex-col overflow-hidden bg-[var(--bg-surface)]">
       <div class="shrink-0 p-2 space-y-2 ff-hairline-b">
-        <div role="tablist" aria-label="文件分类" class="grid grid-cols-2 p-0.5 rounded-xl bg-black/[0.045] dark:bg-white/[0.06]">
+        <div role="tablist" :aria-label="t('文件分类', 'File sections')" class="grid grid-cols-2 p-0.5 rounded-xl bg-black/[0.045] dark:bg-white/[0.06]">
           <button type="button" role="tab" :aria-selected="activeSection === 'source'" class="h-6 rounded-[10px] text-[11px] font-medium tabular-nums transition-colors duration-150 inline-flex items-center justify-center gap-1" :class="activeSection === 'source' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="switchSection('source')">
-            <span>项目源码</span><span class="text-[10px] opacity-60">{{ sourceFiles.length }}</span>
+            <span>{{ t('项目源码', 'Source') }}</span><span class="text-[10px] opacity-60">{{ sourceFiles.length }}</span>
           </button>
           <button type="button" role="tab" :aria-selected="activeSection === 'docs'" class="h-6 rounded-[10px] text-[11px] font-medium tabular-nums transition-colors duration-150 inline-flex items-center justify-center gap-1" :class="activeSection === 'docs' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="switchSection('docs')">
-            <span>设计与文档</span><span class="text-[10px] opacity-60">{{ docsFiles.length }}</span>
+            <span>{{ t('设计与文档', 'Design & Docs') }}</span><span class="text-[10px] opacity-60">{{ docsFiles.length }}</span>
           </button>
         </div>
 
         <div v-if="activeSection === 'source' && domainChips.length >= 2 && !isFiltering" class="flex flex-wrap gap-1">
-          <button type="button" class="h-5 px-2 rounded-md text-[10px] font-medium tabular-nums transition-colors duration-150" :class="activeDomain === 'all' ? 'bg-[var(--text-primary)] text-[var(--bg-surface)]' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeDomain = 'all'">全部</button>
+          <button type="button" class="h-5 px-2 rounded-md text-[10px] font-medium tabular-nums transition-colors duration-150" :class="activeDomain === 'all' ? 'bg-[var(--text-primary)] text-[var(--bg-surface)]' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeDomain = 'all'">{{ t('全部', 'All') }}</button>
           <button v-for="chip in domainChips" :key="chip.id" type="button" class="h-5 px-2 rounded-md text-[10px] font-medium tabular-nums transition-colors duration-150" :class="activeDomain === chip.id ? 'bg-[var(--text-primary)] text-[var(--bg-surface)]' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeDomain = chip.id">{{ chip.label }} {{ chip.count }}</button>
         </div>
 
         <div class="flex items-center gap-1.5">
           <div class="relative flex-1 min-w-0">
-            <input v-model="fileFilter" type="search" aria-label="筛选工作区文件" placeholder="筛选文件名或路径…" class="ff-input !h-7 !py-0 !pl-2.5 !pr-6 !text-[11px]" />
-            <button v-if="fileFilter" type="button" aria-label="清空筛选" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" @click="fileFilter = ''">×</button>
+            <input v-model="fileFilter" type="search" :aria-label="t('筛选工作区文件', 'Filter workspace files')" :placeholder="t('筛选文件名或路径…', 'Filter files or paths…')" class="ff-input !h-7 !py-0 !pl-2.5 !pr-6 !text-[11px]" />
+            <button v-if="fileFilter" type="button" :aria-label="t('清空筛选', 'Clear filter')" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" @click="fileFilter = ''">×</button>
           </div>
-          <button v-if="allDirPaths.length > 0 && !isFiltering" type="button" class="h-7 px-2 rounded-lg text-[10px] font-medium shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)] bg-black/[0.035] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors duration-150" @click="toggleAllDirs">{{ allCollapsed ? '展开' : '折叠' }}</button>
+          <button v-if="allDirPaths.length > 0 && !isFiltering" type="button" class="h-7 px-2 rounded-lg text-[10px] font-medium shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)] bg-black/[0.035] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors duration-150" @click="toggleAllDirs">{{ allCollapsed ? t('展开', 'Expand') : t('折叠', 'Collapse') }}</button>
         </div>
       </div>
 
-      <div v-if="visibleRows.length === 0" class="p-4 text-xs text-[var(--text-muted)] text-center">{{ allFiles.length === 0 ? '暂无生成文件' : '无匹配文件' }}</div>
-      <div v-else class="flex-1 min-h-0 overflow-y-auto scroller py-1.5 px-1.5 space-y-px" role="tree" aria-label="工作区文件树">
+      <div v-if="visibleRows.length === 0" class="p-4 text-xs text-[var(--text-muted)] text-center">{{ allFiles.length === 0 ? t('暂无生成文件', 'No generated files yet') : t('无匹配文件', 'No matching files') }}</div>
+      <div v-else class="flex-1 min-h-0 overflow-y-auto scroller py-1.5 px-1.5 space-y-px" role="tree" :aria-label="t('工作区文件树', 'Workspace file tree')">
         <template v-for="row in visibleRows" :key="row.key">
           <button v-if="row.kind === 'dir'" type="button" role="treeitem" :aria-expanded="!row.collapsed" class="relative w-full text-left pr-2 py-1 rounded-md text-[11.5px] font-medium text-[var(--text-primary)]/85 hover:text-[var(--text-primary)] hover:bg-black/[0.035] dark:hover:bg-white/[0.045] flex items-center justify-between gap-1.5 transition-colors duration-150" :style="{ paddingLeft: `${8 + row.depth * 13}px` }" @click="toggleDir(row.path)">
             <span v-if="row.depth > 0" aria-hidden="true" class="absolute top-0 bottom-0 w-px bg-black/[0.07] dark:bg-white/[0.08]" :style="{ left: `${10 + (row.depth - 1) * 13}px` }" />
@@ -281,7 +283,7 @@ const highlightedLines = computed(() => {
     <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
       <div v-if="selectedFilePath" class="shrink-0 h-10 px-3 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
-          <nav aria-label="文件路径面包屑" class="font-mono text-[11.5px] truncate min-w-0 flex items-center gap-1">
+          <nav :aria-label="t('文件路径面包屑', 'File breadcrumb')" class="font-mono text-[11.5px] truncate min-w-0 flex items-center gap-1">
             <template v-for="(seg, sIdx) in selectedBreadcrumbs.dirs" :key="`${seg}-${sIdx}`">
               <span class="text-[var(--text-muted)]/70 hidden sm:inline truncate">{{ seg }}</span>
               <span class="text-[var(--text-muted)]/40 hidden sm:inline">›</span>
@@ -289,53 +291,53 @@ const highlightedLines = computed(() => {
             <span class="text-[var(--text-primary)] font-semibold truncate" :title="selectedFilePath">{{ selectedBreadcrumbs.name }}</span>
           </nav>
           <span v-if="selectedFileMeta" class="hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
-            {{ selectedFileMeta.langLabel }}<template v-if="selectedFileMeta.lineCount"> · {{ selectedFileMeta.lineCount }} 行</template><template v-if="selectedFileMeta.sizeLabel"> · {{ selectedFileMeta.sizeLabel }}</template>
+            {{ selectedFileMeta.langLabel }}<template v-if="selectedFileMeta.lineCount"> · {{ selectedFileMeta.lineCount }} {{ t('行', 'lines') }}</template><template v-if="selectedFileMeta.sizeLabel"> · {{ selectedFileMeta.sizeLabel }}</template>
           </span>
         </div>
 
         <div class="flex items-center gap-1 shrink-0">
           <template v-if="(isDesignPrototypeFile || isDesignFigmaSvgFile) && runDetail">
             <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] mr-1">
-              <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewDesignProto ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewDesignProto', true)">{{ isDesignPrototypeFile ? '预览' : '画板' }}</button>
-              <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="!previewDesignProto ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewDesignProto', false)">{{ isDesignPrototypeFile ? '源码' : 'SVG' }}</button>
+              <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewDesignProto ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewDesignProto', true)">{{ isDesignPrototypeFile ? t('预览', 'Preview') : t('画板', 'Canvas') }}</button>
+              <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="!previewDesignProto ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewDesignProto', false)">{{ isDesignPrototypeFile ? t('源码', 'Source') : 'SVG' }}</button>
             </div>
-            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" :class="isDesignPrototypeFile ? 'hidden sm:inline-flex items-center' : ''" @click="emit('copyFigma', runDetail.run.id)">{{ isDesignPrototypeFile ? 'Figma ⌘V' : '复制至 Figma' }}</button>
-            <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', isDesignPrototypeFile ? 'prototype' : 'svg')">调整</button>
+            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" :class="isDesignPrototypeFile ? 'hidden sm:inline-flex items-center' : ''" @click="emit('copyFigma', runDetail.run.id)">{{ isDesignPrototypeFile ? 'Figma ⌘V' : t('复制至 Figma', 'Copy to Figma') }}</button>
+            <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', isDesignPrototypeFile ? 'prototype' : 'svg')">{{ t('调整', 'Edit') }}</button>
             <a v-if="isDesignPrototypeFile && !isMobileTerminalPreview" :href="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">↗</a>
           </template>
           <template v-else-if="isDesignTokensFile && projectId">
-            <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', 'tokens')">编辑 Tokens</button>
-            <a :href="api.projectDesignArtifactUrl(projectId, selectedFilePath === '.pipeline/design-tokens.css' ? 'tokens-css' : 'figma-tokens', { rev: runDetail?.designSpec?.generatedAt ?? '', download: true })" download class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">下载</a>
+            <button v-if="canWrite" type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openDesignStudio', 'tokens')">{{ t('编辑 Tokens', 'Edit Tokens') }}</button>
+            <a :href="api.projectDesignArtifactUrl(projectId, selectedFilePath === '.pipeline/design-tokens.css' ? 'tokens-css' : 'figma-tokens', { rev: runDetail?.designSpec?.generatedAt ?? '', download: true })" download class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">{{ t('下载', 'Download') }}</a>
           </template>
           <div v-else-if="isMarkdownFile" class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] mr-1">
-            <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', true)">阅读</button>
-            <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="!previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', false)">原文</button>
+            <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', true)">{{ t('阅读', 'Preview') }}</button>
+            <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="!previewMarkdown ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewMarkdown', false)">{{ t('原文', 'Raw') }}</button>
           </div>
           <template v-if="fileContent && !((isDesignPrototypeFile || isDesignFigmaSvgFile) && previewDesignProto) && !(isMarkdownFile && previewMarkdown)">
-            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" :class="wrapLines ? 'text-[var(--text-primary)] bg-black/[0.05] dark:bg-white/[0.08]' : ''" @click="wrapLines = !wrapLines">换行</button>
-            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" @click="downloadCurrentFile">下载</button>
+            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" :class="wrapLines ? 'text-[var(--text-primary)] bg-black/[0.05] dark:bg-white/[0.08]' : ''" @click="wrapLines = !wrapLines">{{ t('换行', 'Wrap') }}</button>
+            <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost hidden sm:inline-flex items-center" @click="downloadCurrentFile">{{ t('下载', 'Download') }}</button>
           </template>
-          <button v-if="fileContent && !((isDesignPrototypeFile || isDesignFigmaSvgFile) && previewDesignProto)" type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium ff-btn-ghost" @click="copySource">{{ copied ? '✓ 已复制' : '复制' }}</button>
+          <button v-if="fileContent && !((isDesignPrototypeFile || isDesignFigmaSvgFile) && previewDesignProto)" type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium ff-btn-ghost" @click="copySource">{{ copied ? t('✓ 已复制', '✓ Copied') : t('复制', 'Copy') }}</button>
         </div>
       </div>
 
       <div class="flex-1 min-h-0 overflow-auto scroller flex flex-col">
-        <div v-if="fileLoading" class="p-6 text-xs text-[var(--text-muted)]">加载文件内容中…</div>
+        <div v-if="fileLoading" class="p-6 text-xs text-[var(--text-muted)]">{{ t('加载文件内容中…', 'Loading file…') }}</div>
 
         <div v-else-if="isDesignPrototypeFile && previewDesignProto && runDetail" class="flex-1 min-h-[420px] w-full p-4 ff-dot-canvas flex items-center justify-center">
           <div v-if="isMobileTerminalPreview" class="w-full max-w-[390px] h-full max-h-[760px] min-h-[520px] flex flex-col rounded-[28px] overflow-hidden shadow-2xl ring-1 ring-black/15 dark:ring-white/15 bg-zinc-950 p-1.5">
             <div class="shrink-0 flex items-center justify-between px-3.5 py-1.5 text-[10px] text-zinc-300">
-              <span class="font-medium">{{ activeTerminalSpec.shortBadge }}</span>
+              <span class="font-medium">{{ translateTerminalBadge(activeTerminalSpec.shortBadge) }}</span>
               <span v-if="activeTerminalSpec.hasWechatCapsule" class="inline-flex items-center px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-[9px] tracking-widest">••• | ◉</span>
               <span v-else class="font-mono text-zinc-500">390 × 760</span>
             </div>
-            <iframe :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" title="交互设计原型预览" sandbox="allow-scripts" class="flex-1 w-full border-0 bg-white rounded-[22px]"></iframe>
+            <iframe :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" :title="t('交互设计原型预览', 'Design prototype preview')" sandbox="allow-scripts" class="flex-1 w-full border-0 bg-white rounded-[22px]"></iframe>
           </div>
-          <iframe v-else :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" title="交互设计原型预览" sandbox="allow-scripts" class="w-full h-full min-h-[460px] border-0 bg-white rounded-xl shadow-2xl ff-img-outline"></iframe>
+          <iframe v-else :src="api.designPrototypeUrl(runDetail.run.id, null, runDetail.designSpec?.generatedAt ?? '')" :title="t('交互设计原型预览', 'Design prototype preview')" sandbox="allow-scripts" class="w-full h-full min-h-[460px] border-0 bg-white rounded-xl shadow-2xl ff-img-outline"></iframe>
         </div>
 
         <div v-else-if="isDesignFigmaSvgFile && previewDesignProto && runDetail" class="flex-1 p-5 ff-dot-canvas overflow-auto">
-          <img :src="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '' })" alt="Figma 分层矢量稿预览" loading="lazy" decoding="async" class="block min-w-[820px] w-full rounded-xl bg-zinc-200 ff-img-outline shadow-lg" />
+          <img :src="api.designFigmaSvgUrl(runDetail.run.id, { rev: runDetail.designSpec?.generatedAt ?? '' })" :alt="t('Figma 分层矢量稿预览', 'Figma vector SVG preview')" loading="lazy" decoding="async" class="block min-w-[820px] w-full rounded-xl bg-zinc-200 ff-img-outline shadow-lg" />
         </div>
 
         <article v-else-if="fileContent && isMarkdownFile && previewMarkdown" class="max-w-3xl w-full mx-auto px-6 py-6 space-y-2 text-[13px] leading-relaxed">
@@ -361,7 +363,7 @@ const highlightedLines = computed(() => {
           </table>
         </div>
 
-        <div v-else class="flex-1 grid place-items-center p-8 text-xs text-[var(--text-muted)]">从左侧文件树选择文件以查看源码或预览（敏感凭据已自动脱敏）</div>
+        <div v-else class="flex-1 grid place-items-center p-8 text-xs text-[var(--text-muted)]">{{ t('从左侧文件树选择文件以查看源码或预览（敏感凭据已自动脱敏）', 'Select a file from the tree to view source or preview (secrets redacted).') }}</div>
       </div>
     </div>
   </div>

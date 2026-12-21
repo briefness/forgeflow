@@ -115,7 +115,8 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
 
 function buildCommittedSnapshot(ws: string, maxChars = 24_000): string {
   const skippedProto = getUnreferencedProtoScripts(ws);
-  const rank = (r: string) => (/^(?:src|backend|server|app|lib)\//.test(r) ? 0 : r.startsWith('migrations/') ? 1 : r === 'public/index.html' ? 2 : r.startsWith('public/') ? 3 : 4);
+  const isCoreEntry = (r: string) => /(?:^|\/)(?:server|service|api|domain|repository|store|routes|auth)\.(?:mjs|js|ts)$/.test(r);
+  const rank = (r: string) => (isCoreEntry(r) ? -1 : /^(?:src|backend|server|app|lib)\//.test(r) ? 0 : r.startsWith('migrations/') ? 1 : r === 'public/index.html' ? 2 : r.startsWith('public/') ? 3 : 4);
   const extras: { abs: string; rel: string }[] = [];
   for (const r of ['public/index.html', 'package.json']) if (fs.existsSync(path.join(ws, r))) extras.push({ abs: path.join(ws, r), rel: r });
   const migDir = path.join(ws, 'migrations');
@@ -157,7 +158,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   } catch { /* ignore */ }
   const isStatic = staticStack || /不要后端|无后端|无需后端|纯web|纯页面|纯前端|数据可以mock|mock数据|静态页|static\s*only|no\s*backend|ui\s*only/i.test(`${prd}\n${spec}`);
   const diff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 18_000);
-  const payload = diff ? `\n--- WORKING DIFF ---\n${diff}` : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${buildCommittedSnapshot(workspacePath, 24_000) || '(no implementation files found)'}`;
+  const payload = diff ? `\n--- WORKING DIFF ---\n${diff}` : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${buildCommittedSnapshot(workspacePath, 40_000) || '(no implementation files found)'}`;
 
   const schema = 'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.';
   const sandboxRule = 'FORGEFLOW OFFLINE SANDBOX RULE: Workspaces execute inside an offline zero-external-npm-install verification runtime (Node built-in http/sqlite + built-in TSX/WXML virtual device compiler). NEVER flag package.json for omitting external react/react-native/expo/taro npm dependencies, and NEVER flag process.env.EXPO_PUBLIC_API_URL ?? \'http://127.0.0.1:...\' local loopback defaults.';

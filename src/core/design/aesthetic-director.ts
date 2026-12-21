@@ -8,7 +8,7 @@ export type SurfaceArchetypeId = 'hairline-flat' | 'optical-soft-shadow' | 'arch
 export type TypographyVoiceId = 'editorial-serif-display' | 'geometric-precision-sans' | 'tabular-instrument-mono' | 'expressive-studio-contrast';
 export type PurposefulMotionLevel = 'none' | 'micro-functional' | 'editorial-choreographed' | 'tactile-spring' | 'bespoke-2d-canvas' | 'spatial-3d';
 export type Spatial3dModality = 'none' | 'css-3d-depth' | 'ambient-backdrop' | 'card-accent' | 'focal-showcase';
-export type WebglHarmonyPresetId = 'beams' | 'liquid' | 'prism' | 'rings' | 'ribbon' | 'mesh' | 'aurora' | 'silk' | 'vortex' | 'cosmos' | 'globe';
+export type WebglHarmonyPresetId = 'beams' | 'liquid' | 'prism' | 'rings' | 'ribbon' | 'mesh' | 'aurora' | 'silk' | 'vortex' | 'cosmos' | 'globe' | 'caustics' | 'iridescent' | 'contour' | 'halftone';
 
 export interface ExplicitUserAestheticConstraints {
   polarity: 'dark' | 'light' | null; explicitHex: string | null; explicit3dRequested: boolean;
@@ -147,7 +147,10 @@ const THREE_D_RULES: [RegExp, WebglHarmonyPresetId[], Exclude<Spatial3dModality,
   [/ai|智能体|开发者|云|引擎|编译器|基础设施|数据流|工作流|devtools|cloud|infra|telemetry/i, ['beams', 'ribbon', 'cosmos', 'liquid'], 'ambient-backdrop', 'Developer & AI infra -> Linear/Vercel volumetric light beams'],
   [/支付|金融科技|结算|财资|企业服务|stripe|fintech|payment|treasury/i, ['mesh', 'beams', 'globe', 'silk'], 'ambient-backdrop', 'Fintech atmosphere -> Stripe-grade 3D Simplex wave mesh'],
   [/航天|宇宙|科研|算力|空间计算|分布式|space|compute|quantum|research/i, ['cosmos', 'beams', 'rings', 'prism'], 'ambient-backdrop', 'Scientific / compute depth -> 3D bokeh constellation'],
-  [/音乐|音频|冥想|健康|氛围|艺术|展厅|music|audio|wellness|studio/i, ['aurora', 'liquid', 'silk', 'beams'], 'ambient-backdrop', 'Sensory storytelling -> Simplex silk curtains or liquid chrome'],
+  [/音乐|音频|冥想|健康|氛围|艺术|展厅|music|audio|wellness|studio/i, ['aurora', 'iridescent', 'liquid', 'silk', 'beams'], 'ambient-backdrop', 'Sensory storytelling -> Simplex silk curtains or iridescent thin-film sheen'],
+  [/水疗|酒店|泳池|海洋|温泉|茶饮|spa|hotel|hospitality|water|ocean/i, ['caustics', 'silk', 'aurora'], 'ambient-backdrop', 'Architectural water & hospitality -> pure-math optical caustics'],
+  [/户外|徒步|地理|气象|能源|勘探|outdoor|geo|weather|climate|contour/i, ['contour', 'ribbon', 'beams'], 'ambient-backdrop', 'Geo / outdoor / engineering -> Swiss topographic contour isolines'],
+  [/出版|印刷|杂志|刊物|新粗野|zine|print|editorial|brutalist|poster/i, ['halftone', 'contour', 'mesh'], 'ambient-backdrop', 'Print editorial & zine -> dynamic halftone dot-matrix wave'],
 ];
 
 export function selectHarmonious3dPreset(input: {
@@ -160,7 +163,7 @@ export function selectHarmonious3dPreset(input: {
   const shortlist: WebglHarmonyPresetId[] = hit ? hit[1] : input.polarity === 'light' ? ['mesh', 'beams', 'prism', 'rings', 'liquid'] : ['beams', 'liquid', 'prism', 'ribbon', 'silk'];
   const rationale = hit ? hit[3] : input.polarity === 'light' ? 'Daylight porcelain studio -> frosted Simplex mesh' : 'Modern dark studio -> volumetric light beams or liquid chrome';
   const preset = shortlist.find((p) => !input.usedShaders?.has(p)) ?? shortlist[(input.seed ?? 0) % shortlist.length]!;
-  const isAmbient = preset === 'beams' || preset === 'mesh' || preset === 'aurora' || preset === 'silk';
+  const isAmbient = preset === 'beams' || preset === 'mesh' || preset === 'aurora' || preset === 'silk' || preset === 'caustics' || preset === 'iridescent' || preset === 'contour' || preset === 'halftone';
   const modality: Harmonious3dSelection['modality'] = explicitSculpt ? 'focal-showcase' : isAmbient ? 'ambient-backdrop' : preset === 'globe' ? 'card-accent' : (hit?.[2] ?? 'ambient-backdrop');
   const placementGuide = modality === 'ambient-backdrop'
     ? `Place in \`.ff-3d-ambient-bg\` behind Hero/CTA via \`<canvas data-ff-webgl="${preset}" data-ff-mode="ambient" data-ff-intensity="0.72">\`.`

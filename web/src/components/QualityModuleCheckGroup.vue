@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import type { CheckGroupVm } from '../lib/quality-modules.js';
+import { t } from '../i18n/index.js';
 
 const props = defineProps<{
   group: CheckGroupVm;
@@ -55,7 +56,7 @@ const badge = (ok: boolean) =>
       </div>
       <div class="flex items-center gap-2 shrink-0 tabular-nums">
         <span class="font-mono text-[10px] px-2 py-0.5 rounded-full font-semibold" :class="badge(group.passed)">
-          {{ group.passedCount }}/{{ group.totalCount }} 通过
+          {{ group.passedCount }}/{{ group.totalCount }} {{ t('通过', 'passed') }}
         </span>
         <span class="font-mono text-[10px] text-[var(--text-muted)]">{{ group.durationMs }}ms</span>
         <span

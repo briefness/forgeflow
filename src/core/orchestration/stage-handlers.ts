@@ -52,8 +52,13 @@ import { loadProjectEnv, redactSecrets, scanWorkspaceSecurity } from '../securit
 import { saveVisualBaselines } from '../shadow-replay.js';
 import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, StageId } from '../types.js';
 import { captureAndCritiqueDesignPrototype, extractDesignVisualDnaWithVlm } from '../visual-qa.js';
-import { runVerificationGates } from './stage-s4-heal.js';
-import { inspectMissingStageDeliverables, inspectReadonlyKitTestDeadlocks, stripFailingReadonlyKitAssertions } from './stage-contracts.js';
+import { runVerificationGates, trimGateExcerpt } from './stage-s4-heal.js';
+import {
+  inspectMissingStageDeliverables,
+  inspectReadonlyKitTestDeadlocks,
+  inspectSelfContradictoryTestDeadlocks,
+  stripFailingReadonlyKitAssertions,
+} from './stage-contracts.js';
 import { discoverWorkspaceTestFiles } from './task-slices.js';
 import { TERMINAL_STOP_VERDICTS, type OrchestratorHost, type StageOutcome } from './types.js';
 
@@ -304,6 +309,7 @@ export async function runS3TasksAndTests(
   const preSec = scanWorkspaceSecurity(ws, { changedFilesOnly: existingForSec });
   if (!preSec.passed) preLockErrors.push(...preSec.findings.map((f) => `[L1_SECURITY ${f.rule}] ${f.file}: ${f.detail}`));
   preLockErrors.push(...inspectReadonlyKitTestDeadlocks(ws, existingForSec));
+  preLockErrors.push(...inspectSelfContradictoryTestDeadlocks(ws, existingForSec));
 
   const hasSyntaxOrSecErrors = preLockErrors.some((e) => !e.endsWith('声明的验收测试文件不存在'));
   if (preLockErrors.length && isNonBuiltin && (!didHealMissing || hasSyntaxOrSecErrors) && !signal.aborted) {
@@ -507,7 +513,7 @@ export async function runS5StageVerify(
           pendingS5CommitMsg = null;
           host.invalidateWorkspaceView(ws);
         }
-        return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈未收敛已自动熔断 (stop_duplicate_error)', `连续修复后仍出现完全相同的失败集合 (fp=${canonicalFp} · ${curFailedCount} 项未通过)，立即停止循环并转人工拍板：${extractSalientErrorExcerpt(combinedError, 260)}`);
+        return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈未收敛已自动熔断 (stop_duplicate_error)', `连续修复后仍出现完全相同的失败集合 (fp=${canonicalFp} · ${curFailedCount} 项未通过)，立即停止循环并转人工拍板：${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 320), 260)}`);
       }
       if (prevFailedCount !== null && curFailedCount > prevFailedCount) {
         await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
@@ -525,9 +531,27 @@ export async function runS5StageVerify(
       prevFailedCount = curFailedCount;
     }
 
+    // Anti-Loop Guard 2b: Locked-test-only mutation failure cannot be fixed by editing production code in S5
+    const failedChecksForGuard = verification.checks.filter((c) => !c.passed);
+    const onlyMutationFailed =
+      scorecard.passed &&
+      codeReview.approved &&
+      verification.scenarioResults.every((s) => s.passed) &&
+      failedChecksForGuard.length > 0 &&
+      failedChecksForGuard.every((c) => c.id === 'MUTATION_TEST_EFFECTIVENESS') &&
+      lockedTestFiles.length > 0;
+    if (onlyMutationFailed) {
+      return pauseS5Circuit(
+        latestRun,
+        'GATE_LOOP_GUARD',
+        '锁定测试变异覆盖不足拦截（需回退 S3 补充断言）',
+        `S5 其余安全、性能、体验与代码审查均已通过，仅锁定测试变异覆盖不足（S5 无权修改锁定测试文件，继续自愈业务代码无效）。请点击「+ 回退 S3 修正锁定测试」补充针对性断言：${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 320), 260)}`
+      );
+    }
+
     // Anti-Loop Guard 3: Hard S5 cap & global budget cap
     if (s5Attempt >= liveMaxRepairs) {
-      return pauseS5Circuit(latestRun, 'GATE_CIRCUIT_BREAKER', `S5 验收自愈达到上限熔断 (${liveMaxRepairs} 轮)`, `已执行 ${liveMaxRepairs} 轮自动修复仍未全部通过，已停止重试转人工审阅：${extractSalientErrorExcerpt(combinedError, 280)}`);
+      return pauseS5Circuit(latestRun, 'GATE_CIRCUIT_BREAKER', `S5 验收自愈达到上限熔断 (${liveMaxRepairs} 轮)`, `已执行 ${liveMaxRepairs} 轮自动修复仍未全部通过，已停止重试转人工审阅：${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 340), 280)}`);
     }
     const effectiveMaxBudget = Math.max(latestRun.maxBudgetUsd, latestProject.maxBudgetUsd);
     if (latestRun.estimatedCostUsd > effectiveMaxBudget) {
@@ -560,6 +584,14 @@ export async function runS5StageVerify(
     if (!diff || diff === '(no working diff captured)') {
       const rec: RepairAttemptRecord = { id: crypto.randomUUID(), runId: run.id, sliceId: 'S5_VERIFY', attemptNo, gateLayer: 'L3_E2E', testLockValid: true, errorFingerprint: canonicalFp, loopVerdict: 'stop_no_op', errorSummary: redactSecrets(combinedError).slice(0, 1200), rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary), gitDiff: '(no working diff captured)', passed: false, createdAt: new Date().toISOString() };
       host.db.insertRepairAttempt(rec); host.emitStream('repair_recorded', project.id, run.id, { repair: rec });
+      if (repairRes.lockedConstraintReason) {
+        return pauseS5Circuit(
+          latestRun,
+          'GATE_LOOP_GUARD',
+          '锁定测试冲突拦截（需回退 S3 修正）',
+          `修复工程师检测到锁定测试约束冲突（S5 无权修改锁定测试）：${trimGateExcerpt(redactSecrets(repairRes.lockedConstraintReason), 260)}。请点击「+ 回退 S3 修正锁定测试」并打回重跑。`
+        );
+      }
       return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈空补丁熔断 (stop_no_op)', '修复引擎未产生任何有效源码改动，立即停止空转并转人工介入。');
     }
     if (visitedS5States.has(postStateHash)) {

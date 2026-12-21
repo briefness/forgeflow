@@ -26,7 +26,7 @@ import {
 } from './qa/terminal-verifiers.js';
 import { resolveVerificationPlan, type ResolvedVerificationPlan } from './qa/verification-plan.js';
 import { isDockerAvailable, resolveDockerMountPath, type SandboxMode } from './sandbox.js';
-import { buildSafeSubprocessEnv } from './security.js';
+import { buildSafeSubprocessEnv, redactSecrets } from './security.js';
 import { runShadowTrafficReplay, runVisualBaselineDiff, type ShadowReplayReport, type VisualRegressionReport } from './shadow-replay.js';
 import type { TargetType, VerificationPolicyConfig } from './types.js';
 import { runVisualQa, type VisualQaReport } from './visual-qa.js';
@@ -50,6 +50,42 @@ export interface BootedTargetApp {
   baseUrl: string; port: number; healthPath: string; collectionPath: string; isCustomCommand: boolean;
   childPid?: number;
   createPayload: (text: string) => Record<string, unknown>; close: () => Promise<void>;
+  isAlive?: () => boolean;
+  getCrashReport?: () => string | null;
+}
+
+function attachProcessCrashTracker(child: ReturnType<typeof spawn>) {
+  let stderrBuf = '';
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    stderrBuf = `${stderrBuf}${chunk.toString()}`.slice(-2400);
+  });
+  child.once('exit', (code, sig) => {
+    exited = true;
+    exitCode = code;
+    exitSignal = sig;
+  });
+  const isAlive = () => !exited && child.exitCode === null;
+  const getCrashReport = (): string | null => {
+    const trimmed = redactSecrets(stderrBuf).replace(/\s+/g, ' ').trim();
+    const hasErr = /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|Unhandled|ERR_[A-Z0-9_]+|SQLITE_[A-Z_]+|Error:)/.test(trimmed);
+    if (!isAlive()) {
+      const snippet = trimmed ? trimmed.slice(0, 600) : '无 stderr 输出';
+      return `进程已异常退出 (code=${exitCode}, signal=${exitSignal ?? 'none'}): ${snippet}`;
+    }
+    return hasErr ? trimmed.slice(0, 600) : null;
+  };
+  return { isAlive, getCrashReport };
+}
+
+export function formatRuntimeFetchFailure(err: unknown, app?: BootedTargetApp | null): string {
+  const baseMsg = err instanceof Error ? err.message : String(err);
+  const crash = app?.getCrashReport?.();
+  if (crash) return `${baseMsg} | 服务端进程崩溃堆栈：${crash}`;
+  if (app?.isAlive && !app.isAlive()) return `${baseMsg} | 服务端进程已意外退出`;
+  return baseMsg;
 }
 
 const allocPort = () => new Promise<number>((res, rej) => {
@@ -104,18 +140,19 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
     }
     const port = await allocPort(), baseUrl = `http://127.0.0.1:${port}`;
     const child = spawn('sh', ['-lc', customCmd], { cwd: workspacePath, detached: process.platform !== 'win32', env: buildSafeSubprocessEnv({ PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test' }), stdio: ['ignore', 'pipe', 'pipe'] });
-    let exited = false; child.once('exit', () => { exited = true; });
+    const tracker = attachProcessCrashTracker(child);
     const close = async () => {
-      if (child.exitCode !== null || !child.pid) return;
-      await new Promise<void>((res) => {
-        const kill = (sig: NodeJS.Signals) => { try { process.platform !== 'win32' ? process.kill(-child.pid!, sig) : child.kill(sig); } catch { /* exited */ } };
-        const t = setTimeout(() => { kill('SIGKILL'); res(); }, 1500);
-        child.once('exit', () => { clearTimeout(t); res(); });
-        kill('SIGTERM');
-      });
+      if (child.exitCode === null && child.pid) {
+        await new Promise<void>((res) => {
+          const kill = (sig: NodeJS.Signals) => { try { process.platform !== 'win32' ? process.kill(-child.pid!, sig) : child.kill(sig); } catch { /* exited */ } };
+          const t = setTimeout(() => { kill('SIGKILL'); res(); }, 1500);
+          child.once('exit', () => { clearTimeout(t); res(); });
+          kill('SIGTERM');
+        });
+      }
     };
-    if (!(await waitForHttp(`${baseUrl}${healthPath}`, 15_000, () => exited))) { await close(); return null; }
-    return { baseUrl, port, healthPath, collectionPath: healthPath, isCustomCommand: true, childPid: child.pid, createPayload: (t) => ({ title: t }), close };
+    if (!(await waitForHttp(`${baseUrl}${healthPath}`, 15_000, () => !tracker.isAlive()))) { await close(); return null; }
+    return { baseUrl, port, healthPath, collectionPath: healthPath, isCustomCommand: true, childPid: child.pid, createPayload: (t) => ({ title: t }), close, isAlive: tracker.isAlive, getCrashReport: tracker.getCrashReport };
   }
 
   const cand = targetType === 'mobile'
@@ -134,6 +171,7 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
   const tmpDb = path.join(os.tmpdir(), `ff-s5-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
   const code = `const m=await import(${JSON.stringify(pathToFileURL(abs).href)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const{server,db}=f(${JSON.stringify(tmpDb)});server.listen(0,'127.0.0.1',()=>console.log('FF_VERIFY_PORT='+server.address().port));process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: workspacePath, env: buildSafeSubprocessEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  const tracker = attachProcessCrashTracker(child);
   const port = await new Promise<number | null>((res) => {
     let buf = ''; const t = setTimeout(() => res(null), 6000);
     child.stdout?.on('data', (c: Buffer) => { buf += c.toString('utf8'); const m = buf.match(/FF_VERIFY_PORT=(\d+)/); if (m?.[1]) { clearTimeout(t); res(Number(m[1])); } });
@@ -143,6 +181,8 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
   return {
     baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, isCustomCommand: false, childPid: child.pid,
     createPayload: (t) => ({ [cand.field]: t }),
+    isAlive: tracker.isAlive,
+    getCrashReport: tracker.getCrashReport,
     close: async () => {
       if (child.exitCode === null) {
         await new Promise<void>((res) => { const t = setTimeout(() => { child.kill('SIGKILL'); res(); }, 1500); child.once('exit', () => { clearTimeout(t); res(); }); child.kill('SIGTERM'); });
@@ -212,14 +252,14 @@ export async function runRuntimeVerification(
   let shadowReplay: ShadowReplayReport | null = null, visualDiff: VisualRegressionReport | null = null;
   let architectureDrift: ArchitectureDriftReport | null = null, perfMetrics: ExtendedPerformanceMetrics | null = null;
 
+  let app: BootedTargetApp | null = null, bootErr: string | null = null;
   const check = async (dimension: VerificationDimension, id: string, title: string, fn: () => Promise<{ passed: boolean; detail: string }>) => {
     const t0 = performance.now();
     try { pushCheck({ dimension, id, title, ...(await fn()), durationMs: Number((performance.now() - t0).toFixed(2)) }); }
-    catch (e) { pushCheck({ dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: e instanceof Error ? e.message : String(e) }); }
+    catch (e) { pushCheck({ dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: formatRuntimeFetchFailure(e, app) }); }
   };
 
   const tBoot = performance.now();
-  let app: BootedTargetApp | null = null, bootErr: string | null = null;
   try {
     app = await bootWorkspaceServer(workspacePath, targetType, { ...options?.boot, sandboxMode: options?.sandboxMode ?? options?.boot?.sandboxMode, dockerImage: options?.dockerImage ?? options?.boot?.dockerImage });
   } catch (e) { bootErr = e instanceof Error ? e.message : String(e); }
@@ -270,7 +310,8 @@ export async function runRuntimeVerification(
         await check('security_dast', 'DAST_SQL_INJECTION', 'SQL 注入攻击载荷免疫测试', async () => {
           const p = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload("Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --")), signal: AbortSignal.timeout(5000) });
           const l = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) });
-          const ok = p.status < 500 && l.status === 200;
+          const healthOk = l.status === 200 || (await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) })).status === 200;
+          const ok = p.status < 500 && (l.status === 200 || l.status === 401 || l.status === 403) && healthOk;
           return { passed: ok, detail: ok ? '参数化查询成功抵御 DROP TABLE SQL 注入载荷，数据表完好无损' : `SQL 注入探测导致服务异常 (POST=${p.status}, GET=${l.status})` };
         });
         await check('security_dast', 'DAST_XSS_ESCAPING', '存储型 / 反射型 XSS 脚本逃逸测试', async () => {
@@ -294,7 +335,9 @@ export async function runRuntimeVerification(
           } catch { hugeStatus = 413; }
           const alive = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
           await alive.text().catch(() => '');
-          const ok = app!.isCustomCommand ? bad.status < 500 && hugeStatus < 500 && alive.status < 500 : bad.status === 400 && (hugeStatus === 413 || hugeStatus === 400) && alive.status === 200;
+          const ok = app!.isCustomCommand
+            ? bad.status < 500 && hugeStatus < 500 && alive.status < 500
+            : [400, 401, 403].includes(bad.status) && [400, 401, 403, 413].includes(hugeStatus) && alive.status === 200;
           return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 300KB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
         });
       } else {
@@ -322,17 +365,30 @@ export async function runRuntimeVerification(
       // ---- [2/3] PERFORMANCE, STRESS & RESILIENCE (Weight 40%) ----
       emit(`── [2/3 性能与韧性压测] 启动 ${plan.stressTier.toUpperCase()} 档位并发压测与弱网断连测试 ──`);
       if (!plan.isStaticMockOnly) {
+        const rebootIfCrashed = async (afterCheck: string) => {
+          if (app?.isAlive && !app.isAlive()) {
+            emit(`⚠ ${afterCheck} 导致目标进程崩溃，正在重启干净实例以避免后续检查产生死端口级联误报`, 'stderr');
+            await app.close().catch(() => {});
+            const restarted = await bootWorkspaceServer(workspacePath, targetType, { ...options?.boot, sandboxMode: options?.sandboxMode ?? options?.boot?.sandboxMode, dockerImage: options?.dockerImage ?? options?.boot?.dockerImage }).catch(() => null);
+            if (restarted) app = restarted;
+          }
+        };
         await check('network_resilience', 'WEAK_NET_SLOW_CHUNKS', '弱网 Slow-3G 分片延迟传输重组测试', async () => {
           const full = JSON.stringify(app!.createPayload('WeakNet Slow Chunk Item')), mid = Math.floor(full.length / 2);
           const r = await slowChunkPost(app!.port, app!.collectionPath, [full.slice(0, 6), full.slice(6, mid), full.slice(mid)], 25);
-          const ok = app!.isCustomCommand ? r.status < 500 : r.status === 201;
-          return { passed: ok, detail: ok ? `分片延迟到达的 HTTP Chunked 请求正常处理无服务端崩溃 (HTTP ${r.status})` : `弱网分片请求处理失败 (status=${r.status})` };
+          const alive = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
+          const ok = app!.isCustomCommand
+            ? r.status < 500 && alive.status < 500
+            : r.status < 500 && [200, 201, 204, 400, 401, 403, 422].includes(r.status) && alive.status === 200;
+          return { passed: ok, detail: ok ? `分片延迟到达的 HTTP Chunked 请求正常重组并安全处理 (HTTP ${r.status}，零崩溃)` : `弱网分片请求处理失败 (status=${r.status}, health=${alive.status})` };
         });
+        await rebootIfCrashed('WEAK_NET_SLOW_CHUNKS');
         await check('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
           await abortUpload(app!.port, app!.collectionPath);
           const r = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
           return { passed: r.status < 500, detail: r.status < 500 ? `客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (HTTP ${r.status})` : `连接闪断后服务未能正常恢复 (status=${r.status})` };
         });
+        await rebootIfCrashed('OFFLINE_MID_STREAM_ABORT');
         await check('network_resilience', 'CHAOS_FAULT_INJECTION', '混沌故障注入（并发断连风暴 + 畸形请求冲击恢复）', async () => {
           await Promise.allSettled([
             abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath),
@@ -343,6 +399,7 @@ export async function runRuntimeVerification(
           const ok = a.status < 500 && l.status < 500;
           return { passed: ok, detail: ok ? `混沌冲击后服务毫秒级恢复且业务接口正常 (HTTP ${a.status}/${l.status})` : `混沌故障注入后服务异常退化 (health=${a.status}, collection=${l.status})` };
         });
+        await rebootIfCrashed('CHAOS_FAULT_INJECTION');
       } else {
         await check('network_resilience', 'STATIC_ABORT_RECOVERY', '静态服务并发连接中断恢复测试', async () => {
           await Promise.allSettled([rawGet(app!.port, '/').catch(() => {}), rawGet(app!.port, '/styles.css').catch(() => {})]);

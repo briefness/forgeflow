@@ -1,3 +1,4 @@
+import { buildDataTierSecurityModule } from './data-security-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -49,13 +50,77 @@ export const mobileExpoProfile: StackProfile = {
       'app/app.json': `${JSON.stringify({
         expo: {
           name: ctx.projectName, slug: ctx.slug, version: '1.0.0', orientation: 'portrait', platforms: ['ios', 'android'],
-          ios: { bundleIdentifier: bundleId, supportsTablet: true },
-          android: { package: bundleId, usesCleartextTraffic: false },
+          jsEngine: 'hermes',
+          ios: {
+            bundleIdentifier: bundleId, supportsTablet: true, jsEngine: 'hermes',
+            infoPlist: { NSAppTransportSecurity: { NSAllowsArbitraryLoads: false } },
+          },
+          android: { package: bundleId, usesCleartextTraffic: false, allowBackup: false, jsEngine: 'hermes' },
+          plugins: [['expo-build-properties', { android: { enableProguardInReleaseBuilds: true, enableShrinkResourcesInReleaseBuilds: true }, ios: { jsEngine: 'hermes' } }]],
           extra: { apiBaseUrl: 'http://127.0.0.1:4000' },
         },
       }, null, 2)}\n`,
+      'app/proguard-rules.pro': `# ForgeFlow Release R8 / ProGuard Anti-Reverse Rules
+-renamesourcefileattribute SourceFile
+-keepattributes *Annotation*,Signature
+-repackageclasses 'ff.o'
+-allowaccessmodification
+-assumenosideeffects class android.util.Log {
+  public static int d(...);
+  public static int v(...);
+  public static int i(...);
+}
+`,
+      'app/src/security/runtime-guard.ts': `let reqSeq = 0;
+
+export interface RuntimeIntegrityReport {
+  ok: boolean;
+  reasons: string[];
+}
+
+function nextSecureNonce(): string {
+  const g = globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } };
+  if (typeof g.crypto?.randomUUID === 'function') return g.crypto.randomUUID();
+  if (typeof g.crypto?.getRandomValues === 'function') {
+    const buf = new Uint8Array(16);
+    g.crypto.getRandomValues(buf);
+    return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  reqSeq += 1;
+  return 'rn-' + Date.now().toString(36) + '-' + reqSeq.toString(36).padStart(8, '0');
+}
+
+export function assertSecureTransportUrl(rawUrl: string): string {
+  const clean = rawUrl.trim();
+  const isLoopback = /^http:\\/\\/(?:127\\.0\\.0\\.1|localhost)(?::\\d+)?(?:\\/|$)/i.test(clean);
+  if (!clean.startsWith('https://') && !isLoopback) {
+    throw new Error('INSECURE_TRANSPORT: production mobile requests require HTTPS');
+  }
+  return clean;
+}
+
+export function assessRuntimeIntegrity(): RuntimeIntegrityReport {
+  const reasons: string[] = [];
+  const g = globalThis as { __FRIDA__?: unknown; __HOOK_DETECTED__?: unknown; frida?: unknown };
+  if (g.__FRIDA__ || g.__HOOK_DETECTED__ || g.frida) {
+    reasons.push('DYNAMIC_HOOK_DETECTED');
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+export function buildMutationSecurityHeaders(): Record<string, string> {
+  const nonce = nextSecureNonce();
+  return {
+    'x-request-id': nonce,
+    'x-timestamp': String(Date.now()),
+    'x-nonce': nonce,
+    'idempotency-key': nonce,
+  };
+}
+`,
       'app/eas.json': `${JSON.stringify({ cli: { version: '>= 13.0.0' }, build: { preview: { distribution: 'internal' }, production: { autoIncrement: true } } }, null, 2)}\n`,
       'app/src/state.ts': `import { useCallback, useEffect, useRef, useState } from 'react';
+import { buildMutationSecurityHeaders } from './security/runtime-guard';
 export interface RecordItem { id: string; title: string; status: string; }
 export type SyncPhase = 'idle' | 'loading' | 'ready' | 'empty' | 'submitting' | 'error';
 const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
@@ -92,7 +157,7 @@ export function useRecordsStore() {
     if (!clean) { setErrorMsg('请输入有效记录内容'); setPhase('error'); return false; }
     setPhase('submitting'); setErrorMsg(null);
     try {
-      const res = await fetch(\`\${API_BASE}/api/records\`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: clean }), signal: AbortSignal.timeout(8000) });
+      const res = await fetch(\`\${API_BASE}/api/records\`, { method: 'POST', headers: { 'content-type': 'application/json', ...buildMutationSecurityHeaders() }, body: JSON.stringify({ title: clean }), signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? \`提交失败 (\${res.status})\`);
       await refresh(true);
       return true;
@@ -174,12 +239,14 @@ const styles = StyleSheet.create({
       'backend/scripts/migrate.mjs': buildMigrateScript('../..', 'data/mobile-backend.sqlite', 'backend/migrations/001_init.sql', 'mobile-migrate'),
       'backend/src/cache.mjs': buildBoundedCacheModule(),
       'backend/src/resilience.mjs': buildResilienceAndObservabilityModule(),
+      'backend/src/data-security.mjs': buildDataTierSecurityModule(),
       'backend/src/store.mjs': `import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBoundedCache } from './cache.mjs';
+import { appendChainedAuditLog, ensureAuditChainSchema, lockDatabaseFilePermissions } from './data-security.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const dbCaches = new WeakMap();
@@ -190,6 +257,8 @@ export function openMobileDb(dbPath = path.resolve(ROOT_DIR, 'data/mobile-backen
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   db.exec(fs.readFileSync(path.resolve(ROOT_DIR, 'backend/migrations/001_init.sql'), 'utf8'));
+  ensureAuditChainSchema(db);
+  lockDatabaseFilePermissions(dbPath, db);
   return db;
 }
 
@@ -198,6 +267,7 @@ export function createRecord(db, title) {
   if (!clean) throw new Error('VALIDATION_ERROR: title is required');
   const id = crypto.randomUUID(), createdAt = new Date().toISOString();
   db.prepare('INSERT INTO records (id, title, status, created_at) VALUES (?, ?, ?, ?)').run(id, clean, 'synced', createdAt);
+  appendChainedAuditLog(db, { itemId: id, action: 'RECORD_CREATED', createdAt });
   getCache(db).invalidateByPrefix('records:');
   return { id, title: clean, status: 'synced', createdAt };
 }
@@ -217,11 +287,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
+import { hardenHttpServerSockets, parseAndSanitizeJsonBody } from './data-security.mjs';
+import { createRequestIntegrityGuard } from './resilience.mjs';
 import { openMobileDb, createRecord, listRecords } from './store.mjs';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public');
 const MAX_BODY_BYTES = 256 * 1024;
-const SEC_HEADERS = Object.freeze({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin' });
+const SEC_HEADERS = Object.freeze({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'x-permitted-cross-domain-policies': 'none', 'referrer-policy': 'strict-origin-when-cross-origin' });
 const MIME = Object.freeze({ '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2' });
 const sendJson = (res, s, d) => { res.writeHead(s, { ...SEC_HEADERS, 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(d)); };
 
@@ -240,13 +312,16 @@ function tryServePublic(req, res, pathname) {
 
 export function createMobileApiServer(dbPath) {
   const db = openMobileDb(dbPath);
+  const integrity = createRequestIntegrityGuard();
   const server = http.createServer((req, res) => {
     req.on('error', () => {});
     const rawUrl = req.url || '/';
-    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
+    if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || /^\\/\\.(?:env|git)(?:\\/|$|\\.)/i.test(rawUrl) || /\\.(?:js|mjs|ts|css)\\.map(?:\\?|$)/i.test(rawUrl)) {
       return sendJson(res, 400, { error: 'Invalid request path' });
     }
     const url = new URL(rawUrl, 'http://127.0.0.1');
+    const hdrChk = integrity.verifyHeaders(req, res, url.pathname);
+    if (!hdrChk.ok) return sendJson(res, hdrChk.status, { code: hdrChk.code, error: hdrChk.error });
     if (req.method === 'GET' && url.pathname === '/api/health') return sendJson(res, 200, { ok: true, profile: 'mobile-expo' });
     if (req.method === 'GET' && url.pathname === '/api/records') {
       const bodyStr = JSON.stringify({ records: listRecords(db) });
@@ -265,7 +340,10 @@ export function createMobileApiServer(dbPath) {
       });
       req.on('end', () => {
         if (aborted || res.writableEnded) return;
-        try { sendJson(res, 201, { record: createRecord(db, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}').title) }); }
+        const rawBuf = Buffer.concat(chunks);
+        const bodyChk = integrity.verifyBodyIntegrity(req, rawBuf, url.pathname);
+        if (!bodyChk.ok) return sendJson(res, bodyChk.status, { code: bodyChk.code, error: bodyChk.error });
+        try { sendJson(res, 201, { record: createRecord(db, parseAndSanitizeJsonBody(rawBuf.toString('utf8') || '{}').title) }); }
         catch (err) { sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' }); }
       });
       return;
@@ -273,6 +351,7 @@ export function createMobileApiServer(dbPath) {
     if (!url.pathname.startsWith('/api/') && tryServePublic(req, res, url.pathname)) return;
     sendJson(res, 404, { error: 'Not found' });
   });
+  hardenHttpServerSockets(server);
   return { server, db };
 }
 `,

@@ -181,11 +181,15 @@ export function createForgeFlowServer(options?: {
           return;
         }
         const subPath = `${previewMatch[2]}${url.search}`;
+        const isHtmlNav = String(req.headers.accept ?? '').includes('text/html') || req.headers['sec-fetch-mode'] === 'navigate';
+        const canBootPreview = !auth.isTeamAuthActive() || (actor !== null && actor.role !== 'viewer');
         if (
           method === 'GET'
           && (previewMatch[2] === '/' || previewMatch[2] === '/index.html')
+          && isHtmlNav
+          && canBootPreview
           && !previewManager.getStatus(runId)
-          && (!auth.isTeamAuthActive() || Boolean(actor))
+          && !previewManager.wasExplicitlyStopped(runId)
         ) {
           try { await orchestrator.startPreviewForRun(runId); } catch { /* fall through to 404 */ }
         }

@@ -116,19 +116,19 @@ const IOS_SPEC: TerminalTypographySpec = {
     numeric: '"SF Pro Display", -apple-system, ui-monospace, sans-serif',
   },
   scale: {
-    display: 'calc(30px * var(--ff-font-scale, 1))',
-    h1: 'calc(22px * var(--ff-font-scale, 1))',
-    h2: 'calc(18px * var(--ff-font-scale, 1))',
-    h3: 'calc(16px * var(--ff-font-scale, 1))',
-    body: 'calc(16px * var(--ff-font-scale, 1))',
+    display: 'calc(24px * var(--ff-font-scale, 1))',
+    h1: 'calc(20px * var(--ff-font-scale, 1))',
+    h2: 'calc(17px * var(--ff-font-scale, 1))',
+    h3: 'calc(15px * var(--ff-font-scale, 1))',
+    body: 'calc(14px * var(--ff-font-scale, 1))',
     input: '16px',
-    small: 'calc(13px * var(--ff-font-scale, 1))',
+    small: 'calc(12px * var(--ff-font-scale, 1))',
     caption: 'calc(11px * var(--ff-font-scale, 1))',
   },
   lineHeightHeading: '1.22',
   lineHeightBody: '1.48',
   trackingHeading: '-0.02em',
-  auditBounds: { h1MinPx: 17, h1MaxPx: 34, h2MaxPx: 24, bodyMinPx: 13, bodyMaxPx: 19, inputMinPx: 16 },
+  auditBounds: { h1MinPx: 16, h1MaxPx: 26, h2MaxPx: 20, bodyMinPx: 12, bodyMaxPx: 16, inputMinPx: 16 },
   rationale: '遵循 Apple HIG（SF Pro + PingFang SC）与 Dynamic Type 缩放因子，强制输入框 >= 16px 杜绝 iOS WebKit 自动放大抖动。',
 };
 
@@ -144,19 +144,19 @@ const ANDROID_SPEC: TerminalTypographySpec = {
     numeric: 'Roboto, "MiSans", ui-monospace, sans-serif',
   },
   scale: {
-    display: 'calc(28px * var(--ff-font-scale, 1))',
-    h1: 'calc(22px * var(--ff-font-scale, 1))',
-    h2: 'calc(18px * var(--ff-font-scale, 1))',
-    h3: 'calc(16px * var(--ff-font-scale, 1))',
-    body: 'calc(15px * var(--ff-font-scale, 1))',
-    input: '16px',
-    small: 'calc(13px * var(--ff-font-scale, 1))',
-    caption: 'calc(12px * var(--ff-font-scale, 1))',
+    display: 'calc(24px * var(--ff-font-scale, 1))',
+    h1: 'calc(20px * var(--ff-font-scale, 1))',
+    h2: 'calc(17px * var(--ff-font-scale, 1))',
+    h3: 'calc(15px * var(--ff-font-scale, 1))',
+    body: 'calc(14px * var(--ff-font-scale, 1))',
+    input: '15px',
+    small: 'calc(12px * var(--ff-font-scale, 1))',
+    caption: 'calc(11px * var(--ff-font-scale, 1))',
   },
   lineHeightHeading: '1.26',
   lineHeightBody: '1.5',
   trackingHeading: '0em',
-  auditBounds: { h1MinPx: 17, h1MaxPx: 32, h2MaxPx: 24, bodyMinPx: 13, bodyMaxPx: 18, inputMinPx: 14 },
+  auditBounds: { h1MinPx: 16, h1MaxPx: 26, h2MaxPx: 20, bodyMinPx: 12, bodyMaxPx: 16, inputMinPx: 14 },
   rationale: '遵循 Material 3 sp 缩放体系（Roboto + Noto Sans CJK SC / MiSans），保持清爽可读与宽屏不失衡。',
 };
 
@@ -172,19 +172,19 @@ const MOBILE_CROSS_SPEC: TerminalTypographySpec = {
     numeric: '"SF Pro Display", Roboto, -apple-system, ui-monospace, sans-serif',
   },
   scale: {
-    display: 'calc(26px * var(--ff-font-scale, 1))',
-    h1: 'calc(21px * var(--ff-font-scale, 1))',
+    display: 'calc(24px * var(--ff-font-scale, 1))',
+    h1: 'calc(20px * var(--ff-font-scale, 1))',
     h2: 'calc(17px * var(--ff-font-scale, 1))',
     h3: 'calc(15px * var(--ff-font-scale, 1))',
-    body: 'calc(15px * var(--ff-font-scale, 1))',
+    body: 'calc(14px * var(--ff-font-scale, 1))',
     input: '16px',
-    small: 'calc(13px * var(--ff-font-scale, 1))',
-    caption: 'calc(11.5px * var(--ff-font-scale, 1))',
+    small: 'calc(12px * var(--ff-font-scale, 1))',
+    caption: 'calc(11px * var(--ff-font-scale, 1))',
   },
   lineHeightHeading: '1.25',
-  lineHeightBody: '1.5',
+  lineHeightBody: '1.48',
   trackingHeading: '-0.018em',
-  auditBounds: { h1MinPx: 17, h1MaxPx: 32, h2MaxPx: 24, bodyMinPx: 13, bodyMaxPx: 18, inputMinPx: 16 },
+  auditBounds: { h1MinPx: 16, h1MaxPx: 26, h2MaxPx: 20, bodyMinPx: 12, bodyMaxPx: 16, inputMinPx: 16 },
   rationale: '跨端 iOS/Android 移动 App 统一采用宿主系统无衬线双栈与 --ff-font-scale 缩放倍率，并强制输入框 >= 16px。',
 };
 
@@ -200,7 +200,7 @@ const MINIPROGRAM_SPEC: TerminalTypographySpec = {
     numeric: '"DIN Alternate", "WeChat Sans Std", "SF Pro Display", -apple-system, ui-monospace, sans-serif',
   },
   scale: {
-    display: 'calc(24px * var(--ff-font-scale, 1))',
+    display: 'calc(22px * var(--ff-font-scale, 1))',
     h1: 'calc(18px * var(--ff-font-scale, 1))',
     h2: 'calc(16px * var(--ff-font-scale, 1))',
     h3: 'calc(15px * var(--ff-font-scale, 1))',
@@ -211,7 +211,7 @@ const MINIPROGRAM_SPEC: TerminalTypographySpec = {
   },
   rpxScale: {
     nav: '34rpx',
-    display: '48rpx',
+    display: '44rpx',
     h1: '36rpx',
     h2: '32rpx',
     h3: '30rpx',
@@ -221,9 +221,9 @@ const MINIPROGRAM_SPEC: TerminalTypographySpec = {
     caption: '22rpx',
   },
   lineHeightHeading: '1.3',
-  lineHeightBody: '1.52',
+  lineHeightBody: '1.5',
   trackingHeading: '-0.01em',
-  auditBounds: { h1MinPx: 15, h1MaxPx: 28, h2MaxPx: 22, bodyMinPx: 12, bodyMaxPx: 17, inputMinPx: 16 },
+  auditBounds: { h1MinPx: 15, h1MaxPx: 24, h2MaxPx: 19, bodyMinPx: 12, bodyMaxPx: 15.5, inputMinPx: 16 },
   rationale: '小程序受 2MB 主包限制禁嵌重型字体文件，采用微信宿主字体栈 + DIN Alternate/WeChat Sans Std 金额数字栈，并输出 750rpx 双单位映射。',
 };
 
@@ -297,5 +297,5 @@ export function formatTerminalTypographyDirective(formFactor: TerminalFormFactor
   const rpxNote = spec.rpxScale
     ? ` | WXSS \`750rpx\` map: nav=\`${spec.rpxScale.nav}\`, H1=\`${spec.rpxScale.h1}\`, H2=\`${spec.rpxScale.h2}\`, body=\`${spec.rpxScale.body}\`, input=\`${spec.rpxScale.input}\`, small=\`${spec.rpxScale.small}\``
     : '';
-  return `[${spec.label} · unit=${spec.nativeUnit}] Host stack \`${spec.fonts.sans}\` + numeric \`${spec.fonts.numeric}\` (\`tabular-nums\`). Scale: H1 \`${spec.auditBounds.h1MinPx}–${spec.auditBounds.h1MaxPx}px\` (\`var(--ff-text-h1)\`), H2 \`<= ${spec.auditBounds.h2MaxPx}px\`, Body \`${spec.auditBounds.bodyMinPx}–${spec.auditBounds.bodyMaxPx}px\`, Input \`>= ${spec.auditBounds.inputMinPx}px\`${spec.auditBounds.inputMinPx >= 16 ? ' (prevents iOS WebKit auto-zoom)' : ''}${rpxNote}. ZERO Web billboard >=36px headings, ZERO Web-only fonts (Plus Jakarta Sans/Space Grotesk/Georgia), ZERO external @font-face or Google Fonts CDN.`;
+  return `[${spec.label} · unit=${spec.nativeUnit}] Host stack \`${spec.fonts.sans}\` + numeric \`${spec.fonts.numeric}\` (\`tabular-nums\`). Scale: H1 \`${spec.auditBounds.h1MinPx}–${spec.auditBounds.h1MaxPx}px\` (\`var(--ff-text-h1)\`), H2 \`<= ${spec.auditBounds.h2MaxPx}px\`, Body \`${spec.auditBounds.bodyMinPx}–${spec.auditBounds.bodyMaxPx}px\`, Input \`>= ${spec.auditBounds.inputMinPx}px\`${spec.auditBounds.inputMinPx >= 16 ? ' (prevents iOS WebKit auto-zoom)' : ''}${rpxNote}. ZERO Web billboard >=28px headings, keep mobile page gutter 12–16px / card padding 12–16px / card radius 12–16px, ZERO Web-only fonts (Plus Jakarta Sans/Space Grotesk/Georgia), ZERO external @font-face or Google Fonts CDN.`;
 }

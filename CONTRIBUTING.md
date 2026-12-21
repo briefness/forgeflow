@@ -6,7 +6,7 @@ Thank you for your interest in contributing to **ForgeFlow**! We welcome bug fix
 
 Before opening a Pull Request, please keep our core engineering principles in mind:
 
-1. **Zero Unnecessary Dependencies**: ForgeFlow's backend runs on native **Node.js 22+** (`node:sqlite`, `node:http`, `node:crypto`, direct Chrome CDP WebSocket) and the frontend runs on **Vue 3 + Tailwind CSS v4**. Do not introduce new `npm` runtime dependencies when standard library or native Web Platform APIs solve the problem cleanly.
+1. **Lean, Minimal Dependencies**: ForgeFlow's backend runs on native **Node.js 22+** (`node:sqlite` WAL, `node:http`, `node:crypto`) paired with a minimal curated runtime (`hono`, `zod`, `playwright-core`, `pixelmatch`, `pngjs`), and the frontend runs on **Vue 3 + Tailwind CSS v4**. Do not introduce new `npm` runtime dependencies when standard library or native Web Platform APIs solve the problem cleanly.
 2. **Root-Cause Engineering**: Fix bugs at their source rather than masking them with fragile retries or arbitrary `setTimeout` workarounds.
 3. **Security & Isolation First**:
    - All subprocesses must use sanitized environments (`buildSafeSubprocessEnv`).
@@ -45,17 +45,18 @@ pnpm build
 
 ## Where to Contribute
 
-- **New Stack Profiles** (`src/core/profiles/`): Add scaffolding and verification contracts for additional frameworks (e.g., Go Gin, FastAPI, Rust Axum, Next.js).
-- **LLM / CLI Runners** (`src/core/runners/`): Improve prompt contracts, local model adapters (Ollama / vLLM), or patch precision.
-- **Design System & Figma Exporters** (`src/core/design-system.ts`): Enhance anti-slop rules, interaction topologies, and vector SVG / W3C DTCG token fidelity.
-- **Runtime Verification** (`src/core/runtime-verifier.ts`, `src/core/visual-qa.ts`): Expand DAST checks, chaos fault injection, and accessibility audits.
+- **5-Dimension Dynamic Stack & Terminal Profiles** (`src/core/profiles/`): Add scaffolding, typography rules, and verification contracts for additional Web, Mini-Program, Mobile App, Desktop, or API stacks.
+- **LLM / CLI Runners** (`src/core/runners/`): Improve prompt contracts, domestic/global API presets, local model adapters (Ollama / vLLM), or patch precision.
+- **Design System & 1:1 Figma Bridge** (`src/core/design-system.ts`, `src/core/design/`, `figma-plugin/`): Enhance anti-slop rules, interaction topologies, `.figma-scene.json` fidelity, and vector SVG / W3C DTCG tokens.
+- **3-Pillar Verification & Security Packs** (`src/core/runtime-verifier.ts`, `src/core/qa/`, `src/core/visual-qa.ts`): Expand real-env scoring, DAST, anti-reverse-engineering gates, data-tier hardening, and virtual device checks.
+- **Bilingual Console i18n** (`web/src/i18n/`): Keep Chinese (`zh`) and English (`en`) dictionaries, catalog mappings, and zero-CJK guards in sync.
 
 ## Pull Request Checklist
 
-- [ ] `pnpm build` passes with zero warnings or errors.
-- [ ] `pnpm test` passes across all test suites.
+- [ ] `pnpm build` passes with zero errors.
+- [ ] `pnpm test` passes across all test suites (including `tests/i18n-bilingual.test.ts`).
 - [ ] Commit messages follow Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`).
-- [ ] Documentation (`README.md` and `README.zh-CN.md`) is updated if user-facing behavior or APIs changed.
+- [ ] Both `README.md` and `README.zh-CN.md` (and `web/src/i18n/` for UI text) are updated when user-facing behavior or APIs change.
 
 ## Licensing of Contributions (Dual-License Agreement)
 

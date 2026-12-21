@@ -251,3 +251,22 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
     patches: [...patchMap.entries()].map(([p, edits]) => ({ path: p, edits })),
   };
 }
+
+const LOCKED_NO_OP_RE =
+  /(?:locked[- ]?file|locked\s+(?:[\w-]+\s+)?test|test[- ]?lock|cannot\s+pass\s+under|impossible\s+under|read[- ]?only|锁定测试|无法修改锁定|只读.*限制)/i;
+
+export function extractLockedConstraintNoOpReport(raw: string): { summary: string; rootCause: string } | null {
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!cleaned || cleaned.length > 4000) return null;
+  if (/<(?:seed:tool_call|tool_call|function_calls|invoke)\b/i.test(cleaned)) return null;
+  if (/<<<\s*FILE\b/i.test(cleaned)) return null;
+  if (/\b(?:now passes|all \d+ .*pass(?:es|ed)?|already pass(?:es|ed)?|no (?:unrelated |application )?changes (?:were |are )?needed)\b/i.test(cleaned)) return null;
+  if (!LOCKED_NO_OP_RE.test(cleaned)) return null;
+
+  const hasHeader = /^\s*(?:SUMMARY|ROOT_CAUSE):/im.test(cleaned);
+  if (!hasHeader && cleaned.length > 1600) return null;
+
+  const summary = (cleaned.match(/^\s*SUMMARY:\s*(.+)$/im)?.[1]?.trim() || cleaned.slice(0, 280)).slice(0, 400);
+  const rootCause = (cleaned.match(/^\s*ROOT_CAUSE:\s*(.+)$/im)?.[1]?.trim() || summary).slice(0, 500);
+  return { summary, rootCause };
+}

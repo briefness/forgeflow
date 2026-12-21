@@ -217,7 +217,7 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
         const expected = crypto.createHmac('sha256', secret).update(raw).digest('hex');
         return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
       }
-      export const routes = ['/api/wallet/debit', '/api/pay/webhook', 'Idempotency-Key', MAX_BODY_BYTES];
+      export const routes = ['/api/wallet/debit', '/api/pay/webhook', 'Idempotency-Key', 'x-timestamp', 'x-nonce', MAX_BODY_BYTES];
     `);
     write(ws, '.pipeline/financial-contract.json', JSON.stringify({
       setupEndpoint: '/api/wallet/reset',
@@ -239,12 +239,32 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
     const webhookSecret = crypto.randomBytes(16).toString('hex');
     let balanceCents = 100;
     const idem = new Map<string, { status: number; body: string }>();
+    const seenNonces = new Set<string>();
 
     const app = await startTestServer((req, res) => {
+      if (/sqlmap/i.test(String(req.headers['user-agent'] ?? ''))) {
+        res.writeHead(403, secHeaders); return res.end(JSON.stringify({ error: 'Scanner blocked' }));
+      }
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        const raw = Buffer.concat(chunks).toString('utf8');
+        const rawBuf = Buffer.concat(chunks);
+        const raw = rawBuf.toString('utf8');
+        if (req.method === 'POST' && (req.headers['x-timestamp'] || req.headers['x-nonce'] || req.headers['x-payload-hash'])) {
+          const ts = Number(req.headers['x-timestamp'] ?? 0);
+          const nonce = String(req.headers['x-nonce'] ?? '');
+          if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 300_000 || !nonce) {
+            res.writeHead(401, secHeaders); return res.end(JSON.stringify({ error: 'Expired timestamp' }));
+          }
+          if (seenNonces.has(nonce)) {
+            res.writeHead(409, secHeaders); return res.end(JSON.stringify({ error: 'Replayed nonce' }));
+          }
+          const ph = String(req.headers['x-payload-hash'] ?? '');
+          if (ph && ph !== crypto.createHash('sha256').update(rawBuf).digest('hex')) {
+            res.writeHead(401, secHeaders); return res.end(JSON.stringify({ error: 'Payload tampered' }));
+          }
+          seenNonces.add(nonce);
+        }
         let body: Record<string, unknown> = {};
         try { body = raw ? JSON.parse(raw) : {}; } catch {
           res.writeHead(400, secHeaders); return res.end(JSON.stringify({ error: 'Invalid JSON' }));

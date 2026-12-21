@@ -6,8 +6,13 @@ import { compileBespokeDesignBrief } from '../src/core/design-brief.js';
 import { type DesignSpec } from '../src/core/design/catalog.js';
 import { ensureDesignArtifactsForS2 } from '../src/core/design/workflow.js';
 import { buildDesignMarkdown, buildDesignTokensCss, buildFigmaVariablesJson } from '../src/core/design/figma-export.js';
+import { buildEditorialRecipeCss } from '../src/core/design/editorial-recipes.js';
 import { buildMobileInteractivePrototypeHtml } from '../src/core/design/prototype-mobile-html.js';
+import { extractPrototypeDesignSystemFromStrings } from '../src/core/design/mobile-prototype-promotion.js';
+import { MOBILE_PROTOTYPE_TOKEN_FALLBACK_CSS, prepareSandboxedPrototypeHtml } from '../src/core/design/prototype-sandbox.js';
 import { inspectPrototypeStaticIntegrity } from '../src/core/design/static-integrity.js';
+import { compileExpoRnWorkspaceToHtml } from '../src/core/qa/rn-web-compiler.js';
+import { compileWxmlWorkspaceToHtml } from '../src/core/qa/wxml-compiler.js';
 import {
   getTerminalTypographySpec,
   resolveTerminalFontTokens,
@@ -195,4 +200,61 @@ describe('Three-Layer Multi-Terminal Semantic Typography System', () => {
     const iosPass = await auditInteractiveDesignPrototype(ws, { terminalFormFactor: 'native-ios', requirement: '原生 iOS 钱包 App' });
     expect(iosPass.layoutViolations).toEqual([]);
   }, 45_000);
+
+  it('enforces compact domestic mobile/miniprogram density across sandbox fallbacks, token clamping, compilers, and editorial recipes', () => {
+    // 1. Tightened terminal specs & audit bounds
+    expect(getTerminalTypographySpec('miniprogram').auditBounds.h1MaxPx).toBeLessThanOrEqual(24);
+    expect(getTerminalTypographySpec('miniprogram').auditBounds.bodyMaxPx).toBeLessThanOrEqual(15.5);
+    expect(getTerminalTypographySpec('native-ios').auditBounds.h1MaxPx).toBeLessThanOrEqual(26);
+    expect(getTerminalTypographySpec('native-android').auditBounds.h1MaxPx).toBeLessThanOrEqual(26);
+    expect(getTerminalTypographySpec('mobile-cross').scale.body).toContain('14px');
+
+    // 2. Sandbox mobile fallback uses compact spacing (not Web 24px/clamp(56px,7vw,88px)) and mobile font healing
+    const ws = makeTmp('ff-mobile-compact-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    const rawMobileHtml = '<!doctype html><html lang="zh-CN" data-ff-terminal="miniprogram"><head><meta charset="utf-8"><style>h1{font-size:80px;}</style></head><body><h1>标题</h1></body></html>';
+    const sandboxed = prepareSandboxedPrototypeHtml(ws, rawMobileHtml);
+    expect(sandboxed).toContain(MOBILE_PROTOTYPE_TOKEN_FALLBACK_CSS);
+    expect(sandboxed).not.toContain('clamp(56px, 7vw, 88px)');
+    expect(sandboxed).toContain('font-size: var(--ff-text-h1, 20px)');
+    expect(sandboxed).toContain('body { font-size: var(--ff-text-body);');
+
+    // 3. Token promotion clamps oversized display/h1/card radius values for mobile & miniprogram
+    const bloatedCss = ':root { --ff-text-display: 34px; --ff-text-h1: 30px; --ff-text-h2: 24px; --ff-text-body: 17px; --ff-radius: 28px; --ff-radius-inner: 18px; }';
+    const mpDs = extractPrototypeDesignSystemFromStrings('<html data-ff-terminal="miniprogram"></html>', bloatedCss, 'miniprogram');
+    expect(mpDs.fontSize.display).toBeLessThanOrEqual(24);
+    expect(mpDs.fontSize.h1).toBeLessThanOrEqual(22);
+    expect(mpDs.fontSize.h2).toBeLessThanOrEqual(18);
+    expect(mpDs.fontSize.body).toBeLessThanOrEqual(15);
+    expect(mpDs.radius.card).toBeLessThanOrEqual(18);
+    expect(mpDs.radius.control).toBeLessThanOrEqual(14);
+
+    // 4. WXML & RN-Web compilers default to 14px base font and cap rpx with min(100vw, 390px)
+    const wxWs = makeTmp('ff-wx-rpx-');
+    fs.mkdirSync(path.join(wxWs, 'pages/index'), { recursive: true });
+    fs.writeFileSync(path.join(wxWs, 'app.wxss'), '.card { padding: 28rpx; font-size: 28rpx; }\n', 'utf8');
+    fs.writeFileSync(path.join(wxWs, 'pages/index/index.wxml'), '<view class="card"><text>Hi</text></view>\n', 'utf8');
+    fs.writeFileSync(path.join(wxWs, 'pages/index/index.js'), 'Page({ data: {} });\n', 'utf8');
+    const wxHtml = compileWxmlWorkspaceToHtml(wxWs, {
+      apiCollectionRoute: '/api/items',
+      tokens: { primaryColor: '#07c160', bgColor: '#ffffff', surfaceColor: '#f5f5f5', textColor: '#111827', mutedColor: '#6b7280' },
+      injectTwinScript: false,
+    });
+    expect(wxHtml).toContain('font-size: 14px;');
+    expect(wxHtml).toContain('min(100vw, 390px) / 750');
+    expect(wxHtml).toContain('max-width: 393px');
+
+    const rnWs = makeTmp('ff-rn-base-');
+    fs.mkdirSync(path.join(rnWs, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(rnWs, 'app/App.tsx'), "import React from 'react'; import { View, Text } from 'react-native'; export default function App() { return <View><Text>Hi</Text></View>; }\n", 'utf8');
+    const rnHtml = compileExpoRnWorkspaceToHtml(rnWs, { injectTwinScript: false });
+    expect(rnHtml).toContain('font-size: 14px;');
+    expect(rnHtml).toContain('max-width: 393px');
+
+    // 5. Editorial recipes de-escalate under <=480px and mobile terminal attributes
+    const edCss = buildEditorialRecipeCss();
+    expect(edCss).toContain('@media (max-width: 480px)');
+    expect(edCss).toContain('[data-ff-terminal="miniprogram"]');
+    expect(edCss).toContain('--ff-editorial-h1-size: var(--ff-text-h1, 20px)');
+  });
 });

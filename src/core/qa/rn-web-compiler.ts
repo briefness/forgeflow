@@ -387,7 +387,7 @@ export function compileExpoRnWorkspaceToHtml(
   ${twinScript}
   <style>
     * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; background: ${rootBg}; color: ${rootText}; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; max-width: 430px; margin-inline: auto; -webkit-font-smoothing: antialiased; }
+    html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; background: ${rootBg}; color: ${rootText}; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; font-size: 14px; line-height: 1.45; max-width: 393px; margin-inline: auto; -webkit-font-smoothing: antialiased; }
     #rn-root { height: 100dvh; max-height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
     #rn-root div, #rn-root span, #rn-root button { min-width: 0; overflow-wrap: anywhere; }
     #rn-root button { padding: 0; margin: 0; border: 0; background: transparent; color: inherit; text-align: left; max-width: 100%; user-select: none; -webkit-tap-highlight-color: transparent; }

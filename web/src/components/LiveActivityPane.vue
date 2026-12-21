@@ -4,6 +4,7 @@ import type { StageId } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
 import { followNestedScrollToBottom, useStickyAutoScroll } from '../composables/useAutoScroll.js';
 import { parseActivityLog, summarizeParsedActivity, type FileChangeKind, type ParsedActivityLog } from '../lib/log-parser.js';
+import { t } from '../i18n/index.js';
 import LiveLogCheckList from './LiveLogCheckList.vue';
 
 export interface LiveLogSectionItem {
@@ -177,12 +178,12 @@ const isActivelyThinking = (parsed: ParsedActivityLog, isLatestRunning: boolean)
 
 function fileBadgeLabel(kind: FileChangeKind): string {
   switch (kind) {
-    case 'writing': return '编写中';
-    case 'created': return '新建';
-    case 'modified': return '修改';
-    case 'patched': return '补丁';
-    case 'read': return '读取';
-    case 'skipped': return '跳过';
+    case 'writing': return t('编写中', 'Writing');
+    case 'created': return t('新建', 'Created');
+    case 'modified': return t('修改', 'Modified');
+    case 'patched': return t('补丁', 'Patched');
+    case 'read': return t('读取', 'Read');
+    case 'skipped': return t('跳过', 'Skipped');
   }
 }
 
@@ -202,25 +203,25 @@ function fileBadgeClass(kind: FileChangeKind): string {
   <div class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
     <div class="shrink-0 h-10 px-4 ff-hairline-b flex items-center justify-between gap-2 text-xs">
       <div class="flex items-center gap-2 min-w-0 text-[var(--text-muted)]">
-        <span class="font-medium text-[var(--text-primary)]">AI 思考与执行动态</span>
-        <span class="tabular-nums text-[11px]">{{ filteredSections.length }}<template v-if="filteredSections.length !== sections.length">/{{ sections.length }}</template> 步</span>
+        <span class="font-medium text-[var(--text-primary)]">{{ t('AI 思考与执行动态', 'AI Thinking & Execution Feed') }}</span>
+        <span class="tabular-nums text-[11px]">{{ filteredSections.length }}<template v-if="filteredSections.length !== sections.length">/{{ sections.length }}</template> {{ t('步', 'steps') }}</span>
       </div>
       <div class="flex items-center gap-1 shrink-0">
-        <div class="inline-flex items-center rounded-md p-0.5 bg-black/[0.04] dark:bg-white/[0.06] mr-1" role="tablist" aria-label="日志视图切换">
-          <button type="button" role="tab" :aria-selected="viewMode === 'structured'" class="h-6 px-2 rounded text-[11px] transition-colors cursor-pointer" :class="viewMode === 'structured' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="viewMode = 'structured'">过程视图</button>
-          <button type="button" role="tab" :aria-selected="viewMode === 'raw'" class="h-6 px-2 rounded text-[11px] transition-colors cursor-pointer" :class="viewMode === 'raw' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="viewMode = 'raw'">原始日志</button>
+        <div class="inline-flex items-center rounded-md p-0.5 bg-black/[0.04] dark:bg-white/[0.06] mr-1" role="tablist" :aria-label="t('日志视图切换', 'Log view toggle')">
+          <button type="button" role="tab" :aria-selected="viewMode === 'structured'" class="h-6 px-2 rounded text-[11px] transition-colors cursor-pointer" :class="viewMode === 'structured' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="viewMode = 'structured'">{{ t('过程视图', 'Structured') }}</button>
+          <button type="button" role="tab" :aria-selected="viewMode === 'raw'" class="h-6 px-2 rounded text-[11px] transition-colors cursor-pointer" :class="viewMode === 'raw' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="viewMode = 'raw'">{{ t('原始日志', 'Raw') }}</button>
         </div>
-        <button v-if="filteredSections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="expandedIds = new Set(sections.map((s) => s.id))">展开全部</button>
-        <button v-if="filteredSections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="collapseAll">收起</button>
-        <button type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="emit('openAudit')">完整审计 →</button>
-        <a v-if="runId" :href="api.getLogsDownloadUrl(runId)" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">下载 .log</a>
-        <button v-if="sections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="emit('clearLogs')">清屏</button>
+        <button v-if="filteredSections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="expandedIds = new Set(sections.map((s) => s.id))">{{ t('展开全部', 'Expand All') }}</button>
+        <button v-if="filteredSections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="collapseAll">{{ t('收起', 'Collapse') }}</button>
+        <button type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="emit('openAudit')">{{ t('完整审计 →', 'Full Audit →') }}</button>
+        <a v-if="runId" :href="api.getLogsDownloadUrl(runId)" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] ff-btn-ghost">{{ t('下载 .log', 'Export .log') }}</a>
+        <button v-if="sections.length > 0" type="button" class="h-7 px-2 rounded-md text-[11px] ff-btn-ghost cursor-pointer" @click="emit('clearLogs')">{{ t('清屏', 'Clear') }}</button>
       </div>
     </div>
 
     <!-- Stage & Issue Quick Filters -->
     <div v-if="sections.length > 1" class="shrink-0 px-4 py-2 ff-hairline-b flex items-center gap-1.5 overflow-x-auto scroller-x text-[11px]">
-      <button type="button" class="h-6 px-2.5 rounded-full shrink-0 transition-colors cursor-pointer tabular-nums" :class="!onlyIssues && localStageFilter === 'ALL' ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] font-medium' : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="setStageFilter('ALL')">全部 ({{ sections.length }})</button>
+      <button type="button" class="h-6 px-2.5 rounded-full shrink-0 transition-colors cursor-pointer tabular-nums" :class="!onlyIssues && localStageFilter === 'ALL' ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] font-medium' : 'surface-subtle text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="setStageFilter('ALL')">{{ t('全部', 'All') }} ({{ sections.length }})</button>
       <button
         v-for="chip in stageChips"
         :key="chip.stageId"
@@ -239,13 +240,13 @@ function fileBadgeClass(kind: FileChangeKind): string {
         class="h-6 px-2.5 rounded-full shrink-0 inline-flex items-center gap-1.5 transition-colors cursor-pointer tabular-nums"
         :class="onlyIssues ? 'bg-rose-600 text-white font-medium' : 'bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/18'"
         @click="onlyIssues = !onlyIssues"
-      >仅看异常 / 自愈 ({{ issueCount }})</button>
+      >{{ t('仅看异常 / 自愈', 'Issues & Heals') }} ({{ issueCount }})</button>
     </div>
 
     <div class="relative flex-1 min-h-0 flex flex-col overflow-hidden">
       <div ref="feedScrollRef" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5">
         <div v-if="!filteredSections.length" class="max-w-2xl mx-auto py-16 text-center text-xs text-[var(--text-muted)]">
-          {{ sections.length ? '当前筛选条件下没有匹配的步骤记录。' : '暂无执行记录。启动流水线或提交增量迭代后，AI 思考过程、文件修改记录与自动化校验结果将按步骤实时呈现在此。' }}
+          {{ sections.length ? t('当前筛选条件下没有匹配的步骤记录。', 'No steps match the current filter.') : t('暂无执行记录。启动流水线或提交增量迭代后，AI 思考过程、文件修改记录与自动化校验结果将按步骤实时呈现在此。', 'No execution logs yet. Start a run to stream AI reasoning, file edits, and verification results step by step.') }}
         </div>
         <div v-else class="max-w-4xl mx-auto space-y-3">
           <article v-for="({ sec, parsed, isLatestRunning, changedCount, failedChecksCount }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
@@ -255,10 +256,10 @@ function fileBadgeClass(kind: FileChangeKind): string {
                   <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isLatestRunning ? 'bg-blue-500 animate-pulse' : (failedChecksCount > 0 || sec.stream === 'stderr') ? 'bg-rose-500' : 'bg-emerald-500'"></span>
                   <span class="font-mono text-[11px] text-[var(--text-muted)]">{{ formatStageLabel(sec.stageId) }}</span>
                   <span class="font-medium text-[var(--text-primary)]">{{ formatSourceLabel(sec.source) }}</span>
-                  <span v-if="changedCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ changedCount }} 个文件变更</span>
-                  <span v-if="failedChecksCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-rose-500/12 text-rose-700 dark:text-rose-300 tabular-nums">{{ failedChecksCount }} 项未通过</span>
-                  <span v-else-if="parsed.checks.length > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ parsed.checks.length }}/{{ parsed.checks.length }} 通过</span>
-                  <span v-if="isLatestRunning" class="text-[11px] text-blue-600 dark:text-blue-400 tabular-nums">运行中 · {{ liveElapsedLabel }}</span>
+                  <span v-if="changedCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ changedCount }} {{ t('个文件变更', 'files changed') }}</span>
+                  <span v-if="failedChecksCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-rose-500/12 text-rose-700 dark:text-rose-300 tabular-nums">{{ failedChecksCount }} {{ t('项未通过', 'failed') }}</span>
+                  <span v-else-if="parsed.checks.length > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ parsed.checks.length }}/{{ parsed.checks.length }} {{ t('通过', 'passed') }}</span>
+                  <span v-if="isLatestRunning" class="text-[11px] text-blue-600 dark:text-blue-400 tabular-nums">{{ t('运行中', 'Running') }} · {{ liveElapsedLabel }}</span>
                 </div>
                 <div v-if="!isExpanded(sec.id)" class="text-[12px] text-[var(--text-muted)] truncate pl-3.5">{{ summarizeParsedActivity(parsed, isLatestRunning) }}</div>
               </div>
@@ -275,8 +276,8 @@ function fileBadgeClass(kind: FileChangeKind): string {
                   <span v-if="parsed.engineMeta" class="text-[11px] text-[var(--text-muted)]">{{ parsed.engineMeta }}</span>
                 </div>
                 <div v-if="parsed.command" class="font-mono text-[11px] px-2.5 py-1 rounded-md bg-black/[0.035] dark:bg-white/[0.05] text-[var(--text-muted)] truncate" :title="parsed.command">$ {{ parsed.command }}</div>
-                <div v-if="parsed.summary" class="rounded-lg px-2.5 py-1.5 bg-emerald-500/[0.07] border border-emerald-500/15 text-[12px] text-emerald-800 dark:text-emerald-200 leading-relaxed"><span class="font-medium">方案结论：</span>{{ parsed.summary }}</div>
-                <div v-if="parsed.rootCause" class="rounded-lg px-2.5 py-1.5 bg-amber-500/[0.08] border border-amber-500/20 text-[12px] text-amber-800 dark:text-amber-200 leading-relaxed"><span class="font-medium">根因定位：</span>{{ parsed.rootCause }}</div>
+                <div v-if="parsed.summary" class="rounded-lg px-2.5 py-1.5 bg-emerald-500/[0.07] border border-emerald-500/15 text-[12px] text-emerald-800 dark:text-emerald-200 leading-relaxed"><span class="font-medium">{{ t('方案结论：', 'Summary: ') }}</span>{{ parsed.summary }}</div>
+                <div v-if="parsed.rootCause" class="rounded-lg px-2.5 py-1.5 bg-amber-500/[0.08] border border-amber-500/20 text-[12px] text-amber-800 dark:text-amber-200 leading-relaxed"><span class="font-medium">{{ t('根因定位：', 'Root Cause: ') }}</span>{{ parsed.rootCause }}</div>
               </div>
 
               <ul v-if="parsed.milestones.length" class="space-y-1 text-[12px]">
@@ -284,9 +285,9 @@ function fileBadgeClass(kind: FileChangeKind): string {
               </ul>
 
               <div v-if="parsed.fileChanges.length" class="space-y-1.5">
-                <div class="text-[11px] font-medium text-[var(--text-muted)] flex items-center justify-between"><span>文件读写与修改过程</span><span class="tabular-nums">{{ parsed.fileChanges.length }} 项</span></div>
+                <div class="text-[11px] font-medium text-[var(--text-muted)] flex items-center justify-between"><span>{{ t('文件读写与修改过程', 'File Activity & Diffs') }}</span><span class="tabular-nums">{{ parsed.fileChanges.length }} {{ t('项', 'items') }}</span></div>
                 <div class="rounded-lg border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
-                  <button v-for="f in parsed.fileChanges" :key="f.path" type="button" class="group w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-black/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" :title="`点击在「预览与源码」中查看 ${f.path}`" @click="emit('openFile', f.path)">
+                  <button v-for="f in parsed.fileChanges" :key="f.path" type="button" class="group w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-black/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" :title="t(`点击在「预览与源码」中查看 ${f.path}`, `Open ${f.path} in Preview & Code`)" @click="emit('openFile', f.path)">
                     <div class="flex items-center gap-2 min-w-0">
                       <span class="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-medium" :class="fileBadgeClass(f.kind)"><span v-if="f.kind === 'writing'" class="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse"></span>{{ fileBadgeLabel(f.kind) }}</span>
                       <span class="font-mono text-[11.5px] text-[var(--text-primary)] truncate">{{ f.path }}</span>
@@ -294,7 +295,7 @@ function fileBadgeClass(kind: FileChangeKind): string {
                     <div class="flex items-center gap-2 shrink-0 text-[11px] tabular-nums">
                       <span v-if="f.added !== undefined && f.removed !== undefined" class="inline-flex items-center gap-1 font-mono"><span class="text-emerald-600 dark:text-emerald-400">+{{ f.added }}</span><span class="text-rose-600 dark:text-rose-400">-{{ f.removed }}</span></span>
                       <span v-else-if="f.detail" class="text-[var(--text-muted)] max-w-[200px] truncate">{{ f.detail }}</span>
-                      <span class="text-[10.5px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity">查看 →</span>
+                      <span class="text-[10.5px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity">{{ t('查看 →', 'Open →') }}</span>
                     </div>
                   </button>
                 </div>
@@ -306,13 +307,13 @@ function fileBadgeClass(kind: FileChangeKind): string {
                 <button type="button" class="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer" :aria-expanded="isThoughtsExpanded(sec.id)" @click="toggleThoughts(sec.id)">
                   <div class="flex items-center gap-2 min-w-0 flex-1">
                     <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'bg-blue-500 animate-pulse' : 'bg-[var(--text-muted)]/45'"></span>
-                    <span class="text-[11.5px] shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'">{{ isActivelyThinking(parsed, isLatestRunning) ? '思考中' : '已思考' }}</span>
+                    <span class="text-[11.5px] shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'">{{ isActivelyThinking(parsed, isLatestRunning) ? t('思考中', 'Thinking') : t('已思考', 'Thought') }}</span>
                     <Transition v-if="!isThoughtsExpanded(sec.id) && isActivelyThinking(parsed, isLatestRunning)" name="ff-ticker" mode="out-in">
                       <span :key="parsed.thoughts[parsed.thoughts.length - 1]" class="text-[11.5px] text-[var(--text-muted)] truncate min-w-0 flex-1">{{ parsed.thoughts[parsed.thoughts.length - 1] }}</span>
                     </Transition>
-                    <span v-else-if="!isThoughtsExpanded(sec.id)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ parsed.thoughts.length }} 步推演</span>
+                    <span v-else-if="!isThoughtsExpanded(sec.id)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ parsed.thoughts.length }} {{ t('步推演', 'steps') }}</span>
                   </div>
-                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id) ? '收起 ▴' : isActivelyThinking(parsed, isLatestRunning) ? `${parsed.thoughts.length} ▾` : '查看 ▾' }}</span>
+                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id) ? t('收起 ▴', 'Hide ▴') : isActivelyThinking(parsed, isLatestRunning) ? `${parsed.thoughts.length} ▾` : t('查看 ▾', 'Show ▾') }}</span>
                 </button>
                 <ol v-if="isThoughtsExpanded(sec.id)" data-ff-auto-box class="px-3 pb-2.5 pt-0.5 space-y-1.5 max-h-[260px] overflow-y-auto scroller">
                   <li v-for="(thought, tIdx) in parsed.thoughts" :key="tIdx" class="pl-3 border-l-2 border-blue-500/25 text-[12px] leading-relaxed text-[var(--text-primary)]/80 break-words">{{ thought }}</li>
@@ -345,7 +346,7 @@ function fileBadgeClass(kind: FileChangeKind): string {
         <div v-if="!autoFollowPinned && filteredSections.length > 0" class="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center z-20 px-4">
           <button type="button" class="pointer-events-auto inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-[11.5px] font-medium surface-card shadow-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.08] ff-press cursor-pointer" @click="handleJumpToLatest">
             <span v-if="hasUnread || canCancel" class="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse shrink-0"></span>
-            <span>{{ hasUnread ? '有新动态 · 回到最新' : '回到最新' }}</span>
+            <span>{{ hasUnread ? t('有新动态 · 回到最新', 'New activity · Jump to latest') : t('回到最新', 'Jump to latest') }}</span>
             <span aria-hidden="true" class="text-[11px] opacity-75">↓</span>
           </button>
         </div>

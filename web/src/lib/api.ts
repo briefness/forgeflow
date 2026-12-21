@@ -15,6 +15,8 @@ import type { FeatureFlagRecord } from '../../../src/core/release-policy.js';
 import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
 import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
 
+import { t } from '../i18n/index.js';
+
 export interface MobileTestTargetMeta { id: MobileTestTarget; label: string; description: string; needsEndpoint: boolean; endpointPlaceholder?: string; }
 export interface DeployTargetMeta { id: DeployTarget; label: string; description: string; needsEndpoint: boolean; endpointPlaceholder?: string; }
 
@@ -74,7 +76,7 @@ const withQs = (base: string, entries: Record<string, string | number | boolean 
 };
 
 async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('当前处于离线断网状态，请恢复网络连接后重试');
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error(t('当前处于离线断网状态，请恢复网络连接后重试', 'You are offline. Reconnect and try again.'));
   const timeoutMs = init?.timeoutMs ?? 15_000;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
@@ -86,15 +88,15 @@ async function request<T>(path: string, init?: RequestInit & { timeoutMs?: numbe
       headers: { 'content-type': 'application/json', 'x-forgeflow-request': '1', ...(init?.headers ?? {}) },
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'TimeoutError') throw new Error(`网络请求超时（>${Math.round(timeoutMs / 1000)}s），弱网环境下请稍后重试`, { cause: err });
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('网络连接已中断，请检查网络后重试', { cause: err });
-    throw new Error(err instanceof Error ? `网络异常：${err.message}` : '网络请求失败，请检查服务连接', { cause: err });
+    if (err instanceof DOMException && err.name === 'TimeoutError') throw new Error(t(`网络请求超时（>${Math.round(timeoutMs / 1000)}s），弱网环境下请稍后重试`, `Request timed out (>${Math.round(timeoutMs / 1000)}s). Please retry.`), { cause: err });
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error(t('网络连接已中断，请检查网络后重试', 'Network connection lost. Please check your connection and retry.'), { cause: err });
+    throw new Error(err instanceof Error ? t(`网络异常：${err.message}`, `Network error: ${err.message}`) : t('网络请求失败，请检查服务连接', 'Network request failed. Please check server connectivity.'), { cause: err });
   }
 
   let data: (T & { error?: string }) | null = null;
   try { data = (await res.json()) as T & { error?: string }; }
-  catch { if (!res.ok) throw new Error(`服务响应异常 (${res.status})`); return {} as T; }
-  if (!res.ok) throw new Error(data.error ?? `请求失败 (${res.status})`);
+  catch { if (!res.ok) throw new Error(t(`服务响应异常 (${res.status})`, `Unexpected server response (${res.status})`)); return {} as T; }
+  if (!res.ok) throw new Error(data.error ?? t(`请求失败 (${res.status})`, `Request failed (${res.status})`));
   return data;
 }
 
@@ -172,11 +174,11 @@ export const api = {
   projectDesignArtifactUrl: (projectId: string, kind: DesignKind, opts?: { rev?: string | number | null; download?: boolean; raw?: boolean; capture?: boolean; mobile?: boolean }) =>
     withQs(`/api/projects/${enc(projectId)}/design/artifacts/${enc(kind)}`, { v: opts?.rev, download: opts?.download, raw: opts?.raw, capture: opts?.capture, mobile: opts?.mobile }),
   fetchProjectDesignArtifactText: (projectId: string, kind: DesignKind, opts?: { raw?: boolean; capture?: boolean }) =>
-    fetchText(api.projectDesignArtifactUrl(projectId, kind, { raw: opts?.raw, capture: opts?.capture, rev: Date.now() }), '读取设计稿产物失败'),
+    fetchText(api.projectDesignArtifactUrl(projectId, kind, { raw: opts?.raw, capture: opts?.capture, rev: Date.now() }), t('读取设计稿产物失败', 'Failed to read design artifact')),
   projectFigmaSceneUrl: (projectId: string, opts?: { download?: boolean; mobile?: boolean; force?: boolean; rev?: string | number | null }) =>
     withQs(`/api/projects/${enc(projectId)}/design/figma-scene`, { download: opts?.download, mobile: opts?.mobile, force: opts?.force, v: opts?.rev }),
   fetchProjectFigmaSceneText: (projectId: string, opts?: { mobile?: boolean; force?: boolean }) =>
-    fetchText(api.projectFigmaSceneUrl(projectId, { mobile: opts?.mobile, force: opts?.force, rev: Date.now() }), '捕获 1:1 Figma 场景包失败'),
+    fetchText(api.projectFigmaSceneUrl(projectId, { mobile: opts?.mobile, force: opts?.force, rev: Date.now() }), t('捕获 1:1 Figma 场景包失败', 'Failed to capture 1:1 Figma scene bundle')),
   importFigmaUrl: (projectId: string, p: { figmaUrl: string; accessToken: string }) =>
     post<ProjectDesignResp<DesignSpec>>(`/api/projects/${enc(projectId)}/design/figma-import-url`, p, 45_000),
   figmaPluginDownloadUrl: () => '/api/figma-plugin/download',
@@ -188,7 +190,7 @@ export const api = {
     withQs(`/api/runs/${enc(runId)}/design-figma.svg`, { direction: opts?.directionId, v: opts?.rev, download: opts?.download }),
   designFigmaTokensUrl: (runId: string, download = true) => withQs(`/api/runs/${enc(runId)}/design-tokens.figma.json`, { download }),
   fetchDesignFigmaSvgText: (runId: string, directionId?: string | null) =>
-    fetchText(api.designFigmaSvgUrl(runId, { directionId, rev: Date.now() }), '导出 Figma SVG 失败'),
+    fetchText(api.designFigmaSvgUrl(runId, { directionId, rev: Date.now() }), t('导出 Figma SVG 失败', 'Failed to export Figma SVG')),
   selectDesignDirection: (runId: string, p: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }) =>
     post<{ designSpec: DesignSpec }>(`/api/runs/${enc(runId)}/design-direction`, p),
   designRefUrl: (runId: string, filename: string) => `/api/runs/${enc(runId)}/design-refs/${enc(filename)}`,

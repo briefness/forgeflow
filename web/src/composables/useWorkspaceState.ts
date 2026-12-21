@@ -6,6 +6,8 @@ import type {
 import { resolveFrameworkPlan } from '../../../src/core/profiles/framework-catalog.js';
 import { getTerminalProfileSpec, isMobileLikeTerminal, type TerminalFormFactor } from '../../../src/core/profiles/terminal-standards.js';
 import { api, type AuthStatePayload, type MetaPayload } from '../lib/api.js';
+import { locale, t, toggleLocale } from '../i18n/index.js';
+import { translateRunnerName, translateStageMeta, translateTerminalBadge } from '../i18n/meta-translations.js';
 import { pickPreferredInitialWorkspaceFile } from '../lib/file-tree.js';
 import { parseMarkdownBlocks } from '../lib/markdown.js';
 import { isTransientRetryChunk, parseActivityLog, summarizeParsedActivity } from '../lib/log-parser.js';
@@ -44,12 +46,12 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   const liveClockMs = ref(Date.now());
 
   const confirmDialogState = ref<{ open: boolean; title: string; message: string; confirmLabel: string; danger: boolean; resolve: ((ok: boolean) => void) | null }>({
-    open: false, title: '', message: '', confirmLabel: '确认', danger: true, resolve: null,
+    open: false, title: '', message: '', confirmLabel: '', danger: true, resolve: null,
   });
 
   const storedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('ff-theme') : null;
   const themePreference = ref<ThemePreference>(storedTheme === 'dark' || storedTheme === 'light' || storedTheme === 'system' ? storedTheme : 'system');
-  const themeLabel = computed(() => themePreference.value === 'dark' ? '暗黑' : themePreference.value === 'light' ? '浅色' : '跟随系统');
+  const themeLabel = computed(() => themePreference.value === 'dark' ? t('暗黑', 'Dark') : themePreference.value === 'light' ? t('浅色', 'Light') : t('跟随系统', 'System'));
 
   let unsubscribeSse: (() => void) | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -86,8 +88,9 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   const isAppCodeBuiltForPreview = computed(() => Boolean(runDetail.value && (runDetail.value.run.iterationNo > 1 || runDetail.value.stages.some((s) => s.stageId === 'S4_BUILD_HEAL' && s.status === 'completed'))));
   const currentRunningStageLabel = computed(() => {
     const sid = runDetail.value?.run.currentStage;
-    if (!sid) return '队列调度中';
-    const m = meta.value?.stages.find((s) => s.id === sid);
+    if (!sid) return t('队列调度中', 'Queued');
+    const raw = meta.value?.stages.find((s) => s.id === sid);
+    const m = raw ? translateStageMeta(raw) : null;
     return m ? `S${m.order} · ${m.label}` : sid;
   });
   const isMarkdownFile = computed(() => Boolean(selectedFilePath.value?.toLowerCase().endsWith('.md')));
@@ -138,29 +141,35 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     }
     const ev = runDetail.value.events.at(-1)?.message?.trim();
     if (ev) return ev.length > 150 ? `${ev.slice(0, 150)}…` : ev;
-    return runDetail.value.run.status === 'queued' ? '已在调度队列就绪，即将分配沙箱执行...' : 'AI 引擎与沙箱流水线正在执行当前阶段...';
+    return runDetail.value.run.status === 'queued'
+      ? t('已在调度队列就绪，即将分配沙箱执行...', 'Queued and waiting for sandbox worker...')
+      : t('AI 引擎与沙箱流水线正在执行当前阶段...', 'AI engine and sandbox are executing current stage...');
   });
 
   const primaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => {
     const qScore = runDetail.value?.verificationReport?.overallScore ?? runDetail.value?.qualityScorecard?.overallScore;
     return [
-      ...(pendingGate.value && canWrite.value ? [{ id: 'gate' as const, label: '审阅放行', accent: 'gate' as const }] : []),
-      { id: 'files', label: '预览与源码', count: runDetail.value?.workspaceFiles.length ?? 0 },
-      { id: 'quality', label: '质量验收', count: qScore !== undefined ? `${qScore}` : undefined },
-      { id: 'logs', label: '实时日志', count: mergedLogSections.value.length || undefined },
+      ...(pendingGate.value && canWrite.value ? [{ id: 'gate' as const, label: t('审阅放行', 'Review Gate'), accent: 'gate' as const }] : []),
+      { id: 'files', label: t('预览与源码', 'Preview & Code'), count: runDetail.value?.workspaceFiles.length ?? 0 },
+      { id: 'quality', label: t('质量验收', 'Quality QA'), count: qScore !== undefined ? `${qScore}` : undefined },
+      { id: 'logs', label: t('实时日志', 'Live Logs'), count: mergedLogSections.value.length || undefined },
     ];
   });
 
   const secondaryWorkspaceTabs = computed<WorkspaceTabItem[]>(() => [
-    { id: 'ops', label: '上线运维与回滚', count: openIncidentCount.value > 0 ? openIncidentCount.value : undefined },
-    { id: 'repairs', label: '自愈修复轨迹', count: runDetail.value?.repairs.length ?? 0 },
-    { id: 'audit', label: '留痕与时间轴回放', count: runDetail.value?.events.length ?? 0 },
-    { id: 'secrets', label: '隔离环境变量与密钥', count: runDetail.value?.secretKeys.length ?? 0 },
-    { id: 'profiles', label: '技术栈模板规范', count: meta.value?.profiles.length ?? 0 },
+    { id: 'ops', label: t('上线运维与回滚', 'Ops & Rollback'), count: openIncidentCount.value > 0 ? openIncidentCount.value : undefined },
+    { id: 'repairs', label: t('自愈修复轨迹', 'Self-Heal History'), count: runDetail.value?.repairs.length ?? 0 },
+    { id: 'audit', label: t('留痕与时间轴回放', 'Audit & Replay'), count: runDetail.value?.events.length ?? 0 },
+    { id: 'secrets', label: t('隔离环境变量与密钥', 'Env & Secrets'), count: runDetail.value?.secretKeys.length ?? 0 },
+    { id: 'profiles', label: t('技术栈模板规范', 'Stack Profiles'), count: meta.value?.profiles.length ?? 0 },
   ]);
   const activeSecondaryTab = computed(() => secondaryWorkspaceTabs.value.find((t) => t.id === activeTab.value) ?? null);
 
-  const formatLogStageLabel = (sid: StageId) => { const f = meta.value?.stages.find((s) => s.id === sid); return f ? `S${f.order} ${f.label}` : sid; };
+  const formatLogStageLabel = (sid: StageId) => {
+    const raw = meta.value?.stages.find((s) => s.id === sid);
+    const f = raw ? translateStageMeta(raw) : null;
+    return f ? `S${f.order} ${f.label}` : sid;
+  };
   const formatSectionElapsed = (iso?: string | null) => {
     if (!iso) return '1s';
     const sec = Math.max(1, Math.floor((liveClockMs.value - new Date(iso).getTime()) / 1000));
@@ -182,7 +191,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
 
   function requestConfirm(opts: { title: string; message: string; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
     return new Promise((resolve) => {
-      confirmDialogState.value = { open: true, title: opts.title, message: opts.message, confirmLabel: opts.confirmLabel ?? '确认', danger: opts.danger ?? true, resolve };
+      confirmDialogState.value = { open: true, title: opts.title, message: opts.message, confirmLabel: opts.confirmLabel ?? t('确认', 'Confirm'), danger: opts.danger ?? true, resolve };
     });
   }
   function settleConfirmDialog(accepted: boolean) {
@@ -205,7 +214,11 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     const order: ThemePreference[] = ['system', 'dark', 'light'];
     const next = order[(order.indexOf(themePreference.value) + 1) % 3]!;
     applyThemePreference(next);
-    showToast(`外观已切换为「${next === 'dark' ? '暗黑' : next === 'light' ? '浅色' : '跟随系统'}」模式`);
+    showToast(t(`外观已切换为「${next === 'dark' ? '暗黑' : next === 'light' ? '浅色' : '跟随系统'}」模式`, `Theme switched to ${next === 'dark' ? 'Dark' : next === 'light' ? 'Light' : 'System'}`));
+  }
+  function cycleLocale() {
+    const next = toggleLocale();
+    showToast(next === 'en' ? 'Switched to English' : '已切换为中文');
   }
 
   async function bootApp() {
@@ -262,7 +275,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       refreshTimer = setTimeout(() => void refreshProjectsAndRun({ reloadFile, silentFile: true }), 160);
     }, (connected, reconnected) => {
       sseConnected.value = connected; sseDisconnected.value = !connected;
-      if (reconnected) { showToast('实时连接已恢复，已自动同步最新流水线状态'); void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true }); }
+      if (reconnected) { showToast(t('实时连接已恢复，已自动同步最新流水线状态', 'Live stream reconnected — pipeline state synced')); void refreshProjectsAndRun({ reloadLogs: true, reloadFile: true, silentFile: true }); }
     });
     sseConnected.value = true;
   }
@@ -270,7 +283,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   async function handleTeamLogin(payload: { username: string; password: string }) {
     loginError.value = null;
     try { await api.login(payload.username, payload.password); await bootApp(); }
-    catch (err) { loginError.value = err instanceof Error ? err.message : '登录失败'; }
+    catch (err) { loginError.value = err instanceof Error ? err.message : t('登录失败', 'Sign-in failed'); }
   }
 
   async function refreshSidebarOnly() {
@@ -332,7 +345,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     selectedFilePath.value = relPath;
     if (!options?.silent) fileLoading.value = true;
     try { fileContent.value = (await api.getWorkspaceFile(runId, relPath)).content; loadedFileRunKey = `${runId}::${relPath}`; }
-    catch (err) { fileContent.value = err instanceof Error ? err.message : '读取失败'; }
+    catch (err) { fileContent.value = err instanceof Error ? err.message : t('读取失败', 'Failed to load file'); }
     finally { fileLoading.value = false; }
   }
 
@@ -352,7 +365,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       try {
         await api.updateProject(proj.id, { runnerId: savedId });
         await refreshProjectsAndRun();
-        showToast(`已将当前项目引擎切换为「${savedMeta!.name}」，点击「断点续跑 / 重试续跑」即可使用`);
+        showToast(t(`已将当前项目引擎切换为「${savedMeta!.name}」，点击「断点续跑 / 重试续跑」即可使用`, `Switched active engine to ${translateRunnerName(savedMeta!)}. Click Resume to run.`));
       } catch { /* keep manual switch fallback */ }
     }
   }
@@ -371,40 +384,47 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     selectedProjectId.value = created.project.id;
     selectedRunId.value = run?.id ?? created.project.latestRunId;
     if (base.autoStart !== false && base.runnerId && base.runnerId !== 'builtin-sandbox') activeTab.value = 'logs';
-    return `项目「${created.project.name}」已创建并进入调度队列`;
-  }, '创建失败', submitting);
+    return t(`项目「${created.project.name}」已创建并进入调度队列`, `Project "${created.project.name}" created and queued`);
+  }, t('创建失败', 'Failed to create project'), submitting);
 
   const handleStartIteration = (changeText: string, onStarted?: () => void) => selectedProject.value && runBusyAction(async () => {
     const { run } = await api.startRun(selectedProject.value!.id, changeText.trim() || undefined);
     onStarted?.();
     await refreshSidebarOnly(); selectedRunId.value = run.id;
-    return changeText.trim() ? `已启动迭代 v${run.iterationNo}（增量变更）` : `已启动第 v${run.iterationNo} 轮全量运行`;
-  }, '启动失败');
+    return changeText.trim()
+      ? t(`已启动迭代 v${run.iterationNo}（增量变更）`, `Started iteration v${run.iterationNo} (incremental change)`)
+      : t(`已启动第 v${run.iterationNo} 轮全量运行`, `Started full run v${run.iterationNo}`);
+  }, t('启动失败', 'Failed to start run'));
 
-  const handleResumeRun = () => runDetail.value && runBusyAction(async () => { await api.resumeRun(runDetail.value!.run.id); await refreshProjectsAndRun(); return `已从断点 ${runDetail.value!.run.currentStage} 恢复运行`; }, '续跑失败');
-  const handleCancelRun = () => runDetail.value && runBusyAction(async () => { await api.cancelRun(runDetail.value!.run.id, '用户在控制台手动中止'); await refreshProjectsAndRun(); return '已中止当前运行'; }, '中止失败');
+  const handleResumeRun = () => runDetail.value && runBusyAction(async () => { await api.resumeRun(runDetail.value!.run.id); await refreshProjectsAndRun(); return t(`已从断点 ${runDetail.value!.run.currentStage} 恢复运行`, `Resumed from ${runDetail.value!.run.currentStage}`); }, t('续跑失败', 'Failed to resume run'));
+  const handleCancelRun = () => runDetail.value && runBusyAction(async () => { await api.cancelRun(runDetail.value!.run.id, t('用户在控制台手动中止', 'Cancelled by user from console')); await refreshProjectsAndRun(); return t('已中止当前运行', 'Run cancelled'); }, t('中止失败', 'Failed to cancel run'));
   const handleSwitchRunnerAndResume = (targetId: string) => selectedProject.value && runDetail.value && runBusyAction(async () => {
     await api.updateProject(selectedProject.value!.id, { runnerId: targetId });
     await api.resumeRun(runDetail.value!.run.id);
     if (targetId !== 'builtin-sandbox') activeTab.value = 'logs';
     await refreshProjectsAndRun();
-    return `已切换至「${meta.value?.runners.find((r) => r.id === targetId)?.name ?? targetId}」并从 ${runDetail.value!.run.currentStage} 恢复执行`;
-  }, '切换引擎续跑失败');
+    const r = meta.value?.runners.find((x) => x.id === targetId);
+    return t(`已切换至「${r?.name ?? targetId}」并从 ${runDetail.value!.run.currentStage} 恢复执行`, `Switched to ${r ? translateRunnerName(r) : targetId} and resumed from ${runDetail.value!.run.currentStage}`);
+  }, t('切换引擎续跑失败', 'Failed to switch engine and resume'));
 
   const handleResolveGate = (gateId: string, action: GateAction, note: string) => runBusyAction(async () => {
     await api.resolveGate(gateId, action, note); await refreshProjectsAndRun();
-    return action === 'approve' ? '已放行，流水线继续推进' : action === 'changes_requested' ? '已写入修订批注并回退重跑' : '已终止当前运行';
-  }, '审批失败', gateBusy);
+    return action === 'approve'
+      ? t('已放行，流水线继续推进', 'Approved — pipeline continuing')
+      : action === 'changes_requested'
+        ? t('已写入修订批注并回退重跑', 'Revision notes saved — re-running stage')
+        : t('已终止当前运行', 'Run terminated');
+  }, t('审批失败', 'Failed to resolve gate'), gateBusy);
 
   const handleSaveSecret = (p: { key: string; value: string }) => selectedProject.value && p.key.trim() && runBusyAction(async () => {
     await api.saveSecret(selectedProject.value!.id, p.key, p.value);
     await refreshSelectedRun();
-    return '已安全写入 gitignored .env.local';
-  }, '写入密钥失败');
+    return t('已安全写入 gitignored .env.local', 'Saved securely to gitignored .env.local');
+  }, t('写入密钥失败', 'Failed to save secret'));
 
   async function handleDeleteSecret(key: string) {
-    if (!selectedProject.value || !(await requestConfirm({ title: '删除隔离密钥', message: `确认删除环境变量「${key}」？删除后下次构建与部署将不再生效。`, confirmLabel: '确认删除' }))) return;
-    await api.deleteSecret(selectedProject.value.id, key); await refreshSelectedRun(); showToast(`已删除环境变量 ${key}`);
+    if (!selectedProject.value || !(await requestConfirm({ title: t('删除隔离密钥', 'Delete Secret'), message: t(`确认删除环境变量「${key}」？删除后下次构建与部署将不再生效。`, `Delete environment variable "${key}"? It will no longer apply on subsequent builds.`), confirmLabel: t('确认删除', 'Delete') }))) return;
+    await api.deleteSecret(selectedProject.value.id, key); await refreshSelectedRun(); showToast(t(`已删除环境变量 ${key}`, `Deleted secret ${key}`));
   }
 
   const handleUpdateDesignComposition = (p: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }) =>
@@ -412,7 +432,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       const { designSpec } = await api.selectDesignDirection(runDetail.value!.run.id, p);
       runDetail.value = { ...runDetail.value!, designSpec, hasDesignPrototype: Boolean(designSpec.prototypeFile) };
       return designSpec.summary;
-    }, '更新设计组合失败', gateBusy);
+    }, t('更新设计组合失败', 'Failed to update design composition'), gateBusy);
 
   async function handleDesignStudioSaved(updated: { designMode: ProjectRecord['designMode']; designSpec: NonNullable<RunDetail['designSpec']>; hasDesignPrototype: boolean; designRefs: RunDetail['designRefs'] }) {
     if (runDetail.value) runDetail.value = { ...runDetail.value, designSpec: updated.designSpec, hasDesignPrototype: updated.hasDesignPrototype, designRefs: updated.designRefs };
@@ -429,43 +449,47 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     if (designImport) await api.updateProjectDesign(selectedProject.value!.id, designImport);
     onSaved?.(); await refreshProjectsAndRun();
     if (wasWaitingGate && runDetail.value && runDetail.value.run.status !== 'waiting_gate') {
-      return '项目运行策略已生效，已自动解除卡点并继续推进流水线';
+      return t('项目运行策略已生效，已自动解除卡点并继续推进流水线', 'Policy saved — gate cleared and pipeline resumed');
     }
-    return designImport ? '项目配置与设计稿基线已更新' : '项目运行策略已更新';
-  }, '保存配置失败', settingsSaving);
+    return designImport ? t('项目配置与设计稿基线已更新', 'Project settings & design baseline updated') : t('项目运行策略已更新', 'Project settings updated');
+  }, t('保存配置失败', 'Failed to save settings'), settingsSaving);
 
   const handleProbeProduction = () => selectedProject.value && runBusyAction(async () => {
     const { watchdogStatus: w } = await api.probeProduction(selectedProject.value!.id); await refreshProjectsAndRun();
-    return w.state === 'healthy' ? `线上探测健康 (${w.lastStatusCode} · ${w.lastLatencyMs}ms)` : `线上探测异常：${w.lastError ?? '请检查服务'}`;
-  }, '线上探测失败');
+    return w.state === 'healthy'
+      ? t(`线上探测健康 (${w.lastStatusCode} · ${w.lastLatencyMs}ms)`, `Production healthy (${w.lastStatusCode} · ${w.lastLatencyMs}ms)`)
+      : t(`线上探测异常：${w.lastError ?? '请检查服务'}`, `Production probe failed: ${w.lastError ?? 'Check service'}`);
+  }, t('线上探测失败', 'Probe failed'));
 
   async function handleInstantRollback(p: { targetTag?: string; reason?: string; incidentId?: string }) {
     if (!selectedProject.value || actionBusy.value) return;
-    if (!(await requestConfirm({ title: '确认紧急回滚', message: `将项目「${selectedProject.value.name}」立即回滚至 ${p.targetTag || '上一稳定版本'} 并触发生产重新部署？`, confirmLabel: '立即回滚' }))) return;
+    if (!(await requestConfirm({ title: t('确认紧急回滚', 'Confirm Emergency Rollback'), message: t(`将项目「${selectedProject.value.name}」立即回滚至 ${p.targetTag || '上一稳定版本'} 并触发生产重新部署？`, `Roll back "${selectedProject.value.name}" to ${p.targetTag || 'previous stable tag'} and trigger redeploy?`), confirmLabel: t('立即回滚', 'Rollback Now') }))) return;
     await runBusyAction(async () => {
       const res = await api.rollbackProject(selectedProject.value!.id, p); await refreshProjectsAndRun();
-      return `已秒级止损回滚至稳定版本 ${res.rolledBackTo}${res.redeployed ? '，并已触发线上重新部署' : ''}`;
-    }, '回滚失败');
+      return t(`已秒级止损回滚至稳定版本 ${res.rolledBackTo}${res.redeployed ? '，并已触发线上重新部署' : ''}`, `Rolled back to ${res.rolledBackTo}${res.redeployed ? ' and triggered redeploy' : ''}`);
+    }, t('回滚失败', 'Rollback failed'));
   }
 
   const handleReportIncident = (p: { title: string; errorDetail: string; severity: IncidentSeverity; autoRollback: boolean }) =>
     selectedProject.value && p.title.trim() && runBusyAction(async () => {
       const res = await api.reportIncident(selectedProject.value!.id, p); await refreshProjectsAndRun();
-      return res.rollbackTag ? `事故已建单并自动回滚止损至 ${res.rollbackTag}` : '线上事故已建单，可一键发起 AI 热修';
-    }, '上报事故失败');
-  const handleStartHotfix = (id: string) => runBusyAction(async () => { const res = await api.startHotfix(id); selectedRunId.value = res.run.id; await refreshProjectsAndRun(); return `已发起 AI 热修流水线 v${res.run.iterationNo}（含回归测试锁）`; }, '发起热修失败');
-  const handleResolveIncident = (id: string) => runBusyAction(async () => { await api.resolveIncident(id, '值班人员确认线上恢复'); await refreshProjectsAndRun(); return '事故已标记为闭环解决'; }, '关闭事故失败');
+      return res.rollbackTag
+        ? t(`事故已建单并自动回滚止损至 ${res.rollbackTag}`, `Incident logged and auto-rolled back to ${res.rollbackTag}`)
+        : t('线上事故已建单，可一键发起 AI 热修', 'Incident logged — ready for 1-click AI hotfix');
+    }, t('上报事故失败', 'Failed to report incident'));
+  const handleStartHotfix = (id: string) => runBusyAction(async () => { const res = await api.startHotfix(id); selectedRunId.value = res.run.id; await refreshProjectsAndRun(); return t(`已发起 AI 热修流水线 v${res.run.iterationNo}（含回归测试锁）`, `Started AI hotfix run v${res.run.iterationNo} (with regression lock)`); }, t('发起热修失败', 'Failed to start hotfix'));
+  const handleResolveIncident = (id: string) => runBusyAction(async () => { await api.resolveIncident(id, t('值班人员确认线上恢复', 'Resolved by on-call operator')); await refreshProjectsAndRun(); return t('事故已标记为闭环解决', 'Incident marked resolved'); }, t('关闭事故失败', 'Failed to resolve incident'));
   const handleStartPreview = (silent?: boolean | Event) => {
     const isSilent = silent === true;
     return runDetail.value && runBusyAction(async () => {
       const { preview } = await api.startPreview(runDetail.value!.run.id); await refreshSelectedRun();
       if (isMobileTerminalPreview.value) {
         if (!isSilent) virtualDeviceOpen.value = true;
-        return `内置虚拟真机已就绪：${activeTerminalSpec.value.shortBadge}`;
+        return t(`内置虚拟真机已就绪：${activeTerminalSpec.value.shortBadge}`, `Virtual device ready: ${translateTerminalBadge(activeTerminalSpec.value.shortBadge)}`);
       }
       if (!isSilent) window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
-      return `临时实时预览已就绪：${preview.previewUrl}`;
-    }, '启动预览失败', previewBusy);
+      return t(`临时实时预览已就绪：${preview.previewUrl}`, `Live preview ready: ${preview.previewUrl}`);
+    }, t('启动预览失败', 'Failed to start preview'), previewBusy);
   };
   const openVirtualDevicePreview = () => {
     if (!runDetail.value) return;
@@ -474,36 +498,36 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
       void handleStartPreview(true);
     }
   };
-  const handleStopPreview = () => runDetail.value && runBusyAction(async () => { await api.stopPreview(runDetail.value!.run.id); await refreshSelectedRun(); return '已回收临时预览进程'; }, '关闭预览失败', previewBusy);
+  const handleStopPreview = () => runDetail.value && runBusyAction(async () => { await api.stopPreview(runDetail.value!.run.id); await refreshSelectedRun(); return t('已回收临时预览进程', 'Preview server stopped'); }, t('关闭预览失败', 'Failed to stop preview'), previewBusy);
   const handleAddFlag = (p: { key: string; description: string }) => selectedProject.value && p.key.trim() && runBusyAction(async () => {
     await api.upsertFlag(selectedProject.value!.id, { key: p.key.trim(), enabled: true, rolloutPercent: 100, description: p.description.trim() }); await refreshSelectedRun();
-    return '特性开关已保存（自动注入构建与发布环境）';
-  }, '保存特性开关失败');
+    return t('特性开关已保存（自动注入构建与发布环境）', 'Feature flag saved (injected into builds & deploys)');
+  }, t('保存特性开关失败', 'Failed to save flag'));
   const handleToggleFlag = (p: { key: string; enabled: boolean; description: string }) => selectedProject.value && runBusyAction(async () => {
     await api.upsertFlag(selectedProject.value!.id, { key: p.key, enabled: p.enabled, rolloutPercent: p.enabled ? 100 : 0, description: p.description }); await refreshSelectedRun();
-    return `特性开关 ${p.key} 已${p.enabled ? '开启' : '秒级熔断关闭'}`;
-  }, '切换开关失败');
-  const handleDeleteFlag = (key: string) => selectedProject.value && runBusyAction(async () => { await api.deleteFlag(selectedProject.value!.id, key); await refreshSelectedRun(); return `已移除特性开关 ${key}`; }, '删除开关失败');
+    return t(`特性开关 ${p.key} 已${p.enabled ? '开启' : '秒级熔断关闭'}`, `Flag ${p.key} ${p.enabled ? 'enabled' : 'disabled'}`);
+  }, t('切换开关失败', 'Failed to toggle flag'));
+  const handleDeleteFlag = (key: string) => selectedProject.value && runBusyAction(async () => { await api.deleteFlag(selectedProject.value!.id, key); await refreshSelectedRun(); return t(`已移除特性开关 ${key}`, `Deleted flag ${key}`); }, t('删除开关失败', 'Failed to delete flag'));
   const handleAddLesson = (p: { title: string; rule: string }) => selectedProject.value && p.title.trim() && p.rule.trim() && runBusyAction(async () => {
     await api.addLesson(selectedProject.value!.id, { category: 'manual', title: p.title.trim(), rule: p.rule.trim() }); await refreshSelectedRun();
-    return '已写入项目踩坑免疫记忆库，后续所有迭代自动注入 AI 提示词';
-  }, '写入经验失败');
-  const handleDeleteLesson = (id: string) => selectedProject.value && runBusyAction(async () => { await api.deleteLesson(selectedProject.value!.id, id); await refreshSelectedRun(); return '已移除该条免疫记忆'; }, '移除记忆失败');
+    return t('已写入项目踩坑免疫记忆库，后续所有迭代自动注入 AI 提示词', 'Lesson saved and injected into future AI prompts');
+  }, t('写入经验失败', 'Failed to save lesson'));
+  const handleDeleteLesson = (id: string) => selectedProject.value && runBusyAction(async () => { await api.deleteLesson(selectedProject.value!.id, id); await refreshSelectedRun(); return t('已移除该条免疫记忆', 'Lesson removed'); }, t('移除记忆失败', 'Failed to remove lesson'));
 
   async function handleDeleteProject(project: ProjectRecord) {
-    if (!(await requestConfirm({ title: '永久删除项目', message: `确认删除「${project.name}」及其所有运行记录与本地工作区文件？该操作不可恢复。`, confirmLabel: '永久删除' }))) return;
+    if (!(await requestConfirm({ title: t('永久删除项目', 'Delete Project Permanently'), message: t(`确认删除「${project.name}」及其所有运行记录与本地工作区文件？该操作不可恢复。`, `Delete "${project.name}", all run history, and local workspace files? This cannot be undone.`), confirmLabel: t('永久删除', 'Delete') }))) return;
     await runBusyAction(async () => {
       await api.deleteProject(project.id);
       if (selectedProjectId.value === project.id) { selectedProjectId.value = null; selectedRunId.value = null; }
       await refreshProjectsAndRun();
       if (!selectedProjectId.value && projects.value[0]) { selectedProjectId.value = projects.value[0].id; selectedRunId.value = projects.value[0].latestRunId; await refreshSelectedRun(); }
-      return `已移除项目记录「${project.name}」`;
-    }, '删除失败');
+      return t(`已移除项目记录「${project.name}」`, `Deleted project "${project.name}"`);
+    }, t('删除失败', 'Failed to delete project'));
   }
 
   async function handleCopyDesignToFigma(runId: string) {
-    try { await navigator.clipboard.writeText(await api.fetchDesignFigmaSvgText(runId)); showToast('已复制分层矢量画板！打开 Figma 直接按 ⌘V / Ctrl+V 即可粘贴为可编辑图层'); }
-    catch (err) { showToast(err instanceof Error ? err.message : '复制失败，请直接点击下载 .svg 文件拖入 Figma'); }
+    try { await navigator.clipboard.writeText(await api.fetchDesignFigmaSvgText(runId)); showToast(t('已复制分层矢量画板！打开 Figma 直接按 ⌘V / Ctrl+V 即可粘贴为可编辑图层', 'Copied layered SVG! Paste into Figma with ⌘V / Ctrl+V.')); }
+    catch (err) { showToast(err instanceof Error ? err.message : t('复制失败，请直接点击下载 .svg 文件拖入 Figma', 'Copy failed — download the .svg file directly.')); }
   }
 
   function syncLiveClockTicker() {
@@ -518,7 +542,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   }, { immediate: true });
   watch([selectedProjectId, selectedRunId], () => { if (!requiresLogin.value) void refreshSelectedRun(); });
 
-  const onOnline = () => { browserOnline.value = true; showToast('网络已恢复，正在同步最新运行状态...'); void bootApp(); };
+  const onOnline = () => { browserOnline.value = true; showToast(t('网络已恢复，正在同步最新运行状态...', 'Back online — syncing pipeline state...')); void bootApp(); };
   const onOffline = () => { browserOnline.value = false; sseConnected.value = false; };
   onMounted(() => {
     applyThemePreference(themePreference.value);
@@ -539,7 +563,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     selectedFilePath, fileContent, fileLoading, liveLogs, replayStep,
     submitting, settingsSaving, gateBusy, actionBusy, previewBusy, virtualDeviceOpen, toastMessage,
     preferredRunnerId, sseConnected, sseDisconnected, browserOnline, confirmDialogState,
-    themePreference, themeLabel, requiresLogin, canWrite, isAdmin,
+    themePreference, themeLabel, locale, cycleLocale, requiresLogin, canWrite, isAdmin,
     selectedProject, selectedProjectRunnerInfo, selectedProjectStackPlan,
     activeTerminalFormFactor, activeTerminalSpec, isMobileTerminalPreview, alternateReadyRealRunner,
     pendingGate, canResume, canCancel, isAppCodeBuiltForPreview, currentRunningStageLabel,

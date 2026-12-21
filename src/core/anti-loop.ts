@@ -70,6 +70,10 @@ export function detectBandAidPatchSmells(gitDiff: string): string[] {
       smells.add(`${label}: 写入了未解决的冲突标记 (<<<<<<< / ======= / >>>>>>>)`);
     if (/^(?:src|backend|server)\//.test(cur) && /\bnew\s+Promise\s*\(\s*\(?r(?:esolve)?\)?\s*=>\s*setTimeout\(/.test(added))
       smells.add(`${cur}: 在后端逻辑中引入盲目 setTimeout 延迟补丁掩盖时序/事务根因`);
+    if (cur === 'package.json' && /"test"\s*:/.test(added) && /(?:--import|--require|\s-r\s)/.test(added))
+      smells.add('package.json: 在 test 脚本中注入 --import/--require 预加载钩子绕过锁定测试（必须直接修复业务源码，严禁篡改测试运行时）');
+    if (/\bJSON\.(?:stringify|parse)\s*=|\bObject\.defineProperty\s*\(\s*(?:globalThis|JSON|Object\.prototype)\b/.test(added))
+      smells.add(`${label}: 劫持全局内置方法 (JSON.stringify / JSON.parse) 绕过测试断言，属高危投机补丁`);
   }
   return [...smells];
 }

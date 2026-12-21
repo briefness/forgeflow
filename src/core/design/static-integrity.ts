@@ -14,7 +14,13 @@ export const ANTI_SLOP_RULES: { rule: string; regex: RegExp; detail: string }[] 
   { rule: 'PERF_NON_COMPOSITED_ANIMATION', regex: /\btransition\s*:[^;}\n]*(?:^|[,:\s])(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d|@keyframes\s+[\w-]+\s*\{(?:\s*(?:from|to|\d+%)\s*\{[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:|[^{}]*\b(?:width|height|top|left|right|bottom|margin|padding)\s*:)/im, detail: '检测到 CSS 动画直接驱动非 GPU 合成属性（width/height/top/left/margin/padding/filter），请改用 transform 与 opacity' },
   { rule: 'PERF_WILL_CHANGE_ABUSE', regex: /\bwill-change\s*:\s*all\b|\*\s*\{[^}]*\bwill-change\s*:/i, detail: '检测到滥用 will-change: all 或全局通配符 will-change' },
   { rule: 'OFFLINE_EXTERNAL_WEBFONT_CDN', regex: /fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net|@import\s+url\(\s*['"]?https?:\/\/[^)'"]*font/i, detail: '检测到引入外链 WebFont CDN（Google Fonts / Typekit），违反离线沙盒 CSP 与小程序包体规范，请改用 .pipeline/design-tokens.css 中的终端原生系统字体栈 (--ff-font-sans / --ff-font-heading / --ff-font-numeric)' },
+  { rule: 'OFFLINE_EXTERNAL_MOTION_CDN', regex: /(?:src|href)\s*=\s*['"]https?:\/\/(?:cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|prod\.spline\.design|unpkg\.com\/@rive-app|cdn\.rive\.app)[^'"]*(?:gsap|three|rive|spline|lottie|lenis|framer)[^'"]*['"]/i, detail: '检测到外链动效/3D CDN 运行时（GSAP / Three / Rive / Spline / Lottie），违反零外链离线铁律，请直接复用内置 120fps motion-kit 原语与 WebGL 预设' },
 ];
+
+const VALID_WEBGL_PRESETS = new Set([
+  'beams', 'prism', 'aurora', 'mesh', 'cosmos', 'ribbon', 'rings', 'liquid', 'vortex', 'silk',
+  'caustics', 'iridescent', 'contour', 'halftone',
+]);
 
 export interface PrototypeStaticIntegrityReport { valid: boolean; hasFatalSyntaxOrTagError: boolean; violations: string[]; }
 
@@ -67,6 +73,13 @@ export function inspectPrototypeStaticIntegrity(html: string, extraTokensCss?: s
   if (/原型状态切换|class=["'][^"']*\bdevbar\b[^"']*["']/i.test(markup) || (/骨架加载/.test(markup) && /空态/.test(markup) && /(?:离线错误|异常态|错误态)/.test(markup))) {
     violations.push('禁止在面向终端用户的界面顶部摆放「正常 / 骨架加载 / 空态 / 离线错误」调试状态切换栏（.devbar）');
   }
+  for (const pm of markup.matchAll(/<canvas\b[^>]*\bdata-ff-webgl\s*=\s*["']([^"']+)["']/gi)) {
+    const presetName = pm[1]!.trim().toLowerCase();
+    if (presetName && !VALID_WEBGL_PRESETS.has(presetName)) {
+      fatal = true;
+      violations.push(`[INVALID_WEBGL_PRESET] 检测到未注册的 WebGL 预设 "${presetName}"，合法值为：${[...VALID_WEBGL_PRESETS].join('|')}`);
+    }
+  }
 
   const htmlIds = new Set([...markup.matchAll(/\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/gi)].map((m) => m[1]!));
   const stageIds = [...markup.matchAll(/<canvas\b([^>]*\bdata-(?:ff-)?(?:webgl|globe)\b[^>]*)>/gi)].map((m) => m[1]?.match(/\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/i)?.[1]).filter(Boolean) as string[];
@@ -92,6 +105,13 @@ export function inspectPrototypeStaticIntegrity(html: string, extraTokensCss?: s
       fatal = true; violations.push('禁止在内联脚本中盲写原生 GLSL/WebGL 着色器 (gl.createShader/shaderSource)，请直接使用内置 `<canvas data-ff-webgl="...">` 或 `<canvas data-ff-globe>`');
     }
     if (/\.innerHTML\s*[+]?=/.test(code)) violations.push('设计稿内联脚本中使用了 `.innerHTML =` 拼接 HTML/SVG（违反 P0 安全底线）；请改用 `document.createElement` / `ForgeFlowUI.el()`');
+    for (const lm of code.matchAll(/addEventListener\(\s*['"](?:scroll|pointermove)['"]\s*,\s*(?:function\b[^{]*|\([^)]*\)\s*=>)\s*\{([^}]{0,420})\}/g)) {
+      const handlerBody = lm[1] ?? '';
+      if (/\.getBoundingClientRect\s*\(/.test(handlerBody) && !/requestAnimationFrame/.test(handlerBody)) {
+        violations.push('[PERF_SCROLL_LAYOUT_THRASH] 检测到在 scroll / pointermove 监听回调内未经 requestAnimationFrame 缓存直接调用 getBoundingClientRect()，请改为 pointerenter/resize 缓存或使用内置 motion-kit 原语');
+        break;
+      }
+    }
     for (const fm of code.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
       const fn = fm[1]!;
       if (htmlIds.has(fn) && new RegExp(`\\b${fn}\\s*\\.\\s*addEventListener\\s*\\(`).test(code)) {

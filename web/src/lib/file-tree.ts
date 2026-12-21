@@ -1,4 +1,5 @@
 import type { WorkspaceFileEntry } from '../../../src/core/types.js';
+import { t } from '../i18n/index.js';
 
 export type ExplorerSection = 'source' | 'docs';
 export type SourceDomainId = 'all' | 'app' | 'miniprogram' | 'web' | 'backend' | 'tests';
@@ -97,51 +98,52 @@ const EXT_LANG_LABEL: Record<string, string> = {
   txt: 'Text',
 };
 
-const PIPELINE_HINTS: Record<string, string> = {
-  '.pipeline/01-prd.md': '产品需求 PRD',
-  '.pipeline/02-spec.md': '架构与接口规范',
-  '.pipeline/03-tasks.json': '开发切片任务',
-  '.pipeline/04-verify.md': '预发验收报告',
-  '.pipeline/05-production.md': '生产发布清单',
-  '.pipeline/design-prototype.html': '交互设计原型',
-  '.pipeline/design-figma.svg': 'Figma 矢量稿',
-  '.pipeline/design-tokens.css': '设计 Token 变量',
-  '.pipeline/design-tokens.figma.json': 'Figma Tokens',
-  '.pipeline/design-spec.json': '设计规范元数据',
-  '.pipeline/DESIGN.md': '设计系统说明',
-  '.pipeline/schema.sql': '数据库 Schema',
-  '.pipeline/stack.json': '技术栈配置',
-  '.pipeline/quality-report.json': '代码质量评分',
-  '.pipeline/verification-report.json': '运行时验收报告',
-  '.pipeline/code-review.json': '代码审查报告',
-  '.pipeline/staging-release.json': '预发构建清单',
-  '.pipeline/acceptance-scenarios.json': '验收测试剧本',
-  '.pipeline/acceptance-scenarios-miniprogram.json': '小程序验收剧本',
-  '.pipeline/changelog-requests.md': '变更需求记录',
-  '.pipeline/human-feedback.md': '人工审阅意见',
-  '.pipeline/lessons-learned.md': '项目避坑经验',
-  'DESIGN.md': '设计系统说明',
-  'AGENTS.md': 'AI 工程守则',
-  'README.md': '项目说明文档',
+type BiText = { zh: string; en: string };
+const PIPELINE_HINTS: Record<string, BiText> = {
+  '.pipeline/01-prd.md': { zh: '产品需求 PRD', en: 'Product PRD' },
+  '.pipeline/02-spec.md': { zh: '架构与接口规范', en: 'Architecture & API Spec' },
+  '.pipeline/03-tasks.json': { zh: '开发切片任务', en: 'Task Slices' },
+  '.pipeline/04-verify.md': { zh: '预发验收报告', en: 'Verification Report' },
+  '.pipeline/05-production.md': { zh: '生产发布清单', en: 'Release Checklist' },
+  '.pipeline/design-prototype.html': { zh: '交互设计原型', en: 'Interactive Prototype' },
+  '.pipeline/design-figma.svg': { zh: 'Figma 矢量稿', en: 'Figma Vector SVG' },
+  '.pipeline/design-tokens.css': { zh: '设计 Token 变量', en: 'CSS Design Tokens' },
+  '.pipeline/design-tokens.figma.json': { zh: 'Figma Tokens', en: 'Figma Tokens' },
+  '.pipeline/design-spec.json': { zh: '设计规范元数据', en: 'Design Spec Metadata' },
+  '.pipeline/DESIGN.md': { zh: '设计系统说明', en: 'Design System Doc' },
+  '.pipeline/schema.sql': { zh: '数据库 Schema', en: 'Database Schema' },
+  '.pipeline/stack.json': { zh: '技术栈配置', en: 'Stack Config' },
+  '.pipeline/quality-report.json': { zh: '代码质量评分', en: 'Quality Scorecard' },
+  '.pipeline/verification-report.json': { zh: '运行时验收报告', en: 'Runtime Verification' },
+  '.pipeline/code-review.json': { zh: '代码审查报告', en: 'Code Review Report' },
+  '.pipeline/staging-release.json': { zh: '预发构建清单', en: 'Staging Manifest' },
+  '.pipeline/acceptance-scenarios.json': { zh: '验收测试剧本', en: 'Acceptance Scenarios' },
+  '.pipeline/acceptance-scenarios-miniprogram.json': { zh: '小程序验收剧本', en: 'Mini-App Scenarios' },
+  '.pipeline/changelog-requests.md': { zh: '变更需求记录', en: 'Change Requests' },
+  '.pipeline/human-feedback.md': { zh: '人工审阅意见', en: 'Human Review Notes' },
+  '.pipeline/lessons-learned.md': { zh: '项目避坑经验', en: 'Lessons Learned' },
+  'DESIGN.md': { zh: '设计系统说明', en: 'Design System' },
+  'AGENTS.md': { zh: 'AI 工程守则', en: 'Engineering Charter' },
+  'README.md': { zh: '项目说明文档', en: 'README' },
 };
 
-const TOP_DIR_BADGES: Record<string, string> = {
-  app: 'App 端',
-  miniprogram: '小程序',
-  'custom-tab-bar': '小程序',
-  public: 'Web',
-  web: 'Web',
-  client: 'Web',
-  frontend: 'Web',
-  backend: '后端',
-  server: '后端',
-  migrations: '数据库',
-  tests: '测试',
-  __tests__: '测试',
-  e2e: 'E2E',
-  '.maestro': 'Maestro',
-  '.pipeline': '阶段产物',
-  docs: '文档',
+const TOP_DIR_BADGES: Record<string, BiText> = {
+  app: { zh: 'App 端', en: 'App' },
+  miniprogram: { zh: '小程序', en: 'Mini-App' },
+  'custom-tab-bar': { zh: '小程序', en: 'Mini-App' },
+  public: { zh: 'Web', en: 'Web' },
+  web: { zh: 'Web', en: 'Web' },
+  client: { zh: 'Web', en: 'Web' },
+  frontend: { zh: 'Web', en: 'Web' },
+  backend: { zh: '后端', en: 'Backend' },
+  server: { zh: '后端', en: 'Backend' },
+  migrations: { zh: '数据库', en: 'DB' },
+  tests: { zh: '测试', en: 'Tests' },
+  __tests__: { zh: '测试', en: 'Tests' },
+  e2e: { zh: 'E2E', en: 'E2E' },
+  '.maestro': { zh: 'Maestro', en: 'Maestro' },
+  '.pipeline': { zh: '阶段产物', en: 'Artifacts' },
+  docs: { zh: '文档', en: 'Docs' },
 };
 
 const TOP_DIR_ORDER = [
@@ -153,12 +155,12 @@ const TOP_DIR_ORDER = [
 ];
 const TOP_DIR_RANK = new Map(TOP_DIR_ORDER.map((d, i) => [d, i]));
 
-const DOMAIN_META: Array<{ id: Exclude<SourceDomainId, 'all'>; label: string }> = [
-  { id: 'app', label: 'App 端' },
-  { id: 'miniprogram', label: '小程序' },
-  { id: 'web', label: 'Web' },
-  { id: 'backend', label: '后端' },
-  { id: 'tests', label: '测试' },
+const DOMAIN_META: Array<{ id: Exclude<SourceDomainId, 'all'>; zh: string; en: string }> = [
+  { id: 'app', zh: 'App 端', en: 'App' },
+  { id: 'miniprogram', zh: '小程序', en: 'Mini-App' },
+  { id: 'web', zh: 'Web', en: 'Web' },
+  { id: 'backend', zh: '后端', en: 'Backend' },
+  { id: 'tests', zh: '测试', en: 'Tests' },
 ];
 
 const PREFERRED_ENTRY_PATHS = [
@@ -258,17 +260,19 @@ export function detectSourceDomainChips(files: WorkspaceFileEntry[]): SourceDoma
     if (domain !== 'config') counts.set(domain, (counts.get(domain) ?? 0) + 1);
   }
   const active = DOMAIN_META
-    .map((m) => ({ id: m.id, label: m.label, count: counts.get(m.id) ?? 0 }))
+    .map((m) => ({ id: m.id, label: t(m.zh, m.en), count: counts.get(m.id) ?? 0 }))
     .filter((c) => c.count > 0);
   return active.length >= 2 ? active : [];
 }
 
 export function friendlyFileHint(rawPath: string): string | null {
-  return PIPELINE_HINTS[normalizePath(rawPath)] ?? null;
+  const hit = PIPELINE_HINTS[normalizePath(rawPath)];
+  return hit ? t(hit.zh, hit.en) : null;
 }
 
 export function topLevelDirBadge(dirName: string): string | null {
-  return TOP_DIR_BADGES[dirName] ?? null;
+  const hit = TOP_DIR_BADGES[dirName];
+  return hit ? t(hit.zh, hit.en) : null;
 }
 
 export function describeFileLanguage(ext: string, _name?: string): { label: string; dotClass: string } {

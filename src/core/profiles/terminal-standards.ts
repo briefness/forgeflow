@@ -45,6 +45,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '渲染与通信性能：`setData` 仅传最小差量路径（严禁单次 > 256KB）；高频动画用 WXS / Skyline Worklet 或纯 CSS `transform`/`opacity`。',
       '安全区与胶囊避让：顶部导航通过 `wx.getMenuButtonBoundingClientRect()` 动态避让胶囊；底部 TabBar 预留 `env(safe-area-inset-bottom)`；触控热区 >= 44x44px。',
       '宿主边界与合规安全：严禁依赖 `window`/`document`/`localStorage`；接口仅走 HTTPS 白名单；登录走 `wx.login` code 换 Session。',
+      '防解包与反逆向基线：`project.config.json` 必须设置 `uploadWithSourceMap: false`、`minified: true`、`uglifyFileName: true`、`urlCheck: true`；严禁在包内残留 `.map` 或硬编码 `AppSecret`/HMAC 密钥；写请求携带 CSPRNG `X-Nonce` 与 `X-Timestamp`。',
       '提审合规与宿主避坑（微信 5.17 / 工信部）：首屏支持游客浏览（禁无理由强制登录墙与 `onLaunch` 弹窗授权）；隐私协议默认未勾选；禁用已废弃 `wx.getUserProfile`/`open-type="getUserInfo"`（改用 `chooseAvatar`+`nickname`）；`navigateTo` >=3 处时校验 `getCurrentPages().length >= 10` 降级 `redirectTo`；禁裸用 `100vh`（用 `100dvh`），按钮/TabBar 禁文本选中且消除点击高亮闪烁。',
     ]),
   mkProfile('native-ios', '原生 iOS 端（SwiftUI / UIKit · Apple HIG）', '原生 iOS 390px', true, false,
@@ -53,6 +54,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '架构与并发：MVVM + Clean Architecture，UI 状态标注 `@MainActor`，异步走 Swift Concurrency (`async/await`)，注意 `[weak self]` 防循环引用。',
       '交互与视觉规范：遵循 Apple HIG（44x44pt 触控区、Safe Area/Dynamic Island 避让、Dynamic Type、VoiceOver、Haptic）。',
       '数据与安全存储：敏感凭据强制存 iOS Keychain Services（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`），禁写 `UserDefaults`；启用 ATS 全链路 TLS。',
+      '防逆向与运行时加固：Release 启用 Hermes 字节码（或等效符号剥离）、禁明文流量、内建调试器/Frida/Hook 完整性守卫，禁止客户端硬编码服务端密钥。',
       'App Store 5.1.1 与隐私提审红线：首屏支持游客浏览（内部管理端除外），系统权限按需延迟申请；隐私协议默认未勾选；若含账号注册必须提供「注销账号」入口；调用相机/定位/蓝牙/FaceID/麦克风/相册时须同步填写有效 `Info.plist` `NS*UsageDescription`。',
     ]),
   mkProfile('native-android', '原生 Android 端（Kotlin / Jetpack Compose · Material 3）', '原生 Android 390px', true, false,
@@ -61,6 +63,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '架构与单向数据流：MVVM + UDF（`StateFlow`/`SharedFlow` + Coroutines），Compose 无状态 State Hoisting，长列表用 `LazyColumn` + 稳定 `key`。',
       '系统适配与体验：Material 3（>=48dp 热区、Edge-to-Edge `WindowInsets` 避让、TalkBack `contentDescription`）。',
       '安全与存储：本地走 Room 参数化 DAO，敏感 Token 走 Android Keystore + `EncryptedSharedPreferences`；`network_security_config.xml` 禁明文 HTTP，发布启用 R8。',
+      '防逆向与运行时加固：强制开启 R8/ProGuard 混淆与资源压缩、`android:allowBackup="false"`、禁明文 HTTP，内建 Root/Frida/Hook 完整性守卫并禁止硬编码服务端密钥。',
       '应用市场与隐私合规红线：首屏支持游客浏览（内部管理端除外），运行时权限按需延迟申请；隐私协议默认未勾选；若含账号注册必须提供「注销账号」入口与后端删除接口。',
     ]),
   mkProfile('mobile-cross', '跨端移动 App（Expo React Native / Flutter）', '移动端 App 390px', true, false,
@@ -69,6 +72,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '列表与帧率性能：长列表强制虚拟化（`FlatList`/`FlashList` 或 `ListView.builder`），交互动效下沉原生 UI 线程，保证 60/120fps。',
       '移动交互与适配：包裹 SafeArea 与 `KeyboardAvoidingView`，触控热区 >= 44x44pt，支持下拉刷新、乐观更新、离线态与 `Idempotency-Key` 防重。',
       '安全与持久化：敏感凭据强制使用 `expo-secure-store` / Keychain / Keystore，严禁明文存 `AsyncStorage`/`SharedPreferences`。',
+      '防逆向与二进制加固：强制启用 Hermes 字节码（`jsEngine: "hermes"`）、Android R8/ProGuard 混淆压缩、`android.allowBackup: false`、`usesCleartextTraffic: false` 及运行时调试器/Frida/Hook 完整性守卫。',
       '双端提审与体验底线（App Store 5.1.1 / 工信部）：首屏免强制登录墙与启动即弹权限（内部管理端除外）；隐私协议默认未勾选；含注册必配「注销账号」；调用硬件 API 须同步配置 `expo.ios.infoPlist` `NS*UsageDescription`；WebView/样式禁裸用 `100vh`（改 `100dvh`）并配置 `-webkit-tap-highlight-color: transparent` 与按钮 `user-select: none`。',
     ]),
   mkProfile('hybrid-mobile', '混合开发 App（Capacitor / WebView Hybrid · iOS & Android）', 'Hybrid App 390px', true, false,
@@ -92,6 +96,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       'Core Web Vitals 与 120fps：控制 LCP/INP/CLS，仅动画化 GPU 属性（`transform`/`opacity`），按路由拆包并启用 ETag/304 与 Gzip/Brotli。',
       '模块化分层与无障碍：视图与状态机/Domain/Adapter 解耦（单文件 <= 300 行），语义 HTML5 + 焦点可见 + WCAG AA (>= 4.5:1)。',
       'Web 安全底线：CSP 仅通过后端 HTTP 响应头下发（禁 HTML `<meta CSP>`），100% 杜绝 `innerHTML`/`v-html`/`dangerouslySetInnerHTML`/内联 `onclick=` 与外链 CDN。',
+      '防扒包与防重放基线：生产 `public/` 与 `dist/` 严禁残留 `.map` SourceMap、`vConsole`/`eruda` 或 `debugger;`；提供 `/robots.txt`（`Disallow: /api/`）并拦截 `/*.map`/`/.git`/`/.env`；写请求附带 `X-Timestamp`、CSPRNG `X-Nonce` 与 SHA-256 `X-Payload-Hash`。',
     ]),
   mkProfile('api', '纯后端 / API 微服务', 'API 服务', false, false,
     'API SERVICE CONTRACT: Focus on OpenAPI 3.1 schema fidelity, health/readiness endpoints, and clean developer documentation.',
@@ -104,6 +109,8 @@ export const BACKEND_SERVICE_STANDARDS: readonly string[] = [
   '高并发与高可用：写接口支持 `Idempotency-Key` 幂等；热点读配 LRU + TTL 抖动 + Singleflight + 写后失效；外部 I/O 配超时与熔断；支持 `SIGTERM` 优雅停机与 `/api/health`。',
   '密码学与防污染红线：Token/OTP/Session/Nonce/交易流水号严禁 `Math.random()`，强制 `crypto.randomUUID()`/`randomBytes()`/`randomInt()`；签名比对强制 `crypto.timingSafeEqual`；密码哈希强制 `scrypt`/`argon2`/`bcrypt`（禁 MD5/SHA1）；杜绝原型链污染（过滤 `__proto__`/`constructor`/`prototype`）与 Mass-Assignment 批量透传。',
   '全链路安全与可观测：透传 `X-Request-Id` 与脱敏 JSON 日志；RBAC 与归属权校验防 IDOR；HTTP 安全头 + 滑动窗口限流；严禁 `Access-Control-Allow-Origin: *` 与 `Access-Control-Allow-Credentials: true` 共存；敏感/写接口强制 `Cache-Control: no-store`；DB/Redis/MQ 仅绑定内网或 `127.0.0.1`。',
+  '防抓包重放与防 AI 自动化破解：接入 `createRequestIntegrityGuard`（`X-Timestamp` 时间窗 + 有界 LRU `X-Nonce` 防重放 + `crypto.timingSafeEqual` 校验 `X-Payload-Hash`/`X-Signature`）；拦截扫描器 UA 与隐藏产物（`/.env`/`/.git`/`*.map`/`*.sqlite`）；去除 `X-Powered-By` 指纹；主键值强制 CSPRNG UUID/ULID 防止顺序枚举。',
+  '纵深数据端防护（非云厂商极限）：接入 `data-security.mjs` 实现 `parseAndSanitizeJsonBody`（嵌套深度/键洪泛/空字节/原型污染清洗）、`hardenHttpServerSockets`（Slowloris 超时与头数上限）、`createAuthBruteForceGuard`（账号+IP 双维指数退避锁定）、`safeOutboundFetch`（出站防 SSRF/DNS Rebinding/元数据 IP）与 `verifyUploadMagicBytes`（文件魔数强校验防木马伪装）。',
 ];
 
 export const DATABASE_TABLE_STANDARDS: readonly string[] = [
@@ -111,6 +118,7 @@ export const DATABASE_TABLE_STANDARDS: readonly string[] = [
   '字段精度铁律：金额/余额/费率严禁 `FLOAT`/`DOUBLE`/`REAL`（用整数分或 `DECIMAL(18,8)`）；时间统一 UTC ISO-8601/`TIMESTAMPTZ`；枚举与范围强制加 `CHECK` 约束。',
   '索引、查询与脱敏：100% 参数化 SQL；禁盲目 `SELECT *` 与 N+1；敏感凭据列（`password_hash`/`private_key`/`pay_password`/`secret`）严禁序列化返回客户端；外键与高频 `WHERE`/`ORDER BY` 建复合索引；列表优先游标/Keyset 分页。',
   '事务、外键与迁移安全：多表联动写入裹入 `runInTransaction` ACID 事务；SQLite 强制开启 `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`；迁移 DDL 前向兼容，禁无审批破坏性语句。',
+  '防拖库与防内鬼篡改：SQLite 启用 `PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF;` 并锁死 DB/WAL/SHM 文件权限 `0o600`；PII 敏感列用 `AES-256-GCM` 字段级加密（多版本 `kid` 轮换 + HMAC 盲索引）；会话 Token 仅落盘 `SHA-256` 哈希；`audit_logs` 采用 `prev_hash`/`entry_hash` 防篡改哈希链并提供 `verifyAuditChain()`。',
 ];
 
 export function inferTerminalFormFactor(input: { requirement?: string; targetType?: TargetType | string; frontendFramework?: string }): TerminalFormFactor {

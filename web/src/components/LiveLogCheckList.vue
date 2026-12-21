@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import type { ParsedCheckResult } from '../lib/log-parser.js';
+import { t } from '../i18n/index.js';
 
 const props = defineProps<{
   checks: ParsedCheckResult[];
@@ -24,15 +25,15 @@ const visibleChecks = computed(() =>
     >
       <div class="flex items-center gap-2 font-medium tabular-nums">
         <span>{{ allPassed ? '✓' : '✕' }}</span>
-        <span v-if="allPassed">{{ passedChecks.length }}/{{ checks.length }} 项校验通过</span>
-        <span v-else>{{ failedChecks.length }} 项未通过 · {{ passedChecks.length }}/{{ checks.length }} 通过</span>
+        <span v-if="allPassed">{{ t(`${passedChecks.length}/${checks.length} 项校验通过`, `${passedChecks.length}/${checks.length} checks passed`) }}</span>
+        <span v-else>{{ t(`${failedChecks.length} 项未通过 · ${passedChecks.length}/${checks.length} 通过`, `${failedChecks.length} failed · ${passedChecks.length}/${checks.length} passed`) }}</span>
       </div>
       <button
         v-if="passedChecks.length > 0 && checks.length > 6"
         type="button"
         class="text-[11px] opacity-85 hover:opacity-100 underline decoration-dotted cursor-pointer"
         @click="showPassed = !showPassed"
-      >{{ showPassed ? '收起通过项 ▴' : `展开全部 ${passedChecks.length} 项通过明细 ▾` }}</button>
+      >{{ showPassed ? t('收起通过项 ▴', 'Hide passed ▴') : t(`展开全部 ${passedChecks.length} 项通过明细 ▾`, `Show all ${passedChecks.length} passed ▾`) }}</button>
     </div>
 
     <ul v-if="visibleChecks.length" class="divide-y divide-black/[0.05] dark:divide-white/[0.06] bg-[var(--bg-surface)]">

@@ -38,6 +38,7 @@ export interface S4Progress {
 export interface GateFailureInfo {
   layer: GateLayer;
   output: string;
+  command?: string;
   destructiveSqlFindings?: MigrationFinding[];
 }
 

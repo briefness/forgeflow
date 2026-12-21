@@ -11,6 +11,7 @@ import { readDesignPrototypeHtml, readDesignTokensCss } from './storage.js';
 import { buildMobilePrototypeFidelityContract } from './mobile-prototype-promotion.js';
 
 export const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root { --ff-space-section: clamp(56px, 7vw, 88px); --ff-space-card: 24px; --ff-radius: 14px; --ff-radius-inner: 8px; --ff-duration-fast: 140ms; --ff-duration-base: 220ms; --ff-duration-slow: 420ms; --ff-ease: cubic-bezier(0.22, 1, 0.36, 1); --ff-press-scale: 0.97; }`;
+export const MOBILE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root { --ff-space-section: 16px; --ff-space-card: 14px; --ff-radius: 14px; --ff-radius-inner: 10px; --ff-duration-fast: 140ms; --ff-duration-base: 220ms; --ff-duration-slow: 340ms; --ff-ease: cubic-bezier(0.22, 1, 0.36, 1); --ff-press-scale: 0.97; }`;
 
 const SANDBOX_STORAGE_SHIM_SCRIPT = `<script id="ff-sandbox-storage-shim">(function(){function mk(){var m=Object.create(null);return{get length(){return Object.keys(m).length},key:function(i){return Object.keys(m)[i]||null},getItem:function(k){return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null},setItem:function(k,v){m[String(k)]=String(v)},removeItem:function(k){delete m[String(k)]},clear:function(){m=Object.create(null)}}}try{localStorage.setItem('__ff_sbx__','1');localStorage.removeItem('__ff_sbx__')}catch(_){var l=mk(),s=mk();try{Object.defineProperty(window,'localStorage',{configurable:true,get:function(){return l}})}catch(_2){}try{Object.defineProperty(window,'sessionStorage',{configurable:true,get:function(){return s}})}catch(_3){}}})();</script>`;
 
@@ -33,7 +34,7 @@ export function stripSandboxedPrototypeInjections(rawHtml: string): string {
     .replace(/<!--\s*external stylesheet link omitted under sandbox CSP\s*-->\s*/gi, '');
 }
 
-export function surgicallyHealAgentPrototype(rawHtml: string): { html: string; healedRules: string[] } {
+export function surgicallyHealAgentPrototype(rawHtml: string, opts?: { isMobile?: boolean }): { html: string; healedRules: string[] } {
   let html = rawHtml;
   const healedRules: string[] = [];
   const heal = (rule: string, next: string) => {
@@ -49,7 +50,7 @@ export function surgicallyHealAgentPrototype(rawHtml: string): { html: string; h
     /\b(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d/i.test(list)
       ? `transition: ${list.split(',').map((p) => p.replace(/\b(?:width|height|top|left|right|bottom|margin|padding|filter)(?=\s+\d)/gi, 'transform')).join(',')}`
       : full));
-  heal('SLOP_OVERSIZED_BILLBOARD_FONT', html.replace(/font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]\d|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi, 'font-size: clamp(2rem, 3.6vw, 3.25rem)'));
+  heal('SLOP_OVERSIZED_BILLBOARD_FONT', html.replace(/font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]\d|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi, opts?.isMobile ? 'font-size: var(--ff-text-h1, 20px)' : 'font-size: clamp(2rem, 3.6vw, 3.25rem)'));
   heal('SLOP_PROMPT_META_LEAKAGE', html
     .replace(/不是三张空泛概念卡[，,。；;\s]*/g, '')
     .replace(/骨架屏、异常重试和空态(?:全部可直接体验)?/g, '全状态实时反馈')
@@ -143,7 +144,7 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
 }
 
 export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean }): string {
-  let baseHtml = surgicallyHealAgentPrototype(normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml))).html;
+  const preClean = normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml));
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
   let stackTarget = 'web', stackFw = '';
   try {
@@ -151,14 +152,15 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
     const st = JSON.parse(rawStack) as { targetType?: string; frontendFramework?: string };
     stackTarget = st.targetType ?? 'web'; stackFw = st.frontendFramework ?? '';
   } catch { /* ignore */ }
-  const htmlTerminalMatch = baseHtml.match(/data-ff-terminal=["'](web|miniprogram|mobile-cross|hybrid-mobile|native-ios|native-android|desktop|api)["']/i)?.[1] as TerminalFormFactor | undefined;
+  const htmlTerminalMatch = preClean.match(/data-ff-terminal=["'](web|miniprogram|mobile-cross|hybrid-mobile|native-ios|native-android|desktop|api)["']/i)?.[1] as TerminalFormFactor | undefined;
   const resolvedFormFactor: TerminalFormFactor = htmlTerminalMatch ?? inferTerminalFormFactor({ targetType: stackTarget, frontendFramework: stackFw });
   const isMobileProto = isMobileLikeTerminal(resolvedFormFactor);
+  let baseHtml = surgicallyHealAgentPrototype(preClean, { isMobile: isMobileProto }).html;
   if (isMobileProto && /\b100vh\b/i.test(baseHtml)) {
     baseHtml = baseHtml.replace(/(<style\b[^>]*>[\s\S]*?<\/style>)/gi, (blk) => blk.replace(/\b100vh\b/gi, '100dvh'));
   }
-  const mobileFrameCss = isMobileProto && !/max-width\s*:\s*(?:390|400|412|420|430)px/i.test(baseHtml)
-    ? '\n<style id="ff-mobile-proto-frame">html,body{background:#090a0d;}body{max-width:430px;min-height:100dvh;margin:0 auto;overflow-x:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.35);}</style>'
+  const mobileFrameCss = isMobileProto && !/max-width\s*:\s*(?:375|390|393|400|412|420|430)px/i.test(baseHtml)
+    ? '\n<style id="ff-mobile-proto-frame">html,body{background:#090a0d;}body{max-width:393px;min-height:100dvh;margin:0 auto;overflow-x:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.35);}</style>'
     : '';
   const usesMotionKit = /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(baseHtml);
   const usesUiKit = /<select\b|\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/i.test(baseHtml);
@@ -170,7 +172,8 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
     usesUiKit ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
     usesMotionKit ? `\n<style id="ff-motion-kit-css">\n${buildMotionKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
   ].join('');
-  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS}\n:root {\n${buildTerminalTypographyCssVars(resolvedFormFactor)}\n}\n${isMobileProto ? '* { -webkit-tap-highlight-color: transparent; }\nbutton, [role="tab"] { -webkit-user-select: none; user-select: none; }\ninput, textarea, select { font-size: max(16px, 1em); }\n' : ''}}\n</style>`;
+  const tokenBaselineCss = isMobileProto ? MOBILE_PROTOTYPE_TOKEN_FALLBACK_CSS : BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS;
+  const fallbackBlock = `<style id="ff-design-tokens-fallback">\n@layer ff-kit;\n@layer ff-kit {\n${tokenBaselineCss}\n:root {\n${buildTerminalTypographyCssVars(resolvedFormFactor)}\n}\n${isMobileProto ? 'body { font-size: var(--ff-text-body); line-height: var(--ff-leading-body, 1.48); }\n* { -webkit-tap-highlight-color: transparent; }\nbutton, [role="tab"] { -webkit-user-select: none; user-select: none; }\ninput, textarea, select { font-size: max(16px, 1em); }\n' : ''}}\n</style>`;
   const headStart = [fallbackBlock, options?.includeStorageShim === false ? '' : SANDBOX_STORAGE_SHIM_SCRIPT, kitCss].filter(Boolean).join('\n');
 
   const lifted = liftInlineStylesToClasses(

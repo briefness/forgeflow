@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { t } from '../i18n/index.js';
 
 const props = defineProps<{ open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }>();
 const emit = defineEmits<{ confirm: []; cancel: [] }>();
@@ -24,8 +25,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
           <p class="m-0 text-xs text-[var(--text-muted)] leading-relaxed">{{ message }}</p>
         </div>
         <div class="px-4 py-3 ff-hairline-t bg-[var(--bg-elevated)]/45 flex items-center justify-end gap-2">
-          <button type="button" class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-ghost" @click="emit('cancel')">{{ cancelLabel ?? '取消' }}</button>
-          <button ref="confirmBtnRef" type="button" class="h-8 px-3.5 rounded-lg text-xs font-medium ff-press" :class="danger ? 'bg-rose-600 hover:bg-rose-500 text-white' : 'ff-btn-primary'" @click="emit('confirm')">{{ confirmLabel ?? '确认' }}</button>
+          <button type="button" class="h-8 px-3 rounded-lg text-xs font-medium ff-btn-ghost" @click="emit('cancel')">{{ cancelLabel ?? t('取消', 'Cancel') }}</button>
+          <button ref="confirmBtnRef" type="button" class="h-8 px-3.5 rounded-lg text-xs font-medium ff-press" :class="danger ? 'bg-rose-600 hover:bg-rose-500 text-white' : 'ff-btn-primary'" @click="emit('confirm')">{{ confirmLabel ?? t('确认', 'Confirm') }}</button>
         </div>
       </div>
     </div>

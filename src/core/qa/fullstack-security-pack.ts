@@ -3,6 +3,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
 import type { TargetType } from '../types.js';
+import { runAntiReverseAndTamperPack } from './anti-tamper-pack.js';
+import { runDataTierSecurityPack } from './data-tier-security-pack.js';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'data', '.pipeline', 'tests', 'test', '__tests__', 'coverage']);
 const FE_EXTS = new Set(['.html', '.vue', '.tsx', '.jsx', '.js', '.mjs', '.cjs', '.ts']);
@@ -260,6 +262,9 @@ export async function runFullStackSecurityPack(
     }
     return issues.length ? { passed: false, detail: issues.slice(0, 5).join('；') } : { passed: true, detail: '数据库 100% 参数化 SQL、WAL/外键约束与零敏感凭据列返回校验通过' };
   }));
+
+  checks.push(...(await runAntiReverseAndTamperPack(ws, app, opts)));
+  checks.push(...(await runDataTierSecurityPack(ws, app, opts)));
 
   return checks;
 }

@@ -27,7 +27,8 @@ const readSafe = (p: string, max = 24_000) => {
   try { return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').slice(0, max) : ''; } catch { return ''; }
 };
 
-export function hasDedicatedMobileWebEntry(workspacePath: string): boolean {
+export function hasDedicatedMobileWebEntry(workspacePath?: string | null): boolean {
+  if (!workspacePath) return false;
   const pubHtml = path.join(workspacePath, 'public/index.html');
   if (!fs.existsSync(pubHtml)) return false;
   const html = readSafe(pubHtml, 16_000);
@@ -40,7 +41,7 @@ export function hasDedicatedMobileWebEntry(workspacePath: string): boolean {
 
 function convertWxssRpxToCss(raw: string): string {
   return raw
-    .replace(/(\d+(?:\.\d+)?)rpx/gi, 'calc($1 * 100vw / 750)')
+    .replace(/(\d+(?:\.\d+)?)rpx/gi, 'calc($1 * min(100vw, 390px) / 750)')
     .replace(/<\/style/gi, '<\\/style')
     .slice(0, 6000);
 }
@@ -157,9 +158,9 @@ export function compileVirtualDeviceSurfaceHtml(
   <style>
     :root { --p: ${m.primaryColor}; --bg: ${m.bgColor}; --sf: ${m.surfaceColor}; --tx: ${m.textColor}; --mu: ${m.mutedColor}; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; background: var(--bg); color: var(--tx); min-height: 100dvh; display: flex; flex-direction: column; max-width: 430px; margin-inline: auto; padding-bottom: 84px; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; font-size: 14px; line-height: 1.48; background: var(--bg); color: var(--tx); min-height: 100dvh; display: flex; flex-direction: column; max-width: 393px; margin-inline: auto; padding-bottom: 84px; }
     .vd-header { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 48px ${padRight} 10px 16px; background: color-mix(in srgb, var(--sf) 92%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(148,163,184,0.18); }
-    .vd-title { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .vd-title { font-size: 17px; font-weight: 700; margin: 0; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #ff-wx-capsule { position: fixed; top: 48px; right: 12px; width: 87px; height: 32px; border-radius: 999px; background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.22); color: #fff; font-size: 11px; letter-spacing: 2px; display: flex; align-items: center; justify-content: center; z-index: 30; pointer-events: none; }
     main { flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
     .vd-err { display: none; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 12px; background: rgba(153,27,27,0.92); color: #fee2e2; font-size: 12px; }
@@ -172,11 +173,11 @@ export function compileVirtualDeviceSurfaceHtml(
     .vd-btn:disabled { opacity: 0.55; }
     .vd-retry { min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.28); background: transparent; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
     .vd-list { display: flex; flex-direction: column; gap: 8px; }
-    .vd-card { padding: 14px; border-radius: 14px; background: var(--sf); border: 1px solid rgba(148,163,184,0.16); display: flex; flex-direction: column; gap: 4px; }
-    .vd-card-t { font-size: 15px; font-weight: 600; }
+    .vd-card { padding: 12px 14px; border-radius: 14px; background: var(--sf); border: 1px solid rgba(148,163,184,0.16); display: flex; flex-direction: column; gap: 4px; }
+    .vd-card-t { font-size: 14.5px; font-weight: 600; }
     .vd-card-m { font-size: 12px; color: var(--mu); }
     .vd-empty { padding: 28px 16px; text-align: center; color: var(--mu); font-size: 13px; border-radius: 14px; border: 1px dashed rgba(148,163,184,0.26); }
-    .vd-tabbar { position: fixed; left: 0; right: 0; bottom: 0; max-width: 430px; margin-inline: auto; display: flex; justify-content: space-around; align-items: center; padding: 8px 8px calc(12px + env(safe-area-inset-bottom, 0px)); background: color-mix(in srgb, var(--sf) 95%, transparent); backdrop-filter: blur(12px); border-top: 1px solid rgba(148,163,184,0.18); z-index: 25; }
+    .vd-tabbar { position: fixed; left: 0; right: 0; bottom: 0; max-width: 393px; margin-inline: auto; display: flex; justify-content: space-around; align-items: center; padding: 8px 8px calc(12px + env(safe-area-inset-bottom, 0px)); background: color-mix(in srgb, var(--sf) 95%, transparent); backdrop-filter: blur(12px); border-top: 1px solid rgba(148,163,184,0.18); z-index: 25; }
     .vd-tab { min-height: 44px; flex: 1; border: 0; background: transparent; color: var(--mu); font-size: 12px; font-weight: 600; border-radius: 10px; cursor: pointer; }
     .vd-tab.active { color: var(--p); }
     ${m.wxssCss ? `/* compiled wxss */\n${m.wxssCss}` : ''}

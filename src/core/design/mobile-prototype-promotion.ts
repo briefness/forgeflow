@@ -163,9 +163,16 @@ function extractCoinColors(html: string): Record<string, string> {
   return out;
 }
 
-export function extractPrototypeDesignSystemFromStrings(rawHtml: string, rawTokensCss = ''): ExtractedPrototypeDesignSystem {
+const clampNum = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
+
+export function extractPrototypeDesignSystemFromStrings(
+  rawHtml: string,
+  rawTokensCss = '',
+  formFactor?: TerminalFormFactor
+): ExtractedPrototypeDesignSystem {
   const styleBlocks = [...rawHtml.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1] ?? '').join('\n');
   const css = `${rawTokensCss}\n${styleBlocks}`;
+  const isMp = formFactor === 'miniprogram' || /data-ff-terminal=["']miniprogram["']/i.test(rawHtml);
 
   const colors = {
     bg: readVar(css, ['--ff-color-bg', '--color-bg'], '#07130f'),
@@ -185,17 +192,17 @@ export function extractPrototypeDesignSystemFromStrings(rawHtml: string, rawToke
   };
 
   const fontSize = {
-    display: readPx(css, ['--ff-text-display'], 32),
-    h1: readPx(css, ['--ff-text-h1'], 24),
-    h2: readPx(css, ['--ff-text-h2'], 18),
-    body: readPx(css, ['--ff-text-body'], 15),
-    caption: readPx(css, ['--ff-text-caption'], 12),
-    input: readPx(css, ['--ff-text-input'], 16),
+    display: clampNum(readPx(css, ['--ff-text-display'], isMp ? 22 : 24), 18, isMp ? 24 : 26),
+    h1: clampNum(readPx(css, ['--ff-text-h1'], isMp ? 18 : 20), 16, isMp ? 22 : 24),
+    h2: clampNum(readPx(css, ['--ff-text-h2'], isMp ? 16 : 17), 15, isMp ? 18 : 20),
+    body: clampNum(readPx(css, ['--ff-text-body'], 14), 13, 15),
+    caption: clampNum(readPx(css, ['--ff-text-caption'], 11), 10, 12),
+    input: clampNum(readPx(css, ['--ff-text-input'], 16), 15, 16),
   };
 
   const radius = {
-    card: readPx(css, ['--radius-4', '--ff-radius'], 18),
-    control: readPx(css, ['--radius-2', '--ff-radius-inner'], 12),
+    card: clampNum(readPx(css, ['--radius-4', '--ff-radius'], 14), 10, 18),
+    control: clampNum(readPx(css, ['--radius-2', '--ff-radius-inner'], 10), 8, 14),
     pill: readPx(css, ['--radius-pill'], 999),
   };
 
@@ -211,11 +218,14 @@ export function extractPrototypeDesignSystemFromStrings(rawHtml: string, rawToke
   };
 }
 
-export function extractPrototypeDesignSystem(workspacePath: string): ExtractedPrototypeDesignSystem | null {
+export function extractPrototypeDesignSystem(
+  workspacePath: string,
+  formFactor?: TerminalFormFactor
+): ExtractedPrototypeDesignSystem | null {
   const protoHtml = readDesignPrototypeHtml(workspacePath);
   const tokensCss = readDesignTokensCss(workspacePath) ?? '';
   if (!protoHtml?.trim() && !tokensCss.trim()) return null;
-  return extractPrototypeDesignSystemFromStrings(protoHtml ?? '', tokensCss);
+  return extractPrototypeDesignSystemFromStrings(protoHtml ?? '', tokensCss, formFactor);
 }
 
 function buildExpoTokensTs(ds: ExtractedPrototypeDesignSystem): string {
@@ -459,6 +469,24 @@ page {
       filesWritten.push(rel);
     }
   }
+  const hasRootConfig = fs.existsSync(path.join(workspacePath, 'project.config.json'));
+  const hasNestedConfig = fs.existsSync(path.join(workspacePath, 'miniprogram', 'project.config.json'));
+  if (!hasRootConfig && !hasNestedConfig) {
+    const hardenedProjectConfig = {
+      compileType: 'miniprogram',
+      libVersion: 'latest',
+      setting: {
+        urlCheck: true,
+        es6: true,
+        enhance: true,
+        minified: true,
+        uglifyFileName: true,
+        uploadWithSourceMap: false,
+      },
+    };
+    fs.writeFileSync(path.join(workspacePath, 'project.config.json'), `${JSON.stringify(hardenedProjectConfig, null, 2)}\n`, 'utf8');
+    filesWritten.push('project.config.json');
+  }
   return { promoted: true, filesWritten };
 }
 
@@ -466,7 +494,7 @@ export function buildMobilePrototypeFidelityContract(
   rawHtml: string,
   formFactor: TerminalFormFactor
 ): string {
-  const ds = extractPrototypeDesignSystemFromStrings(rawHtml);
+  const ds = extractPrototypeDesignSystemFromStrings(rawHtml, '', formFactor);
   const iconNames = ds.symbols.map((s) => s.id).slice(0, 18);
   const tabDesc = ds.tabs.length
     ? ds.tabs.map((t) => `"${t.label}"${t.iconId ? ` (${t.iconId})` : ''}`).join(' | ')
@@ -477,6 +505,7 @@ export function buildMobilePrototypeFidelityContract(
       `APPROVED MINI-PROGRAM 1:1 PROTOTYPE FIDELITY CONTRACT (terminal=${formFactor}):`,
       `- SINGLE SOURCE OF UI TRUTH: Pre-compiled \`styles/design-tokens.wxss\` and \`utils/design-tokens.js\` are your runtime style contract. DO NOT build a duplicate Web frontend in \`public/\`.`,
       `- PALETTE LOCK: bg=${ds.colors.bg}, surface=${ds.colors.surface}, primary=${ds.colors.primary}, accent=${ds.colors.accent}, text=${ds.colors.text}, muted=${ds.colors.textMuted}, positive=${ds.colors.positive}, negative=${ds.colors.negative}.`,
+      `- TYPOGRAPHY & DENSITY LOCK: display=${ds.fontSize.display}px, h1=${ds.fontSize.h1}px, h2=${ds.fontSize.h2}px, body=${ds.fontSize.body}px, caption=${ds.fontSize.caption}px, card radius=${ds.radius.card}px, page gutter 12–16px.`,
       `- TABBAR LOCK: ${tabDesc}. Reserve \`padding-right: 104px\` top navigation clearance for the 87×32px WeChat capsule.`,
       ds.hasSparklines ? '- VISUAL CRAFT LOCK: Keep bordered cards, crisp SVG/Canvas sparklines with positive/negative polarity colors, and hairline row dividers.' : '',
     ].filter(Boolean).join('\n');
@@ -486,6 +515,7 @@ export function buildMobilePrototypeFidelityContract(
     `APPROVED REACT NATIVE 1:1 PROTOTYPE FIDELITY CONTRACT (terminal=${formFactor}):`,
     `- SINGLE SOURCE OF UI TRUTH: Pre-compiled \`app/src/design/tokens.ts\` (\`DESIGN_TOKENS\`) and \`app/src/design/PrototypeIcons.tsx\` (\`<PrototypeIcon>\`, \`<PrototypeSparkline>\`) are already generated from the approved S2 prototype. Build ALL screens strictly inside \`app/\` — DO NOT build a duplicate Web frontend in \`public/\`.`,
     `- PALETTE LOCK: bg=${ds.colors.bg}, surface=${ds.colors.surface}, raised=${ds.colors.surfaceRaised}, primary=${ds.colors.primary}, onPrimary=${ds.colors.onPrimary}, accent=${ds.colors.accent}, text=${ds.colors.text}, muted=${ds.colors.textMuted}, positive=${ds.colors.positive}, negative=${ds.colors.negative}. NEVER leave generic scaffold colors (#0f172a / #38bdf8).`,
+    `- TYPOGRAPHY & DENSITY LOCK: display=${ds.fontSize.display}px, h1=${ds.fontSize.h1}px, h2=${ds.fontSize.h2}px, body=${ds.fontSize.body}px, caption=${ds.fontSize.caption}px, card radius=${ds.radius.card}px, page gutter 12–16px.`,
     iconNames.length
       ? `- VECTOR ICON LOCK (${ds.symbols.length} symbols extracted): Reuse \`<PrototypeIcon name="..." />\` from \`app/src/design/PrototypeIcons.tsx\` (${iconNames.join(', ')}). NEVER replace icons or coin emblems with 2-letter text boxes or single Unicode dots!`
       : '- VECTOR ICON LOCK: Render crisp vector icons via `react-native-svg` (`<PrototypeIcon>`).',
@@ -496,6 +526,6 @@ export function buildMobilePrototypeFidelityContract(
       ? '- HERO CARD LOCK: Reproduce the bordered elevated hero KPI summary card (accent hairline border, tabular numerals, privacy toggle / primary action link) above the list.'
       : '',
     `- TABBAR LOCK: Bottom TabBar must display BOTH \`<PrototypeIcon>\` AND label for every approved tab: ${tabDesc} (\`>= 44px\` touch target, \`accessibilityRole="tab"\`).`,
-    '- LIST ROW ANATOMY: Wrap rows inside a bordered rounded card container (`borderWidth: 1`, `borderRadius: 18..20`, `overflow: "hidden"`) with horizontal inset hairlines, left `<PrototypeIcon>` badge + stacked title/subtitle, optional `<PrototypeSparkline>`, and right-aligned tabular numerals + polarity pill.',
+    '- LIST ROW ANATOMY: Wrap rows inside a bordered rounded card container (`borderWidth: 1`, `borderRadius: 12..16`, `overflow: "hidden"`) with horizontal inset hairlines, left `<PrototypeIcon>` badge + stacked title/subtitle, optional `<PrototypeSparkline>`, and right-aligned tabular numerals + polarity pill.',
   ].filter(Boolean).join('\n');
 }

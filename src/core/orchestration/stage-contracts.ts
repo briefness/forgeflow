@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadBrownfieldBaseline } from '../brownfield.js';
@@ -214,4 +215,167 @@ export function stripFailingReadonlyKitAssertions(ws: string, testFiles: string[
     }
   }
   return healed;
+}
+
+const RUNTIME_IMPORT_RE = /\b(?:src|backend|app)\/|(?:\bfetch\s*\(|\bhttp\.|\bcreateServer\b|\bopenDb\b|\bopenMobileDb\b)/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const REGEX_PREFIX_CHARS = new Set(['', '(', '[', '{', ',', ':', ';', '=', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '\n']);
+const REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'of', 'await', 'yield']);
+
+function stripJsStringLiterals(src: string): string {
+  let out = '';
+  let i = 0;
+  let prevNonWs = '';
+  let prevIdent = '';
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '/' && src[i + 1] !== '/' && src[i + 1] !== '*' && (REGEX_PREFIX_CHARS.has(prevNonWs) || REGEX_PREFIX_KEYWORDS.has(prevIdent))) {
+      i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n') {
+        const c = src[i]!;
+        if (c === '\\') { i += 2; continue; }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) { i++; break; }
+        i++;
+      }
+      out += ' ';
+      prevNonWs = ')';
+      prevIdent = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += quote;
+      i++;
+      while (i < src.length) {
+        const c = src[i]!;
+        if (c === '\\') { i += 2; continue; }
+        if (c === quote) { i++; break; }
+        if (c === '\n') { out += '\n'; i++; break; }
+        i++;
+      }
+      out += quote;
+      prevNonWs = quote;
+      prevIdent = '';
+      continue;
+    }
+    if (ch === '`') {
+      out += '`';
+      i++;
+      while (i < src.length) {
+        const c = src[i]!;
+        if (c === '\\') { i += 2; continue; }
+        if (c === '`') { i++; break; }
+        if (c === '$' && src[i + 1] === '{') {
+          i += 2;
+          let depth = 1;
+          const exprStart = i;
+          while (i < src.length && depth > 0) {
+            if (src[i] === '{') depth++;
+            else if (src[i] === '}') depth--;
+            i++;
+          }
+          out += '${' + stripJsStringLiterals(src.slice(exprStart, Math.max(exprStart, i - 1))) + '}';
+          continue;
+        }
+        if (c === '\n') out += '\n';
+        i++;
+      }
+      out += '`';
+      prevNonWs = '`';
+      prevIdent = '';
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[A-Za-z0-9_$]/.test(src[end]!)) end++;
+      const ident = src.slice(i, end);
+      out += ident;
+      prevIdent = ident;
+      prevNonWs = ident[ident.length - 1]!;
+      i = end;
+      continue;
+    }
+    out += ch;
+    if (ch === '\n' || !/\s/.test(ch)) {
+      prevNonWs = ch;
+      prevIdent = '';
+    }
+    i++;
+  }
+  return out;
+}
+
+export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: string[]): string[] {
+  const errors: string[] = [];
+  for (const rel of testFiles) {
+    if (!/\.(?:m?js|cjs)$/i.test(rel)) continue;
+    const abs = path.join(ws, rel);
+    if (!fs.existsSync(abs)) continue;
+    let raw: string;
+    try { raw = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    const cleaned = stripJsCommentsPreserveLines(raw);
+
+    // 1. Static quote-style contradiction detector (e.g. `test('AC-18: ...')` asserting `includes('"AC-18:')`)
+    const readsSelf = /tests\/acceptance\.test/i.test(cleaned) || cleaned.includes(path.basename(rel));
+    if (readsSelf) {
+      const singleQuotedAcTests = /\b(?:test|it)\s*\(\s*'AC-\d+:/.test(cleaned);
+      const doubleQuotedAcTests = /\b(?:test|it)\s*\(\s*"AC-\d+:/.test(cleaned);
+      const assertsDoubleQuotedAc = /\.includes\s*\(\s*`"\$\{[^}]+\}:`|\.includes\s*\(\s*'"AC-\d*:/.test(cleaned);
+      const assertsSingleQuotedAc = /\.includes\s*\(\s*`'\$\{[^}]+\}:`|\.includes\s*\(\s*"'AC-\d*:/.test(cleaned);
+      if ((singleQuotedAcTests && !doubleQuotedAcTests && assertsDoubleQuotedAc)
+        || (doubleQuotedAcTests && !singleQuotedAcTests && assertsSingleQuotedAc)) {
+        errors.push(
+          `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 测试文件自我断言了与实际 test(...) 引号风格冲突的 AC 标题格式（例如单引号 test('AC-18:') 却断言 includes('"AC-18:')）。请移除脆性元测试，或改为兼容单/双引号的正则校验。`
+        );
+        continue;
+      }
+    }
+
+    // 1b. JS __proto__ object-literal serialization deadlock detector
+    const withoutStrings = stripJsStringLiterals(cleaned);
+    const hasBareProtoKey = /[{,]\s*__proto__\s*:/.test(withoutStrings);
+    const hasQuotedProtoInPayload = /(?:\bbody\s*:\s*|\bJSON\.stringify\s*\(\s*)\{[^;\n]*['"]__proto__['"]\s*:/.test(cleaned);
+    if (hasBareProtoKey || hasQuotedProtoInPayload) {
+      errors.push(
+        `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 测试在 JS 对象字面量中使用了 { __proto__: ... } 或 { "__proto__": ... }，ECMAScript 会将其视为原型设置器并在 JSON.stringify 时静默丢弃该键，导致后端根本收不到 __proto__ 字段（原型污染 400 断言永远无法通过）。请改用 rawBody 原始 JSON 字符串（如 '{"__proto__":{"admin":true}}'）或计算属性 { ["__proto__"]: ... }。`
+      );
+      continue;
+    }
+
+    // 2. Pure-artifact meta-subtest preflight: execute self-contained tests that only inspect 03-tasks.json / self source
+    const testHeaderRe = /^(?:test|it)\s*\(\s*(['"`])([^'"`]+)\1\s*,/gm;
+    const headers: { title: string; index: number }[] = [];
+    for (const m of cleaned.matchAll(testHeaderRe)) {
+      if (m[2] && m.index !== undefined) headers.push({ title: m[2], index: m.index });
+    }
+    for (let i = 0; i < headers.length; i++) {
+      const cur = headers[i]!;
+      const nextIdx = i + 1 < headers.length ? headers[i + 1]!.index : cleaned.length;
+      const body = cleaned.slice(cur.index, nextIdx);
+      const touchesMetaArtifact = body.includes('.pipeline/03-tasks.json') || body.includes('tests/acceptance.test');
+      if (!touchesMetaArtifact || RUNTIME_IMPORT_RE.test(body)) continue;
+      try {
+        execFileSync(
+          process.execPath,
+          ['--test', '--test-name-pattern', `^${escapeRegExp(cur.title)}$`, abs],
+          { cwd: ws, timeout: 8_000, stdio: 'pipe' }
+        );
+      } catch (e: unknown) {
+        const stderr = String((e as { stderr?: Buffer | string; stdout?: Buffer | string })?.stderr ?? '');
+        const stdout = String((e as { stdout?: Buffer | string })?.stdout ?? '');
+        const excerpt = `${stderr}\n${stdout}`.trim().replace(/\s+/g, ' ').slice(0, 260);
+        errors.push(
+          `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 锁定前预检发现纯元数据自检用例 "${cur.title}" 在当前 S3 产物上已直接失败（S4 无权修改锁定测试，继续加锁必将死锁）: ${excerpt}`
+        );
+      }
+    }
+  }
+  return errors;
 }

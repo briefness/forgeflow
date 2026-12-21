@@ -8,7 +8,11 @@ import { buildStagePrompt } from './cli-runner.js';
 import { runToolUseCodingLoop } from './tool-agent-loop.js';
 import { extractFocusedFailureLog } from '../anti-loop.js';
 import { inspectMissingStageDeliverables, salvagePlainMarkdownReportForStage } from '../orchestration/stage-contracts.js';
-import { applySearchReplacePatches, type FilePatchOperation } from '../repo-map.js';
+import {
+  applySearchReplacePatchBestEffort,
+  type FilePatchOperation,
+  type PartialPatchFailure,
+} from '../repo-map.js';
 import { assertSafeWorkspaceRelativeWrite, redactSecrets } from '../security.js';
 import {
   addUsage, buildAnthropicMessagesUrl, fetchWithRetry, inferVendorLabel,
@@ -16,7 +20,7 @@ import {
   probeOllamaModels, type FetchRetryOptions, type LlmProtocol,
 } from './llm-transport.js';
 import {
-  hasUnclosedFencedFileBlock, parseStructuredJson, validateFileWriteIntegrity,
+  extractLockedConstraintNoOpReport, hasUnclosedFencedFileBlock, parseStructuredJson, validateFileWriteIntegrity,
   type StructuredFileResponse,
 } from './output-parser.js';
 import { callLlmProvider, testProviderConnection, type LlmConnectivityTestResult } from './provider-clients.js';
@@ -112,6 +116,134 @@ function collectLockedFileSet(ctx: AgentTaskContext): Set<string> {
     } catch { /* ignore unreadable lock manifest */ }
   }
   return locked;
+}
+
+export function hasStructuredFilePayload(text: string): boolean {
+  return /<<<\s*FILE\s*:|<<<<<<<\s*SEARCH|"(?:files|patches)"\s*:\s*\[/i.test(text);
+}
+
+export type ToolLoopFollowUp =
+  | 'completed'
+  | 'locked_noop'
+  | 'missing_partial'
+  | 'reuse_structured_text'
+  | 'fallback_single_shot_no_writes'
+  | 'fallback_no_tools';
+
+export function classifyToolLoopFollowUp(params: {
+  completed: boolean;
+  turnsUsed: number;
+  filesWrittenCount: number;
+  missingDeliverables?: string[];
+  rawOutput: string;
+  role: string;
+  hasHumanFeedback: boolean;
+  hasLockedFiles: boolean;
+  missingOnDiskCount: number;
+}): ToolLoopFollowUp {
+  if (params.completed && params.filesWrittenCount > 0) return 'completed';
+  if (
+    params.role === 'repair-engineer' &&
+    params.filesWrittenCount === 0 &&
+    params.hasLockedFiles &&
+    extractLockedConstraintNoOpReport(params.rawOutput)
+  ) {
+    return 'locked_noop';
+  }
+  if (
+    params.completed &&
+    params.filesWrittenCount === 0 &&
+    !params.hasHumanFeedback &&
+    params.role !== 'repair-engineer' &&
+    params.missingOnDiskCount === 0
+  ) {
+    return 'completed';
+  }
+  if (!params.completed && (params.missingDeliverables?.length ?? 0) > 0 && params.filesWrittenCount > 0) {
+    return 'missing_partial';
+  }
+  if (params.turnsUsed >= 1 && params.filesWrittenCount === 0 && params.rawOutput.trim()) {
+    return hasStructuredFilePayload(params.rawOutput)
+      ? 'reuse_structured_text'
+      : 'fallback_single_shot_no_writes';
+  }
+  return 'fallback_no_tools';
+}
+
+export function formatAutoCorrectionWarning(rawText: string, errMessage?: string): string {
+  if (
+    /<\s*(?:seed:)?tool_call\b|<\s*function\b|tool_use/i.test(rawText) ||
+    /empty\s*<<<FILE|空文件块/i.test(errMessage ?? '')
+  ) {
+    return '⚠ 模型首轮输出包含无效工具调用标签或空文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n';
+  }
+  if (/TRUNCATED_|UNCLOSED|截断/i.test(errMessage ?? '') || hasUnclosedFencedFileBlock(rawText)) {
+    return '⚠ 模型首轮输出被截断或触发文件完整性护栏，正在自动纠偏并补全完整文件 (1/1)...\n';
+  }
+  if (!errMessage) {
+    return '⚠ 模型首轮输出仅涉及只读/锁定文件而未修改可写源码，正在自动纠偏并限定可写范围重生成 (1/1)...\n';
+  }
+  return '⚠ 模型首轮输出未包含可解析的文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n';
+}
+
+const LARGE_FILE_FULL_REWRITE_LIMIT = 48_000;
+const LARGE_FILE_CONTEXT_READ_LIMIT = 140_000;
+
+export function buildPatchAutoCorrectionPrompt(params: {
+  role: string;
+  stageId: string;
+  projectName: string;
+  slice?: AgentTaskContext['slice'];
+  repairContext?: AgentTaskContext['repairContext'];
+  lockedFiles: string[];
+  failedTargets: Array<{
+    path: string;
+    exists: boolean;
+    diskContent?: string;
+    appliedCount: number;
+    totalCount: number;
+    failedEdits: PartialPatchFailure[];
+  }>;
+}): { prompt: string; hasLargeFile: boolean } {
+  let hasLargeFile = false;
+  const snaps = params.failedTargets.map((t) => {
+    const hunks = t.failedEdits
+      .map((f) => {
+        const ctxBlock = f.nearbyContext
+          ? `\nNearby on-disk lines around best match:\n${redactSecrets(f.nearbyContext)}`
+          : '';
+        return `Attempted Edit #${f.index} (${f.errorMessage}):\n<<<<<<< SEARCH\n${f.edit.search}\n=======\n${f.edit.replace}\n>>>>>>> REPLACE${ctxBlock}`;
+      })
+      .join('\n\n');
+    const progressNote = t.appliedCount > 0 ? ` (${t.appliedCount}/${t.totalCount} edits ALREADY applied to disk — DO NOT re-emit them)` : '';
+    if (!t.exists) {
+      return `FAILED PATCH TARGET: ${t.path} (file does not exist yet — create via <<<FILE: ${t.path}>>>)\n\n${hunks}`;
+    }
+    const rawDisk = t.diskContent ?? '';
+    if (rawDisk.length <= LARGE_FILE_FULL_REWRITE_LIMIT) {
+      return `FAILED PATCH TARGET: ${t.path}${progressNote}\n\n${hunks}\n\n--- CURRENT ON-DISK FILE: ${t.path} ---\n${redactSecrets(rawDisk)}\n--- END FILE ---`;
+    }
+    hasLargeFile = true;
+    const anyNearby = t.failedEdits.some((f) => Boolean(f.nearbyContext));
+    if (!anyNearby && rawDisk.length <= LARGE_FILE_CONTEXT_READ_LIMIT) {
+      return `FAILED PATCH TARGET: ${t.path}${progressNote} [LARGE FILE: ${(rawDisk.length / 1024).toFixed(1)}KB — DO NOT rewrite full file!]\n\n${hunks}\n\n--- CURRENT ON-DISK FILE (READ-ONLY REFERENCE): ${t.path} ---\n${redactSecrets(rawDisk)}\n--- END FILE ---`;
+    }
+    return `FAILED PATCH TARGET: ${t.path}${progressNote} [LARGE FILE: ${(rawDisk.length / 1024).toFixed(1)}KB — DO NOT rewrite full file; emit ONLY SEARCH/REPLACE for failed edit(s)]\n\n${hunks}`;
+  });
+
+  const instruction = hasLargeFile
+    ? '\n[SYSTEM PATCH AUTO-CORRECTION — LARGE FILE MODE]: Earlier matching edits were ALREADY applied to disk. Do NOT rewrite the full large file with <<<FILE>>> (risks truncation). Output ONLY standalone Aider SEARCH/REPLACE blocks (`FILE: path` + `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE`) for the remaining failed edit(s) above — or omit an edit (SUMMARY only) if it is already satisfied/obsolete in the current file.'
+    : '\n[SYSTEM PATCH AUTO-CORRECTION]: Earlier matching edits (if any) were already applied to disk. Fix ONLY the failed edit(s) above using standalone Aider SEARCH/REPLACE blocks or complete `<<<FILE: path>>>...<<<END_FILE>>>`.';
+
+  const prompt = [
+    `You are role "${params.role}" in stage "${params.stageId}" for project "${params.projectName}".`,
+    params.slice ? `Active Slice: ${params.slice.id} — ${params.slice.title}\n${params.slice.description}` : '',
+    params.repairContext ? `Active Repair (${params.repairContext.gateLayer}):${params.repairContext.maxFilesBudget ? `\nSURGICAL BLAST-RADIUS BUDGET: Touch ONLY files directly needed for these failures (budget <= ${params.repairContext.maxFilesBudget} files / <= ${params.repairContext.maxLinesBudget ?? 800} changed lines).` : ''}\n${extractFocusedFailureLog(params.repairContext.errorOutput, 3000)}` : '',
+    params.lockedFiles.length ? `LOCKED FILES (DO NOT OUTPUT): ${params.lockedFiles.join(', ')}` : '',
+    instruction,
+    snaps.join('\n\n'),
+  ].filter(Boolean).join('\n');
+  return { prompt, hasLargeFile };
 }
 
 export class DirectApiAgentRunner implements AgentRunner {
@@ -255,21 +387,52 @@ export class DirectApiAgentRunner implements AgentRunner {
         for (const fw of tr.filesWritten) if (!preWrittenFiles.includes(fw)) preWrittenFiles.push(fw);
         for (const sr of tr.skippedReadonlyFiles) if (!preSkippedReadonly.includes(sr)) preSkippedReadonly.push(sr);
 
-        if (tr.completed && tr.filesWritten.length > 0) {
-          ctx.onLog?.(`✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${tr.turnsUsed} 轮工具协作 · Token ${tr.usage.inputTokens} in / ${tr.usage.outputTokens} out · $${tr.usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
+        const missingOnDisk = tr.completed && tr.filesWritten.length === 0 ? inspectMissingStageDeliverables(ctx).length : 0;
+        const followUp = classifyToolLoopFollowUp({
+          completed: tr.completed,
+          turnsUsed: tr.turnsUsed,
+          filesWrittenCount: tr.filesWritten.length,
+          missingDeliverables: tr.missingDeliverables,
+          rawOutput: tr.rawOutput,
+          role: ctx.role,
+          hasHumanFeedback: Boolean(ctx.humanFeedback?.trim()),
+          hasLockedFiles: lockedSet.size > 0,
+          missingOnDiskCount: missingOnDisk,
+        });
+
+        if (followUp === 'completed') {
+          const msg = tr.filesWritten.length > 0
+            ? `✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${tr.turnsUsed} 轮工具协作 · Token ${tr.usage.inputTokens} in / ${tr.usage.outputTokens} out · $${tr.usage.estimatedCostUsd.toFixed(4)}）\n`
+            : `✓ 阶段核验完成（现有产物已满足契约且无缺失，无需重复写入 · 耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${tr.turnsUsed} 轮工具协作 · Token ${tr.usage.inputTokens} in / ${tr.usage.outputTokens} out · $${tr.usage.estimatedCostUsd.toFixed(4)}）\n`;
+          ctx.onLog?.(msg, 'stdout');
           return {
             summary: `[${this.config.id} · Tool-Loop ${tr.turnsUsed}轮] ${tr.summary}`, rootCause: tr.rootCause,
             filesWritten: tr.filesWritten, skippedReadonlyFiles: tr.skippedReadonlyFiles.length ? tr.skippedReadonlyFiles : undefined,
             rawOutput: tr.rawOutput.slice(0, 8000), usage: tr.usage,
           };
         }
-        if (!tr.completed && tr.missingDeliverables?.length && tr.filesWritten.length > 0) {
-          missingAfterToolLoop = tr.missingDeliverables;
-          ctx.onLog?.(`⚠ Tool-Use 轮次耗尽，尚缺产物 [${tr.missingDeliverables.join(', ')}]，自动切换单轮补齐模式完成剩余文件...\n`, 'stdout');
-        } else if (tr.turnsUsed >= 1 && tr.rawOutput.trim() && tr.filesWritten.length === 0) {
+        if (followUp === 'locked_noop') {
+          const diag = extractLockedConstraintNoOpReport(tr.rawOutput)!;
+          ctx.onLog?.('⚠ 修复工程师诊断为锁定测试/只读约束冲突，未产出无效补丁，转交防死循环门禁处理\n', 'stderr');
+          return {
+            summary: diag.summary,
+            rootCause: diag.rootCause,
+            filesWritten: [...preWrittenFiles],
+            skippedReadonlyFiles: preSkippedReadonly.length ? preSkippedReadonly : undefined,
+            lockedConstraintReason: diag.summary,
+            rawOutput: redactSecrets(tr.rawOutput).slice(0, 8000),
+            usage: preUsage,
+          };
+        }
+        if (followUp === 'missing_partial') {
+          missingAfterToolLoop = tr.missingDeliverables ?? [];
+          ctx.onLog?.(`⚠ Tool-Use 轮次耗尽，尚缺产物 [${missingAfterToolLoop.join(', ')}]，自动切换单轮补齐模式完成剩余文件...\n`, 'stdout');
+        } else if (followUp === 'reuse_structured_text') {
           rawText = tr.rawOutput;
           usage = preUsage;
           reusedToolText = true;
+        } else if (followUp === 'fallback_single_shot_no_writes') {
+          ctx.onLog?.('ⓘ 多轮工具探索未产生文件写入，切换单轮结构化模式直接生成修改...\n', 'stdout');
         } else {
           ctx.onLog?.('ⓘ 端点未支持原生 tools，自动无缝回退单轮结构化文件生成模式...\n', 'stdout');
         }
@@ -314,8 +477,26 @@ export class DirectApiAgentRunner implements AgentRunner {
       }
     }
 
+    const buildLockedNoOpResult = (text: string): AgentTaskResult | null => {
+      if (ctx.role !== 'repair-engineer' || !lockedSet.size) return null;
+      const diag = extractLockedConstraintNoOpReport(text);
+      if (!diag) return null;
+      ctx.onLog?.('⚠ 修复工程师诊断为锁定测试/只读约束冲突，未产出无效补丁，转交防死循环门禁处理\n', 'stderr');
+      return {
+        summary: diag.summary,
+        rootCause: diag.rootCause,
+        filesWritten: [...preWrittenFiles],
+        skippedReadonlyFiles: preSkippedReadonly.length ? preSkippedReadonly : undefined,
+        lockedConstraintReason: diag.summary,
+        rawOutput: redactSecrets(text).slice(0, 8000),
+        usage,
+      };
+    };
+
     if (!parsed) {
-      ctx.onLog?.('⚠ 模型首轮输出包含工具调用标签或空文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n', 'stderr');
+      const earlyLockedDiag = buildLockedNoOpResult(rawText);
+      if (earlyLockedDiag) return earlyLockedDiag;
+      ctx.onLog?.(formatAutoCorrectionWarning(rawText, firstErr?.message), 'stderr');
       const corr = [
         missingAfterToolLoop.length > 0 ? buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }) : userPrompt, '',
         `[SYSTEM AUTO-CORRECTION]: Previous output could not be applied (${firstErr?.message.slice(0, 180) ?? 'no editable files/patches'}).`,
@@ -329,11 +510,25 @@ export class DirectApiAgentRunner implements AgentRunner {
       try {
         parsed = filterLocked(parseStructuredJson(rawText), true);
       } catch (e) {
+        const retryLockedDiag = buildLockedNoOpResult(rawText);
+        if (retryLockedDiag) return retryLockedDiag;
         const salvagedRetry = salvagePlainMarkdownReportForStage(ctx.stageId, ctx.role, rawText);
         if (salvagedRetry) parsed = { summary: `Generated ${salvagedRetry.path}`, files: [salvagedRetry], patches: [] };
         else throw e;
       }
       if (!parsed.files.length && !parsed.patches.length) {
+        const emptyLockedDiag = buildLockedNoOpResult(rawText);
+        if (emptyLockedDiag) return emptyLockedDiag;
+        if (ctx.role === 'repair-engineer') {
+          return {
+            summary: parsed.summary?.trim() || '修复工程师未输出可应用的源码修改',
+            rootCause: parsed.rootCause,
+            filesWritten: [...preWrittenFiles],
+            skippedReadonlyFiles: preSkippedReadonly.length ? preSkippedReadonly : undefined,
+            rawOutput: redactSecrets(rawText).slice(0, 8000),
+            usage,
+          };
+        }
         throw new Error(`模型纠偏后仍未产出可写源码文件（可能仅尝试修改了锁定的验收测试文件：${[...lockedSet].join(', ')}）`);
       }
     }
@@ -404,51 +599,92 @@ export class DirectApiAgentRunner implements AgentRunner {
     reasoningEffort: 'low' | 'medium',
     filterLocked: (cand: StructuredFileResponse, log: boolean) => StructuredFileResponse
   ): Promise<{ rawText: string; usage: AgentUsageMetrics; files: { path: string; content: string }[]; summary: string; rootCause?: string } | null> {
-    const failed: { patch: FilePatchOperation; errorMessage: string }[] = [];
+    const failed: Array<{
+      path: string;
+      exists: boolean;
+      diskContent?: string;
+      appliedCount: number;
+      totalCount: number;
+      failedEdits: PartialPatchFailure[];
+    }> = [];
+
     for (const p of patches) {
-      try {
-        const added = p.edits.reduce((n, e) => n + e.replace.split(/\r?\n/).length, 0);
-        const removed = p.edits.reduce((n, e) => n + e.search.split(/\r?\n/).length, 0);
-        for (const done of applySearchReplacePatches(ctx.workspacePath, [p], lockedSet)) {
-          ctx.onLog?.(`✎ 已应用增量补丁：${done}（+${added} / -${removed} 行 · ${p.edits.length} 处修改）\n`, 'stdout');
-          if (!written.includes(done)) written.push(done);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.startsWith('PATCH_')) failed.push({ patch: p, errorMessage: msg });
-        else throw err;
+      const res = applySearchReplacePatchBestEffort(ctx.workspacePath, p, lockedSet);
+      if (res.appliedCount > 0) {
+        ctx.onLog?.(`✎ 已应用增量补丁：${res.path}（+${res.addedLines} / -${res.removedLines} 行 · ${res.appliedCount}/${p.edits.length} 处修改）\n`, 'stdout');
+        if (!written.includes(res.path)) written.push(res.path);
+      }
+      if (res.failedEdits.length > 0) {
+        const { absPath } = assertSafeWorkspaceRelativeWrite(ctx.workspacePath, res.path, lockedSet);
+        const exists = fs.existsSync(absPath);
+        failed.push({
+          path: res.path,
+          exists,
+          diskContent: exists ? fs.readFileSync(absPath, 'utf8') : undefined,
+          appliedCount: res.appliedCount,
+          totalCount: p.edits.length,
+          failedEdits: res.failedEdits,
+        });
       }
     }
     if (!failed.length) return null;
 
-    ctx.onLog?.(`⚠ 增量补丁未精确匹配磁盘最新源码（${failed.map((f) => f.patch.path).join(', ')}），正在载入目标文件完整源码自动纠偏 (1/1)...\n`, 'stderr');
-    const snaps = failed.map(({ patch, errorMessage }) => {
-      const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(ctx.workspacePath, patch.path, lockedSet);
-      const hunks = patch.edits.map((ed, i) => `Attempted Edit #${i + 1}:\n<<<<<<< SEARCH\n${ed.search}\n=======\n${ed.replace}\n>>>>>>> REPLACE`).join('\n\n');
-      return fs.existsSync(absPath)
-        ? `FAILED PATCH TARGET: ${normalized}\nError: ${errorMessage}\n\n${hunks}\n\n--- CURRENT ON-DISK FILE: ${normalized} ---\n${redactSecrets(fs.readFileSync(absPath, 'utf8')).slice(0, 48_000)}\n--- END FILE ---`
-        : `FAILED PATCH TARGET: ${normalized}\nError: ${errorMessage} (file does not exist yet — create via <<<FILE: ${normalized}>>>)\n\n${hunks}`;
+    const someApplied = failed.some((f) => f.appliedCount > 0) || written.length > 0;
+    const desc = failed.map((f) => `${f.path} (${f.appliedCount}/${f.totalCount} 已应用)`).join(', ');
+    ctx.onLog?.(
+      someApplied
+        ? `⚠ 部分增量补丁未精确匹配（${desc}），已保留已应用修改，正在针对剩余片段自动纠偏 (1/1)...\n`
+        : `⚠ 增量补丁未精确匹配磁盘最新源码（${failed.map((f) => f.path).join(', ')}），正在载入目标文件上下文自动纠偏 (1/1)...\n`,
+      'stderr'
+    );
+
+    const { prompt: retryPrompt } = buildPatchAutoCorrectionPrompt({
+      role: ctx.role,
+      stageId: ctx.stageId,
+      projectName: ctx.projectName,
+      slice: ctx.slice,
+      repairContext: ctx.repairContext,
+      lockedFiles: [...lockedSet],
+      failedTargets: failed,
     });
-    const retryPrompt = [
-      `You are role "${ctx.role}" in stage "${ctx.stageId}" for project "${ctx.projectName}".`,
-      ctx.slice ? `Active Slice: ${ctx.slice.id} — ${ctx.slice.title}\n${ctx.slice.description}` : '',
-      ctx.repairContext ? `Active Repair (${ctx.repairContext.gateLayer}):${ctx.repairContext.maxFilesBudget ? `\nSURGICAL BLAST-RADIUS BUDGET: Touch ONLY files directly needed for these failures (budget <= ${ctx.repairContext.maxFilesBudget} files / <= ${ctx.repairContext.maxLinesBudget ?? 800} changed lines).` : ''}\n${extractFocusedFailureLog(ctx.repairContext.errorOutput, 3000)}` : '',
-      lockedSet.size ? `LOCKED FILES (DO NOT OUTPUT): ${[...lockedSet].join(', ')}` : '',
-      '\n[SYSTEM PATCH AUTO-CORRECTION]: Integrate your changes cleanly and output COMPLETE updated file(s) using `<<<FILE: path>>>...<<<END_FILE>>>`.',
-      snaps.join('\n\n'),
-    ].filter(Boolean).join('\n');
 
     const pr = await invoke(SYSTEM_PROMPT, retryPrompt, { reasoningEffort });
-    const healed = filterLocked(parseStructuredJson(pr.text), true);
-    if (!healed.files.length && !healed.patches.length) throw new Error(failed[0]!.errorMessage);
-    const hSet = new Set(healed.files.map((f) => normRel(f.path)));
+    let healed: StructuredFileResponse = { summary: '', files: [], patches: [] };
+    try {
+      healed = filterLocked(parseStructuredJson(pr.text), true);
+    } catch (e) {
+      if (written.length > 0) {
+        ctx.onLog?.(`ⓘ 纠偏模型判断剩余失配片段无需再修改，保留已成功应用的 ${written.length} 个文件补丁\n`, 'stdout');
+        return { rawText: pr.text, usage: pr.usage, files: [], summary: pr.text.match(/^\s*SUMMARY:\s*(.+)$/im)?.[1]?.trim() || '保留已应用增量补丁' };
+      }
+      throw e;
+    }
+
+    const validFullFiles: { path: string; content: string }[] = [];
+    for (const f of healed.files) {
+      const err = validateFileWriteIntegrity(ctx.workspacePath, f.path, f.content);
+      if (err) {
+        if (written.length > 0) {
+          ctx.onLog?.(`⚠ 已拦截纠偏全量覆盖（${f.path}）：${err}，保留已应用的增量补丁\n`, 'stderr');
+          continue;
+        }
+        throw new Error(err);
+      }
+      validFullFiles.push(f);
+    }
+
+    const hSet = new Set(validFullFiles.map((f) => normRel(f.path)));
     const hPatches = healed.patches.filter((p) => !hSet.has(normRel(p.path)));
-    if (hPatches.length) {
-      for (const done of applySearchReplacePatches(ctx.workspacePath, hPatches, lockedSet)) {
-        ctx.onLog?.(`✎ 已应用纠偏增量补丁：${done}\n`, 'stdout');
-        if (!written.includes(done)) written.push(done);
+    for (const hp of hPatches) {
+      const res = applySearchReplacePatchBestEffort(ctx.workspacePath, hp, lockedSet);
+      if (res.appliedCount > 0) {
+        ctx.onLog?.(`✎ 已应用纠偏增量补丁：${res.path}（+${res.addedLines} / -${res.removedLines} 行 · ${res.appliedCount}/${hp.edits.length} 处修改）\n`, 'stdout');
+        if (!written.includes(res.path)) written.push(res.path);
       }
     }
-    return { rawText: pr.text, usage: pr.usage, files: healed.files, summary: healed.summary, rootCause: healed.rootCause };
+    if (!validFullFiles.length && !written.length) {
+      throw new Error(failed[0]!.failedEdits[0]!.errorMessage);
+    }
+    return { rawText: pr.text, usage: pr.usage, files: validFullFiles, summary: healed.summary, rootCause: healed.rootCause };
   }
 }

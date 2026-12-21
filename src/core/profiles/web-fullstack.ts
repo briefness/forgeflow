@@ -1,3 +1,4 @@
+import { buildDataTierSecurityModule } from './data-security-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -105,9 +106,13 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE INDEX IF NOT EXISTS idx_items_status_created ON items (status, created_at DESC);
 CREATE TABLE IF NOT EXISTS audit_logs (
-  id TEXT PRIMARY KEY,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
   item_id TEXT,
+  actor TEXT NOT NULL DEFAULT 'system',
   action TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  entry_hash TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_item_created ON audit_logs (item_id, created_at DESC);
@@ -115,9 +120,11 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_item_created ON audit_logs (item_id, c
       'scripts/migrate.mjs': buildMigrateScript('..', 'data/app.sqlite', 'migrations/001_init.sql', 'migrate'),
       'src/cache.mjs': buildBoundedCacheModule(),
       'src/resilience.mjs': buildResilienceAndObservabilityModule(),
+      'src/data-security.mjs': buildDataTierSecurityModule(),
       'src/http-utils.mjs': `import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
+import { parseAndSanitizeJsonBody } from './data-security.mjs';
 
 export const MAX_BODY_BYTES = 256 * 1024;
 const STATIC_RAM = new Map();
@@ -125,12 +132,13 @@ const COMPRESSIBLE = /^(?:text\\/|application\\/(?:javascript|json|manifest\\+js
 export const SEC_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
+  'x-permitted-cross-domain-policies': 'none',
   'referrer-policy': 'strict-origin-when-cross-origin',
   'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'",
 });
 
 export const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-export const hasSuspiciousPath = (u) => u.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(u) || u.startsWith('/.env');
+export const hasSuspiciousPath = (u) => u.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(u) || /^\\/\\.(?:env|git)(?:\\/|$|\\.)/i.test(u) || /\\.(?:js|mjs|ts|css)\\.map(?:\\?|$)/i.test(u) || /\\.sqlite(?:-wal|-shm)?(?:\\?|$)/i.test(u);
 export const sendJson = (res, status, data, extra = {}) => {
   res.writeHead(status, { ...SEC_HEADERS, 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', ...extra });
   res.end(JSON.stringify(data));
@@ -176,7 +184,7 @@ export function sendCacheableText(req, res, contentType, body, cacheControl = 'p
   res.end(gz ? zlib.gzipSync(rawBuf, { level: 6 }) : rawBuf);
 }
 
-export function readJsonBody(req, res, onParsed) {
+export function readJsonBody(req, res, onParsed, integrityGuard = null, pathname = '') {
   const chunks = []; let total = 0, aborted = false;
   req.on('data', (c) => {
     if (aborted) return;
@@ -186,7 +194,12 @@ export function readJsonBody(req, res, onParsed) {
   });
   req.on('end', () => {
     if (aborted || res.writableEnded) return;
-    try { onParsed(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+    const rawBuf = Buffer.concat(chunks);
+    if (integrityGuard) {
+      const chk = integrityGuard.verifyBodyIntegrity(req, rawBuf, pathname);
+      if (!chk.ok) return sendJson(res, chk.status, { code: chk.code, error: chk.error });
+    }
+    try { onParsed(parseAndSanitizeJsonBody(rawBuf.toString('utf8') || '{}')); }
     catch (err) { sendJson(res, 400, { error: err instanceof Error ? err.message : 'Malformed JSON body' }); }
   });
 }
@@ -211,7 +224,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBoundedCache } from './cache.mjs';
+import { appendChainedAuditLog, ensureAuditChainSchema, lockDatabaseFilePermissions, verifyAuditChain } from './data-security.mjs';
 import { createOutboxBus, runInTransaction } from './resilience.mjs';
+export { verifyAuditChain };
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ALLOWED_STATUSES = new Set(['active', 'in_progress', 'completed']);
@@ -225,6 +240,8 @@ export function openAppDb(dbPath = path.resolve(ROOT_DIR, 'data/app.sqlite')) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   db.exec(fs.readFileSync(path.resolve(ROOT_DIR, 'migrations/001_init.sql'), 'utf8'));
+  ensureAuditChainSchema(db);
+  lockDatabaseFilePermissions(dbPath, db);
   return db;
 }
 
@@ -236,7 +253,7 @@ export function createItem(db, title, payload = {}) {
   const now = new Date().toISOString(), id = crypto.randomUUID();
   runInTransaction(db, () => {
     db.prepare('INSERT INTO items (id, title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, cleanTitle, 'active', JSON.stringify(payload), now, now);
-    db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(crypto.randomUUID(), id, 'ITEM_CREATED', now);
+    appendChainedAuditLog(db, { itemId: id, action: 'ITEM_CREATED', createdAt: now });
   });
   getCache(db).invalidateByPrefix('items:');
   const created = { id, title: cleanTitle, status: 'active', payload, createdAt: now, updatedAt: now };
@@ -269,7 +286,7 @@ export function updateItemStatus(db, id, status) {
   const now = new Date().toISOString();
   runInTransaction(db, () => {
     db.prepare('UPDATE items SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, existing.id);
-    db.prepare('INSERT INTO audit_logs (id, item_id, action, created_at) VALUES (?, ?, ?, ?)').run(crypto.randomUUID(), existing.id, \`STATUS_\${nextStatus.toUpperCase()}\`, now);
+    appendChainedAuditLog(db, { itemId: existing.id, action: \`STATUS_\${nextStatus.toUpperCase()}\`, createdAt: now });
   });
   getCache(db).invalidateByPrefix('items:');
   const updated = { ...existing, status: nextStatus, updatedAt: now };
@@ -278,12 +295,38 @@ export function updateItemStatus(db, id, status) {
 }
 `,
       'public/styles.css': `*{box-sizing:border-box}body{margin:0;font-family:var(--ff-font-body);background:var(--ff-color-bg);color:var(--ff-color-text);line-height:1.55;-webkit-font-smoothing:antialiased}main{max-width:760px;margin:28px auto;padding:22px;background:var(--ff-color-surface);border:1px solid var(--ff-color-border);border-radius:var(--ff-radius);box-shadow:var(--ff-shadow)}h1{font-family:var(--ff-font-heading);letter-spacing:-0.02em;margin:0 0 14px;font-size:clamp(1.25rem,2vw,1.5rem)}form{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin:14px 0 18px}label{font-size:12px;font-weight:600;color:var(--ff-color-text-muted);display:block;width:100%}input{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);color:var(--ff-color-text);font-size:14px}button{padding:9px 16px;border:1px solid var(--ff-color-primary);border-radius:var(--ff-radius-inner);background:var(--ff-color-primary);color:var(--ff-color-on-primary);font-weight:600;font-size:14px;cursor:pointer;transition:transform var(--ff-duration-fast) var(--ff-ease),opacity var(--ff-duration-fast) var(--ff-ease)}button:active{transform:scale(var(--ff-press-scale))}button:disabled{opacity:.55;cursor:not-allowed}input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--ff-color-primary);outline-offset:2px}ul{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid var(--ff-color-border);border-radius:var(--ff-radius-inner);background:var(--ff-color-bg);transition:border-color var(--ff-duration-fast) var(--ff-ease)}li:hover{border-color:var(--ff-color-primary)}.item-link,#back-link{color:var(--ff-color-text);font-weight:600;text-decoration:none}.item-link:hover,#back-link:hover{color:var(--ff-color-primary);text-decoration:underline}.item-status,#detail-status{font-size:12px;color:var(--ff-color-accent);font-weight:600;font-variant-numeric:tabular-nums}#net-status,#detail-feedback{font-size:13px;color:var(--ff-color-accent);min-height:18px;margin-bottom:6px}.empty-hint{padding:16px;text-align:center;font-size:13px;color:var(--ff-color-text-muted);border:1px dashed var(--ff-color-border);border-radius:var(--ff-radius-inner)}@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important}}\n`,
-      'public/api-client.js': `const nextTraceId = () => typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : \`req-\${Date.now()}-\${Math.random().toString(36).slice(2, 10)}\`;
+      'public/api-client.js': `let fallbackSeq = 0;
+const nextTraceId = () => {
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
+  if (typeof crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  fallbackSeq += 1;
+  return \`req-\${Date.now().toString(36)}-\${fallbackSeq.toString(36).padStart(6, '0')}\`;
+};
+async function sha256Hex(text) {
+  try {
+    if (!globalThis.crypto?.subtle) return '';
+    const buf = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch { return ''; }
+}
 export async function requestApiJson(path, { method = 'GET', body, idempotencyKey, timeoutMs = 8000 } = {}) {
+  const upperMethod = method.toUpperCase();
+  const isMutating = upperMethod !== 'GET' && upperMethod !== 'HEAD';
+  const rawBody = body !== undefined ? JSON.stringify(body) : undefined;
   const headers = { 'x-request-id': nextTraceId() };
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  if (method !== 'GET' && method !== 'HEAD') headers['idempotency-key'] = idempotencyKey || nextTraceId();
-  const res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
+  if (rawBody !== undefined) headers['content-type'] = 'application/json';
+  if (isMutating) {
+    headers['idempotency-key'] = idempotencyKey || nextTraceId();
+    headers['x-timestamp'] = String(Date.now());
+    headers['x-nonce'] = nextTraceId();
+    const digest = await sha256Hex(rawBody ?? '');
+    if (digest) headers['x-payload-hash'] = digest;
+  }
+  const res = await fetch(path, { method: upperMethod, headers, body: rawBody, signal: AbortSignal.timeout(timeoutMs) });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || \`请求失败 (\${res.status})\`);
   return data;
@@ -411,9 +454,10 @@ mountDetailView();
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openAppDb, createItem, listItems, getItem, updateItemStatus, domainEvents } from './domain.mjs';
+import { hardenHttpServerSockets } from './data-security.mjs';
+import { openAppDb, createItem, listItems, getItem, updateItemStatus, domainEvents, verifyAuditChain } from './domain.mjs';
 import { SEC_HEADERS, createRateLimiter, escapeHtml, hasSuspiciousPath, mapDomainErrorStatus, readCachedUtf8, readJsonBody, sendCacheableText, sendCachedFile, sendJson } from './http-utils.mjs';
-import { createIdempotencyGuard, createObservabilityTracker } from './resilience.mjs';
+import { createIdempotencyGuard, createObservabilityTracker, createRequestIntegrityGuard } from './resilience.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
@@ -458,6 +502,7 @@ export function createAppServer(dbPath) {
   const safeTitle = escapeHtml(${JSON.stringify(ctx.projectName)});
   const allowWrite = createRateLimiter({ windowMs: 60_000, maxRequests: 400 });
   const idempotency = createIdempotencyGuard();
+  const integrity = createRequestIntegrityGuard();
   const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
 
   const server = http.createServer((req, res) => {
@@ -467,10 +512,16 @@ export function createAppServer(dbPath) {
     const rawUrl = req.url || '/';
     if (hasSuspiciousPath(rawUrl)) return sendJson(res, 400, { error: 'Invalid request path' });
     const url = new URL(rawUrl, 'http://127.0.0.1');
+    const hdrChk = integrity.verifyHeaders(req, res, url.pathname);
+    if (!hdrChk.ok) return sendJson(res, hdrChk.status, { code: hdrChk.code, error: hdrChk.error });
+    if (req.method === 'GET' && url.pathname === '/robots.txt') {
+      return sendCacheableText(req, res, 'text/plain; charset=utf-8', 'User-agent: *\\nDisallow: /api/\\nDisallow: /.pipeline/\\n', 'public, max-age=3600');
+    }
     if (tryServePublic(req, res, url.pathname)) return;
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: '${ctx.slug}', checks: { db: 'up', outboxDlq: domainEvents.stats().dlqCount }, metrics: obs.metrics() });
+      const chain = verifyAuditChain(db, { limit: 64 });
+      return sendJson(res, 200, { ok: true, service: '${ctx.slug}', checks: { db: 'up', auditChain: chain.valid ? 'intact' : 'tampered', outboxDlq: domainEvents.stats().dlqCount }, metrics: obs.metrics() });
     }
     if (req.method === 'GET' && url.pathname === '/api/items') {
       return sendJson(res, 200, { items: listItems(db, { limit: url.searchParams.get('limit') ?? undefined, cursor: url.searchParams.get('cursor') ?? undefined }) });
@@ -486,7 +537,7 @@ export function createAppServer(dbPath) {
       return readJsonBody(req, res, (p) => {
         try { sendJson(res, 200, { item: updateItemStatus(db, decodeURIComponent(statusMatch[1]), p.status) }); }
         catch (err) { const e = mapDomainErrorStatus(err); sendJson(res, e.status, { error: e.message }); }
-      });
+      }, integrity, url.pathname);
     }
     if (req.method === 'POST' && url.pathname === '/api/items') {
       if (!allowWrite(req.socket.remoteAddress)) return sendJson(res, 429, { error: 'Too many write requests' });
@@ -496,7 +547,7 @@ export function createAppServer(dbPath) {
       return readJsonBody(req, res, (p) => {
         try { const body = { item: createItem(db, p.title, p.payload) }; idempotency.recordOutcome(idemKey, 201, body); sendJson(res, 201, body); }
         catch (err) { const e = mapDomainErrorStatus(err); sendJson(res, e.status, { error: e.message }); }
-      });
+      }, integrity, url.pathname);
     }
     if (req.method === 'GET' && url.pathname === '/') {
       const html = (readCachedUtf8(path.join(PUBLIC_DIR, 'index.html')) ?? '').replaceAll('{{APP_TITLE}}', safeTitle);
@@ -513,6 +564,7 @@ export function createAppServer(dbPath) {
     }
     sendJson(res, 404, { error: 'Not found' });
   });
+  hardenHttpServerSockets(server);
   return { server, db };
 }
 

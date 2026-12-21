@@ -175,7 +175,7 @@ function discoverWxmlPages(ws: string): { routes: string[]; tabs: { text: string
   return { routes: [...new Set(routes)], tabs };
 }
 
-const convertRpx = (css: string) => css.replace(/(\d+(?:\.\d+)?)rpx/gi, 'calc($1 * 100vw / 750)').replace(/<\/style/gi, '<\\/style');
+const convertRpx = (css: string) => css.replace(/(\d+(?:\.\d+)?)rpx/gi, 'calc($1 * min(100vw, 390px) / 750)').replace(/<\/style/gi, '<\\/style');
 const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export function compileWxmlWorkspaceToHtml(
@@ -209,7 +209,7 @@ export function compileWxmlWorkspaceToHtml(
   <style>
     :root { --p: ${primaryColor}; --bg: ${bgColor}; --sf: ${surfaceColor}; --tx: ${textColor}; --mu: ${mutedColor}; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: var(--bg); color: var(--tx); min-height: 100dvh; max-width: 430px; margin-inline: auto; padding-bottom: 80px; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 14px; line-height: 1.48; background: var(--bg); color: var(--tx); min-height: 100dvh; max-width: 393px; margin-inline: auto; padding-bottom: 80px; }
     .wx-nav { position: sticky; top: 0; z-index: 20; padding: 48px 104px 10px 16px; background: color-mix(in srgb, var(--sf) 92%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(148,163,184,0.18); font-size: 17px; font-weight: 700; }
     #ff-wx-capsule { position: fixed; top: 48px; right: 12px; width: 87px; height: 32px; border-radius: 999px; background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.22); color: #fff; font-size: 11px; letter-spacing: 2px; display: flex; align-items: center; justify-content: center; z-index: 30; pointer-events: none; }
     wx-view, wx-scroll-view, wx-swiper-item { display: block; }
@@ -217,7 +217,7 @@ export function compileWxmlWorkspaceToHtml(
     wx-button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 16px; border-radius: 10px; border: 0; background: var(--p); color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
     wx-input, wx-textarea { display: block; width: 100%; min-height: 44px; padding: 8px 12px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.24); background: var(--sf); color: var(--tx); font-size: 14px; }
     #wx-root { padding: 12px 14px; }
-    .wx-tabbar { position: fixed; left: 0; right: 0; bottom: 0; max-width: 430px; margin-inline: auto; display: flex; background: color-mix(in srgb, var(--sf) 95%, transparent); border-top: 1px solid rgba(148,163,184,0.18); padding: 6px 8px calc(12px + env(safe-area-inset-bottom, 0px)); z-index: 25; }
+    .wx-tabbar { position: fixed; left: 0; right: 0; bottom: 0; max-width: 393px; margin-inline: auto; display: flex; background: color-mix(in srgb, var(--sf) 95%, transparent); border-top: 1px solid rgba(148,163,184,0.18); padding: 6px 8px calc(12px + env(safe-area-inset-bottom, 0px)); z-index: 25; }
     .wx-tab { flex: 1; min-height: 44px; border: 0; background: transparent; color: var(--mu); font-size: 12px; font-weight: 600; cursor: pointer; }
     .wx-tab.active { color: var(--p); }
     ${globalWxss}

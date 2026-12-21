@@ -49,6 +49,7 @@ async function runWave(
             })
           : await fetch(url, { signal: AbortSignal.timeout(options.timeoutMs ?? 5000) });
         if (res.status === 429) count429++;
+        else if (res.status === 401 || res.status === 403) { /* auth enforcement is not a server crash/perf error */ }
         else if (res.status >= 500 || (doWrite && !app.isCustomCommand && res.status !== 201 && res.status >= 400)) errs5xxOrNet++;
         else if (!doWrite && !app.isCustomCommand && res.status >= 400) errs5xxOrNet++;
         await res.arrayBuffer().catch(() => {});
@@ -80,33 +81,59 @@ export async function runAdaptiveStressSuite(
     concurrency: 30, totalRequests: 0, errorRatePercent: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0, rps: 0, tier: opts.tier,
   };
 
-  // Warm up
+  // Warm up & probe auth/schema capabilities so protected endpoints aren't falsely flagged as perf errors
   await fetch(`${app.baseUrl}${app.healthPath}`, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+  let effectiveReadTarget = readTarget;
+  try {
+    const rProbe = await fetch(`${app.baseUrl}${readTarget}`, { signal: AbortSignal.timeout(4000) });
+    if (rProbe.status === 401 || rProbe.status === 403) effectiveReadTarget = app.healthPath;
+    await rProbe.arrayBuffer().catch(() => {});
+  } catch { /* let wave surface network/crash error */ }
+
+  let effectiveAllowWrites = allowWrites;
+  if (effectiveAllowWrites) {
+    try {
+      const wProbe = await fetch(`${app.baseUrl}${app.collectionPath}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(app.createPayload('Perf-Probe')),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (wProbe.status < 200 || wProbe.status >= 300) effectiveAllowWrites = false;
+      await wProbe.arrayBuffer().catch(() => {});
+    } catch {
+      effectiveAllowWrites = false;
+    }
+  }
 
   // 1. Fast Tier — Burst baseline
   await mkCheck('PERF_CONCURRENT_BURST', `30 并发突发延迟基线 (P95 <= ${opts.p95LimitMs}ms)`, async () => {
-    const w = await runWave(app, 30, { allowWrites, targetPath: readTarget });
+    const w = await runWave(app, 30, { allowWrites: effectiveAllowWrites, targetPath: effectiveReadTarget });
     const errorRatePercent = Number(((w.errs5xxOrNet / 30) * 100).toFixed(2));
     metrics = {
       ...metrics, concurrency: 30, totalRequests: 30, errorRatePercent,
       p50Ms: pct(w.lats, 50), p95Ms: pct(w.lats, 95), p99Ms: pct(w.lats, 99), maxMs: pct(w.lats, 100),
       rps: Math.round(30 / Math.max(0.001, w.totalMs / 1000)),
     };
+    const crashHint = w.errs5xxOrNet > 0 && app.isAlive && !app.isAlive() ? ` | ${app.getCrashReport?.() ?? '目标服务进程已退出'}` : '';
     return {
       passed: errorRatePercent === 0 && metrics.p95Ms <= opts.p95LimitMs,
-      detail: `并发 30 请求：错误率 ${errorRatePercent}% · P50=${metrics.p50Ms}ms · P95=${metrics.p95Ms}ms · P99=${metrics.p99Ms}ms · 吞吐 ${metrics.rps} req/s`,
+      detail: `并发 30 请求：错误率 ${errorRatePercent}% · P50=${metrics.p50Ms}ms · P95=${metrics.p95Ms}ms · P99=${metrics.p99Ms}ms · 吞吐 ${metrics.rps} req/s${crashHint}`,
     };
   });
 
   // 2. Fast Tier — Hot-key contention (catches SQLITE_BUSY / singleflight breakdown)
   await mkCheck('PERF_HOT_KEY_CONTENTION', '20 并发热点 Key 锁竞争与缓存击穿测试', async () => {
-    const w = await runWave(app, 20, { allowWrites: false, targetPath: readTarget });
+    const w = await runWave(app, 20, { allowWrites: false, targetPath: effectiveReadTarget });
     metrics.hotKeyErrors = w.errs5xxOrNet;
+    const crashHint = w.errs5xxOrNet > 0 && app.isAlive && !app.isAlive() ? ` | ${app.getCrashReport?.() ?? '目标服务进程已退出'}` : '';
     return {
       passed: w.errs5xxOrNet === 0,
       detail: w.errs5xxOrNet === 0
-        ? `20 路并发击打热点接口 (${readTarget}) 零锁死/零 5xx（P95=${pct(w.lats, 95)}ms）`
-        : `热点争抢出现 ${w.errs5xxOrNet} 次 5xx 或连接超时（疑似 SQLITE_BUSY 或缓存击穿）`,
+        ? `20 路并发击打热点接口 (${effectiveReadTarget}) 零锁死/零 5xx（P95=${pct(w.lats, 95)}ms）`
+        : crashHint
+          ? `热点争抢失败：目标服务进程已崩溃${crashHint}`
+          : `热点争抢出现 ${w.errs5xxOrNet} 次 5xx 或连接超时（疑似 SQLITE_BUSY 或缓存击穿）`,
     };
   });
 
@@ -116,7 +143,7 @@ export async function runAdaptiveStressSuite(
       let total5xx = 0, total429 = 0;
       const stageP95: string[] = [];
       for (const n of [15, 45, 90]) {
-        const w = await runWave(app, n, { allowWrites: false, targetPath: readTarget, timeoutMs: 8000 });
+        const w = await runWave(app, n, { allowWrites: false, targetPath: effectiveReadTarget, timeoutMs: 8000 });
         total5xx += w.errs5xxOrNet;
         total429 += w.count429;
         stageP95.push(`${n}c:${pct(w.lats, 95)}ms`);

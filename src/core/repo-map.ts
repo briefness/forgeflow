@@ -154,6 +154,115 @@ function findUniquePatchSpan(content: string, search: string, replace: string):
   return { kind: 'not_found' };
 }
 
+export interface PartialPatchFailure {
+  index: number;
+  edit: { search: string; replace: string };
+  errorMessage: string;
+  nearbyContext: string;
+}
+
+export interface PartialPatchResult {
+  path: string;
+  appliedCount: number;
+  addedLines: number;
+  removedLines: number;
+  failedEdits: PartialPatchFailure[];
+}
+
+function extractNearbyContext(content: string, search: string, radiusLines = 18): string {
+  const docLines = content.split(/\r?\n/);
+  const lineAnchors = search
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 6)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 4);
+  const tokenAnchors = (search.match(/[A-Za-z0-9_./:-]{6,}/g) ?? [])
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+  const anchors = [...new Set([...lineAnchors, ...tokenAnchors])];
+  if (!anchors.length) return '';
+  let bestIdx = -1;
+  let bestScore = 0;
+  for (let i = 0; i < docLines.length; i++) {
+    const line = docLines[i]!;
+    let score = 0;
+    for (const a of anchors) {
+      if (line.includes(a)) score += a.length;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0 || bestScore === 0) return '';
+  const start = Math.max(0, bestIdx - radiusLines);
+  const end = Math.min(docLines.length - 1, bestIdx + radiusLines);
+  const out: string[] = [];
+  for (let i = start; i <= end; i++) out.push(`L${i + 1}: ${docLines[i]}`);
+  return out.join('\n').slice(0, 4000);
+}
+
+export function applySearchReplacePatchBestEffort(
+  workspacePath: string,
+  patch: FilePatchOperation,
+  lockedFiles = new Set<string>()
+): PartialPatchResult {
+  const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(workspacePath, patch.path, lockedFiles);
+  if (!fs.existsSync(absPath)) {
+    return {
+      path: normalized,
+      appliedCount: 0,
+      addedLines: 0,
+      removedLines: 0,
+      failedEdits: patch.edits.map((edit, i) => ({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_TARGET_MISSING: Cannot apply SEARCH/REPLACE to non-existent file ${normalized}`,
+        nearbyContext: '',
+      })),
+    };
+  }
+  let content = fs.readFileSync(absPath, 'utf8');
+  let appliedCount = 0;
+  let addedLines = 0;
+  let removedLines = 0;
+  const failedEdits: PartialPatchFailure[] = [];
+
+  patch.edits.forEach((edit, i) => {
+    if (!edit.search?.trim()) {
+      failedEdits.push({ index: i + 1, edit, errorMessage: `PATCH_EMPTY_SEARCH: Edit #${i + 1} for ${normalized} has empty search block`, nearbyContext: '' });
+      return;
+    }
+    const m = findUniquePatchSpan(content, edit.search, edit.replace);
+    if (m.kind === 'not_found') {
+      failedEdits.push({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_SEARCH_NOT_FOUND: Edit #${i + 1} for ${normalized} did not match current file contents`,
+        nearbyContext: extractNearbyContext(content, edit.search),
+      });
+      return;
+    }
+    if (m.kind === 'ambiguous') {
+      failedEdits.push({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_AMBIGUOUS_MATCH: Edit #${i + 1} for ${normalized} matched multiple locations; include more surrounding context`,
+        nearbyContext: extractNearbyContext(content, edit.search),
+      });
+      return;
+    }
+    content = content.slice(0, m.start) + m.replacement + content.slice(m.end);
+    appliedCount++;
+    addedLines += edit.replace.split(/\r?\n/).length;
+    removedLines += edit.search.split(/\r?\n/).length;
+  });
+
+  if (appliedCount > 0) fs.writeFileSync(absPath, content, 'utf8');
+  return { path: normalized, appliedCount, addedLines, removedLines, failedEdits };
+}
+
 export function applySearchReplacePatches(workspacePath: string, patches: FilePatchOperation[], lockedFiles = new Set<string>()): string[] {
   const staged = new Map<string, { absPath: string; content: string }>();
   const order: string[] = [];

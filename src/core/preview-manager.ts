@@ -17,10 +17,12 @@ const STRIPPED_HEADERS = new Set(['set-cookie', 'content-security-policy', 'cros
 
 export class LivePreviewManager {
   private readonly active = new Map<string, PreviewEntry>();
+  private readonly explicitlyStopped = new Set<string>();
   private readonly ttlMs: number;
   constructor(options?: { ttlMs?: number }) { this.ttlMs = Math.max(5_000, options?.ttlMs ?? DEFAULT_TTL_MS); }
 
   getStatus(runId: string): LivePreviewInfo | null { return this.active.get(runId)?.info ?? null; }
+  wasExplicitlyStopped(runId: string): boolean { return this.explicitlyStopped.has(runId); }
 
   hasValidPreviewAccessKey(runId: string, req: IncomingMessage): boolean {
     const entry = this.active.get(runId);
@@ -42,6 +44,7 @@ export class LivePreviewManager {
     const info: LivePreviewInfo = { runId: params.runId, active: true, previewUrl: `/preview/${encodeURIComponent(params.runId)}/`, port: app.port, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.ttlMs).toISOString(), terminalFormFactor: formFactor };
     const expireTimer = setTimeout(() => { void this.stopPreview(params.runId); }, this.ttlMs);
     expireTimer.unref();
+    this.explicitlyStopped.delete(params.runId);
     this.active.set(params.runId, { info, app, accessKey: crypto.randomBytes(24).toString('hex'), expireTimer, workspacePath: params.workspacePath, terminalFormFactor: formFactor, projectName: params.projectName });
     return info;
   }
@@ -51,6 +54,11 @@ export class LivePreviewManager {
     if (!entry) return false;
     clearTimeout(entry.expireTimer);
     this.active.delete(runId);
+    this.explicitlyStopped.add(runId);
+    if (this.explicitlyStopped.size > 512) {
+      const oldest = this.explicitlyStopped.values().next().value;
+      if (oldest !== undefined) this.explicitlyStopped.delete(oldest);
+    }
     await entry.app.close().catch(() => {});
     return true;
   }
@@ -115,7 +123,7 @@ export class LivePreviewManager {
         : '';
       const shim = `<script>(function(){try{window.localStorage&&window.localStorage.length}catch(_e){const mk=()=>{const m=new Map();return{get length(){return m.size},key(i){return Array.from(m.keys())[i]??null},getItem(k){const s=String(k);return m.has(s)?m.get(s):null},setItem(k,v){m.set(String(k),String(v))},removeItem(k){m.delete(String(k))},clear(){m.clear()}}};try{Object.defineProperty(window,'localStorage',{value:mk(),configurable:true})}catch(_e2){}try{Object.defineProperty(window,'sessionStorage',{value:mk(),configurable:true})}catch(_e3){}}const P=${JSON.stringify(prefix)},K=${JSON.stringify(entry.accessKey)},F=window.fetch;if(typeof F==='function'){window.fetch=function(i,init){let next=i,u=typeof i==='string'?i:(i&&i.url)||'';if(typeof i==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P){u=P+u;next=u;}if(u.startsWith(P+'/')||u===P){const h=new Headers(init&&init.headers);h.set('x-ff-preview-key',K);if(h.has('authorization')){h.set('x-ff-app-authorization',h.get('authorization'));h.delete('authorization');}return F.call(this,next,Object.assign({},init,{headers:h}));}return F.call(this,next,init);};}})();</script>${twinScriptTag}`;
 
-      if ((code === 404 || !hasDedicatedMobileWebEntry(entry.workspacePath)) && isRootHtmlReq && isMobileEntry) {
+      if (isMobileEntry && isRootHtmlReq && (code === 404 || (Boolean(entry.workspacePath) && !hasDedicatedMobileWebEntry(entry.workspacePath)))) {
         uRes.resume();
         let compiled = compileVirtualDeviceSurfaceHtml(entry.workspacePath, { terminalFormFactor: entry.terminalFormFactor, projectName: entry.projectName, injectTwinScript: false });
         compiled = compiled.includes('</head>') ? compiled.replace('</head>', `${shim}</head>`) : `${shim}${compiled}`;

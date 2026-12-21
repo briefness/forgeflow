@@ -38,6 +38,7 @@ export interface AgentTaskContext {
     previousAttemptsDigest?: string;
     maxFilesBudget?: number;
     maxLinesBudget?: number;
+    gateCommand?: string;
   };
 }
 
@@ -52,6 +53,7 @@ export interface AgentTaskResult {
   rootCause?: string;
   filesWritten: string[];
   skippedReadonlyFiles?: string[];
+  lockedConstraintReason?: string;
   rawOutput: string;
   usage?: AgentUsageMetrics;
 }

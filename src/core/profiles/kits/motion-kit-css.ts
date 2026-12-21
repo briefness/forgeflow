@@ -107,7 +107,7 @@ html [data-ff-text-reveal].is-revealed, html [data-ff-text-reveal].in, html [dat
 
 [data-ff-tabs] { position: relative; isolation: isolate; }
 [data-ff-tabs] > .ff-tab-indicator {
-  position: absolute; top: 0; left: 0; height: 100%; width: 100%; border-radius: var(--ff-radius-inner, 8px);
+  position: absolute; top: 0; left: 0; width: 0; height: 0; box-sizing: border-box; border-radius: var(--ff-radius-inner, 8px);
   background: color-mix(in srgb, var(--ff-color-primary, #2dd4bf) 18%, transparent);
   border: 1px solid color-mix(in srgb, var(--ff-color-primary, #2dd4bf) 38%, transparent);
   pointer-events: none; z-index: -1; transform-origin: 0 0; opacity: 0;

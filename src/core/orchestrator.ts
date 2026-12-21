@@ -365,10 +365,10 @@ export class PipelineOrchestrator extends EventEmitter {
       fs.appendFileSync(fbPath, `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`, 'utf8');
       if (cleanNote) { try { recordProjectLesson(project.workspacePath, { category: 'gate_feedback', title: `人工卡点退回规范 (${gate.gateKey})`, rule: cleanNote, source: actor }); } catch { /* non-fatal */ } }
 
-      const wantsS3Rewind = gate.stageId === 'S4_BUILD_HEAL'
+      const wantsS3Rewind = (gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY')
         && (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER')
-        && (Boolean(gate.description && /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(gate.description))
-          || Boolean(cleanNote && /回退\s*s3|修正.*测试|重写.*测试|测试锁|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)));
+        && (Boolean(gate.description && /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|锁定测试|变异测试|MUTATION_TEST_EFFECTIVENESS|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(gate.description))
+          || Boolean(cleanNote && /回退\s*s3|修正.*测试|重写.*测试|测试锁|锁定测试|变异测试|MUTATION_TEST_EFFECTIVENESS|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)));
       const rewindStage: StageId = gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : wantsS3Rewind ? 'S3_TASKS_TESTS' : gate.stageId;
       if (rewindStage === 'S4_BUILD_HEAL' || rewindStage === 'S3_TASKS_TESTS') clearS4Progress(project.workspacePath);
       this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });

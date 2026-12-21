@@ -4,6 +4,7 @@
  * and `webgl-shaders-fields.ts` (beams/ribbon/silk/aurora/cosmos/mesh).
  */
 
+import { WEBGL_EXTENDED_SHADER_CASES_SRC } from './webgl-shaders-extended.js';
 import { WEBGL_FIELD_SHADER_CASES_SRC } from './webgl-shaders-fields.js';
 import { WEBGL_GLSL_HEADER_SRC, WEBGL_SDF_SHADER_CASES_SRC } from './webgl-shaders-sdf.js';
 
@@ -97,6 +98,8 @@ function buildFragmentSource(preset, lowPower) {
   const marchSteps = lowPower ? 32 : 52;
 
 ${WEBGL_SDF_SHADER_CASES_SRC}
+
+${WEBGL_EXTENDED_SHADER_CASES_SRC}
 
 ${WEBGL_FIELD_SHADER_CASES_SRC}
 }

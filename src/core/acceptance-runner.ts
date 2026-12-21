@@ -25,6 +25,7 @@ export type AcceptanceStep =
       headers?: Record<string, string>;
       body?: unknown;
       expectStatus?: number | number[];
+      expectStatusIn?: number[];
       expectStatusOneOf?: number[];
       expectStatuses?: number[];
       expectTextContains?: string;
@@ -78,7 +79,9 @@ function assertSubset(actual: unknown, expected: Record<string, unknown>, prefix
 function resolveStatuses(step: Extract<AcceptanceStep, { action: 'api_assert' }>): number[] {
   const raw = [
     ...(Array.isArray(step.expectStatus) ? step.expectStatus : typeof step.expectStatus === 'number' ? [step.expectStatus] : []),
-    ...(step.expectStatusOneOf ?? []), ...(step.expectStatuses ?? []),
+    ...(step.expectStatusIn ?? []),
+    ...(step.expectStatusOneOf ?? []),
+    ...(step.expectStatuses ?? []),
   ];
   const valid = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n >= 100 && n < 600))];
   return valid.length ? valid : [200];

@@ -7,6 +7,8 @@ import {
   type ActiveTab,
 } from './lib/workspace-helpers.js';
 import { useWorkspaceState } from './composables/useWorkspaceState.js';
+import { t } from './i18n/index.js';
+import { translateGateCopy, translateRunnerName, translateStackOption, translateStageMeta, translateTerminalBadge } from './i18n/meta-translations.js';
 import AuthLoginScreen from './components/AuthLoginScreen.vue';
 import CodeExplorerPane from './components/CodeExplorerPane.vue';
 import CommandPaletteModal from './components/CommandPaletteModal.vue';
@@ -128,6 +130,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
       @create-click="ws.selectedProjectId.value ? (ws.selectedProjectId.value = null) : (modalOpen = true)"
       @open-palette="commandPaletteOpen = true"
       @cycle-theme="ws.cycleThemePreference"
+      @toggle-locale="ws.cycleLocale"
       @select-project="selectProject"
       @delete-project="ws.handleDeleteProject"
       @open-runners="runnerModalOpen = true"
@@ -136,8 +139,8 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
     <main class="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
       <div v-if="!ws.browserOnline.value || ws.sseDisconnected.value" role="status" aria-live="polite" class="shrink-0 px-3 sm:px-4 py-1.5 bg-amber-500/12 ff-hairline-b flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
-        <span class="truncate"><strong>{{ !ws.browserOnline.value ? '离线状态' : '实时流重连中' }}：</strong>网络恢复后自动同步最新进度。</span>
-        <button type="button" class="h-6 px-2.5 rounded-md font-medium bg-amber-600 text-white hover:bg-amber-500 shrink-0 text-[11px] ff-press" @click="ws.bootApp">重连</button>
+        <span class="truncate"><strong>{{ !ws.browserOnline.value ? t('离线状态', 'Offline') : t('实时流重连中', 'Reconnecting') }}：</strong>{{ t('网络恢复后自动同步最新进度。', 'Live updates will sync automatically once back online.') }}</span>
+        <button type="button" class="h-6 px-2.5 rounded-md font-medium bg-amber-600 text-white hover:bg-amber-500 shrink-0 text-[11px] ff-press" @click="ws.bootApp">{{ t('重连', 'Retry') }}</button>
       </div>
 
       <Transition name="ff-toast">
@@ -147,12 +150,15 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
       </Transition>
 
       <template v-if="!ws.selectedProject.value">
-        <header class="lg:hidden shrink-0 h-12 px-3 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between">
-          <button type="button" aria-label="打开项目侧栏" class="ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center" @click="mobileSidebarOpen = true">
+        <header class="lg:hidden shrink-0 h-12 px-3 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
+          <button type="button" :aria-label="t('打开项目侧栏', 'Open sidebar')" class="ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center" @click="mobileSidebarOpen = true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
           </button>
           <span class="text-xs font-semibold">ForgeFlow</span>
-          <button type="button" aria-label="打开命令面板" class="ff-hit-40 ff-btn-ghost h-8 px-2 rounded-lg text-[11px]" @click="commandPaletteOpen = true">⌘K</button>
+          <div class="flex items-center gap-1">
+            <button type="button" :aria-label="t('切换语言为英文', 'Switch language to Chinese')" class="ff-hit-40 ff-btn-ghost h-8 px-2 rounded-lg text-[11px] font-semibold" @click="ws.cycleLocale">{{ ws.locale.value === 'zh' ? 'EN' : '中' }}</button>
+            <button type="button" :aria-label="t('打开命令面板', 'Open command palette')" class="ff-hit-40 ff-btn-ghost h-8 px-2 rounded-lg text-[11px]" @click="commandPaletteOpen = true">⌘K</button>
+          </div>
         </header>
         <LaunchpadComposer :can-write="ws.canWrite.value" :is-admin="ws.isAdmin.value" :submitting="ws.submitting.value" :runners="ws.meta.value?.runners ?? []" :preferred-runner-id="ws.preferredRunnerId.value" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" @submit="(p) => ws.handleCreateProject(p, () => { modalOpen = false; })" @open-advanced-modal="modalOpen = true" @open-runner-settings="runnerModalOpen = true" />
       </template>
@@ -160,7 +166,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
       <template v-else>
         <header class="shrink-0 h-12 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
           <div class="flex items-center gap-2 min-w-0 flex-1">
-            <button type="button" aria-label="打开项目侧栏" class="lg:hidden ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center shrink-0" @click="mobileSidebarOpen = true">
+            <button type="button" :aria-label="t('打开项目侧栏', 'Open sidebar')" class="lg:hidden ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center shrink-0" @click="mobileSidebarOpen = true">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
             </button>
             <h1 class="text-sm font-semibold tracking-tight whitespace-nowrap truncate min-w-0 flex-1 sm:flex-none sm:max-w-[260px]" :title="ws.selectedProject.value.name">{{ ws.selectedProject.value.name }}</h1>
@@ -168,32 +174,32 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
               <span class="h-1.5 w-1.5 rounded-full" :class="stageDotClass(ws.runDetail.value?.run.status ?? ws.selectedProject.value.status)"></span>
               <span>{{ statusLabel(ws.runDetail.value?.run.status ?? ws.selectedProject.value.status) }}</span>
             </span>
-            <span class="hidden md:inline-flex text-[11px] px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] font-mono shrink-0">{{ ws.activeTerminalSpec.value.shortBadge }}</span>
-            <button type="button" :aria-expanded="infoDrawerOpen" title="展开需求原文、技术栈选型与运行遥测" class="h-6 px-1.5 rounded-md text-[11px] ff-btn-ghost inline-flex items-center gap-1 shrink-0 tabular-nums" :class="infoDrawerOpen ? 'bg-black/[0.06] dark:bg-white/[0.08] text-[var(--text-primary)]' : ''" @click="infoDrawerOpen = !infoDrawerOpen">
+            <span class="hidden md:inline-flex text-[11px] px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] font-mono shrink-0">{{ translateTerminalBadge(ws.activeTerminalSpec.value.shortBadge) }}</span>
+            <button type="button" :aria-expanded="infoDrawerOpen" :title="t('展开需求原文、技术栈选型与运行遥测', 'Toggle requirement details, stack & telemetry')" class="h-6 px-1.5 rounded-md text-[11px] ff-btn-ghost inline-flex items-center gap-1 shrink-0 tabular-nums" :class="infoDrawerOpen ? 'bg-black/[0.06] dark:bg-white/[0.08] text-[var(--text-primary)]' : ''" @click="infoDrawerOpen = !infoDrawerOpen">
               <span>v{{ ws.runDetail.value?.run.iterationNo ?? 1 }}</span><span class="text-[9px] opacity-70">{{ infoDrawerOpen ? '▴' : '▾' }}</span>
             </button>
           </div>
 
           <div class="flex items-center gap-1 shrink-0">
-            <button v-if="ws.canWrite.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="showIterationBox = !showIterationBox">+ 迭代</button>
+            <button v-if="ws.canWrite.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="showIterationBox = !showIterationBox">{{ t('+ 迭代', '+ Iterate') }}</button>
 
             <div v-if="ws.selectedProject.value && (ws.hasExportableDesign.value || ws.canWrite.value)" ref="designExportMenuRef" class="relative hidden sm:block">
               <button type="button" aria-haspopup="menu" :aria-expanded="designExportMenuOpen" class="h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost inline-flex items-center gap-1" @click.stop="designExportMenuOpen = !designExportMenuOpen; artifactExportMenuOpen = moreTabsMenuOpen = false">
-                <span>设计稿</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
+                <span>{{ t('设计稿', 'Design') }}</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
               </button>
               <Transition name="ff-menu">
-                <div v-if="designExportMenuOpen" role="menu" aria-label="设计稿导出与编辑" class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
+                <div v-if="designExportMenuOpen" role="menu" :aria-label="t('设计稿导出与编辑', 'Design export & edit')" class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
                   <button v-if="ws.canWrite.value" type="button" role="menuitem" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left" @click="openDesignStudio('prototype')">
-                    <span>打开设计工作室…</span><span class="text-[10px] text-[var(--text-muted)]">编辑/导入</span>
+                    <span>{{ t('打开设计工作室…', 'Open Design Studio…') }}</span><span class="text-[10px] text-[var(--text-muted)]">{{ t('编辑/导入', 'Edit/Import') }}</span>
                   </button>
                   <div v-if="ws.canWrite.value && ws.runDetail.value && ws.hasExportableDesign.value" class="my-1 ff-hairline-t"></div>
                   <template v-if="ws.runDetail.value && ws.hasExportableDesign.value">
-                    <button v-if="ws.runDetail.value.hasDesignPrototype && ws.isMobileTerminalPreview.value" type="button" role="menuitem" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left" @click="designExportMenuOpen = false; ws.openVirtualDevicePreview()"><span>虚拟真机预览</span><span class="text-[10px] text-[var(--text-muted)]">真机</span></button>
-                    <a v-else-if="ws.runDetail.value.hasDesignPrototype" role="menuitem" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>新窗口预览</span><span class="text-[10px] text-[var(--text-muted)]">↗</span></a>
-                    <a v-if="ws.runDetail.value.hasDesignPrototype" role="menuitem" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '', true)" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>下载交互原型</span><span class="text-[10px] text-[var(--text-muted)]">.html</span></a>
-                    <button v-if="ws.canExportFigmaDesign.value" type="button" role="menuitem" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left" @click="designExportMenuOpen = false; ws.handleCopyDesignToFigma(ws.runDetail.value.run.id)"><span>复制至 Figma</span><span class="text-[10px] text-[var(--text-muted)]">⌘V</span></button>
-                    <a v-if="ws.canExportFigmaDesign.value" role="menuitem" :href="api.designFigmaSvgUrl(ws.runDetail.value.run.id, { rev: ws.runDetail.value.designSpec?.generatedAt ?? '', download: true })" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>导出 Figma 图层</span><span class="text-[10px] text-[var(--text-muted)]">.svg</span></a>
-                    <a v-if="ws.canExportFigmaDesign.value" role="menuitem" :href="api.designFigmaTokensUrl(ws.runDetail.value.run.id, true)" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>导出 Variables</span><span class="text-[10px] text-[var(--text-muted)]">.json</span></a>
+                    <button v-if="ws.runDetail.value.hasDesignPrototype && ws.isMobileTerminalPreview.value" type="button" role="menuitem" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left" @click="designExportMenuOpen = false; ws.openVirtualDevicePreview()"><span>{{ t('虚拟真机预览', 'Virtual Device Preview') }}</span><span class="text-[10px] text-[var(--text-muted)]">{{ t('真机', 'Device') }}</span></button>
+                    <a v-else-if="ws.runDetail.value.hasDesignPrototype" role="menuitem" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>{{ t('新窗口预览', 'Open Preview') }}</span><span class="text-[10px] text-[var(--text-muted)]">↗</span></a>
+                    <a v-if="ws.runDetail.value.hasDesignPrototype" role="menuitem" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '', true)" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>{{ t('下载交互原型', 'Download Prototype') }}</span><span class="text-[10px] text-[var(--text-muted)]">.html</span></a>
+                    <button v-if="ws.canExportFigmaDesign.value" type="button" role="menuitem" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors text-left" @click="designExportMenuOpen = false; ws.handleCopyDesignToFigma(ws.runDetail.value.run.id)"><span>{{ t('复制至 Figma', 'Copy to Figma') }}</span><span class="text-[10px] text-[var(--text-muted)]">⌘V</span></button>
+                    <a v-if="ws.canExportFigmaDesign.value" role="menuitem" :href="api.designFigmaSvgUrl(ws.runDetail.value.run.id, { rev: ws.runDetail.value.designSpec?.generatedAt ?? '', download: true })" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>{{ t('导出 Figma 图层', 'Export Figma Layers') }}</span><span class="text-[10px] text-[var(--text-muted)]">.svg</span></a>
+                    <a v-if="ws.canExportFigmaDesign.value" role="menuitem" :href="api.designFigmaTokensUrl(ws.runDetail.value.run.id, true)" download class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="designExportMenuOpen = false"><span>{{ t('导出 Variables', 'Export Variables') }}</span><span class="text-[10px] text-[var(--text-muted)]">.json</span></a>
                   </template>
                 </div>
               </Transition>
@@ -201,29 +207,29 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
             <div v-if="ws.runDetail.value" ref="artifactExportMenuRef" class="relative hidden sm:block">
               <button type="button" aria-haspopup="menu" :aria-expanded="artifactExportMenuOpen" class="h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost inline-flex items-center gap-1" @click.stop="artifactExportMenuOpen = !artifactExportMenuOpen; designExportMenuOpen = moreTabsMenuOpen = false">
-                <span>导出</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
+                <span>{{ t('导出', 'Export') }}</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
               </button>
               <Transition name="ff-menu">
-                <div v-if="artifactExportMenuOpen" role="menu" aria-label="工程导出菜单" class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
-                  <a v-if="ws.activeTerminalFormFactor.value !== 'api'" role="menuitem" :href="api.getTerminalExportUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>{{ ws.isMobileTerminalPreview.value ? `${ws.activeTerminalSpec.value.shortBadge} 工程包` : 'Vite 编译工程包' }}</span><span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span></a>
-                  <a role="menuitem" :href="api.getDownloadUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>完整工作区源码</span><span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span></a>
-                  <a role="menuitem" :href="api.getExportUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>审计与验收报告</span><span class="text-[10px] text-[var(--text-muted)]">.md</span></a>
+                <div v-if="artifactExportMenuOpen" role="menu" :aria-label="t('工程导出菜单', 'Project export menu')" class="absolute right-0 mt-1.5 w-60 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
+                  <a v-if="ws.activeTerminalFormFactor.value !== 'api'" role="menuitem" :href="api.getTerminalExportUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>{{ ws.isMobileTerminalPreview.value ? `${translateTerminalBadge(ws.activeTerminalSpec.value.shortBadge)} ${t('工程包', 'Bundle')}` : t('Vite 编译工程包', 'Built Web Bundle') }}</span><span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span></a>
+                  <a role="menuitem" :href="api.getDownloadUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>{{ t('完整工作区源码', 'Full Workspace Source') }}</span><span class="text-[10px] text-[var(--text-muted)]">.tar.gz</span></a>
+                  <a role="menuitem" :href="api.getExportUrl(ws.runDetail.value.run.id)" class="flex items-center justify-between w-full px-3 py-2 rounded-lg text-xs hover:bg-black/5 dark:hover:bg-white/6 transition-colors" @click="artifactExportMenuOpen = false"><span>{{ t('审计与验收报告', 'Audit & QA Report') }}</span><span class="text-[10px] text-[var(--text-muted)]">.md</span></a>
                 </div>
               </Transition>
             </div>
 
-            <button v-if="ws.canWrite.value" type="button" title="项目设置与技术栈" aria-label="项目设置" class="ff-hit-40 ff-btn-ghost h-7 w-7 rounded-md grid place-items-center" @click="settingsModalOpen = true">
+            <button v-if="ws.canWrite.value" type="button" :title="t('项目设置与技术栈', 'Project settings & stack')" :aria-label="t('项目设置', 'Project settings')" class="ff-hit-40 ff-btn-ghost h-7 w-7 rounded-md grid place-items-center" @click="settingsModalOpen = true">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" /></svg>
             </button>
 
             <template v-if="ws.canWrite.value">
-              <button v-if="ws.canResume.value" type="button" class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1" @click="ws.handleResumeRun">断点续跑</button>
-              <button v-else-if="ws.canCancel.value" type="button" class="h-7 px-2.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-500/10 hover:bg-rose-500/18 ff-press ml-1" @click="ws.handleCancelRun">中止</button>
+              <button v-if="ws.canResume.value" type="button" class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1" @click="ws.handleResumeRun">{{ t('断点续跑', 'Resume') }}</button>
+              <button v-else-if="ws.canCancel.value" type="button" class="h-7 px-2.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-500/10 hover:bg-rose-500/18 ff-press ml-1" @click="ws.handleCancelRun">{{ t('中止', 'Stop') }}</button>
               <template v-else-if="ws.runDetail.value">
-                <button v-if="ws.isMobileTerminalPreview.value && (ws.isAppCodeBuiltForPreview.value || ws.runDetail.value.hasDesignPrototype)" type="button" :disabled="ws.previewBusy.value" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.openVirtualDevicePreview">{{ ws.previewBusy.value ? '启动中…' : '虚拟真机' }}</button>
-                <a v-else-if="ws.isAppCodeBuiltForPreview.value && ws.runDetail.value.livePreview?.active" :href="ws.runDetail.value.livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">预览 ↗</a>
-                <button v-else-if="ws.isAppCodeBuiltForPreview.value" type="button" :disabled="ws.previewBusy.value" class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.handleStartPreview">{{ ws.previewBusy.value ? '启动中…' : '启动预览' }}</button>
-                <a v-else-if="ws.runDetail.value.hasDesignPrototype" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">预览 ↗</a>
+                <button v-if="ws.isMobileTerminalPreview.value && (ws.isAppCodeBuiltForPreview.value || ws.runDetail.value.hasDesignPrototype)" type="button" :disabled="ws.previewBusy.value" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.openVirtualDevicePreview">{{ ws.previewBusy.value ? t('启动中…', 'Starting…') : t('虚拟真机', 'Device') }}</button>
+                <a v-else-if="ws.isAppCodeBuiltForPreview.value && ws.runDetail.value.livePreview?.active" :href="ws.runDetail.value.livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">{{ t('预览 ↗', 'Preview ↗') }}</a>
+                <button v-else-if="ws.isAppCodeBuiltForPreview.value" type="button" :disabled="ws.previewBusy.value" class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.handleStartPreview">{{ ws.previewBusy.value ? t('启动中…', 'Starting…') : t('启动预览', 'Start Preview') }}</button>
+                <a v-else-if="ws.runDetail.value.hasDesignPrototype" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">{{ t('预览 ↗', 'Preview ↗') }}</a>
               </template>
             </template>
           </div>
@@ -232,28 +238,28 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
         <div v-if="infoDrawerOpen && ws.runDetail.value" class="shrink-0 px-3 sm:px-4 py-2.5 ff-hairline-b bg-[var(--bg-elevated)]/60 text-xs flex flex-wrap items-start justify-between gap-3">
           <p class="m-0 text-[var(--text-primary)]/90 leading-relaxed max-w-3xl">{{ ws.selectedProject.value.requirement }}</p>
           <div class="flex flex-wrap items-center gap-2 shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
-            <select v-if="ws.runDetail.value.runs.length > 1" v-model="ws.selectedRunId.value" aria-label="切换历史迭代" class="ff-input !h-6 !py-0 !px-2 !text-[11px] !w-auto">
+            <select v-if="ws.runDetail.value.runs.length > 1" v-model="ws.selectedRunId.value" :aria-label="t('切换历史迭代', 'Switch iteration')" class="ff-input !h-6 !py-0 !px-2 !text-[11px] !w-auto">
               <option v-for="r in ws.runDetail.value.runs" :key="r.id" :value="r.id">v{{ r.iterationNo }} · {{ statusLabel(r.status) }}</option>
             </select>
-            <span>耗时 <strong class="text-[var(--text-primary)] font-medium">{{ (ws.runDetail.value.run.durationMs / 1000).toFixed(2) }}s</strong></span>
-            <span>成本 <strong class="text-[var(--text-primary)] font-medium">${{ ws.runDetail.value.run.estimatedCostUsd.toFixed(4) }}/${{ ws.runDetail.value.run.maxBudgetUsd.toFixed(2) }}</strong></span>
-            <span v-if="ws.runDetail.value.qualityScorecard">质量 <strong class="text-[var(--text-primary)] font-medium">{{ ws.runDetail.value.qualityScorecard.overallScore }}/100</strong></span>
-            <button v-if="ws.selectedProjectStackPlan.value" type="button" class="underline decoration-dotted hover:text-[var(--text-primary)]" @click="settingsModalOpen = true">{{ ws.selectedProjectStackPlan.value.frontend.shortName }} · {{ ws.selectedProjectStackPlan.value.backend.shortName }}</button>
-            <button v-if="ws.runDetail.value.livePreview?.active && ws.canWrite.value" type="button" class="text-rose-600 dark:text-rose-400 hover:underline" @click="ws.handleStopPreview">回收预览实例</button>
+            <span>{{ t('耗时', 'Duration') }} <strong class="text-[var(--text-primary)] font-medium">{{ (ws.runDetail.value.run.durationMs / 1000).toFixed(2) }}s</strong></span>
+            <span>{{ t('成本', 'Cost') }} <strong class="text-[var(--text-primary)] font-medium">${{ ws.runDetail.value.run.estimatedCostUsd.toFixed(4) }}/${{ ws.runDetail.value.run.maxBudgetUsd.toFixed(2) }}</strong></span>
+            <span v-if="ws.runDetail.value.qualityScorecard">{{ t('质量', 'Quality') }} <strong class="text-[var(--text-primary)] font-medium">{{ ws.runDetail.value.qualityScorecard.overallScore }}/100</strong></span>
+            <button v-if="ws.selectedProjectStackPlan.value" type="button" class="underline decoration-dotted hover:text-[var(--text-primary)]" @click="settingsModalOpen = true">{{ translateStackOption(ws.selectedProjectStackPlan.value.frontend, 'fe').shortName }} · {{ translateStackOption(ws.selectedProjectStackPlan.value.backend, 'be').shortName }}</button>
+            <button v-if="ws.runDetail.value.livePreview?.active && ws.canWrite.value" type="button" class="text-rose-600 dark:text-rose-400 hover:underline" @click="ws.handleStopPreview">{{ t('回收预览实例', 'Stop Preview') }}</button>
           </div>
         </div>
 
         <div v-if="showIterationBox && ws.canWrite.value" class="shrink-0 px-3 sm:px-4 py-2.5 ff-hairline-b bg-[var(--bg-elevated)]/70 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-          <input id="change-req-input" v-model="iterationChangeRequest" type="text" :placeholder="`输入 v${(ws.runDetail.value?.run.iterationNo ?? 1) + 1} 增量迭代需求，例如：新增 CSV 导出与优先级筛选…`" class="ff-input !h-8 !py-0 text-xs flex-1" @keydown.enter.prevent="submitIteration" />
+          <input id="change-req-input" v-model="iterationChangeRequest" type="text" :placeholder="t(`输入 v${(ws.runDetail.value?.run.iterationNo ?? 1) + 1} 增量迭代需求，例如：新增 CSV 导出与优先级筛选…`, `Describe changes for v${(ws.runDetail.value?.run.iterationNo ?? 1) + 1}, e.g. add CSV export and priority filters…`)" class="ff-input !h-8 !py-0 text-xs flex-1" @keydown.enter.prevent="submitIteration" />
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" class="h-8 px-2.5 rounded-md text-xs ff-btn-ghost" @click="showIterationBox = false">取消</button>
-            <button type="button" class="h-8 px-3 rounded-md text-xs font-medium ff-btn-primary" @click="submitIteration">启动迭代</button>
+            <button type="button" class="h-8 px-2.5 rounded-md text-xs ff-btn-ghost" @click="showIterationBox = false">{{ t('取消', 'Cancel') }}</button>
+            <button type="button" class="h-8 px-3 rounded-md text-xs font-medium ff-btn-primary" @click="submitIteration">{{ t('启动迭代', 'Start Iteration') }}</button>
           </div>
         </div>
 
         <div class="shrink-0 relative h-10 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-3">
           <div class="flex items-center h-full min-w-0 flex-1 xl:flex-none">
-            <div role="tablist" aria-label="工作台视图" class="flex items-center gap-0.5 sm:gap-1 h-full overflow-x-auto scroller-x min-w-0">
+            <div role="tablist" :aria-label="t('工作台视图', 'Workspace views')" class="flex items-center gap-0.5 sm:gap-1 h-full overflow-x-auto scroller-x min-w-0">
               <button v-for="tab in ws.primaryWorkspaceTabs.value" :key="tab.id" role="tab" :aria-selected="activeTab === tab.id" type="button" class="relative h-full px-2 sm:px-2.5 text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors" :class="activeTab === tab.id ? 'font-semibold text-[var(--text-primary)]' : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="activeTab = tab.id">
                 <span v-if="tab.accent === 'gate'" class="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse"></span>
                 <span>{{ tab.label }}</span>
@@ -263,11 +269,11 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
             </div>
             <div ref="moreTabsMenuRef" class="relative h-full flex items-center shrink-0">
               <button type="button" aria-haspopup="menu" :aria-expanded="moreTabsMenuOpen" class="relative h-full px-2 sm:px-2.5 text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors" :class="ws.activeSecondaryTab.value ? 'font-semibold text-[var(--text-primary)]' : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click.stop="moreTabsMenuOpen = !moreTabsMenuOpen; designExportMenuOpen = artifactExportMenuOpen = false">
-                <span>{{ ws.activeSecondaryTab.value ? ws.activeSecondaryTab.value.label : '更多' }}</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
+                <span>{{ ws.activeSecondaryTab.value ? ws.activeSecondaryTab.value.label : t('更多', 'More') }}</span><span class="text-[9px] opacity-65" aria-hidden="true">▾</span>
                 <span v-if="ws.activeSecondaryTab.value" aria-hidden="true" class="absolute bottom-0 left-1.5 right-1.5 h-[2px] rounded-t-full bg-[var(--text-primary)]"></span>
               </button>
               <Transition name="ff-menu">
-                <div v-if="moreTabsMenuOpen" role="menu" aria-label="更多工程视图" class="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 w-52 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
+                <div v-if="moreTabsMenuOpen" role="menu" :aria-label="t('更多工程视图', 'More engineering views')" class="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 w-52 rounded-2xl surface-card shadow-2xl p-1.5 z-40 space-y-0.5">
                   <button v-for="tab in ws.secondaryWorkspaceTabs.value" :key="tab.id" type="button" role="menuitem" class="w-full px-3 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors text-left" :class="activeTab === tab.id ? 'bg-black/[0.06] dark:bg-white/[0.09] font-semibold text-[var(--text-primary)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'" @click="activeTab = tab.id; moreTabsMenuOpen = false">
                     <span>{{ tab.label }}</span><span v-if="tab.count !== undefined" class="text-[10px] tabular-nums opacity-70">{{ tab.count }}</span>
                   </button>
@@ -276,11 +282,11 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
             </div>
           </div>
 
-          <nav aria-label="六阶段工程进度" class="hidden xl:flex items-center gap-0.5 shrink-0">
-            <button v-for="stage in ws.meta.value?.stages ?? []" :key="stage.id" type="button" :title="`S${stage.order} ${stage.label} · ${statusLabel(ws.getStageRecord(stage.id)?.status ?? 'pending')}${ws.getStageRecord(stage.id)?.commitSha ? ' · ' + ws.getStageRecord(stage.id)?.commitSha?.slice(0, 7) : ''}`" class="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition-colors ff-press" :class="ws.getStageRecord(stage.id)?.status === 'waiting_gate' ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 font-medium' : ws.getStageRecord(stage.id)?.status === 'running' ? 'text-blue-600 dark:text-blue-300 bg-blue-500/10 font-medium' : ws.getStageRecord(stage.id)?.status === 'completed' ? 'text-[var(--text-primary)]/85 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]' : 'text-[var(--text-muted)]/65 hover:text-[var(--text-muted)]'" @click="handleStageCardClick(stage.id)">
+          <nav :aria-label="t('六阶段工程进度', 'Six-stage pipeline progress')" class="hidden xl:flex items-center gap-0.5 shrink-0">
+            <button v-for="stage in ws.meta.value?.stages ?? []" :key="stage.id" type="button" :title="`S${stage.order} ${translateStageMeta(stage).label} · ${statusLabel(ws.getStageRecord(stage.id)?.status ?? 'pending')}${ws.getStageRecord(stage.id)?.commitSha ? ' · ' + ws.getStageRecord(stage.id)?.commitSha?.slice(0, 7) : ''}`" class="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition-colors ff-press" :class="ws.getStageRecord(stage.id)?.status === 'waiting_gate' ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 font-medium' : ws.getStageRecord(stage.id)?.status === 'running' ? 'text-blue-600 dark:text-blue-300 bg-blue-500/10 font-medium' : ws.getStageRecord(stage.id)?.status === 'completed' ? 'text-[var(--text-primary)]/85 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]' : 'text-[var(--text-muted)]/65 hover:text-[var(--text-muted)]'" @click="handleStageCardClick(stage.id)">
               <span v-if="ws.getStageRecord(stage.id)?.status === 'completed'" class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold" aria-hidden="true">✓</span>
               <span v-else class="h-1.5 w-1.5 rounded-full shrink-0" :class="stageDotClass(ws.getStageRecord(stage.id)?.status ?? 'pending')"></span>
-              <span class="tabular-nums">{{ shortStageLabel(stage.order, stage.label) }}</span>
+              <span class="tabular-nums">{{ shortStageLabel(stage.order, translateStageMeta(stage).label) }}</span>
             </button>
           </nav>
 
@@ -295,20 +301,20 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
             <span class="font-medium text-blue-700 dark:text-blue-300 shrink-0">{{ ws.currentRunningStageLabel.value }}</span>
             <span class="font-mono text-[var(--text-muted)] truncate">{{ ws.latestLiveActivityLine.value }}</span>
           </div>
-          <button v-if="activeTab !== 'logs'" type="button" class="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0" @click="activeTab = 'logs'">查看日志 →</button>
+          <button v-if="activeTab !== 'logs'" type="button" class="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0" @click="activeTab = 'logs'">{{ t('查看日志 →', 'View Logs →') }}</button>
         </div>
 
         <div v-if="ws.pendingGate.value && ws.canWrite.value && activeTab !== 'gate'" role="status" class="shrink-0 h-8 px-3 sm:px-4 ff-hairline-b bg-amber-500/[0.08] flex items-center justify-between gap-2 text-[11px]">
-          <div class="flex items-center gap-2 min-w-0"><span class="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0"></span><span class="font-medium text-amber-800 dark:text-amber-200 truncate">{{ ws.pendingGate.value.title }}</span></div>
-          <button type="button" class="font-medium text-amber-800 dark:text-amber-200 hover:underline shrink-0" @click="activeTab = 'gate'">回到审阅 →</button>
+          <div class="flex items-center gap-2 min-w-0"><span class="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0"></span><span class="font-medium text-amber-800 dark:text-amber-200 truncate">{{ translateGateCopy(ws.pendingGate.value).title }}</span></div>
+          <button type="button" class="font-medium text-amber-800 dark:text-amber-200 hover:underline shrink-0" @click="activeTab = 'gate'">{{ t('回到审阅 →', 'Review Gate →') }}</button>
         </div>
 
         <div v-if="ws.runDetail.value?.run.errorMessage" class="shrink-0 px-3 sm:px-4 py-2 ff-hairline-b bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
-          <div class="min-w-0 flex-1"><strong>运行异常：</strong> {{ ws.runDetail.value.run.errorMessage }}<span v-if="ws.selectedProjectRunnerInfo.value && !ws.selectedProjectRunnerInfo.value.available" class="ml-1 opacity-85">（{{ ws.selectedProjectRunnerInfo.value.name }} 未就绪）</span></div>
+          <div class="min-w-0 flex-1"><strong>{{ t('运行异常：', 'Run Error: ') }}</strong> {{ ws.runDetail.value.run.errorMessage }}<span v-if="ws.selectedProjectRunnerInfo.value && !ws.selectedProjectRunnerInfo.value.available" class="ml-1 opacity-85">({{ translateRunnerName(ws.selectedProjectRunnerInfo.value) }} {{ t('未就绪', 'unconfigured') }})</span></div>
           <div v-if="ws.canWrite.value && ws.runDetail.value.run.status === 'failed'" class="flex items-center gap-1.5 shrink-0">
-            <button v-if="ws.selectedProjectRunnerInfo.value?.available" type="button" :disabled="ws.actionBusy.value" class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50" @click="ws.handleResumeRun">重试续跑</button>
-            <button v-else-if="ws.alternateReadyRealRunner.value" type="button" :disabled="ws.actionBusy.value" class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50" @click="ws.handleSwitchRunnerAndResume(ws.alternateReadyRealRunner.value.id)">切换 {{ ws.alternateReadyRealRunner.value.name }}</button>
-            <button v-if="ws.isAdmin.value" type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="runnerModalOpen = true">配置模型</button>
+            <button v-if="ws.selectedProjectRunnerInfo.value?.available" type="button" :disabled="ws.actionBusy.value" class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50" @click="ws.handleResumeRun">{{ t('重试续跑', 'Retry / Resume') }}</button>
+            <button v-else-if="ws.alternateReadyRealRunner.value" type="button" :disabled="ws.actionBusy.value" class="h-6 px-2.5 rounded-md text-[11px] font-medium ff-btn-primary disabled:opacity-50" @click="ws.handleSwitchRunnerAndResume(ws.alternateReadyRealRunner.value.id)">{{ t('切换 ', 'Use ') }}{{ translateRunnerName(ws.alternateReadyRealRunner.value) }}</button>
+            <button v-if="ws.isAdmin.value" type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="runnerModalOpen = true">{{ t('配置模型', 'Models') }}</button>
           </div>
         </div>
 
@@ -341,13 +347,13 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
     <ProjectSettingsModal :open="settingsModalOpen" :project="ws.selectedProject.value" :runners="ws.meta.value?.runners ?? []" :mobile-test-targets="ws.meta.value?.mobileTestTargets ?? []" :deploy-targets="ws.meta.value?.deployTargets ?? []" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" :saving="ws.settingsSaving.value" @close="settingsModalOpen = false" @save="(p) => ws.handleSaveProjectSettings(p, () => { settingsModalOpen = false; })" />
     <DesignStudioModal :open="designStudioOpen" :project="ws.selectedProject.value" :can-write="ws.canWrite.value" :has-built-run="ws.isAppCodeBuiltForPreview.value" :initial-tab="designStudioTab" @close="designStudioOpen = false" @saved="ws.handleDesignStudioSaved" />
     <TeamAuthModal :open="teamModalOpen" :team-auth-active="Boolean(ws.authState.value?.teamAuthActive)" :has-users="Boolean(ws.authState.value?.hasUsers)" :requires-bootstrap-token="Boolean(ws.authState.value?.requiresBootstrapToken)" :current-user="ws.meta.value?.currentUser ?? ws.authState.value?.user ?? null" @close="teamModalOpen = false" @auth-changed="ws.bootApp" />
-    <CommandPaletteModal :open="commandPaletteOpen" :projects="ws.projects.value" :selected-project-id="ws.selectedProjectId.value" :can-write="ws.canWrite.value" :is-admin="ws.isAdmin.value" :has-active-project="Boolean(ws.selectedProject.value)" :theme-label="ws.themeLabel.value" @close="commandPaletteOpen = false" @select-project="selectProject" @create-project="modalOpen = true" @open-runners="runnerModalOpen = true" @open-settings="settingsModalOpen = true" @open-design-studio="openDesignStudio('prototype')" @open-team="teamModalOpen = true" @switch-tab="(t) => (activeTab = t)" @toggle-theme="ws.cycleThemePreference" />
+    <CommandPaletteModal :open="commandPaletteOpen" :projects="ws.projects.value" :selected-project-id="ws.selectedProjectId.value" :can-write="ws.canWrite.value" :is-admin="ws.isAdmin.value" :has-active-project="Boolean(ws.selectedProject.value)" :theme-label="ws.themeLabel.value" @close="commandPaletteOpen = false" @select-project="selectProject" @create-project="modalOpen = true" @open-runners="runnerModalOpen = true" @open-settings="settingsModalOpen = true" @open-design-studio="openDesignStudio('prototype')" @open-team="teamModalOpen = true" @switch-tab="(tab) => (activeTab = tab)" @toggle-theme="ws.cycleThemePreference" @toggle-locale="ws.cycleLocale" />
     <ConfirmDialog :open="ws.confirmDialogState.value.open" :title="ws.confirmDialogState.value.title" :message="ws.confirmDialogState.value.message" :confirm-label="ws.confirmDialogState.value.confirmLabel" :danger="ws.confirmDialogState.value.danger" @confirm="ws.settleConfirmDialog(true)" @cancel="ws.settleConfirmDialog(false)" />
-    <div v-if="ws.virtualDeviceOpen.value && ws.runDetail.value" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="内置虚拟真机" @click.self="ws.virtualDeviceOpen.value = false">
+    <div v-if="ws.virtualDeviceOpen.value && ws.runDetail.value" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" :aria-label="t('内置虚拟真机', 'Virtual Device')" @click.self="ws.virtualDeviceOpen.value = false">
       <div class="w-full max-w-5xl max-h-[92dvh] overflow-y-auto scroller rounded-2xl surface-card shadow-2xl p-4 space-y-3">
         <div class="flex items-center justify-between gap-2 pb-2 ff-hairline-b">
-          <div class="text-sm font-semibold">{{ ws.selectedProject.value?.name }} · 内置高拟真虚拟真机</div>
-          <button type="button" aria-label="关闭虚拟真机" class="h-8 w-8 rounded-lg ff-btn-ghost grid place-items-center" @click="ws.virtualDeviceOpen.value = false">✕</button>
+          <div class="text-sm font-semibold">{{ ws.selectedProject.value?.name }} · {{ t('内置高拟真虚拟真机', 'Built-in Virtual Device') }}</div>
+          <button type="button" :aria-label="t('关闭虚拟真机', 'Close virtual device')" class="h-8 w-8 rounded-lg ff-btn-ghost grid place-items-center" @click="ws.virtualDeviceOpen.value = false">✕</button>
         </div>
         <VirtualDeviceEmulator :run-detail="ws.runDetail.value" :terminal-spec="ws.activeTerminalSpec.value" :live-preview="ws.runDetail.value.livePreview" :preview-busy="ws.previewBusy.value" :can-write="ws.canWrite.value" :prefer-prototype="!ws.isAppCodeBuiltForPreview.value" @start-preview="ws.handleStartPreview" @stop-preview="ws.handleStopPreview" />
       </div>

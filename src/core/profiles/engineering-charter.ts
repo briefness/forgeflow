@@ -25,20 +25,107 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ${JSON.s
 const dbPath = path.resolve(ROOT, ${JSON.stringify(dbRel)});
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
-db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF;');
 db.exec(fs.readFileSync(path.resolve(ROOT, ${JSON.stringify(sqlRel)}), 'utf8'));
 db.close();
+try { fs.chmodSync(dbPath, 0o600); } catch (err) { if (process.env.NODE_ENV === 'development') console.warn('[chmod]', err); }
 console.log('[${tag}] Applied 001_init.sql to', dbPath);
 `;
 }
 
 export function buildManifestScript(manifestName: string, payload: Record<string, unknown>, tag: string): string {
-  return `import fs from 'node:fs';
+  return `import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-const out = path.resolve(process.cwd(), 'dist');
+
+const READONLY_KITS = new Set(['motion-kit.js', 'ui-kit.js', 'webgl-stage.js', 'globe-3d.js']);
+const root = process.cwd();
+const out = path.resolve(root, 'dist');
 fs.mkdirSync(out, { recursive: true });
-fs.writeFileSync(path.join(out, ${JSON.stringify(manifestName)}), JSON.stringify({ builtAt: new Date().toISOString(), ...${JSON.stringify(payload)} }, null, 2));
-console.log('[${tag}] Generated dist/${manifestName}');
+
+function purgeSourceMaps(dir) {
+  let removed = 0;
+  if (!fs.existsSync(dir)) return removed;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === 'node_modules' || e.name === '.git') continue;
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) removed += purgeSourceMaps(abs);
+    else if (e.isFile() && e.name.toLowerCase().endsWith('.map')) {
+      fs.unlinkSync(abs);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function stripJsCommentsSafe(src) {
+  let res = '', i = 0, n = src.length;
+  while (i < n) {
+    const ch = src[i], nx = src[i + 1] || '';
+    if (ch === "'" || ch === '"' || ch === '\`') {
+      const q = ch;
+      res += ch; i += 1;
+      while (i < n) {
+        const c = src[i++];
+        res += c;
+        if (c === '\\\\' && i < n) res += src[i++];
+        else if (c === q) break;
+      }
+      continue;
+    }
+    if (ch === '/' && nx === '/') {
+      while (i < n && src[i] !== '\\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && nx === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 2;
+      res += ' ';
+      continue;
+    }
+    res += ch; i += 1;
+  }
+  return res.replace(/^[ \\t]+/gm, '').replace(/\\n{2,}/g, '\\n').trim() + '\\n';
+}
+
+const purgedMaps = purgeSourceMaps(out) + purgeSourceMaps(path.resolve(root, 'public'));
+const hardenedDir = path.join(out, 'client-hardened');
+const sriHashes = {};
+let assetCount = 0;
+
+for (const clientRoot of ['public', 'miniprogram']) {
+  const absRoot = path.resolve(root, clientRoot);
+  if (!fs.existsSync(absRoot)) continue;
+  const walkJs = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) walkJs(abs);
+      else if (e.isFile() && e.name.toLowerCase().endsWith('.js') && !READONLY_KITS.has(e.name)) {
+        const rel = path.relative(root, abs).replace(/\\\\/g, '/');
+        const cleaned = stripJsCommentsSafe(fs.readFileSync(abs, 'utf8'));
+        const dst = path.join(hardenedDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(dst, cleaned, 'utf8');
+        sriHashes[rel] = 'sha384-' + crypto.createHash('sha384').update(cleaned).digest('base64');
+        assetCount += 1;
+      }
+    }
+  };
+  walkJs(absRoot);
+}
+
+const hardening = {
+  sourceMapsPurged: true,
+  purgedMapCount: purgedMaps,
+  commentsStripped: true,
+  sriAlgorithm: 'sha384',
+  assetCount,
+  sriHashes,
+};
+fs.writeFileSync(path.join(out, ${JSON.stringify(manifestName)}), JSON.stringify({ builtAt: new Date().toISOString(), ...${JSON.stringify(payload)}, hardening }, null, 2));
+console.log('[${tag}] Generated hardened dist/${manifestName} (assets=' + assetCount + ', mapsPurged=' + purgedMaps + ')');
 `;
 }
 
@@ -82,7 +169,7 @@ export function buildProjectAgentsCharter(ctx: ScaffoldContext, targetType: Targ
     ? [
         '- `src/domain.mjs`: Pure domain entities, optimal algorithms, validation rules, and atomic `runInTransaction` SQLite operations (zero HTTP coupling).',
         '- `src/cache.mjs`: Bounded L1/L2 Cache Port (`createBoundedCache`) with LRU, TTL jitter, Singleflight coalescing, negative caching, prefix invalidation, and pluggable Redis adapter.',
-        '- `src/resilience.mjs`: `runInTransaction`, `createIdempotencyGuard`, `createCircuitBreaker`, `createOutboxBus` (retry + DLQ), `X-Request-Id` structured redacted logs, and `SIGTERM` graceful shutdown.',
+        '- `src/resilience.mjs` & `src/data-security.mjs`: `runInTransaction`, `createIdempotencyGuard`, `createCircuitBreaker`, `createOutboxBus` (retry + DLQ), `createRequestIntegrityGuard`, `createFieldCipher` (AES-256-GCM + blind index), `generateOpaqueSessionToken`, `createAuthBruteForceGuard`, hash-chained `audit_logs`, `parseAndSanitizeJsonBody`, `hardenHttpServerSockets`, `safeOutboundFetch`, and `verifyUploadMagicBytes`.',
         '- `src/http-utils.mjs` & `src/server.mjs`: Security headers (CSP/nosniff/DENY), rate limiter, bounded JSON reader, `ETag` (`304`), and thin HTTP composition root (`createAppServer`).',
         '- `public/api-client.js` & `public/state.js`: Extensible transport adapter (`X-Request-Id`, `Idempotency-Key`, timeout/retry) and explicit Frontend FSM (`idle | loading | ready | empty | submitting | error`).',
         '- [READ-ONLY PLATFORM KIT — DO NOT EDIT OR ASSERT INTERNAL SOURCE] `public/motion-kit.js`, `public/motion-kit.css`, `public/globe-3d.js`, `public/webgl-stage.js`: Zero-dependency GPU Motion, WebGL 3D & Interactive UI Engine (`initMotionKit`, `animateSpring`, `animateFlipLayout`, `withViewTransition`, `mountWebglStage`, `mountInteractiveGlobe`, `[data-ff-*]`). Enforce Domain Motion Restraint (`<= 1` 3D canvas/page, `<= 2` beams, zero 3D/beams/marquees on dense admin/finance/medical tools, never tilt/magnetic on forms/inputs/tables).',
@@ -131,8 +218,11 @@ ${layoutGuide}
 ## 5. High Concurrency, Consistency & Fault Tolerance
 - Support \`Idempotency-Key\` on state-mutating \`POST\`/\`PATCH\` (\`createIdempotencyGuard\`), optimistic concurrency version checks, \`createCircuitBreaker\` + \`AbortSignal.timeout\`, and \`SIGTERM\`/\`SIGINT\` graceful drain.
 
-## 6. Defense-in-Depth Security & Middleware Hardening
-- Enforce CSP, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, sliding-window rate limiting, payload size caps, RBAC/ownership checks (anti-IDOR), and loopback/internal-network binding for DB/Redis/MQ.
+## 6. Defense-in-Depth Security, Anti-Reverse & Middleware Hardening
+- Enforce CSP, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`X-Permitted-Cross-Domain-Policies: none\`, sliding-window rate limiting, payload size caps, RBAC/ownership checks (anti-IDOR), non-enumerable CSPRNG UUID/ULID primary keys, and loopback/internal-network binding for DB/Redis/MQ.
+- Wire \`createRequestIntegrityGuard\` across all servers: validate \`X-Timestamp\` replay window, bounded LRU \`X-Nonce\`, constant-time \`crypto.timingSafeEqual\` \`X-Payload-Hash\` (SHA-256) / \`X-Signature\` (HMAC-SHA256), block automated exploit scanners and \`/.env\`/\`/.git\`/\`*.map\`/\`*.sqlite\` exposure, and strip \`X-Powered-By\`.
+- Zero production \`.map\` SourceMaps or client-embedded \`AppSecret\`/\`API_SIGNING_SECRET\`; App builds require Hermes bytecode (\`jsEngine: "hermes"\`), Android R8/ProGuard + \`allowBackup: false\`, and runtime anti-hook guard; Mini-Program builds require \`uploadWithSourceMap: false\` + \`uglifyFileName: true\` + \`urlCheck: true\`.
+- Wire \`data-security.mjs\` across database/API layers: lock SQLite/WAL/SHM to \`0o600\` with \`PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF;\`, encrypt PII columns with \`createFieldCipher\` (AES-256-GCM + key rotation + HMAC blind index), store only SHA-256 hashes of opaque session tokens + dual-dimension exponential brute-force lockout, write hash-chained tamper-evident \`audit_logs\` (\`verifyAuditChain\`), parse all JSON via \`parseAndSanitizeJsonBody\`, apply \`hardenHttpServerSockets\`, validate outbound URLs via \`safeOutboundFetch\`, and check uploads via \`verifyUploadMagicBytes\`.
 
 ## 7. Full-Stack Observability
 - Propagate \`X-Request-Id\` across frontend, backend logs, and outbox events; emit secret-redacted JSON logs; expose non-sensitive readiness metrics on \`GET /api/health\`.
@@ -449,6 +539,120 @@ export function createObservabilityTracker({ serviceName = 'app-service' } = {})
     process.once('SIGINT', () => shutdown('SIGINT'));
   }
   return { beginRequest, logStructured, registerGracefulShutdown, metrics: () => ({ totalRequests, errorResponses, activeRequests, shuttingDown }) };
+}
+
+const SCANNER_UA_RE = /\\b(?:sqlmap|nikto|nuclei|acunetix|masscan|zgrab|dirbuster|gobuster|wfuzz|havij|nmap\\s*scripting|frida-agent)\\b/i;
+const HIDDEN_ARTIFACT_RE = /(?:^|\\/)(?:\\.git(?:\\/|$)|\\.env(?:\\.|$)|[^/]+\\.(?:js|mjs|ts|tsx|css)\\.map$|[^/]+\\.sqlite(?:-wal|-shm)?$)/i;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const NONCE_RE = /^[A-Za-z0-9._:-]{12,128}$/;
+
+function safeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a.trim().toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.trim().toLowerCase(), 'utf8');
+  return bufA.length === bufB.length && bufA.length > 0 && crypto.timingSafeEqual(bufA, bufB);
+}
+
+/** Anti-replay, anti-MITM tamper, scanner-blocking & artifact-protection guard. */
+export function createRequestIntegrityGuard({
+  windowMs = 5 * 60_000,
+  maxNonces = 4096,
+  signingSecret = process.env.API_SIGNING_SECRET || '',
+  strictSigning = process.env.STRICT_REQUEST_SIGNING === 'true',
+} = {}) {
+  const seenNonces = new Map();
+  const hasIntegrityHeaders = (h) => Boolean(h['x-timestamp'] || h['x-nonce'] || h['x-payload-hash'] || h['x-signature']);
+  const pruneExpired = (now) => {
+    for (const [k, exp] of seenNonces) {
+      if (now > exp) seenNonces.delete(k);
+      else break;
+    }
+  };
+  const parseTsMs = (raw) => {
+    const str = typeof raw === 'string' ? raw.trim() : '';
+    if (!/^\\d{10,13}$/.test(str)) return NaN;
+    const n = Number(str);
+    return str.length === 10 ? n * 1000 : n;
+  };
+
+  function verifyHeaders(req, res, pathname = '/') {
+    res?.removeHeader?.('x-powered-by');
+    res?.setHeader?.('x-permitted-cross-domain-policies', 'none');
+    const ua = String(req.headers?.['user-agent'] || '');
+    if (SCANNER_UA_RE.test(ua)) {
+      return { ok: false, status: 403, code: 'SCANNER_BLOCKED', error: 'Automated exploit scanner rejected' };
+    }
+    if (HIDDEN_ARTIFACT_RE.test(pathname)) {
+      return { ok: false, status: 403, code: 'ARTIFACT_PROTECTED', error: 'Protected engineering artifact' };
+    }
+    const method = String(req.method || 'GET').toUpperCase();
+    if (!MUTATING_METHODS.has(method)) return { ok: true };
+    const h = req.headers || {};
+    if (!strictSigning && !hasIntegrityHeaders(h)) return { ok: true };
+
+    const now = Date.now();
+    const tsMs = parseTsMs(h['x-timestamp']);
+    if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > windowMs) {
+      return { ok: false, status: 401, code: 'TIMESTAMP_EXPIRED', error: 'Request timestamp expired or outside replay window' };
+    }
+    const nonce = typeof h['x-nonce'] === 'string' ? h['x-nonce'].trim() : '';
+    if (!NONCE_RE.test(nonce)) {
+      return { ok: false, status: 401, code: 'INVALID_NONCE', error: 'Missing or malformed X-Nonce header' };
+    }
+    pruneExpired(now);
+    const exp = seenNonces.get(nonce);
+    if (exp && exp > now) {
+      return { ok: false, status: 409, code: 'NONCE_REPLAYED', error: 'Duplicate request nonce rejected (anti-replay)' };
+    }
+    return { ok: true };
+  }
+
+  function verifyBodyIntegrity(req, rawBodyBuffer, pathname = '/') {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (!MUTATING_METHODS.has(method)) return { ok: true };
+    const h = req.headers || {};
+    if (!strictSigning && !hasIntegrityHeaders(h)) return { ok: true };
+
+    const now = Date.now();
+    pruneExpired(now);
+    const nonce = typeof h['x-nonce'] === 'string' ? h['x-nonce'].trim() : '';
+    if (!NONCE_RE.test(nonce)) {
+      return { ok: false, status: 401, code: 'INVALID_NONCE', error: 'Missing or malformed X-Nonce header' };
+    }
+    const existingExp = seenNonces.get(nonce);
+    if (existingExp && existingExp > now) {
+      return { ok: false, status: 409, code: 'NONCE_REPLAYED', error: 'Duplicate request nonce rejected (anti-replay)' };
+    }
+
+    const bodyBuf = Buffer.isBuffer(rawBodyBuffer) ? rawBodyBuffer : Buffer.from(String(rawBodyBuffer ?? ''), 'utf8');
+    const bodyHash = crypto.createHash('sha256').update(bodyBuf).digest('hex');
+
+    if (h['x-payload-hash'] !== undefined) {
+      const provided = String(h['x-payload-hash']).trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(provided) || !safeEqualHex(provided, bodyHash)) {
+        return { ok: false, status: 401, code: 'INTEGRITY_TAMPERED', error: 'Payload SHA-256 integrity mismatch (MITM tamper detected)' };
+      }
+    }
+
+    const shouldVerifySig = Boolean(h['x-signature']) || Boolean(strictSigning && signingSecret);
+    if (shouldVerifySig) {
+      const key = signingSecret || String(h['authorization'] || '').replace(/^Bearer\\s+/i, '').trim();
+      if (!key) {
+        return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'Missing cryptographic signing key or X-Signature' };
+      }
+      const sigPayload = \`\${h['x-timestamp'] || ''}.\${nonce}.\${method}.\${pathname}.\${bodyHash}\`;
+      const expectedSig = crypto.createHmac('sha256', key).update(sigPayload).digest('hex');
+      if (!safeEqualHex(String(h['x-signature'] || ''), expectedSig)) {
+        return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'Cryptographic HMAC request signature invalid' };
+      }
+    }
+
+    if (seenNonces.size >= maxNonces) seenNonces.delete(seenNonces.keys().next().value);
+    seenNonces.set(nonce, now + windowMs);
+    return { ok: true, bodyHash };
+  }
+
+  return { verifyHeaders, verifyBodyIntegrity };
 }
 `;
 }
