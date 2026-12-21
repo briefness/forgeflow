@@ -13,7 +13,14 @@ export type AcceptanceStep =
   | { action: 'select' | 'select_option'; selector: string; value: string; note?: string }
   | { action: 'click'; selector: string; note?: string }
   | { action: 'wait_for'; selector?: string; text?: string; timeoutMs?: number; note?: string }
+  | { action: 'wait'; ms?: number; timeoutMs?: number; note?: string }
   | { action: 'reload'; note?: string }
+  | { action: 'set_viewport'; width: number; height: number; note?: string }
+  | { action: 'press'; key: string; selector?: string; note?: string }
+  | { action: 'hover'; selector: string; note?: string }
+  | { action: 'focus'; selector: string; note?: string }
+  | { action: 'check' | 'uncheck'; selector: string; note?: string }
+  | { action: 'assert_visible' | 'assert_hidden'; selector: string; timeoutMs?: number; note?: string }
   | { action: 'assert_url'; includes: string; note?: string }
   | { action: 'assert_text'; selector?: string; text: string; note?: string }
   | { action: 'assert_absent'; selector?: string; text?: string; note?: string }
@@ -24,6 +31,7 @@ export type AcceptanceStep =
       path: string;
       headers?: Record<string, string>;
       body?: unknown;
+      rawBody?: string;
       expectStatus?: number | number[];
       expectStatusIn?: number[];
       expectStatusOneOf?: number[];
@@ -35,6 +43,13 @@ export type AcceptanceStep =
       note?: string;
     }
   | { action: 'screenshot'; name: string; note?: string };
+
+export const SUPPORTED_ACCEPTANCE_ACTIONS: ReadonlySet<string> = new Set([
+  'goto', 'fill', 'select', 'select_option', 'click', 'wait_for', 'wait', 'reload',
+  'set_viewport', 'press', 'hover', 'focus', 'check', 'uncheck',
+  'assert_url', 'assert_text', 'assert_absent', 'assert_visible', 'assert_hidden',
+  'assert_value', 'api_assert', 'screenshot',
+]);
 
 export interface ScenarioViewport { width?: number; height?: number; deviceScaleFactor?: number; isMobile?: boolean; mobile?: boolean; }
 export interface AcceptanceScenario { id: string; title: string; kind: 'browser' | 'api'; allowHttpError?: boolean; viewport?: ScenarioViewport; steps: AcceptanceStep[]; }
@@ -95,14 +110,116 @@ function describeStep(step: AcceptanceStep, vars: Record<string, string>): strin
     case 'select': case 'select_option': return `选择 ${step.selector} = "${interp(step.value, vars)}"`;
     case 'click': return `点击 ${interp(step.selector, vars)}`;
     case 'wait_for': return `等待 ${step.selector ?? ''}${step.text ? ` 文本「${interp(step.text, vars)}」` : ''}`.trim();
+    case 'wait': return `等待 ${step.ms ?? step.timeoutMs ?? 200}ms`;
     case 'reload': return '强制刷新页面验证持久化';
+    case 'set_viewport': return `切换视口至 ${step.width}×${step.height}`;
+    case 'press': return `按键 ${interp(step.key, vars)}${step.selector ? ` (${step.selector})` : ''}`;
+    case 'hover': return `悬停 ${interp(step.selector, vars)}`;
+    case 'focus': return `聚焦 ${interp(step.selector, vars)}`;
+    case 'check': return `勾选 ${interp(step.selector, vars)}`;
+    case 'uncheck': return `取消勾选 ${interp(step.selector, vars)}`;
+    case 'assert_visible': return `断言元素可见 ${interp(step.selector, vars)}`;
+    case 'assert_hidden': return `断言元素隐藏 ${interp(step.selector, vars)}`;
     case 'assert_url': return `断言 URL 包含 "${interp(step.includes, vars)}"`;
     case 'assert_text': return `断言页面包含文本 "${interp(step.text, vars)}"`;
     case 'assert_absent': return `断言元素/文本不存在 (${step.selector ?? step.text ?? ''})`;
     case 'assert_value': return `断言输入值 ${step.selector} === "${interp(step.equals, vars)}"`;
     case 'api_assert': return `业务接口 ${step.method} ${interp(step.path, vars)} -> 期望 HTTP ${resolveStatuses(step).join('/')}`;
     case 'screenshot': return `截取关键节点图 ${step.name}`;
+    default: return `执行动作 ${String((step as { action?: unknown }).action ?? 'unknown')}`;
   }
+}
+
+export function validateAcceptanceScenariosFile(workspacePath: string): string[] {
+  const scenPath = path.join(workspacePath, ACCEPTANCE_SCENARIOS_FILE);
+  if (!fs.existsSync(scenPath)) return [];
+  const errors: string[] = [];
+  let raw: string;
+  try { raw = fs.readFileSync(scenPath, 'utf8'); } catch { return []; }
+
+  if (/"body"\s*:\s*\{[^{}]*"__proto__"\s*:/.test(raw)) {
+    errors.push(
+      `[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: 检测到在 "body" JSON 对象中直接书写 "__proto__"，解析和 JSON.stringify 时会丢失该键。请改用 "rawBody" 原始 JSON 字符串（例如 "rawBody": "{\\"__proto__\\":{\\"admin\\":true},\\"title\\":\\"safe\\"}"）。`
+    );
+  }
+
+  let parsed: Partial<AcceptanceScenarioSuite>;
+  try {
+    parsed = JSON.parse(raw) as Partial<AcceptanceScenarioSuite>;
+  } catch (err) {
+    errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: JSON 语法错误 (${err instanceof Error ? err.message : String(err)})`);
+    return errors;
+  }
+
+  if (!Array.isArray(parsed.scenarios)) {
+    errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: 顶层缺少 scenarios 数组`);
+    return errors;
+  }
+
+  for (const s of parsed.scenarios) {
+    if (!s || typeof s !== 'object') {
+      errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: scenarios 中存在非对象条目`);
+      continue;
+    }
+    const sid = typeof s.id === 'string' && s.id.trim() ? s.id.trim() : '(missing-id)';
+    if (sid === '(missing-id)') errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: 存在缺少 id 的剧本`);
+    if (s.kind !== 'browser' && s.kind !== 'api') {
+      errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE} [${sid}]: kind 必须为 "browser" 或 "api"，实际为 ${JSON.stringify(s.kind)}`);
+    }
+    if (!Array.isArray(s.steps) || s.steps.length === 0) {
+      errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE} [${sid}]: steps 必须为非空数组`);
+      continue;
+    }
+    s.steps.forEach((rawStep, idx) => {
+      const step = rawStep as Record<string, unknown>;
+      const action = typeof step?.action === 'string' ? step.action : '';
+      const loc = `${ACCEPTANCE_SCENARIOS_FILE} [${sid} #${idx + 1}]`;
+      if (!SUPPORTED_ACCEPTANCE_ACTIONS.has(action)) {
+        errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: 不支持的动作 "${action || '(empty)'}"，允许值：${[...SUPPORTED_ACCEPTANCE_ACTIONS].join(', ')}`);
+        return;
+      }
+      if (s.kind === 'api' && action !== 'api_assert') {
+        errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: API 剧本不支持浏览器动作 "${action}"`);
+        return;
+      }
+      const hasStr = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
+      switch (action) {
+        case 'goto':
+          if (!hasStr(step.path)) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: goto 缺少非空 path`);
+          break;
+        case 'fill':
+        case 'select':
+        case 'select_option':
+          if (!hasStr(step.selector) || typeof step.value !== 'string') {
+            errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: ${action} 需要非空 selector 与字符串 value`);
+          }
+          break;
+        case 'click':
+        case 'hover':
+        case 'focus':
+        case 'check':
+        case 'uncheck':
+        case 'assert_visible':
+        case 'assert_hidden':
+          if (!hasStr(step.selector)) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: ${action} 缺少非空 selector`);
+          break;
+        case 'set_viewport':
+          if (!Number.isFinite(Number(step.width)) || Number(step.width) <= 0 || !Number.isFinite(Number(step.height)) || Number(step.height) <= 0) {
+            errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: set_viewport 需要正数 width 和 height`);
+          }
+          break;
+        case 'press':
+          if (!hasStr(step.key)) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: press 缺少非空 key`);
+          break;
+        case 'api_assert':
+          if (!hasStr(step.method) || !hasStr(step.path)) {
+            errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: api_assert 需要非空 method 和 path`);
+          }
+          break;
+      }
+    });
+  }
+  return errors;
 }
 
 export function loadAcceptanceScenarios(workspacePath: string): AcceptanceScenarioSuite | null {
@@ -129,10 +246,18 @@ async function execApiStep(step: Extract<AcceptanceStep, { action: 'api_assert' 
   const url = resolveStagingUrl(interp(step.path, vars), baseUrl);
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(step.headers ?? {})) headers[k] = interp(v, vars);
-  if (step.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['content-type'] = 'application/json';
+  let requestBody: string | undefined;
+  if (typeof step.rawBody === 'string') {
+    requestBody = interp(step.rawBody, vars);
+  } else if (typeof step.body === 'string') {
+    requestBody = interp(step.body, vars);
+  } else if (step.body !== undefined) {
+    requestBody = JSON.stringify(interpVal(step.body, vars));
+  }
+  if (requestBody !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['content-type'] = 'application/json';
   const res = await fetch(url, {
     method: step.method, headers, redirect: 'manual', signal: AbortSignal.timeout(8000),
-    body: step.body !== undefined ? JSON.stringify(interpVal(step.body, vars)) : undefined,
+    body: requestBody,
   });
   const text = await res.text(), allowed = resolveStatuses(step);
   if (!allowed.includes(res.status)) throw new Error(`期望 HTTP ${allowed.join(' / ')}，实际返回 ${res.status} (${text.slice(0, 220)})`);
@@ -245,6 +370,27 @@ async function runBrowserScenario(
         switch (step.action) {
           case 'goto': await page.goto(resolveStagingUrl(interp(step.path, vars), baseUrl), { waitUntil: 'load', timeout: 12_000 }); break;
           case 'reload': await page.goto(resolveStagingUrl(page.url(), baseUrl), { waitUntil: 'load', timeout: 12_000 }); break;
+          case 'set_viewport': {
+            const vw = Math.min(2560, Math.max(280, Number(step.width)));
+            const vh = Math.min(2000, Math.max(400, Number(step.height)));
+            if (!Number.isFinite(vw) || !Number.isFinite(vh)) throw new Error('set_viewport 缺少合法的 width/height 数值');
+            await page.setViewportSize({ width: vw, height: vh });
+            await page.waitForTimeout(80);
+            break;
+          }
+          case 'press': {
+            const key = interp(step.key, vars);
+            if (step.selector) await resolveLocator(page, interp(step.selector, vars)).press(key, { timeout: 5000 });
+            else await page.keyboard.press(key);
+            break;
+          }
+          case 'hover': await resolveLocator(page, interp(step.selector, vars)).hover({ timeout: 5000 }); break;
+          case 'focus': await resolveLocator(page, interp(step.selector, vars)).focus({ timeout: 5000 }); break;
+          case 'check': await resolveLocator(page, interp(step.selector, vars)).check({ timeout: 5000 }); break;
+          case 'uncheck': await resolveLocator(page, interp(step.selector, vars)).uncheck({ timeout: 5000 }); break;
+          case 'assert_visible': await resolveLocator(page, interp(step.selector, vars)).waitFor({ state: 'visible', timeout: Math.min(12_000, Math.max(500, step.timeoutMs ?? 5000)) }); break;
+          case 'assert_hidden': await resolveLocator(page, interp(step.selector, vars)).waitFor({ state: 'hidden', timeout: Math.min(12_000, Math.max(500, step.timeoutMs ?? 5000)) }); break;
+          case 'wait': await page.waitForTimeout(Math.min(5000, Math.max(50, Number(step.ms ?? step.timeoutMs ?? 200) || 200))); break;
           case 'fill': await resolveLocator(page, interp(step.selector, vars)).fill(interp(step.value, vars), { timeout: 5000 }); break;
           case 'select': case 'select_option': await resolveLocator(page, interp(step.selector, vars)).selectOption(interp(step.value, vars), { timeout: 5000 }); break;
           case 'click': await resolveLocator(page, interp(step.selector, vars)).click({ timeout: 5000 }); break;
@@ -304,6 +450,7 @@ async function runBrowserScenario(
           }
           case 'api_assert': await execApiStep(step, baseUrl, vars); break;
           case 'screenshot': await snap(`scenario-${sanitize(step.name)}.png`); break;
+          default: throw new Error(`不支持的验收剧本动作 "${String((step as { action?: unknown }).action)}"`);
         }
         steps.push({ index: i + 1, action: step.action, summary, passed: true, durationMs: Number((performance.now() - t0).toFixed(2)) });
         if (!beforeShot && step.action === 'goto') beforeShot = await snap(`scenario-${sanitize(`${s.id}-before`)}.png`);

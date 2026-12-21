@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { validateAcceptanceScenariosFile } from '../acceptance-runner.js';
 import { loadBrownfieldBaseline } from '../brownfield.js';
 import type { StackProfile } from '../profiles/types.js';
 import type { AgentRole } from '../runners/types.js';
@@ -377,5 +378,6 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
       }
     }
   }
+  errors.push(...validateAcceptanceScenariosFile(ws));
   return errors;
 }
