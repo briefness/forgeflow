@@ -160,6 +160,41 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
     }
   }
 
+  // 1b. Card / panel vertical self-clipping (e.g. .ff-3d-card-accent misapplied onto a content card)
+  for (const el of Array.from(document.querySelectorAll('[class*="card"], [data-ff-3d-card], article, [class*="panel"]')).slice(0, 40)) {
+    if (!isShown(el) || el.closest('[data-ff-marquee], .ff-k-mask')) continue;
+    const st = getComputedStyle(el);
+    if (st.overflowY !== 'hidden' && st.overflowY !== 'clip') continue;
+    if (st.webkitLineClamp && st.webkitLineClamp !== 'none') continue;
+    if (el.clientHeight < 40 || el.scrollHeight <= el.clientHeight + 18) continue;
+    const er = el.getBoundingClientRect();
+    const clippedChild = Array.from(el.children).some((ch) => {
+      if (!isShown(ch)) return false;
+      const cr = ch.getBoundingClientRect();
+      if (cr.bottom <= er.bottom + 8) return false;
+      return (ch.textContent || '').trim().length >= 2 || Boolean(ch.matches?.('svg, canvas') || ch.querySelector?.('svg, canvas'));
+    });
+    if (clippedChild) {
+      const label = el.tagName.toLowerCase() + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '');
+      add(\`卡片/容器 (\${label}) 发生垂直内容裁切溢出（scrollHeight \${Math.round(el.scrollHeight)}px > clientHeight \${Math.round(el.clientHeight)}px），导致底部图表或指标被截断，请检查是否误套固定高度/overflow:hidden 或画布类 .ff-3d-card-accent\`);
+      break;
+    }
+  }
+
+  // 1c. Content card mask-image vignette blackout
+  for (const el of Array.from(document.querySelectorAll('[class*="card"], [data-ff-3d-card], article, section, main')).slice(0, 40)) {
+    if (!isShown(el) || el.closest('[data-ff-marquee], .ff-k-mask')) continue;
+    if ((el.innerText || '').trim().length < 8) continue;
+    if (el.children.length === 1 && el.firstElementChild?.tagName === 'CANVAS') continue;
+    const st = getComputedStyle(el);
+    const mask = st.maskImage || st.webkitMaskImage || 'none';
+    if (mask && mask !== 'none') {
+      const label = el.tagName.toLowerCase() + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '');
+      add(\`内容卡片 (\${label}) 误挂载了 mask-image 渐隐遮罩，导致文本与边角发暗裁切（.ff-3d-card-accent / .ff-3d-ambient-bg 仅可用于纯 <canvas> 包裹容器）\`);
+      break;
+    }
+  }
+
   // 2. Detect floating position:absolute/fixed badges/cards or opaque foreground blocks occluding underlying readable text/metrics
   const overlays = Array.from(document.querySelectorAll('div, aside, span, a, button, p, section, article')).filter((el) => {
     if (!el || el.hidden || el.closest('[hidden]') || isIgnoredOverlay(el)) return false;

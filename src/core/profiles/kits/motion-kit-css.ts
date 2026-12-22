@@ -158,9 +158,9 @@ body, main, section, article, header, footer, #app, #top { mask-image: none !imp
 .ff-3d-stage canvas[data-ff-webgl]:active, .ff-3d-stage canvas[data-ff-globe]:active, .ff-3d-stage-seamless canvas[data-ff-webgl]:active, .ff-3d-stage-seamless canvas[data-ff-globe]:active { cursor: grabbing; }
 .ff-3d-stage-seamless { position: relative; isolation: isolate; overflow: visible; background: transparent; border: 0; box-shadow: none; }
 .ff-3d-stage-seamless canvas { -webkit-mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); mask-image: radial-gradient(ellipse 76% 74% at 50% 50%, #000 56%, transparent 100%); }
-.ff-3d-ambient-bg { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); }
+.ff-3d-ambient-bg:has(> canvas) { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); mask-image: radial-gradient(ellipse 90% 82% at 50% 34%, #000 44%, transparent 100%); }
 .ff-3d-ambient-bg canvas { width: 100%; height: 100%; display: block; pointer-events: none; }
-.ff-3d-card-accent { position: absolute; right: -18px; bottom: -26px; width: min(290px, 66%); height: 220px; z-index: 0; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); }
+.ff-3d-card-accent:has(> canvas):not([data-ff-3d-card]) { position: absolute; right: -18px; bottom: -26px; width: min(290px, 66%); height: 220px; z-index: 0; pointer-events: none; overflow: hidden; -webkit-mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%); }
 .ff-3d-card-accent canvas { width: 100%; height: 100%; display: block; }
 .ff-3d-card-accent-interactive { pointer-events: auto; cursor: grab; }
 

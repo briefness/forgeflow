@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepareSandboxedPrototypeHtml } from '../src/core/design/prototype-sandbox.js';
 import { OVERLAP_AND_CLIP_AUDIT_JS } from '../src/core/qa/dom-geometry-checks.js';
+import { auditPrototypeToProductionParity } from '../src/core/qa/pixel-parity.js';
 import { detectBrowserToolchain, withPlaywrightPage } from '../src/core/web-browser-verifier.js';
 
 const tempDirs: string[] = [];
@@ -234,5 +235,165 @@ describe('UI Kit & Editorial Layout Fidelity (real Chromium)', () => {
     expect(joined).toContain('display:flex');
     expect(joined).toContain('输入框前置图标');
     expect(joined).toContain('右侧箭头图标溢出');
+  });
+
+  it('prevents .ff-3d-card-accent from clipping/masking content cards while preserving canvas wrapper styling', async () => {
+    const browser = detectBrowserToolchain(true);
+    if (!browser.available || !browser.executablePath) return;
+
+    const ws = makeTemp('ff-3d-card-accent-');
+    const rawHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: dark; --ff-color-bg: #0c0e0a; --ff-color-surface: #141812; --ff-color-text: #f3f7ee; --ff-color-border: rgba(255,255,255,0.12); --ff-color-primary: #d7ff3f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px; background: var(--ff-color-bg); color: var(--ff-color-text); font-family: system-ui, sans-serif; }
+    [data-ff-3d-stage] { position: relative; min-height: 440px; display: grid; place-items: center; }
+    .core-card { position: relative; width: 340px; padding: 24px; border-radius: 24px; border: 1px solid var(--ff-color-border); background: #171b14; }
+    .core-price { margin-top: 16px; font-size: 36px; font-weight: 700; }
+    .core-chart { height: 92px; margin: 14px 0; border: 1px dashed rgba(215,255,63,0.35); }
+    .core-settlement { display: grid; gap: 8px; padding-top: 14px; border-top: 1px solid var(--ff-color-border); font-size: 12px; }
+    .core-caption { display: block; margin-top: 10px; font-size: 11px; text-align: right; opacity: 0.7; }
+    .accent-host { position: relative; width: 320px; height: 220px; margin-top: 40px; border: 1px solid var(--ff-color-border); border-radius: 16px; }
+  </style>
+</head>
+<body>
+  <div data-ff-3d-stage>
+    <div class="core-card ff-3d-card-accent" id="content-card" data-ff-3d-card>
+      <div>NOVA / USD</div>
+      <div class="core-price">$0.0842</div>
+      <div class="core-chart" id="hero-chart">chart slot</div>
+      <div class="core-settlement" id="settlement">
+        <div>最新演示区块 #8,421,906</div>
+        <div>结算状态 FINALIZED · 0.42s</div>
+        <div>网络费用 0.00002 NOVA</div>
+      </div>
+      <span class="core-caption">结算网络示意 · 数据仅作展示</span>
+    </div>
+  </div>
+  <div class="accent-host">
+    <div class="ff-3d-card-accent" id="real-canvas-accent">
+      <canvas data-ff-webgl="beams" width="240" height="180"></canvas>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const prepared = prepareSandboxedPrototypeHtml(ws, rawHtml);
+    const res = await withPlaywrightPage(
+      { executablePath: browser.executablePath, viewport: { width: 1440, height: 900 } },
+      async (page) => {
+        await page.setContent(prepared, { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(100);
+        return page.evaluate((auditCode) => {
+          const card = document.getElementById('content-card')!;
+          const settlement = document.getElementById('settlement')!;
+          const accent = document.getElementById('real-canvas-accent')!;
+          const cs = getComputedStyle(card);
+          const as = getComputedStyle(accent);
+          const cr = card.getBoundingClientRect();
+          const sr = settlement.getBoundingClientRect();
+          // eslint-disable-next-line no-eval
+          const auditIssues = eval(auditCode) as string[];
+          return {
+            cardScrollH: card.scrollHeight,
+            cardClientH: card.clientHeight,
+            cardMask: cs.maskImage || 'none',
+            cardWebkitMask: (cs as any).webkitMaskImage || 'none',
+            cardPosition: cs.position,
+            cardPointerEvents: cs.pointerEvents,
+            settlementFits: sr.bottom <= cr.bottom + 1,
+            accentPosition: as.position,
+            accentHeight: as.height,
+            accentPointerEvents: as.pointerEvents,
+            accentHasMask: (as.maskImage && as.maskImage !== 'none') || ((as as any).webkitMaskImage && (as as any).webkitMaskImage !== 'none'),
+            auditIssues,
+          };
+        }, OVERLAP_AND_CLIP_AUDIT_JS);
+      }
+    );
+
+    expect(res.cardScrollH).toBeLessThanOrEqual(res.cardClientH + 2);
+    expect(res.cardMask).toBe('none');
+    expect(res.cardWebkitMask).toBe('none');
+    expect(res.cardPosition).toBe('relative');
+    expect(res.cardPointerEvents).not.toBe('none');
+    expect(res.settlementFits).toBe(true);
+
+    expect(res.accentPosition).toBe('absolute');
+    expect(res.accentHeight).toBe('220px');
+    expect(res.accentPointerEvents).toBe('none');
+    expect(res.accentHasMask).toBe(true);
+    expect(res.auditIssues).toEqual([]);
+  });
+
+  it('OVERLAP_AND_CLIP_AUDIT_JS catches vertical card self-clipping and content mask-image vignette', async () => {
+    const browser = detectBrowserToolchain(true);
+    if (!browser.available || !browser.executablePath) return;
+
+    const brokenHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { margin: 0; padding: 24px; background: #0c0e0a; color: #f3f7ee; font-family: system-ui, sans-serif; }
+    .core-card {
+      width: 320px; height: 200px; padding: 24px; overflow: hidden;
+      -webkit-mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%);
+      mask-image: radial-gradient(ellipse 84% 84% at 62% 62%, #000 52%, transparent 100%);
+    }
+    .core-settlement { margin-top: 120px; height: 120px; }
+  </style>
+</head>
+<body>
+  <div class="core-card" data-ff-3d-card>
+    <div>NOVA / USD · 模拟资产详情卡片标题</div>
+    <div class="core-settlement">最新演示区块 #8,421,906 · FINALIZED</div>
+  </div>
+</body>
+</html>`;
+
+    const issues = await withPlaywrightPage(
+      { executablePath: browser.executablePath, viewport: { width: 1280, height: 800 } },
+      async (page) => {
+        await page.setContent(brokenHtml, { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(60);
+        // eslint-disable-next-line no-eval
+        return page.evaluate((code) => eval(code) as string[], OVERLAP_AND_CLIP_AUDIT_JS);
+      }
+    );
+
+    const joined = issues.join(' | ');
+    expect(joined).toContain('垂直内容裁切溢出');
+    expect(joined).toContain('mask-image 渐隐遮罩');
+  });
+
+  it('auditPrototypeToProductionParity flags hidden attribute added to visible prototype chart/visual container', () => {
+    const ws = makeTemp('ff-hidden-visual-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'public'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-prototype.html'),
+      '<!doctype html><html><body><main><h1>NOVA</h1><div class="core-chart" id="hero-chart"></div></main></body></html>',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'public/index.html'),
+      '<!doctype html><html><body><main><h1>NOVA</h1><div class="core-chart" id="hero-chart" hidden></div></main></body></html>',
+      'utf8'
+    );
+
+    const bad = auditPrototypeToProductionParity(ws, { forceCheck: true });
+    expect(bad.some((f) => f.severity === 'critical' && f.title.includes('#hero-chart') && f.title.includes('hidden'))).toBe(true);
+
+    fs.writeFileSync(
+      path.join(ws, 'public/index.html'),
+      '<!doctype html><html><body><main><h1>NOVA</h1><div class="core-chart" id="hero-chart"></div></main></body></html>',
+      'utf8'
+    );
+    const fixed = auditPrototypeToProductionParity(ws, { forceCheck: true });
+    expect(fixed.some((f) => f.title.includes('#hero-chart'))).toBe(false);
   });
 });

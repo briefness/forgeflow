@@ -385,6 +385,26 @@ export function auditPrototypeToProductionParity(
     }
   }
 
+  // Hidden prototype visual/chart slot parity check
+  const hiddenVisualIds: string[] = [];
+  const visualTagRe = /<(?:div|section|figure|canvas|svg)\b([^>]*\bid=["']([^"']+)["'][^>]*)>/gi;
+  for (const m of protoHtml.matchAll(visualTagRe)) {
+    const attrs = m[1] ?? '';
+    const id = m[2] ?? '';
+    if (!/(?:chart|spark|graph|hero|stage|visual|metric)/i.test(id)) continue;
+    if (/(?:feedback|empty|error|loading|toast|alert|modal|drawer|menu|preview)/i.test(id)) continue;
+    if (/\bhidden(?:\s|=|>|\/|$)/i.test(attrs)) continue;
+    const escId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prodTagRe = new RegExp(`<[a-z0-9-]+\\b[^>]*\\b(?:id=["']${escId}["'][^>]*\\bhidden(?:\\s|=|>|\\/|$)|hidden(?:\\s|=|(?=>|\\/))[^>]*\\bid=["']${escId}["'])[^>]*>`, 'i');
+    if (prodTagRe.test(prodHtml)) hiddenVisualIds.push(`#${id}`);
+  }
+  if (hiddenVisualIds.length) {
+    const uniq = [...new Set(hiddenVisualIds)];
+    push('critical', 'design_mismatch',
+      `设计稿可见的视觉/图表容器 (${uniq.join(', ')}) 在成品 public/index.html 中被错误添加了 hidden 属性，导致首屏缺失图表或视觉块`,
+      '请移除上述视觉容器的初始 hidden 属性并在首屏初始化时同步渲染（保留与设计稿一致的尺寸参数，如 large=true），不要将图表/主舞台容器当作空状态反馈块隐藏。');
+  }
+
   const protoPng = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
   const prodPng = path.join(workspacePath, '.pipeline', prodShotName);
   if (fs.existsSync(protoPng) && fs.existsSync(prodPng)) {
