@@ -208,7 +208,8 @@ export type DeployTarget =
   | 'docker-local'
   | 'webhook-cd'
   | 'ssh-docker'
-  | 'eas-build';
+  | 'eas-build'
+  | 'wechat-miniprogram-ci';
 
 export const DEPLOY_TARGETS: readonly {
   id: DeployTarget;
@@ -232,8 +233,8 @@ export const DEPLOY_TARGETS: readonly {
   },
   {
     id: 'ssh-docker',
-    label: '远程 Linux 云服务器（SSH + Docker Compose）',
-    description: '通过非交互 SSH 连接目标主机，自动拉取最新 Release Tag 并执行 docker compose up -d --build',
+    label: '远程 Linux 云服务器（SSH + Docker Compose + 自动 HTTPS）',
+    description: '通过非交互 SSH 连接目标主机，自动拉取最新 Release Tag 并执行 docker compose up -d --build（有 Caddyfile 时自动签发 HTTPS）',
     needsEndpoint: true,
     endpointPlaceholder: 'deploy@203.0.113.10:/srv/apps/my-app',
   },
@@ -245,8 +246,14 @@ export const DEPLOY_TARGETS: readonly {
   },
   {
     id: 'eas-build',
-    label: 'Expo EAS 移动端云端构建发布（iOS / Android）',
-    description: '调用 eas build --non-interactive 触发双端打包（需配置 EXPO_TOKEN；未装 CLI 时自动降级预发清单）',
+    label: 'Expo EAS 云端构建与商店自动提审（iOS / Android）',
+    description: '自动补齐图标/隐私清单并调用 eas build / --auto-submit 推送至 TestFlight 与 Google Play（凭据隔离存于 .env.local）',
+    needsEndpoint: false,
+  },
+  {
+    id: 'wechat-miniprogram-ci',
+    label: '微信小程序官方 CI（真机扫码预览 / 自动上传体验版）',
+    description: '自动生成完整多页 Taro/uni-app 小程序工程并调用 miniprogram-ci 出码预览或上传体验版（需 AppID 与上传私钥）',
     needsEndpoint: false,
   },
 ] as const;

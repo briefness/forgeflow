@@ -53,15 +53,32 @@ export const mobileExpoProfile: StackProfile = {
         scripts: { migrate: this.commands.migrate, typecheck: this.commands.typecheck, test: this.commands.test, e2e: this.commands.e2e, build: this.commands.build },
       }, null, 2)}\n`,
       'scripts/typecheck.mjs': buildRecursiveTypecheckScript(['backend/src', 'backend/scripts', 'scripts', 'tests']),
+      'app/index.js': `import { registerRootComponent } from 'expo';\nimport App from './App';\nregisterRootComponent(App);\n`,
+      'app/tsconfig.json': `${JSON.stringify({ extends: 'expo/tsconfig.base', compilerOptions: { strict: true } }, null, 2)}\n`,
+      'app/ios/PrivacyInfo.xcprivacy': `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n  <key>NSPrivacyTracking</key>\n  <false/>\n  <key>NSPrivacyTrackingDomains</key>\n  <array/>\n  <key>NSPrivacyCollectedDataTypes</key>\n  <array/>\n  <key>NSPrivacyAccessedAPITypes</key>\n  <array>\n    <dict>\n      <key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>\n      <key>NSPrivacyAccessedAPITypeReasons</key>\n      <array><string>CA92.1</string></array>\n    </dict>\n    <dict>\n      <key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>\n      <key>NSPrivacyAccessedAPITypeReasons</key>\n      <array><string>C617.1</string></array>\n    </dict>\n  </array>\n</dict>\n</plist>\n`,
       'app/app.json': `${JSON.stringify({
         expo: {
           name: ctx.projectName, slug: ctx.slug, version: '1.0.0', orientation: 'portrait', platforms: ['ios', 'android'],
           jsEngine: 'hermes',
+          icon: './assets/icon.png',
+          splash: { image: './assets/splash.png', resizeMode: 'contain', backgroundColor: '#0f172a' },
           ios: {
             bundleIdentifier: bundleId, supportsTablet: true, jsEngine: 'hermes',
+            privacyManifests: {
+              NSPrivacyTracking: false,
+              NSPrivacyTrackingDomains: [],
+              NSPrivacyCollectedDataTypes: [],
+              NSPrivacyAccessedAPITypes: [
+                { NSPrivacyAccessedAPIType: 'NSPrivacyAccessedAPICategoryUserDefaults', NSPrivacyAccessedAPITypeReasons: ['CA92.1'] },
+                { NSPrivacyAccessedAPIType: 'NSPrivacyAccessedAPICategoryFileTimestamp', NSPrivacyAccessedAPITypeReasons: ['C617.1'] },
+              ],
+            },
             infoPlist: { NSAppTransportSecurity: { NSAllowsArbitraryLoads: false } },
           },
-          android: { package: bundleId, usesCleartextTraffic: false, allowBackup: false, jsEngine: 'hermes' },
+          android: {
+            package: bundleId, usesCleartextTraffic: false, allowBackup: false, jsEngine: 'hermes',
+            adaptiveIcon: { foregroundImage: './assets/adaptive-icon.png', backgroundColor: '#0f172a' },
+          },
           plugins: [['expo-build-properties', { android: { enableProguardInReleaseBuilds: true, enableShrinkResourcesInReleaseBuilds: true }, ios: { jsEngine: 'hermes' } }]],
           extra: { apiBaseUrl: 'http://127.0.0.1:4000' },
         },
@@ -124,7 +141,19 @@ export function buildMutationSecurityHeaders(): Record<string, string> {
   };
 }
 `,
-      'app/eas.json': `${JSON.stringify({ cli: { version: '>= 13.0.0' }, build: { preview: { distribution: 'internal' }, production: { autoIncrement: true } } }, null, 2)}\n`,
+      'app/eas.json': `${JSON.stringify({
+        cli: { version: '>= 13.0.0' },
+        build: {
+          preview: { distribution: 'internal' },
+          production: { autoIncrement: true, android: { buildType: 'app-bundle' } },
+        },
+        submit: {
+          production: {
+            ios: {},
+            android: { track: 'internal', releaseStatus: 'draft' },
+          },
+        },
+      }, null, 2)}\n`,
       'app/src/state.ts': `import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildMutationSecurityHeaders } from './security/runtime-guard';
 export interface RecordItem { id: string; title: string; status: string; }

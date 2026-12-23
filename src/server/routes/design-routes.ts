@@ -96,7 +96,8 @@ export function registerDesignRoutes(api: Hono<AppEnv>, deps: ServerRouteDeps): 
 
   api.get('/runs/:runId/design-prototype', (c) => {
     const runId = c.req.param('runId'), wantDownload = c.req.query('download') === '1';
-    const html = orchestrator.readDesignPrototypeHtmlForRun(runId, c.req.query('direction') ?? null, c.req.query('topology') ?? null, { rawDownload: wantDownload });
+    const hostedInDeviceFrame = !wantDownload && c.req.query('deviceFrame') === '1';
+    const html = orchestrator.readDesignPrototypeHtmlForRun(runId, c.req.query('direction') ?? null, c.req.query('topology') ?? null, { rawDownload: wantDownload, hostedInDeviceFrame });
     const headers: Record<string, string> = { 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': PROTO_CSP, 'content-type': 'text/html; charset=utf-8' };
     if (wantDownload) headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(`forgeflow-${slugForRun(runId)}-prototype.html`)}"`;
     return cacheableResponse(c, Buffer.from(html, 'utf8'), headers);

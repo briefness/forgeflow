@@ -250,7 +250,7 @@ export class PipelineOrchestrator extends EventEmitter {
   importFigmaUrlToProject(projectId: string, params: { figmaUrl: string; accessToken: string }, actor = 'human-operator') { return importFigmaUrlToProjectOp(this.host, projectId, params, actor); }
   readProjectDesignArtifact(projectId: string, kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md', options?: { raw?: boolean; rawDownload?: boolean }) { return readProjectDesignArtifactOp(this.host, projectId, kind, options); }
   readProjectDesignReference(projectId: string, filename: string) { return readProjectDesignReferenceOp(this.host, projectId, filename); }
-  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean }): string { return readDesignPrototypeHtmlForRunOp(this.host, runId, directionId, topology, options); }
+  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean }): string { return readDesignPrototypeHtmlForRunOp(this.host, runId, directionId, topology, options); }
   readDesignFigmaSvgForRun(runId: string, directionId?: string | null, topology?: string | null): string { return readDesignFigmaSvgForRunOp(this.host, runId, directionId, topology); }
   readDesignFigmaTokensForRun(runId: string): string { return readDesignFigmaTokensForRunOp(this.host, runId); }
   selectDesignDirectionForRun(runId: string, options: { directionId?: string | null; topology?: string | null; aestheticElementIds?: string[] | null; motionPresetId?: string | null }, actor = 'human-operator'): DesignSpec { return selectDesignDirectionForRunOp(this.host, runId, options, actor); }

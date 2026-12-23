@@ -77,7 +77,7 @@ const activeUrl = computed(() => {
   const rd = props.runDetail; if (!rd) return null;
   const bust = reloadSeq.value > 0 ? `${rd.livePreview?.previewUrl?.includes('?') ? '&' : '?'}r=${reloadSeq.value}` : '';
   if (!props.preferPrototype && props.livePreview?.active && props.livePreview.previewUrl) return `${props.livePreview.previewUrl}${bust}`;
-  if (rd.hasDesignPrototype) return api.designPrototypeUrl(rd.run.id, null, `${rd.designSpec?.generatedAt ?? ''}-${reloadSeq.value}`);
+  if (rd.hasDesignPrototype) return api.designPrototypeUrl(rd.run.id, null, `${rd.designSpec?.generatedAt ?? ''}-${reloadSeq.value}`, false, true);
   return props.livePreview?.active && props.livePreview.previewUrl ? `${props.livePreview.previewUrl}${bust}` : null;
 });
 const deviceScreenshot = computed(() => (props.runDetail?.screenshots ?? []).find((s) => s.includes('miniprogram-device') || s.includes('mobile-device')) ?? null);

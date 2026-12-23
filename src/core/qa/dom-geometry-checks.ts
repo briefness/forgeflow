@@ -479,5 +479,22 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
       }
     }
   }
+  // 10. Mobile / Mini-Program bottom TabBar must stay anchored flush to viewport bottom
+  if (window.innerWidth <= 500 && window.innerHeight >= 480) {
+    const tabCandidates = Array.from(document.querySelectorAll('nav[role="tablist"], .tabbar, .tab-bar, .bottom-nav, .bottom-bar, [class*="tabbar"], [class*="bottom-nav"]'));
+    for (const bar of tabCandidates) {
+      if (!isShown(bar) || bar.closest('header, dialog, [role="dialog"], .sheet, .drawer, .modal')) continue;
+      const items = Array.from(bar.querySelectorAll('button, a, [role="tab"]')).filter((it) => isShown(it));
+      if (items.length < 2) continue;
+      const br = bar.getBoundingClientRect();
+      if (br.width < window.innerWidth * 0.7 || br.height < 36 || br.height > 128) continue;
+      if (br.top < 48) continue;
+      const gapBelow = window.innerHeight - br.bottom;
+      if (gapBelow > 6) {
+        add(\`移动端底部导航栏 (TabBar) 未紧贴视口最底部（底边悬空 \${Math.round(gapBelow)}px），请使用 position: fixed; bottom: 0 或全高 Flex 布局（display:flex; flex-direction:column; min-height:100dvh + main { flex:1 0 auto } + margin-top:auto）确保无论内容长短均始终居底\`);
+        break;
+      }
+    }
+  }
   return issues;
 })()`;

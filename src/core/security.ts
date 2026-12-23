@@ -376,12 +376,31 @@ export async function decryptSecretValueAsync(stored: string): Promise<string> {
 function parseEnvFile(filePath: string): Map<string, string> {
   const map = new Map<string, string>();
   if (!fs.existsSync(filePath)) return map;
-  for (const rawLine of fs.readFileSync(filePath, 'utf8').split('\n')) {
+  for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
     const line = rawLine.trim();
     const eq = line.indexOf('=');
     if (!line || line.startsWith('#') || eq <= 0) continue;
     let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+      const inner = v.slice(1, -1);
+      let decoded = '';
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i]!;
+        if (ch === '\\' && i + 1 < inner.length) {
+          const next = inner[++i]!;
+          if (next === 'n') decoded += '\n';
+          else if (next === 'r') decoded += '\r';
+          else if (next === '"') decoded += '"';
+          else if (next === '\\') decoded += '\\';
+          else decoded += `\\${next}`;
+        } else {
+          decoded += ch;
+        }
+      }
+      v = decoded;
+    } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
+      v = v.slice(1, -1);
+    }
     map.set(line.slice(0, eq).trim(), v);
   }
   return map;
@@ -390,7 +409,12 @@ function parseEnvFile(filePath: string): Map<string, string> {
 function writeEnvFile(filePath: string, map: Map<string, string>): void {
   const lines = ['# Managed by ForgeFlow (gitignored — never committed)'];
   for (const [k, v] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    lines.push(`${k}="${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`);
+    const escaped = v
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n');
+    lines.push(`${k}="${escaped}"`);
   }
   fs.writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
 }
@@ -487,7 +511,11 @@ const PLATFORM_PRIVATE_ENV_KEYS = new Set([
   'FORGEFLOW_CHATOPS_TOKEN', 'FORGEFLOW_CLOUD_DEVICE_FARM_TOKEN', 'FORGEFLOW_DEVICE_FARM_TOKEN',
   'FORGEFLOW_VISUAL_QA_API_KEY',
 ]);
-const HOST_CREDENTIAL_ENV_KEYS = new Set(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'EXPO_TOKEN']);
+const HOST_CREDENTIAL_ENV_KEYS = new Set([
+  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'EXPO_TOKEN',
+  'APPLE_ASC_PRIVATE_KEY', 'GOOGLE_PLAY_SERVICE_ACCOUNT_JSON', 'WECHAT_CI_PRIVATE_KEY',
+  'DEPLOY_TOKEN', 'WEBHOOK_SECRET',
+]);
 
 export function buildSafeSubprocessEnv(
   extra?: Record<string, string>,

@@ -13,6 +13,7 @@ defineProps<{
 
 const emit = defineEmits<{
   openSettings: [];
+  openReleaseCenter: [];
   probeProduction: [];
   instantRollback: [payload: { targetTag?: string; reason?: string; incidentId?: string }];
   addFlag: [payload: { key: string; description: string }];
@@ -87,7 +88,10 @@ function submitIncident() {
         </div>
         <div v-else class="rounded-xl p-3 surface-card text-xs text-[var(--text-muted)] flex items-center justify-between gap-2">
           <span>{{ t('尚未配置生产健康地址 (productionUrl)。', 'No production health URL configured.') }}</span>
-          <button v-if="canWrite" type="button" class="text-blue-600 dark:text-blue-400 font-medium underline shrink-0" @click="emit('openSettings')">{{ t('去项目设置配置', 'Configure in Settings') }}</button>
+          <div v-if="canWrite" class="flex items-center gap-3 shrink-0">
+            <button type="button" class="text-blue-600 dark:text-blue-400 font-medium underline" @click="emit('openReleaseCenter')">{{ t('发布与上架中心', 'Release Center') }}</button>
+            <button type="button" class="text-[var(--text-muted)] hover:text-[var(--text-primary)] underline" @click="emit('openSettings')">{{ t('项目设置', 'Settings') }}</button>
+          </div>
         </div>
       </div>
 

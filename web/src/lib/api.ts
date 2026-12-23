@@ -11,6 +11,14 @@ import type { LessonCategory, LessonRecord } from '../../../src/core/lessons-mem
 import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
 import type { ProfileMeta } from '../../../src/core/profiles/types.js';
 import type { QueueStatus } from '../../../src/core/queue.js';
+import type {
+  LocalRealDeviceSession,
+  ReleaseActionResult,
+  ReleaseCenterState,
+  ReleaseConfigPatch,
+  ReleasePreflightReport,
+  ReleaseSecretPatch,
+} from '../../../src/core/release-center.js';
 import type { FeatureFlagRecord } from '../../../src/core/release-policy.js';
 import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
 import type { BrowserToolchainStatus } from '../../../src/core/web-browser-verifier.js';
@@ -170,6 +178,15 @@ export const api = {
   upsertFlag: (projectId: string, p: { key: string; enabled: boolean; rolloutPercent?: number; description?: string }) => post<{ flags: FeatureFlagRecord[] }>(`/api/projects/${enc(projectId)}/flags`, p),
   deleteFlag: (projectId: string, key: string) => del<{ flags: FeatureFlagRecord[] }>(`/api/projects/${enc(projectId)}/flags/${enc(key)}`),
 
+  getReleaseState: (projectId: string) => request<ReleaseCenterState>(`/api/projects/${enc(projectId)}/release/config`),
+  saveReleaseConfig: (projectId: string, p: ReleaseConfigPatch & { secrets?: ReleaseSecretPatch }) => put<ReleaseCenterState>(`/api/projects/${enc(projectId)}/release/config`, p),
+  uploadReleaseIcon: (projectId: string, dataUrl: string) => post<{ written: string[]; state: ReleaseCenterState }>(`/api/projects/${enc(projectId)}/release/icon`, { dataUrl }, 30_000),
+  hydrateReleaseArtifacts: (projectId: string) => post<{ filesWritten: string[]; preflight: ReleasePreflightReport }>(`/api/projects/${enc(projectId)}/release/hydrate`, undefined, 30_000),
+  runReleasePreflight: (projectId: string) => post<{ preflight: ReleasePreflightReport }>(`/api/projects/${enc(projectId)}/release/preflight`),
+  prepareRealDeviceTest: (projectId: string, previewPort?: number) => post<{ session: LocalRealDeviceSession }>(`/api/projects/${enc(projectId)}/release/real-device`, previewPort ? { previewPort } : {}, 30_000),
+  executeReleaseChannel: (projectId: string, p: { channel: 'cloud' | 'mobile-eas' | 'wechat-preview' | 'wechat-upload'; environment?: 'staging' | 'production'; version?: string; desc?: string }) =>
+    post<{ result: ReleaseActionResult; state: ReleaseCenterState }>(`/api/projects/${enc(projectId)}/release/execute`, p, 125_000),
+
   getProjectDesign: (projectId: string) => request<ProjectDesignResp>(`/api/projects/${enc(projectId)}/design`),
   updateProjectDesign: (projectId: string, p: DesignUploadInput) => post<ProjectDesignResp<DesignSpec>>(`/api/projects/${enc(projectId)}/design`, p, 30_000),
   projectDesignArtifactUrl: (projectId: string, kind: DesignKind, opts?: { rev?: string | number | null; download?: boolean; raw?: boolean; capture?: boolean; mobile?: boolean }) =>
@@ -185,8 +202,8 @@ export const api = {
   figmaPluginDownloadUrl: () => '/api/figma-plugin/download',
   projectDesignRefUrl: (projectId: string, filename: string) => `/api/projects/${enc(projectId)}/design-refs/${enc(filename)}`,
 
-  designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean) =>
-    withQs(`/api/runs/${enc(runId)}/design-prototype`, { direction: directionId, v: rev, download }),
+  designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean, deviceFrame?: boolean) =>
+    withQs(`/api/runs/${enc(runId)}/design-prototype`, { direction: directionId, v: rev, download, deviceFrame }),
   designFigmaSvgUrl: (runId: string, opts?: { directionId?: string | null; rev?: string | number | null; download?: boolean }) =>
     withQs(`/api/runs/${enc(runId)}/design-figma.svg`, { direction: opts?.directionId, v: opts?.rev, download: opts?.download }),
   designFigmaTokensUrl: (runId: string, download = true) => withQs(`/api/runs/${enc(runId)}/design-tokens.figma.json`, { download }),

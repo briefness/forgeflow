@@ -29,7 +29,7 @@ function normalizeDeclarativeCanvasAttrs(html: string): string {
 
 export function stripSandboxedPrototypeInjections(rawHtml: string): string {
   return rawHtml
-    .replace(/<style\b[^>]*\bid=["']ff-(?:design-tokens-fallback|brand-token-aliases|design-tokens-inline|motion-kit-css|ui-kit-css)["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-(?:design-tokens-fallback|brand-token-aliases|design-tokens-inline|motion-kit-css|ui-kit-css|mobile-layout-guards|device-frame-dedup)["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
     .replace(/<script\b[^>]*\bid=["']ff-(?:sandbox-storage-shim|motion-kit-runtime|ui-kit-runtime)["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
     .replace(/<!--\s*external stylesheet link omitted under sandbox CSP\s*-->\s*/gi, '');
 }
@@ -143,7 +143,7 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
   return aliases.length ? `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>` : '';
 }
 
-export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean }): string {
+export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean; hostedInDeviceFrame?: boolean }): string {
   const preClean = normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml));
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
   let stackTarget = 'web', stackFw = '';
@@ -192,6 +192,22 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
     : /<html(?:\s[^>]*)?>/i.test(cleanedHtml)
       ? cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}\n<head>${headStart}</head>`)
       : `${headStart}\n${cleanedHtml}`;
+
+  const endHeadInjections: string[] = [];
+  if (
+    isMobileProto
+    && /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|role=["']tablist["'])/i.test(baseHtml)
+    && /\bposition\s*:\s*sticky\b/i.test(baseHtml)
+  ) {
+    endHeadInjections.push(`<style id="ff-mobile-layout-guards">\n.ff-shell, .phone-shell, .app-shell { display: flex; flex-direction: column; min-height: 100dvh; }\n.ff-shell > main, .phone-shell > main, .app-shell > main, body > main { flex: 1 0 auto; }\n.tabbar, .tab-bar, .bottom-nav, .bottom-bar, nav[role="tablist"] { margin-top: auto; flex-shrink: 0; }\n</style>`);
+  }
+  if (isMobileProto && options?.hostedInDeviceFrame) {
+    endHeadInjections.push(`<style id="ff-device-frame-dedup">\nbody { padding: 0 !important; }\n.ff-shell, .phone-shell, .app-shell { max-width: none !important; min-height: 100dvh !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }\n.status-wrap, .status-bar, .dynamic-island, .home-indicator, .home-ind { display: none !important; }\n.app-nav { top: 0 !important; }\n.mp-capsule { top: 8px !important; }\n</style>`);
+  }
+  if (endHeadInjections.length) {
+    const guardBlock = `\n${endHeadInjections.join('\n')}\n`;
+    outputHtml = /<\/head>/i.test(outputHtml) ? outputHtml.replace(/<\/head>/i, `${guardBlock}</head>`) : `${guardBlock}${outputHtml}`;
+  }
 
   const runtimeScripts = [
     ...(usesUiKit ? [`<script id="ff-ui-kit-runtime">\n${buildInlineUiKitBundleJs().replace(/<\/script/gi, '<\\/script')}\n</script>`] : []),

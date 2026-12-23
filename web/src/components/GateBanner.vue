@@ -22,6 +22,7 @@ const emit = defineEmits<{
   resolve: [gateId: string, action: GateAction, note: string];
   startPreview: [];
   openVirtualDevice: [];
+  openReleaseCenter: [];
   openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs'];
   updateDesign: [payload: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }];
 }>();
@@ -283,9 +284,12 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
         <div v-if="gate.gateKey === 'GATE_2_RELEASE' && gateDigest?.releaseSummary" class="space-y-3 text-xs">
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium">{{ t('S5 预发验收摘要', 'S5 Staging Verification Summary') }}</span>
-            <button v-if="isMobileTerminal" type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center disabled:opacity-50" @click="emit('openVirtualDevice')">{{ previewBusy ? t('启动虚拟真机中…', 'Booting device…') : t('打开虚拟真机', 'Open Virtual Device') }}</button>
-            <a v-else-if="livePreview?.active && livePreview.previewUrl" :href="livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center">{{ t('打开实时预发 ↗', 'Open Staging ↗') }}</a>
-            <button v-else type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('startPreview')">{{ previewBusy ? t('启动中…', 'Starting…') : t('启动预发试玩', 'Launch Staging Preview') }}</button>
+            <div class="flex items-center gap-1.5">
+              <button type="button" class="h-7 px-2.5 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('openReleaseCenter')">{{ t('发布与上架配置', 'Release Center') }}</button>
+              <button v-if="isMobileTerminal" type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center disabled:opacity-50" @click="emit('openVirtualDevice')">{{ previewBusy ? t('启动虚拟真机中…', 'Booting device…') : t('打开虚拟真机', 'Open Virtual Device') }}</button>
+              <a v-else-if="livePreview?.active && livePreview.previewUrl" :href="livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center">{{ t('打开实时预发 ↗', 'Open Staging ↗') }}</a>
+              <button v-else type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('startPreview')">{{ previewBusy ? t('启动中…', 'Starting…') : t('启动预发试玩', 'Launch Staging Preview') }}</button>
+            </div>
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('运行时验证', 'Runtime Verify') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.verificationScore ?? '—' }}/100</div></div>

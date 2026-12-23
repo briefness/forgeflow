@@ -1,15 +1,18 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { ensureReleaseArtifacts, loadReleaseConfig, resolveMiniprogramCiBinary } from './release-center.js';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import { isDockerAvailable } from './sandbox.js';
 import { buildSafeSubprocessEnv, loadProjectEnv, redactSecrets, safeExternalFetch, validateExternalHttpUrl } from './security.js';
 import type { DeployTarget, ProjectRecord, RunRecord } from './types.js';
 
 const execFileAsync = promisify(execFile);
-const VALID_TARGETS = new Set<DeployTarget>(['local-sandbox', 'docker-local', 'webhook-cd', 'ssh-docker', 'eas-build']);
+const VALID_TARGETS = new Set<DeployTarget>(['local-sandbox', 'docker-local', 'webhook-cd', 'ssh-docker', 'eas-build', 'wechat-miniprogram-ci']);
+const WECHAT_APPID_RE = /^wx[0-9a-f]{16}$/i;
 
 export const normalizeDeployTarget = (v?: string | null): DeployTarget =>
   v && VALID_TARGETS.has(v as DeployTarget) ? (v as DeployTarget) : 'local-sandbox';
@@ -25,7 +28,107 @@ export function validateDeployEndpoint(target: DeployTarget, raw?: string | null
   return clean;
 }
 
-export interface DeployExecutionResult { ok: boolean; target: DeployTarget; deployedUrl: string | null; detail: string; }
+export interface DeployExecutionResult {
+  ok: boolean;
+  target: DeployTarget;
+  deployedUrl: string | null;
+  detail: string;
+  qrDataUrl?: string | null;
+  consoleUrl?: string | null;
+  artifacts?: string[];
+}
+
+export async function executeWechatMiniProgramCi(params: {
+  workspacePath: string;
+  project: ProjectRecord;
+  mode: 'preview' | 'upload';
+  version?: string;
+  desc?: string;
+}): Promise<DeployExecutionResult> {
+  const { workspacePath, project, mode } = params;
+  const cfg = loadReleaseConfig(workspacePath, project);
+  const env = loadProjectEnv(workspacePath);
+  const appId = cfg.miniprogram.appId.trim();
+  const privateKey = (env.WECHAT_CI_PRIVATE_KEY || '').trim();
+  if (!WECHAT_APPID_RE.test(appId)) {
+    return { ok: false, target: 'wechat-miniprogram-ci', deployedUrl: null, detail: '未配置有效的微信小程序 AppID（须为 wx 开头的 18 位正式 AppID，游客号 touristappid 无法执行真机预览或上传）' };
+  }
+  if (!privateKey || !/-----BEGIN (?:RSA )?PRIVATE KEY-----/.test(privateKey)) {
+    return { ok: false, target: 'wechat-miniprogram-ci', deployedUrl: null, detail: '未配置隔离密钥 WECHAT_CI_PRIVATE_KEY（请在「发布与上架中心」拖入 private.<appid>.key 文件）' };
+  }
+  const hydrated = ensureReleaseArtifacts(workspacePath, project, 'miniprogram', cfg);
+  const mpRoot = path.join(workspacePath, 'miniprogram');
+  const distDir = path.join(mpRoot, 'dist');
+  const projectPath = fs.existsSync(path.join(distDir, 'app.json')) ? distDir : mpRoot;
+  const ciBin = resolveMiniprogramCiBinary(workspacePath);
+  if (!ciBin) {
+    return {
+      ok: false,
+      target: 'wechat-miniprogram-ci',
+      deployedUrl: null,
+      artifacts: hydrated.filesWritten,
+      detail: '宿主机未安装 miniprogram-ci CLI（可执行 `npm i -g miniprogram-ci` 或直接将 miniprogram/ 目录导入微信开发者工具扫码预览/上传）',
+    };
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-wx-ci-'));
+  try {
+    const keyPath = path.join(tmpDir, `private.${appId}.key`);
+    fs.writeFileSync(keyPath, privateKey, { mode: 0o600 });
+    const version = (params.version || cfg.miniprogram.version || '1.0.0').trim();
+    const desc = (params.desc || cfg.miniprogram.desc || `${project.name} v${version}`).trim().slice(0, 120);
+    if (mode === 'preview') {
+      const qrOut = path.join(tmpDir, 'preview-qr.b64');
+      await execFileAsync(ciBin, [
+        'preview',
+        '--pp', projectPath,
+        '--pkp', keyPath,
+        '--appid', appId,
+        '--uv', version,
+        '--ud', desc,
+        '--qrcode-format', 'base64',
+        '--qrcode-output-dest', qrOut,
+        '-r', String(cfg.miniprogram.robot || 1),
+      ], { cwd: mpRoot, env: buildSafeSubprocessEnv(), timeout: 120_000 });
+      const b64 = fs.existsSync(qrOut) ? fs.readFileSync(qrOut, 'utf8').trim() : '';
+      const qrDataUrl = b64 ? (b64.startsWith('data:image/') ? b64 : `data:image/png;base64,${b64}`) : null;
+      return {
+        ok: true,
+        target: 'wechat-miniprogram-ci',
+        deployedUrl: null,
+        qrDataUrl,
+        artifacts: hydrated.filesWritten,
+        detail: `已通过 miniprogram-ci 生成微信小程序真机预览二维码（AppID: ${appId}）`,
+      };
+    }
+    await execFileAsync(ciBin, [
+      'upload',
+      '--pp', projectPath,
+      '--pkp', keyPath,
+      '--appid', appId,
+      '--uv', version,
+      '--ud', desc,
+      '-r', String(cfg.miniprogram.robot || 1),
+    ], { cwd: mpRoot, env: buildSafeSubprocessEnv(), timeout: 120_000 });
+    return {
+      ok: true,
+      target: 'wechat-miniprogram-ci',
+      deployedUrl: null,
+      consoleUrl: 'https://mp.weixin.qq.com',
+      artifacts: hydrated.filesWritten,
+      detail: `已自动上传微信小程序 v${version} 至微信公众平台体验版，请在公众平台确认最终「提交审核」`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      target: 'wechat-miniprogram-ci',
+      deployedUrl: null,
+      artifacts: hydrated.filesWritten,
+      detail: `微信小程序 CI ${mode === 'preview' ? '预览' : '上传'}失败：${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 260)}`,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 export async function verifyDeployedUrlHealth(
   url: string,
@@ -180,12 +283,24 @@ export async function executeDeployAdapter(params: {
     const gitSyncCmd = safeTag
       ? `git fetch --tags && (git checkout --detach ${safeTag} || git pull --ff-only)`
       : 'git fetch --tags && git pull --ff-only';
+    const hasProdCompose = fs.existsSync(path.join(project.workspacePath, 'docker-compose.prod.yml'));
+    const composeCmd = hasProdCompose ? 'docker compose -f docker-compose.prod.yml up -d --build' : 'docker compose up -d --build';
+    const cfg = loadReleaseConfig(project.workspacePath, project);
+    const liveUrl = project.productionUrl || (cfg.cloud.productionDomain.startsWith('https://') ? cfg.cloud.productionDomain : null);
     try {
-      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, `cd ${remoteDir} && ${gitSyncCmd} && docker compose up -d --build`], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
-      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 Docker Compose 发布 (${environment}${safeTag ? ` · ${safeTag}` : ''})`);
+      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, `cd ${remoteDir} && ${gitSyncCmd} && ${composeCmd}`], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
+      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 Docker Compose 发布 (${environment}${safeTag ? ` · ${safeTag}` : ''}${hasProdCompose ? ' · 自动 HTTPS' : ''})`, liveUrl);
     } catch (err) {
       return res(false, `SSH 远程发布失败 (${sshHost})：${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
     }
+  }
+
+  if (target === 'wechat-miniprogram-ci') {
+    return executeWechatMiniProgramCi({
+      workspacePath: project.workspacePath,
+      project,
+      mode: environment === 'production' ? 'upload' : 'preview',
+    });
   }
 
   const expoToken = env.EXPO_TOKEN || process.env.EXPO_TOKEN || '';
@@ -194,11 +309,40 @@ export async function executeDeployAdapter(params: {
       ? res(true, '未配置隔离密钥 EXPO_TOKEN，已按显式降级策略生成本地 EAS 预发清单')
       : res(false, '未配置隔离密钥 EXPO_TOKEN，无法提交云端 EAS 打包（若需本地沙箱降级请切换部署目标为 local-sandbox 或设置 FORGEFLOW_ALLOW_DEPLOY_DOWNGRADE=true）');
   }
+  const relCfg = loadReleaseConfig(project.workspacePath, project);
+  const hydrated = ensureReleaseArtifacts(project.workspacePath, project, undefined, relCfg);
   const easProfile = environment === 'production' ? 'production' : 'preview';
+  const tmpCredDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-eas-cred-'));
   try {
-    await execFileAsync('eas', ['build', '--platform', 'all', '--profile', easProfile, '--non-interactive', '--no-wait'], { cwd: path.join(project.workspacePath, 'app'), env: buildSafeSubprocessEnv({ EXPO_TOKEN: expoToken }), timeout: 120_000 });
-    return res(true, `已提交 Expo EAS 云端双端构建任务 (profile=${easProfile})`);
+    const extraEnv: Record<string, string> = { EXPO_TOKEN: expoToken };
+    const args = ['build', '--platform', 'all', '--profile', easProfile, '--non-interactive', '--no-wait'];
+    const canSubmitIos = environment === 'production' && relCfg.mobile.autoSubmitIos && Boolean(env.APPLE_ASC_PRIVATE_KEY);
+    const canSubmitAndroid = environment === 'production' && relCfg.mobile.autoSubmitAndroid && Boolean(env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON);
+    if (canSubmitIos) {
+      const p8Path = path.join(tmpCredDir, 'asc-api-key.p8');
+      fs.writeFileSync(p8Path, env.APPLE_ASC_PRIVATE_KEY!, { mode: 0o600 });
+      extraEnv.EXPO_APPLE_ASC_API_KEY_PATH = p8Path;
+      if (relCfg.mobile.appleKeyId) extraEnv.EXPO_APPLE_ASC_API_KEY_ID = relCfg.mobile.appleKeyId;
+      if (relCfg.mobile.appleIssuerId) extraEnv.EXPO_APPLE_ASC_API_KEY_ISSUER_ID = relCfg.mobile.appleIssuerId;
+    }
+    if (canSubmitAndroid) {
+      const saPath = path.join(tmpCredDir, 'google-play-sa.json');
+      fs.writeFileSync(saPath, env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON!, { mode: 0o600 });
+      extraEnv.EXPO_ANDROID_SERVICE_ACCOUNT_KEY_PATH = saPath;
+    }
+    if (canSubmitIos || canSubmitAndroid) args.push('--auto-submit');
+    await execFileAsync('eas', args, { cwd: path.join(project.workspacePath, 'app'), env: buildSafeSubprocessEnv(extraEnv), timeout: 120_000 });
+    return {
+      ok: true,
+      target,
+      deployedUrl: null,
+      consoleUrl: 'https://expo.dev',
+      artifacts: hydrated.filesWritten,
+      detail: `已提交 Expo EAS 云端双端构建任务 (profile=${easProfile}${canSubmitIos || canSubmitAndroid ? ' · 含商店自动提审' : ''})`,
+    };
   } catch (err) {
     return res(false, `Expo EAS 构建提交失败：${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
+  } finally {
+    fs.rmSync(tmpCredDir, { recursive: true, force: true });
   }
 }

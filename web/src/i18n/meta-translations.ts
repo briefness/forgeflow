@@ -105,8 +105,8 @@ const DEPLOY_TARGET_EN: Readonly<Record<string, { label: string; description: st
     endpointPlaceholder: 'https://api.deploy.example.com/v1/deployments',
   },
   'ssh-docker': {
-    label: 'Remote Linux Server (SSH + Docker Compose)',
-    description: 'Pulls latest release tag over non-interactive SSH and executes docker compose up -d --build',
+    label: 'Remote Linux Server (SSH + Docker Compose + Auto HTTPS)',
+    description: 'Pulls latest release tag over non-interactive SSH and executes docker compose up -d --build (auto TLS via Caddyfile when present)',
     endpointPlaceholder: 'deploy@203.0.113.10:/srv/apps/my-app',
   },
   'docker-local': {
@@ -114,8 +114,12 @@ const DEPLOY_TARGET_EN: Readonly<Record<string, { label: string; description: st
     description: 'Executes docker build against workspace Dockerfile (falls back gracefully when Docker is unavailable)',
   },
   'eas-build': {
-    label: 'Expo EAS Cloud Build (iOS / Android)',
-    description: 'Runs eas build --non-interactive (requires EXPO_TOKEN; falls back to staging manifest if CLI missing)',
+    label: 'Expo EAS Cloud Build & Store Submit (iOS / Android)',
+    description: 'Hydrates icons/privacy manifests and dispatches eas build (with optional --auto-submit to TestFlight & Google Play)',
+  },
+  'wechat-miniprogram-ci': {
+    label: 'WeChat Mini-Program CI (QR Preview / Auto Upload)',
+    description: 'Materializes multi-page Taro/uni-app project and invokes miniprogram-ci for device QR preview or trial upload',
   },
 };
 

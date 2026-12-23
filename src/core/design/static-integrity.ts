@@ -139,6 +139,18 @@ export function inspectPrototypeStaticIntegrity(html: string, extraTokensCss?: s
     if (ratio !== null && ratio < 4.5) violations.push(`[WCAG_LOW_CONTRAST] 背景色 ${bgHex} 与正文色 ${textHex} 对比度仅为 ${ratio}:1（低于 WCAG AA 4.5:1 标准）`);
   }
 
+  // Mobile/mini-program bottom TabBar floating-sticky detection (without full-height flex column shell)
+  const hasStickyBottomTabbar = /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|nav\[role=["']tablist["']\])[^{}]*\{[^}]*\bposition\s*:\s*sticky\b[^}]*\bbottom\s*:\s*0\b[^}]*\}/i.test(combinedCss)
+    || /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|nav\[role=["']tablist["']\])[^{}]*\{[^}]*\bbottom\s*:\s*0\b[^}]*\bposition\s*:\s*sticky\b[^}]*\}/i.test(combinedCss);
+  if (hasStickyBottomTabbar) {
+    const hasFlexColShell = /\bflex-direction\s*:\s*column\b/i.test(combinedCss);
+    const hasMainFlexGrow = /\bmain\s*\{[^}]*\bflex\s*:\s*1(?:\s|;|})/i.test(combinedCss)
+      || /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|nav\[role=["']tablist["']\])[^{}]*\{[^}]*\bmargin-top\s*:\s*auto\b/i.test(combinedCss);
+    if (!hasFlexColShell || !hasMainFlexGrow) {
+      violations.push('[MOBILE_FLOATING_TABBAR] 检测到移动端底部 TabBar 仅使用 position: sticky; bottom: 0 但外层容器缺少全高 Flex 撑底布局，在短内容或空状态页面会导致 TabBar 随内容上浮悬空；请改用 position: fixed; left: 0; right: 0; bottom: 0（并给 main 预留底部安全间距），或为外层壳设置 display: flex; flex-direction: column; min-height: 100dvh 且 main { flex: 1 0 auto } + TabBar { margin-top: auto }');
+    }
+  }
+
   for (const r of ANTI_SLOP_RULES) if (r.regex.test(html)) violations.push(`[${r.rule}] ${r.detail}`);
   return { valid: violations.length === 0, hasFatalSyntaxOrTagError: fatal, violations };
 }

@@ -24,6 +24,7 @@ const DesignStudioModal = defineAsyncComponent(() => import('./components/Design
 const OpsPanel = defineAsyncComponent(() => import('./components/OpsPanel.vue'));
 const ProjectSettingsModal = defineAsyncComponent(() => import('./components/ProjectSettingsModal.vue'));
 const QualityVerificationPanel = defineAsyncComponent(() => import('./components/QualityVerificationPanel.vue'));
+const ReleaseCenterModal = defineAsyncComponent(() => import('./components/ReleaseCenterModal.vue'));
 const RunnerSettingsModal = defineAsyncComponent(() => import('./components/RunnerSettingsModal.vue'));
 const SecondaryWorkspaceTabs = defineAsyncComponent(() => import('./components/SecondaryWorkspaceTabs.vue'));
 const TeamAuthModal = defineAsyncComponent(() => import('./components/TeamAuthModal.vue'));
@@ -48,6 +49,8 @@ const previewMarkdown = ref(true);
 const previewDesignProto = ref(true);
 const modalOpen = ref(false);
 const settingsModalOpen = ref(false);
+const releaseCenterOpen = ref(false);
+const releaseCenterTab = ref<'device' | 'cloud' | 'store' | undefined>(undefined);
 const runnerModalOpen = ref(false);
 const teamModalOpen = ref(false);
 const designStudioOpen = ref(false);
@@ -67,6 +70,11 @@ const iterationChangeRequest = ref('');
 function openDesignStudio(tab: DesignStudioTab = 'prototype') {
   designExportMenuOpen.value = false; artifactExportMenuOpen.value = false;
   designStudioTab.value = tab; designStudioOpen.value = true;
+}
+
+function openReleaseCenter(tab?: 'device' | 'cloud' | 'store') {
+  releaseCenterTab.value = tab;
+  releaseCenterOpen.value = true;
 }
 
 function handleStageCardClick(stageId: StageId) {
@@ -184,6 +192,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
           <div class="flex items-center gap-1 shrink-0">
             <button v-if="ws.canWrite.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="showIterationBox = !showIterationBox">{{ t('+ 迭代', '+ Iterate') }}</button>
+            <button v-if="ws.selectedProject.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="openReleaseCenter()">{{ t('发布与上架', 'Release') }}</button>
 
             <div v-if="ws.selectedProject.value && (ws.hasExportableDesign.value || ws.canWrite.value)" ref="designExportMenuRef" class="relative hidden sm:block">
               <button type="button" aria-haspopup="menu" :aria-expanded="designExportMenuOpen" class="h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost inline-flex items-center gap-1" @click.stop="designExportMenuOpen = !designExportMenuOpen; artifactExportMenuOpen = moreTabsMenuOpen = false">
@@ -323,7 +332,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
         <section class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
           <div class="flex-1 min-h-0 overflow-hidden flex flex-col">
             <div v-if="activeTab === 'gate' && ws.pendingGate.value && ws.canWrite.value" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-design-studio="openDesignStudio($event ?? 'prototype')" @update-design="ws.handleUpdateDesignComposition" />
+              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-release-center="openReleaseCenter()" @open-design-studio="openDesignStudio($event ?? 'prototype')" @update-design="ws.handleUpdateDesignComposition" />
             </div>
 
             <CodeExplorerPane v-else-if="activeTab === 'files'" :run-detail="ws.runDetail.value" :project-id="ws.selectedProject.value?.id ?? null" :selected-file-path="ws.selectedFilePath.value" :file-content="ws.fileContent.value" :file-loading="ws.fileLoading.value" :can-write="ws.canWrite.value" :preview-design-proto="previewDesignProto" :preview-markdown="previewMarkdown" :is-design-prototype-file="ws.isDesignPrototypeFile.value" :is-design-figma-svg-file="ws.isDesignFigmaSvgFile.value" :is-design-tokens-file="ws.isDesignTokensFile.value" :is-markdown-file="ws.isMarkdownFile.value" :is-mobile-terminal-preview="ws.isMobileTerminalPreview.value" :active-terminal-spec="ws.activeTerminalSpec.value" :markdown-blocks="ws.markdownBlocks.value" @select-file="ws.openWorkspaceFile" @update:preview-design-proto="previewDesignProto = $event" @update:preview-markdown="previewMarkdown = $event" @copy-figma="ws.handleCopyDesignToFigma" @open-design-studio="openDesignStudio" />
@@ -334,7 +343,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
             <div v-else-if="activeTab === 'ops'" class="flex-1 min-h-0 overflow-y-auto scroller px-4 sm:px-6 py-5">
               <div class="max-w-5xl mx-auto">
-                <OpsPanel :selected-project="ws.selectedProject.value" :run-detail="ws.runDetail.value" :can-write="ws.canWrite.value" :action-busy="ws.actionBusy.value" @open-settings="settingsModalOpen = true" @probe-production="ws.handleProbeProduction" @instant-rollback="ws.handleInstantRollback" @add-flag="ws.handleAddFlag" @toggle-flag="ws.handleToggleFlag" @delete-flag="ws.handleDeleteFlag" @add-lesson="ws.handleAddLesson" @delete-lesson="ws.handleDeleteLesson" @report-incident="ws.handleReportIncident" @start-hotfix="ws.handleStartHotfix" @resolve-incident="ws.handleResolveIncident" />
+                <OpsPanel :selected-project="ws.selectedProject.value" :run-detail="ws.runDetail.value" :can-write="ws.canWrite.value" :action-busy="ws.actionBusy.value" @open-settings="settingsModalOpen = true" @open-release-center="openReleaseCenter()" @probe-production="ws.handleProbeProduction" @instant-rollback="ws.handleInstantRollback" @add-flag="ws.handleAddFlag" @toggle-flag="ws.handleToggleFlag" @delete-flag="ws.handleDeleteFlag" @add-lesson="ws.handleAddLesson" @delete-lesson="ws.handleDeleteLesson" @report-incident="ws.handleReportIncident" @start-hotfix="ws.handleStartHotfix" @resolve-incident="ws.handleResolveIncident" />
               </div>
             </div>
 
@@ -347,6 +356,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
     <CreateProjectModal :open="modalOpen" :profiles="ws.meta.value?.profiles ?? []" :runners="ws.meta.value?.runners ?? []" :preferred-runner-id="ws.preferredRunnerId.value" :mobile-test-targets="ws.meta.value?.mobileTestTargets ?? []" :deploy-targets="ws.meta.value?.deployTargets ?? []" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" :submitting="ws.submitting.value" @close="modalOpen = false" @open-runner-settings="runnerModalOpen = true" @submit="(p) => ws.handleCreateProject(p, () => { modalOpen = false; })" />
     <RunnerSettingsModal :open="runnerModalOpen" @close="runnerModalOpen = false" @updated="ws.handleRunnersUpdated" />
     <ProjectSettingsModal :open="settingsModalOpen" :project="ws.selectedProject.value" :runners="ws.meta.value?.runners ?? []" :mobile-test-targets="ws.meta.value?.mobileTestTargets ?? []" :deploy-targets="ws.meta.value?.deployTargets ?? []" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" :saving="ws.settingsSaving.value" @close="settingsModalOpen = false" @save="(p) => ws.handleSaveProjectSettings(p, () => { settingsModalOpen = false; })" />
+    <ReleaseCenterModal :open="releaseCenterOpen" :project="ws.selectedProject.value" :can-write="ws.canWrite.value" :initial-tab="releaseCenterTab" @close="releaseCenterOpen = false" @updated="ws.bootApp" />
     <DesignStudioModal :open="designStudioOpen" :project="ws.selectedProject.value" :can-write="ws.canWrite.value" :has-built-run="ws.isAppCodeBuiltForPreview.value" :initial-tab="designStudioTab" @close="designStudioOpen = false" @saved="ws.handleDesignStudioSaved" />
     <TeamAuthModal :open="teamModalOpen" :team-auth-active="Boolean(ws.authState.value?.teamAuthActive)" :has-users="Boolean(ws.authState.value?.hasUsers)" :requires-bootstrap-token="Boolean(ws.authState.value?.requiresBootstrapToken)" :current-user="ws.meta.value?.currentUser ?? ws.authState.value?.user ?? null" @close="teamModalOpen = false" @auth-changed="ws.bootApp" />
     <CommandPaletteModal :open="commandPaletteOpen" :projects="ws.projects.value" :selected-project-id="ws.selectedProjectId.value" :can-write="ws.canWrite.value" :is-admin="ws.isAdmin.value" :has-active-project="Boolean(ws.selectedProject.value)" :theme-label="ws.themeLabel.value" @close="commandPaletteOpen = false" @select-project="selectProject" @create-project="modalOpen = true" @open-runners="runnerModalOpen = true" @open-settings="settingsModalOpen = true" @open-design-studio="openDesignStudio('prototype')" @open-team="teamModalOpen = true" @switch-tab="(tab) => (activeTab = tab)" @toggle-theme="ws.cycleThemePreference" @toggle-locale="ws.cycleLocale" />

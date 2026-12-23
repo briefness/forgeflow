@@ -330,13 +330,16 @@ export function readProjectDesignReferenceOp(host: OrchestratorHost, projectId: 
   return ref;
 }
 
-export function readDesignPrototypeHtmlForRunOp(host: OrchestratorHost, runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean }): string {
+export function readDesignPrototypeHtmlForRunOp(host: OrchestratorHost, runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean }): string {
   const { project } = host.requireRunAndProject(runId);
   const html = (directionId || topology)
     ? renderPrototypeHtmlForDirection({ workspacePath: project.workspacePath, projectName: project.name, requirement: project.requirement, directionId, topology })
     : readDesignPrototypeHtml(project.workspacePath);
   if (!html) throw new Error('Design prototype not found');
-  return prepareSandboxedPrototypeHtml(project.workspacePath, html, { includeStorageShim: !options?.rawDownload });
+  return prepareSandboxedPrototypeHtml(project.workspacePath, html, {
+    includeStorageShim: !options?.rawDownload,
+    hostedInDeviceFrame: !options?.rawDownload && Boolean(options?.hostedInDeviceFrame),
+  });
 }
 
 export function readDesignFigmaSvgForRunOp(host: OrchestratorHost, runId: string, directionId?: string | null, topology?: string | null): string {

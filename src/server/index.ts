@@ -29,6 +29,7 @@ import type { AppEnv, ServerRouteDeps } from './routes/context.js';
 import { registerDesignRoutes } from './routes/design-routes.js';
 import { registerOpsRoutes } from './routes/ops-routes.js';
 import { registerProjectAndRunRoutes } from './routes/project-routes.js';
+import { registerReleaseRoutes } from './routes/release-routes.js';
 
 export interface ServerApp {
   server: http.Server;
@@ -180,6 +181,7 @@ export function createForgeFlowServer(options?: {
   registerProjectAndRunRoutes(api, deps);
   registerDesignRoutes(api, deps);
   registerOpsRoutes(api, deps);
+  registerReleaseRoutes(api, deps);
   api.all('*', (c) => json(c, { error: `Unknown API route: ${c.req.method} ${c.req.path}` }, 404));
   app.route('/api', api);
 

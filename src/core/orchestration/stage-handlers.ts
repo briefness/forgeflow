@@ -19,6 +19,7 @@ import {
 import { captureBrownfieldBaseline, hasExistingCodebase, loadBrownfieldBaseline } from '../brownfield.js';
 import { buildCodeReviewReport, isBlockingReviewFinding, type CodeReviewReport } from '../code-reviewer.js';
 import { executeDeployAdapter, verifyDeployedUrlHealth } from '../deploy-adapter.js';
+import { loadReleaseConfig, saveReleaseConfig } from '../release-center.js';
 import {
   DESIGN_PROTOTYPE_REL,
   attachVisualDnaToDesignSpec,
@@ -887,7 +888,7 @@ export async function runS6DeployVerify(
     throw new Error(`生产环境外部发布失败：${prodDeploy.detail}`);
   }
 
-  if (deployProject.deployTarget !== 'local-sandbox' && deployProject.deployTarget !== 'eas-build' && prodDeploy.deployedUrl) {
+  if (deployProject.deployTarget !== 'local-sandbox' && deployProject.deployTarget !== 'eas-build' && deployProject.deployTarget !== 'wechat-miniprogram-ci' && prodDeploy.deployedUrl) {
     const liveProbe = await verifyDeployedUrlHealth(prodDeploy.deployedUrl);
     host.appendLiveLog(run, stageId, 'system:pipeline', liveProbe.ok ? 'stdout' : 'stderr', `${liveProbe.ok ? '✓' : '✕'} 部署后线上探针：${liveProbe.detail}\n`, ws);
     host.recordAudit(run, liveProbe.ok ? 'post_deploy_probe_passed' : 'post_deploy_probe_failed', stageId, 'release-guard', liveProbe.detail, { deployedUrl: prodDeploy.deployedUrl, statusCode: liveProbe.statusCode, tagName });
@@ -899,6 +900,18 @@ export async function runS6DeployVerify(
 
   if (!pushedBeforeDeploy && deployProject.repoUrl) await pushRemoteIfConfigured();
   if (prodDeploy.deployedUrl && !deployProject.productionUrl) host.db.updateProjectSettings(deployProject.id, { productionUrl: prodDeploy.deployedUrl });
+  if (prodDeploy.deployedUrl?.startsWith('https://')) {
+    try {
+      const relCfg = loadReleaseConfig(ws, deployProject);
+      if (relCfg.cloud.autoSyncApiBase) {
+        saveReleaseConfig(ws, {
+          cloud: { productionDomain: prodDeploy.deployedUrl },
+          mobile: { apiBaseUrl: prodDeploy.deployedUrl },
+          miniprogram: { apiBaseUrl: prodDeploy.deployedUrl },
+        }, deployProject);
+      }
+    } catch { /* non-fatal sync */ }
+  }
   saveVisualBaselines(ws);
   return { summary: `${res.summary} (Tag: ${tagName})`, artifacts: res.filesWritten };
 }

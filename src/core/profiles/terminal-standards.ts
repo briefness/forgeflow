@@ -39,7 +39,7 @@ const mkProfile = (
 
 export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> = Object.fromEntries([
   mkProfile('miniprogram', '小程序端（微信 / 支付宝 / 抖音 · Taro / UniApp）', '小程序 390px', true, true,
-    'MINI-PROGRAM TERMINAL FORM FACTOR (390px MOBILE CANVAS MANDATORY): Centered `max-width: 430px` phone shell — top status bar + custom nav reserving `padding-right: 104px` for the 87x32px WeChat capsule pill (··· | ◉), sticky bottom TabBar (3–5 tabs + Safe Area), >=44px touch targets, bottom-sheet drawers. NEVER render a 1280px desktop navbar or footer!',
+    'MINI-PROGRAM TERMINAL FORM FACTOR (390px MOBILE CANVAS MANDATORY): Centered `max-width: 393px` phone shell — custom nav reserving `padding-right: 104px` for the 87x32px WeChat capsule pill (··· | ◉), viewport-anchored bottom TabBar (3–5 tabs + Safe Area, ALWAYS flush at viewport bottom via `position: fixed; bottom: 0` or full-height flex-column `display:flex; flex-direction:column; min-height:100dvh` + `main { flex:1 0 auto }` + `margin-top:auto`, NEVER floating mid-screen on short/empty tabs), >=44px touch targets, bottom-sheet drawers. Do NOT draw fake duplicate OS status bar / Dynamic Island / bottom home bar overlays. NEVER render a 1280px desktop navbar or footer!',
     [
       '包体与加载规范：主包体积严格 <= 2MB，非首屏拆分 `subPackages` 并启用 `lazyCodeLoading: "requiredComponents"`；大图走云存储压缩（WebP）。',
       '渲染与通信性能：`setData` 仅传最小差量路径（严禁单次 > 256KB）；高频动画用 WXS / Skyline Worklet 或纯 CSS `transform`/`opacity`。',
@@ -49,7 +49,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '提审合规与宿主避坑（微信 5.17 / 工信部）：首屏支持游客浏览（禁无理由强制登录墙与 `onLaunch` 弹窗授权）；隐私协议默认未勾选；禁用已废弃 `wx.getUserProfile`/`open-type="getUserInfo"`（改用 `chooseAvatar`+`nickname`）；`navigateTo` >=3 处时校验 `getCurrentPages().length >= 10` 降级 `redirectTo`；禁裸用 `100vh`（用 `100dvh`），按钮/TabBar 禁文本选中且消除点击高亮闪烁。',
     ]),
   mkProfile('native-ios', '原生 iOS 端（SwiftUI / UIKit · Apple HIG）', '原生 iOS 390px', true, false,
-    'NATIVE iOS TERMINAL FORM FACTOR (390px APPLE HIG SHELL MANDATORY): Centered `max-width: 430px` iPhone shell — translucent nav bar with Large Title, grouped inset list cards, iOS bottom TabBar with Home Indicator safe area, modal `.sheet`, >=44x44pt tap targets. NEVER render a 1280px desktop navbar or footer!',
+    'NATIVE iOS TERMINAL FORM FACTOR (390px APPLE HIG SHELL MANDATORY): Centered `max-width: 393px` iPhone shell — translucent nav bar with Large Title, grouped inset list cards, viewport-anchored iOS bottom TabBar (ALWAYS flush at viewport bottom via `position: fixed; bottom: 0` or full-height flex-column + `main { flex:1 0 auto }` + `margin-top:auto`, NEVER floating mid-screen on short/empty tabs) with Home Indicator safe area, modal `.sheet`, >=44x44pt tap targets. Do NOT draw fake duplicate OS status bar / Dynamic Island / bottom home bar overlays. NEVER render a 1280px desktop navbar or footer!',
     [
       '架构与并发：MVVM + Clean Architecture，UI 状态标注 `@MainActor`，异步走 Swift Concurrency (`async/await`)，注意 `[weak self]` 防循环引用。',
       '交互与视觉规范：遵循 Apple HIG（44x44pt 触控区、Safe Area/Dynamic Island 避让、Dynamic Type、VoiceOver、Haptic）。',
@@ -58,7 +58,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       'App Store 5.1.1 与隐私提审红线：首屏支持游客浏览（内部管理端除外），系统权限按需延迟申请；隐私协议默认未勾选；若含账号注册必须提供「注销账号」入口；调用相机/定位/蓝牙/FaceID/麦克风/相册时须同步填写有效 `Info.plist` `NS*UsageDescription`。',
     ]),
   mkProfile('native-android', '原生 Android 端（Kotlin / Jetpack Compose · Material 3）', '原生 Android 390px', true, false,
-    'NATIVE ANDROID TERMINAL FORM FACTOR (390px MATERIAL 3 SHELL MANDATORY): Centered `max-width: 430px` mobile shell — TopAppBar, tonal surfaces, Material 3 bottom NavigationBar, FAB, Edge-to-Edge WindowInsets, >=48dp touch targets. NEVER render a 1280px desktop navbar or footer!',
+    'NATIVE ANDROID TERMINAL FORM FACTOR (390px MATERIAL 3 SHELL MANDATORY): Centered `max-width: 393px` mobile shell — TopAppBar, tonal surfaces, viewport-anchored Material 3 bottom NavigationBar (ALWAYS flush at viewport bottom via `position: fixed; bottom: 0` or full-height flex-column + `main { flex:1 0 auto }` + `margin-top:auto`, NEVER floating mid-screen on short/empty tabs), FAB, Edge-to-Edge WindowInsets, >=48dp touch targets. Do NOT draw fake duplicate OS status bar / gesture bar overlays. NEVER render a 1280px desktop navbar or footer!',
     [
       '架构与单向数据流：MVVM + UDF（`StateFlow`/`SharedFlow` + Coroutines），Compose 无状态 State Hoisting，长列表用 `LazyColumn` + 稳定 `key`。',
       '系统适配与体验：Material 3（>=48dp 热区、Edge-to-Edge `WindowInsets` 避让、TalkBack `contentDescription`）。',
@@ -67,7 +67,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '应用市场与隐私合规红线：首屏支持游客浏览（内部管理端除外），运行时权限按需延迟申请；隐私协议默认未勾选；若含账号注册必须提供「注销账号」入口与后端删除接口。',
     ]),
   mkProfile('mobile-cross', '跨端移动 App（Expo React Native / Flutter）', '移动端 App 390px', true, false,
-    'MOBILE APP TERMINAL FORM FACTOR (390px PHONE SHELL MANDATORY): Centered `max-width: 430px` phone shell — top Safe Area header, 1–2 column compact Bento cards, sticky bottom TabBar with Home Indicator clearance, >=44px touch targets, bottom-sheet modals. NEVER render a 1280px desktop navbar or footer!',
+    'MOBILE APP TERMINAL FORM FACTOR (390px PHONE SHELL MANDATORY): Centered `max-width: 393px` phone shell — top Safe Area header, 1–2 column compact Bento cards, viewport-anchored bottom TabBar (ALWAYS flush at viewport bottom via `position: fixed; bottom: 0` or full-height flex-column `display:flex; flex-direction:column; min-height:100dvh` + `main { flex:1 0 auto }` + `margin-top:auto`, NEVER floating mid-screen on short/empty tabs) with Home Indicator clearance, >=44px touch targets, bottom-sheet modals. Do NOT draw fake duplicate OS status bar / Dynamic Island / bottom home bar overlays. NEVER render a 1280px desktop navbar or footer!',
     [
       '列表与帧率性能：长列表强制虚拟化（`FlatList`/`FlashList` 或 `ListView.builder`），交互动效下沉原生 UI 线程，保证 60/120fps。',
       '移动交互与适配：包裹 SafeArea 与 `KeyboardAvoidingView`，触控热区 >= 44x44pt，支持下拉刷新、乐观更新、离线态与 `Idempotency-Key` 防重。',
@@ -76,7 +76,7 @@ export const TERMINAL_PROFILES: Record<TerminalFormFactor, TerminalProfileSpec> 
       '双端提审与体验底线（App Store 5.1.1 / 工信部）：首屏免强制登录墙与启动即弹权限（内部管理端除外）；隐私协议默认未勾选；含注册必配「注销账号」；调用硬件 API 须同步配置 `expo.ios.infoPlist` `NS*UsageDescription`；WebView/样式禁裸用 `100vh`（改 `100dvh`）并配置 `-webkit-tap-highlight-color: transparent` 与按钮 `user-select: none`。',
     ]),
   mkProfile('hybrid-mobile', '混合开发 App（Capacitor / WebView Hybrid · iOS & Android）', 'Hybrid App 390px', true, false,
-    'HYBRID MOBILE TERMINAL FORM FACTOR (390px WEBVIEW SHELL MANDATORY): Centered `max-width: 430px` phone shell with `viewport-fit=cover`, `env(safe-area-inset-top/bottom)` clearance, sticky bottom TabBar, >=44px touch targets, and offline fallback state. NEVER render a 1280px desktop navbar or footer!',
+    'HYBRID MOBILE TERMINAL FORM FACTOR (390px WEBVIEW SHELL MANDATORY): Centered `max-width: 393px` phone shell with `viewport-fit=cover`, `env(safe-area-inset-top/bottom)` clearance, viewport-anchored bottom TabBar (ALWAYS flush at viewport bottom via `position: fixed; bottom: 0` or full-height flex-column + `main { flex:1 0 auto }` + `margin-top:auto`, NEVER floating mid-screen on short/empty tabs), >=44px touch targets, and offline fallback state. Do NOT draw fake duplicate OS status bar / Dynamic Island / bottom home bar overlays. NEVER render a 1280px desktop navbar or footer!',
     [
       'JSBridge 与 WebView 安全底线（P0）：严格配置 `allowNavigation` / `originWhitelist` 白名单（严禁 `*`）；`postMessage` 强制校验 `event.origin`；禁用 Android `setAllowUniversalAccessFromFileURLs`。',
       '容器与安全区适配：`viewport-fit=cover` + `env(safe-area-inset-*)` 避让刘海/灵动岛与底部手势条，处理软键盘弹起与橡皮筋滚动穿透。',

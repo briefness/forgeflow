@@ -36,7 +36,7 @@ const HERO_DESC: Record<HeroCompositionId, string> = {
   'editorial-asymmetric-spread': 'Asymmetric Editorial Magazine Spread — 1.25fr narrative + 0.75fr framed visual/spec ledger with 1px hairlines',
   'direct-interactive-workbench': 'Zero-Hero-Fluff Direct Workbench — live searchable/filterable domain workspace directly above the fold',
   'swiss-indexed-grid': 'Swiss Architectural Indexed Grid — bold masthead + numbered markers (`01 / 02 / 03`) + 12-col `.ff-blueprint-grid`',
-  'mobile-native-card-stream': 'Mobile-First Native Stream (`max-width: 430px`) — clean top header, scrollable pills, thumb-friendly cards, sticky bottom TabBar',
+  'mobile-native-card-stream': 'Mobile-First Native Stream (`max-width: 393px`) — clean top header, scrollable pills, thumb-friendly cards, viewport-anchored bottom TabBar (`position: fixed; left: 0; right: 0; bottom: 0` with `main` bottom padding, OR full-height flex-column shell `display: flex; flex-direction: column; min-height: 100dvh` + `main { flex: 1 0 auto }` + `tabbar { position: sticky; bottom: 0; margin-top: auto }` so the TabBar stays flush at viewport bottom even on short/empty tabs).',
 };
 const SURFACE_DESC: Record<SurfaceArchetypeId, string> = {
   'hairline-flat': 'Edge-to-Edge 1px Hairline Partitions — crisp 1px dividers, zero nested card-in-card boxes',
