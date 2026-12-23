@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { performance } from 'node:perf_hooks';
+import crypto from 'node:crypto';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import type { BootedTargetApp, PerformanceMetrics, VerificationCheckItem } from '../runtime-verifier.js';
 
 export interface ExtendedPerformanceMetrics extends PerformanceMetrics {
@@ -9,6 +10,8 @@ export interface ExtendedPerformanceMetrics extends PerformanceMetrics {
   rateLimited429Count?: number;
   recoveryMs?: number;
   rssGrowthKb?: number;
+  mixedRwP95Ms?: number;
+  eventLoopLagP99Ms?: number;
 }
 
 const pct = (sorted: number[], p: number) =>
@@ -166,7 +169,7 @@ export async function runAdaptiveStressSuite(
       const winP95: number[] = [];
       let totalErr = 0;
       for (let i = 0; i < 3; i++) {
-        const w = await runWave(app, 60, { allowWrites: false, targetPath: readTarget });
+        const w = await runWave(app, 60, { allowWrites: false, targetPath: effectiveReadTarget });
         totalErr += w.errs5xxOrNet;
         winP95.push(pct(w.lats, 95));
       }
@@ -181,6 +184,49 @@ export async function runAdaptiveStressSuite(
         detail: `3 窗口 P95 [${winP95.map((v) => `${v}ms`).join(' → ')}]${rssGrowthKb !== undefined ? ` · RSS 增长 ${(rssGrowthKb / 1024).toFixed(1)}MB` : ''} · 错误 ${totalErr}`,
       };
     });
+
+    if (!opts.isStaticMockOnly && effectiveAllowWrites) {
+      await mkCheck('PERF_MIXED_RW_AND_EVENT_LOOP_LAG', '混合读写并发 (40% 写 / 60% 读) 与事件循环延迟监测', async () => {
+        const elDelay = monitorEventLoopDelay({ resolution: 10 });
+        elDelay.enable();
+        const lats: number[] = [];
+        let errs5xx = 0;
+        try {
+          await Promise.all(Array.from({ length: 25 }, async (_, i) => {
+            const isWrite = i % 5 < 2; // 40% write, 60% read
+            const ts = performance.now();
+            try {
+              const res = isWrite
+                ? await fetch(`${app.baseUrl}${app.collectionPath}`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', 'idempotency-key': `ff-mixed-${crypto.randomUUID()}` },
+                    body: JSON.stringify(app.createPayload(`MixedRW-${i}`)),
+                    signal: AbortSignal.timeout(8000),
+                  })
+                : await fetch(`${app.baseUrl}${effectiveReadTarget}`, { signal: AbortSignal.timeout(8000) });
+              if (res.status >= 500) errs5xx++;
+              await res.arrayBuffer().catch(() => {});
+            } catch {
+              errs5xx++;
+            } finally {
+              lats.push(performance.now() - ts);
+            }
+          }));
+        } finally {
+          elDelay.disable();
+        }
+        const sorted = lats.toSorted((a, b) => a - b);
+        const mixedP95 = pct(sorted, 95);
+        const lagP99Ms = Number((elDelay.percentile(99) / 1e6).toFixed(2));
+        metrics.mixedRwP95Ms = mixedP95;
+        metrics.eventLoopLagP99Ms = lagP99Ms;
+        const ok = errs5xx === 0 && mixedP95 <= opts.p95LimitMs * 1.5;
+        return {
+          passed: ok,
+          detail: `25 路混合读写 (40% POST / 60% GET)：P95=${mixedP95}ms · ELU/事件循环 P99=${lagP99Ms}ms · 5xx=${errs5xx}`,
+        };
+      });
+    }
   }
 
   if (opts.tier === 'deep') {
@@ -188,7 +234,7 @@ export async function runAdaptiveStressSuite(
       let totalErr = 0, total429 = 0;
       const allLats: number[] = [];
       for (let i = 0; i < 4; i++) {
-        const w = await runWave(app, 80, { allowWrites, targetPath: readTarget, timeoutMs: 8000 });
+        const w = await runWave(app, 80, { allowWrites, targetPath: effectiveReadTarget, timeoutMs: 8000 });
         totalErr += w.errs5xxOrNet; total429 += w.count429; allLats.push(...w.lats);
       }
       const sorted = allLats.toSorted((a, b) => a - b);

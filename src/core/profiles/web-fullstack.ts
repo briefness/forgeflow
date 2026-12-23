@@ -1,4 +1,5 @@
 import { buildDataTierSecurityModule } from './data-security-template.js';
+import { buildBrowserHardwareAuthModule, buildHardwareCryptoServerModule } from './hardware-crypto-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -121,6 +122,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_item_created ON audit_logs (item_id, c
       'src/cache.mjs': buildBoundedCacheModule(),
       'src/resilience.mjs': buildResilienceAndObservabilityModule(),
       'src/data-security.mjs': buildDataTierSecurityModule(),
+      ...(fwPlan.hardwareCrypto.tier !== 'standard'
+        ? { 'src/hardware-crypto.mjs': buildHardwareCryptoServerModule(fwPlan.hardwareCrypto) }
+        : {}),
+      ...(fwPlan.hardwareCrypto.tier !== 'standard' && (fwPlan.hardwareCrypto.enableWebAuthn || fwPlan.hardwareCrypto.enableDpop)
+        ? { 'public/hardware-auth.js': buildBrowserHardwareAuthModule() }
+        : {}),
       'src/http-utils.mjs': `import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
@@ -542,10 +549,10 @@ export function createAppServer(dbPath) {
     if (req.method === 'POST' && url.pathname === '/api/items') {
       if (!allowWrite(req.socket.remoteAddress)) return sendJson(res, 429, { error: 'Too many write requests' });
       const idemKey = req.headers['idempotency-key'];
-      const replay = idempotency.getReplay(idemKey);
-      if (replay) return sendJson(res, replay.status, replay.body, { 'x-idempotent-replay': '1' });
       return readJsonBody(req, res, (p) => {
-        try { const body = { item: createItem(db, p.title, p.payload) }; idempotency.recordOutcome(idemKey, 201, body); sendJson(res, 201, body); }
+        const replay = idempotency.getReplay(idemKey, p);
+        if (replay) return sendJson(res, replay.status, replay.body, replay.conflict ? {} : { 'x-idempotent-replay': '1' });
+        try { const body = { item: createItem(db, p.title, p.payload) }; idempotency.recordOutcome(idemKey, 201, body, p); sendJson(res, 201, body); }
         catch (err) { const e = mapDomainErrorStatus(err); sendJson(res, e.status, { error: e.message }); }
       }, integrity, url.pathname);
     }

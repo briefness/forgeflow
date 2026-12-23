@@ -270,13 +270,75 @@ export function ensureWorkspaceGitignore(workspacePath: string): void {
 }
 
 const ENC_PREFIX = 'ENC[aes-256-gcm:';
-const deriveScryptKey = (raw: string, salt: Buffer) => crypto.scryptSync(raw, salt, 32, { N: 16384, r: 8, p: 1 });
+const MAX_SCRYPT_CACHE = 128;
+const scryptKeyCache = new Map<string, Buffer>();
+
+function scryptCacheKey(raw: string, salt: Buffer): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').update(':').update(salt).digest('hex');
+}
+
+function getCachedScryptKey(cacheKey: string): Buffer | null {
+  const hit = scryptKeyCache.get(cacheKey);
+  if (!hit) return null;
+  scryptKeyCache.delete(cacheKey);
+  scryptKeyCache.set(cacheKey, hit);
+  return hit;
+}
+
+function setCachedScryptKey(cacheKey: string, key: Buffer): Buffer {
+  if (scryptKeyCache.size >= MAX_SCRYPT_CACHE) {
+    const oldest = scryptKeyCache.keys().next().value;
+    if (oldest !== undefined) scryptKeyCache.delete(oldest);
+  }
+  scryptKeyCache.set(cacheKey, key);
+  return key;
+}
+
+function deriveScryptKey(raw: string, salt: Buffer): Buffer {
+  const ck = scryptCacheKey(raw, salt);
+  return getCachedScryptKey(ck) ?? setCachedScryptKey(ck, crypto.scryptSync(raw, salt, 32, { N: 16384, r: 8, p: 1 }));
+}
+
+async function deriveScryptKeyAsync(raw: string, salt: Buffer): Promise<Buffer> {
+  const ck = scryptCacheKey(raw, salt);
+  const hit = getCachedScryptKey(ck);
+  if (hit) return hit;
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(raw, salt, 32, { N: 16384, r: 8, p: 1 }, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return setCachedScryptKey(ck, derived);
+}
+
+function resolveMasterKeyForEncrypt(): string | null {
+  const raw = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  if (raw) return raw;
+  if (
+    process.env.FORGEFLOW_REQUIRE_MASTER_KEY === 'true'
+    || (process.env.NODE_ENV === 'production' && process.env.FORGEFLOW_AUTH_MODE === 'team')
+  ) {
+    throw new Error('SECURITY_BLOCKED: 生产/团队模式下必须设置 FORGEFLOW_MASTER_KEY 才能加密存储密钥，禁止明文落盘');
+  }
+  return null;
+}
 
 export function encryptSecretValue(plaintext: string): string {
-  const raw = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  const raw = resolveMasterKeyForEncrypt();
   if (!raw) return plaintext;
   const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', deriveScryptKey(raw, salt), iv);
+  const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return `${ENC_PREFIX}v2:${salt.toString('base64')}:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${enc.toString('base64')}]`;
+}
+
+export async function encryptSecretValueAsync(plaintext: string): Promise<string> {
+  const raw = resolveMasterKeyForEncrypt();
+  if (!raw) return plaintext;
+  const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
+  const key = await deriveScryptKeyAsync(raw, salt);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   return `${ENC_PREFIX}v2:${salt.toString('base64')}:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${enc.toString('base64')}]`;
 }
@@ -289,6 +351,22 @@ export function decryptSecretValue(stored: string): string {
   const isV2 = parts.length === 5 && parts[0] === 'v2';
   if (!isV2 && parts.length !== 3) throw new Error('加密密钥格式损坏');
   const key = isV2 ? deriveScryptKey(raw, Buffer.from(parts[1]!, 'base64')) : crypto.createHash('sha256').update(raw, 'utf8').digest();
+  const [ivB64, tagB64, ctB64] = isV2 ? parts.slice(2) : parts;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64!, 'base64'));
+  decipher.setAuthTag(Buffer.from(tagB64!, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(ctB64!, 'base64')), decipher.final()]).toString('utf8');
+}
+
+export async function decryptSecretValueAsync(stored: string): Promise<string> {
+  if (!stored.startsWith(ENC_PREFIX) || !stored.endsWith(']')) return stored;
+  const raw = process.env.FORGEFLOW_MASTER_KEY?.trim();
+  if (!raw) throw new Error('检测到已加密的项目密钥，请设置环境变量 FORGEFLOW_MASTER_KEY 后重试');
+  const parts = stored.slice(ENC_PREFIX.length, -1).split(':');
+  const isV2 = parts.length === 5 && parts[0] === 'v2';
+  if (!isV2 && parts.length !== 3) throw new Error('加密密钥格式损坏');
+  const key = isV2
+    ? await deriveScryptKeyAsync(raw, Buffer.from(parts[1]!, 'base64'))
+    : crypto.createHash('sha256').update(raw, 'utf8').digest();
   const [ivB64, tagB64, ctB64] = isV2 ? parts.slice(2) : parts;
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64!, 'base64'));
   decipher.setAuthTag(Buffer.from(tagB64!, 'base64'));

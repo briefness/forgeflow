@@ -32,10 +32,22 @@ export function registerPublicAndAuthRoutes(app: Hono<AppEnv>, api: Hono<AppEnv>
     });
   });
 
-  app.get('/api/metrics', () => new Response(formatPrometheusMetrics(), {
-    status: 200,
-    headers: { ...SECURITY_HEADERS, 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' },
-  }));
+  app.get('/api/metrics', (c) => {
+    if (auth.isTeamAuthActive()) {
+      const metricsToken = process.env.FORGEFLOW_METRICS_TOKEN?.trim() || '';
+      const provided = String(c.req.header('x-metrics-token') ?? '').trim()
+        || String(c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '').trim();
+      const hasToken = Boolean(metricsToken) && safeTimingEq(provided, metricsToken);
+      const actor = hasToken ? null : auth.authenticate(c.env.incoming);
+      if (!hasToken && !actor) {
+        return json(c, { error: '未授权访问监控指标：请先登录或提供有效的 FORGEFLOW_METRICS_TOKEN' }, 401);
+      }
+    }
+    return new Response(formatPrometheusMetrics(), {
+      status: 200,
+      headers: { ...SECURITY_HEADERS, 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  });
 
   app.get('/api/auth/me', (c) => json(c, {
     teamAuthActive: auth.isTeamAuthActive(),
@@ -45,15 +57,23 @@ export function registerPublicAndAuthRoutes(app: Hono<AppEnv>, api: Hono<AppEnv>
   }));
 
   app.post('/api/auth/bootstrap', async (c) => {
-    if (db.countUsers() > 0) return json(c, { error: '团队管理员已初始化，请使用管理员账号登录添加成员' }, 403);
+    const ip = getClientIp(c.env.incoming);
+    const bootKey = `${ip}::bootstrap`;
+    loginLimiter.check(bootKey, 20);
+    if (db.countUsers() > 0) {
+      loginLimiter.recordFailure(bootKey);
+      return json(c, { error: '团队管理员已初始化，请使用管理员账号登录添加成员' }, 403);
+    }
     const body = await readContextJson<{ username?: string; displayName?: string; password?: string; bootstrapToken?: string }>(c, maxBodyBytes);
     const expected = process.env.FORGEFLOW_BOOTSTRAP_TOKEN?.trim() || '';
     if (expected) {
       const provided = String(c.req.header('x-bootstrap-token') ?? c.req.header('x-forgeflow-bootstrap-token') ?? body.bootstrapToken ?? '').trim();
       if (!safeTimingEq(provided, expected)) {
+        loginLimiter.recordFailure(bootKey);
         return json(c, { error: 'BOOTSTRAP_TOKEN_INVALID: 请提供正确的初始管理员引导密钥 (FORGEFLOW_BOOTSTRAP_TOKEN)' }, 403);
       }
     }
+    loginLimiter.reset(bootKey);
     const user = await auth.registerUserAsync({
       username: body.username ?? 'admin', displayName: body.displayName ?? '团队管理员',
       password: body.password ?? '', role: 'admin',

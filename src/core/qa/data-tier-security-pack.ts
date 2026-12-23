@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
 import type { TargetType } from '../types.js';
 
@@ -94,8 +96,8 @@ export async function runDataTierSecurityPack(
           issues.push(`${f.rel}: 检测到未校验的出站 fetch(req.body/query) SSRF 风险`);
         }
       }
-      const hasDataSec = beFiles.some((f) => f.rel.endsWith('data-security.mjs'));
-      if (hasDataSec && !opts.isBrownfield && !opts.isStaticMockOnly && !app?.isCustomCommand) {
+      const dataSecFile = beFiles.find((f) => f.rel.endsWith('data-security.mjs'));
+      if (dataSecFile && !opts.isBrownfield && !opts.isStaticMockOnly && !app?.isCustomCommand) {
         const requiredSymbols: Array<[string, string]> = [
           ['createFieldCipher', 'AES-256-GCM 字段加密与盲索引'],
           ['generateOpaqueSessionToken', '会话 Token 单向哈希落盘'],
@@ -109,6 +111,35 @@ export async function runDataTierSecurityPack(
         ];
         for (const [sym, label] of requiredSymbols) {
           if (!beAll.includes(sym)) issues.push(`缺少数据端终极安全能力：${label} (${sym})`);
+        }
+        const otherBeAll = beFiles.filter((f) => f.rel !== dataSecFile.rel).map((f) => f.content).join('\n');
+        if (!/data-security\.mjs/.test(otherBeAll)) {
+          issues.push(`${dataSecFile.rel}: 安全模块未被任何后端文件引用接入（存在死模板假绿风险）`);
+        }
+        if (!issues.length) {
+          const modUrl = pathToFileURL(path.resolve(ws, dataSecFile.rel)).href;
+          const script = `
+            import assert from 'node:assert/strict';
+            import { DatabaseSync } from 'node:sqlite';
+            const mod = await import(${JSON.stringify(modUrl)});
+            const db = new DatabaseSync(':memory:');
+            try {
+              mod.ensureAuditChainSchema(db);
+              mod.appendChainedAuditLog(db, { itemId: 'p0-1', actor: 'probe', action: 'create' });
+              mod.appendChainedAuditLog(db, { itemId: 'p0-2', actor: 'probe', action: 'update' });
+              const intact = mod.verifyAuditChain(db, { limit: 10 });
+              assert.equal(intact.valid, true, 'Intact audit chain should verify valid');
+              db.prepare("UPDATE audit_logs SET action = 'TAMPERED' WHERE seq = 1").run();
+              const tampered = mod.verifyAuditChain(db, { limit: 10 });
+              assert.equal(tampered.valid, false, 'Tampered audit chain MUST fail verification');
+            } finally { db.close(); }
+          `;
+          try {
+            execFileSync(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000, stdio: 'pipe' });
+          } catch (err) {
+            const detail = err instanceof Error ? err.message.slice(0, 200) : String(err);
+            issues.push(`防篡改哈希链审计运行时篡改实测失败：${detail}`);
+          }
         }
       }
       return issues.length

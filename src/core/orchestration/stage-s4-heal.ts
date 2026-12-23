@@ -25,6 +25,7 @@ import type { StackProfile } from '../profiles/types.js';
 import { evaluateWorkspaceQuality } from '../quality-gate.js';
 import { redactSecrets, scanWorkspaceSecurity } from '../security.js';
 import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, TaskSlice } from '../types.js';
+import { MAX_QA_ARBITRATION_ROUNDS, tryIndependentQaTestArbitration } from './qa-arbitration.js';
 import { inspectSelfContradictoryTestDeadlocks } from './stage-contracts.js';
 import {
   readJsonFileSafe,
@@ -215,6 +216,8 @@ export async function runBuildAndSelfHealStage(
   const lgApproved = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
   const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
   const lgLimits = computeAdaptiveBlastRadiusLimits(ws, { approvedOverride: lgApproved });
+  const isNonBuiltin = host.runners.get(project.runnerId).info.kind !== 'builtin';
+  let qaArbitrationRounds = 0;
   const computeRepairCaps = (curRun: RunRecord) => {
     const baseCap = Math.max(1, curRun.maxRepairAttempts);
     const maxSliceAttempts = baseCap * (1 + overrides);
@@ -245,10 +248,11 @@ export async function runBuildAndSelfHealStage(
       host.recordAudit(run, 'slice_draft_resumed', 'S4_BUILD_HEAL', 'orchestrator', `断点续跑：切片 ${slice.id} 已具备初始实现基线，跳过重复生成并直接衔接门禁与自愈修复环${lgApproved ? '（人工已授权放宽单轮修复半径至 16 文件 / 2400 行）' : ''}`, { sliceId: slice.id, loopGuardApproved: lgApproved });
     }
 
-    const guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
+    let guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
     const persisted = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId === slice.id);
     guard.hydrateFromPersistedAttempts(persisted, { clearTerminalBlockForHumanOverride: overrides > 0 });
     let attempt = persisted.length, seeded = false, currentFailure: GateFailureInfo | null = null;
+    let emptyPatchRetries = 0, emptyPatchNudge = false;
 
     while (true) {
       if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
@@ -275,6 +279,20 @@ export async function runBuildAndSelfHealStage(
       if (fail.layer === 'L1_SECURITY' && lockedTestFiles.length) {
         const lines = fail.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         if (lines.length && lines.every((l) => lockedTestFiles.some((lf) => l.includes(lf)))) {
+          if (qaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS && !signal.aborted) {
+            qaArbitrationRounds++;
+            const arb = await tryIndependentQaTestArbitration({
+              host, project: curProject, run: curRun, profile, stageId: 'S4_BUILD_HEAL',
+              lockedTestFiles, lockManifest, conflictSummary: `锁定测试文件触发 L1_SECURITY 静态安全告警：${fail.output.slice(0, 400)}`,
+              errorOutput: fail.output, round: qaArbitrationRounds, signal,
+            });
+            if (arb.resolved) {
+              currentFailure = null;
+              guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
+              seeded = false;
+              continue;
+            }
+          }
           const msg = `检测到 S3 已锁定测试文件触发 L1_SECURITY（S4 无权修改锁定测试，强行重试会陷入死循环）。请直接点击「打回重跑本阶段」自动回退 S3 修正并重新加锁：${fail.output.slice(0, 320)}`;
           host.recordAudit(run, 'locked_test_deadlock_guard', 'S4_BUILD_HEAL', 'orchestrator', msg, { sliceId: slice.id, lockedTestFiles });
           host.pauseAtGate(run, 'S4_BUILD_HEAL', 'GATE_LOOP_GUARD', '锁定测试冲突拦截（需回退 S3 修正）', msg);
@@ -306,12 +324,16 @@ export async function runBuildAndSelfHealStage(
       }
 
       const strategy = selectRepairStrategy(((attempt - 1) % baseCap) + 1);
+      const effectiveInstruction = emptyPatchNudge
+        ? `${strategy.instruction}\n\nIMPORTANT: Your previous turn produced ZERO file edits (empty patch). You MUST call your file-editing tool right now to apply a concrete root-cause fix on disk.`
+        : strategy.instruction;
+      emptyPatchNudge = false;
       host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `↻ 门禁 [${fail.layer}] 未通过，启动第 ${attempt}/${maxSliceAttempts} 轮自动根因修复（策略：${strategy.strategy}）\n`, ws);
       host.recordAudit(curRun, 'repair_started', 'S4_BUILD_HEAL', 'repair-engineer', `[${fail.layer} · fp=${fp} · ${strategy.strategy}] 启动第 ${attempt}/${maxSliceAttempts} 轮根因自愈（全局累计 ${totalSoFar + 1}/${maxRunRepairs}）`, { sliceId: slice.id, errorFingerprint: fp, strategy: strategy.strategy, error: fail.output.slice(0, 600) });
 
       const repairRes = await host.invokeRunner(curProject, curRun, {
         role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
-        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair, gateCommand: fail.command },
+        repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: effectiveInstruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair, gateCommand: fail.command },
       });
       const postLock = verifyTestLock(ws, lockManifest);
       await host.flushRunLogWrites(run.id);
@@ -338,6 +360,39 @@ export async function runBuildAndSelfHealStage(
 
       const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid')
         ? `[REVERTED ${ev.verdict} -> ${recheck?.layer ?? fail.layer}] ${extractSalientErrorExcerpt(recheck?.output || ev.reason, 900)}` : fail.output;
+
+      if (ev.verdict === 'stop_no_op') {
+        const staticDeadlocks = lockedTestFiles.length > 0 ? inspectSelfContradictoryTestDeadlocks(ws, lockedTestFiles) : [];
+        const conflictMsg = repairRes.lockedConstraintReason
+          || (repairRes.skippedReadonlyFiles?.length ? `只读内置文件冲突: ${repairRes.skippedReadonlyFiles.join(', ')}` : '')
+          || staticDeadlocks[0]
+          || '';
+        if (conflictMsg && lockedTestFiles.length > 0 && qaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS && !signal.aborted) {
+          qaArbitrationRounds++;
+          const arb = await tryIndependentQaTestArbitration({
+            host, project: curProject, run: curRun, profile, stageId: 'S4_BUILD_HEAL',
+            lockedTestFiles, lockManifest, conflictSummary: conflictMsg, errorOutput: recheck?.output ?? fail.output,
+            round: qaArbitrationRounds, signal,
+          });
+          if (arb.resolved) {
+            currentFailure = null;
+            guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
+            seeded = false;
+            attempt = Math.max(0, attempt - 1);
+            continue;
+          }
+        } else if (!conflictMsg && isNonBuiltin && emptyPatchRetries < 1 && !signal.aborted) {
+          emptyPatchRetries++;
+          emptyPatchNudge = true;
+          host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', '↻ 检测到非预期空补丁（第 1 次），自动补充定向落盘提示重试 1 轮\n', ws);
+          guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
+          seeded = false;
+          currentFailure = fail;
+          attempt = Math.max(0, attempt - 1);
+          continue;
+        }
+      }
+
       const rec: RepairAttemptRecord = {
         id: crypto.randomUUID(), runId: run.id, sliceId: slice.id, attemptNo: attempt, gateLayer: fail.layer, testLockValid: postLock.valid,
         errorFingerprint: fp, loopVerdict: ev.verdict, errorSummary: redactSecrets(errSum).slice(0, 1200),

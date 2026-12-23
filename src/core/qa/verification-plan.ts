@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveFrameworkPlan, type FrontendFrameworkId, type StackPreferences } from '../profiles/framework-catalog.js';
 import { inferTerminalFormFactor, type TerminalFormFactor } from '../profiles/terminal-standards.js';
+import { collectWorkspaceSqlText } from './sql-discovery.js';
 import type { StressTestTier, TargetType, VerificationPackId, VerificationPolicyConfig } from '../types.js';
 
 export interface VerificationPackDecision {
@@ -71,24 +72,27 @@ function readOpt(ws: string, rel: string, maxChars = 12_000): string {
   try { return fs.readFileSync(abs, 'utf8').slice(0, maxChars); } catch { return ''; }
 }
 
-function collectSqlText(ws: string): string {
-  const parts: string[] = [];
-  const schema = readOpt(ws, '.pipeline/schema.sql', 24_000);
-  if (schema) parts.push(schema);
-  const migDir = path.join(ws, 'migrations');
-  if (fs.existsSync(migDir)) {
-    for (const f of fs.readdirSync(migDir).filter((n) => n.endsWith('.sql')).slice(0, 12)) {
-      parts.push(readOpt(ws, path.join('migrations', f), 16_000));
-    }
-  }
-  return parts.join('\n');
-}
-
 function collectServerSnippets(ws: string): string {
   const out: string[] = [];
+  const seen = new Set<string>();
+  const pushFile = (abs: string) => {
+    const resolved = path.resolve(abs);
+    if (seen.has(resolved) || !fs.existsSync(resolved)) return;
+    seen.add(resolved);
+    try { out.push(fs.readFileSync(resolved, 'utf8').slice(0, 16_000)); } catch { /* ignore */ }
+  };
   for (const rel of ['src/server.mjs', 'src/service.mjs', 'backend/src/api.mjs', 'src/domain.mjs', 'backend/src/store.mjs', 'src/routes.mjs', 'src/app.ts', 'src/index.ts']) {
-    const t = readOpt(ws, rel, 16_000);
-    if (t) out.push(t);
+    pushFile(path.join(ws, rel));
+  }
+  for (const dir of ['src', 'backend/src']) {
+    const absDir = path.join(ws, dir);
+    if (!fs.existsSync(absDir)) continue;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(absDir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries.slice(0, 16)) {
+      if (out.length >= 24) break;
+      if (e.isFile() && /\.(?:mjs|js|ts)$/.test(e.name)) pushFile(path.join(absDir, e.name));
+    }
   }
   return out.join('\n');
 }
@@ -154,7 +158,7 @@ export function resolveVerificationPlan(
     frontendFramework: fwPlan.frontend.id,
   });
 
-  const sqlText = collectSqlText(workspacePath);
+  const sqlText = collectWorkspaceSqlText(workspacePath);
   const serverText = collectServerSnippets(workspacePath);
   const hasMutatingBackend = /\b(?:POST|PUT|PATCH|DELETE)\b/.test(serverText) && /\/api\/(?!health\b)/.test(serverText);
   const hasDomainSql = /\bCREATE\s+TABLE\b/i.test(sqlText);
@@ -197,7 +201,7 @@ export function resolveVerificationPlan(
   // Domain Risk Pack 2: Multi-Tenant RBAC & IDOR
   const hasAuthSql = /\bCREATE\s+TABLE\b[^;]*\b(?:users?|roles?|tenants?|memberships?|organizations?)\b/i.test(sqlText)
     || /\b(?:user_id|owner_id|tenant_id|org_id)\b/i.test(sqlText);
-  const hasAuthRoutes = /\/api\/auth\b|\/api\/login\b|\/api\/register\b|\bauthorization\b|\bgetCurrentUser\b/i.test(serverText);
+  const hasAuthRoutes = /\/api\/(?:v\d+\/)?(?:auth|login|register)\b|\bauthorization\b|\bgetCurrentUser\b/i.test(serverText);
   const hasAuthReq = /多租户|角色权限|\brbac\b|多角色|权限隔离|子账号|\bmulti[\s-]?tenant\b/i.test(reqText);
   const rbacAuto = !isStaticMockOnly && (hasAuthSql || hasAuthRoutes || hasAuthReq);
   decisions.push(

@@ -27,6 +27,46 @@ export function validateDeployEndpoint(target: DeployTarget, raw?: string | null
 
 export interface DeployExecutionResult { ok: boolean; target: DeployTarget; deployedUrl: string | null; detail: string; }
 
+export async function verifyDeployedUrlHealth(
+  url: string,
+  opts?: { timeoutMs?: number; retries?: number; retryDelayMs?: number }
+): Promise<{ ok: boolean; statusCode: number | null; detail: string }> {
+  const timeoutMs = Math.max(1000, opts?.timeoutMs ?? 8000);
+  const retries = Math.max(0, Math.min(3, opts?.retries ?? 2));
+  const retryDelayMs = Math.max(50, opts?.retryDelayMs ?? 300);
+  let lastStatus: number | null = null;
+  let lastErr = '';
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+    try {
+      const r = await safeExternalFetch(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) }, '生产部署线上探针地址');
+      lastStatus = r.status;
+      if (r.status < 200 || r.status >= 400) {
+        const snippet = redactSecrets((await r.text().catch(() => '')).slice(0, 160));
+        lastErr = `HTTP ${r.status}${snippet ? `: ${snippet}` : ''}`;
+        if (r.status >= 400 && r.status < 500) break;
+        continue;
+      }
+      const ct = r.headers.get('content-type') ?? '';
+      if (ct.toLowerCase().includes('application/json')) {
+        const raw = (await r.text().catch(() => '')).slice(0, 8192);
+        try {
+          const data = JSON.parse(raw) as { ok?: boolean; status?: string };
+          const st = String(data?.status ?? '').toLowerCase();
+          if (data?.ok === false || ['error', 'unhealthy', 'down', 'failed'].includes(st)) {
+            return { ok: false, statusCode: r.status, detail: `HTTP ${r.status} 但健康契约异常：${redactSecrets(raw).slice(0, 160)}` };
+          }
+        } catch { /* non-JSON body despite header */ }
+      }
+      return { ok: true, statusCode: r.status, detail: `生产部署线上探针健康 (HTTP ${r.status})` };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { ok: false, statusCode: lastStatus, detail: `生产部署线上探针失败：${lastErr || 'unknown'}` };
+}
+
 export async function executeDeployAdapter(params: {
   project: ProjectRecord; run: RunRecord; environment: 'staging' | 'production'; releaseTag?: string | null;
 }): Promise<DeployExecutionResult> {
@@ -108,8 +148,17 @@ export async function executeDeployAdapter(params: {
   }
 
   if (target === 'docker-local') {
-    if (!fs.existsSync(path.join(project.workspacePath, 'Dockerfile'))) return res(true, '工作区未包含 Dockerfile，已降级使用本地沙箱发布契约');
-    if (!isDockerAvailable()) return res(true, '宿主机 Docker Daemon 未启动，已自动降级为本地沙箱契约发布');
+    const allowDowngrade = environment !== 'production' && process.env.FORGEFLOW_ALLOW_DEPLOY_DOWNGRADE === 'true';
+    if (!fs.existsSync(path.join(project.workspacePath, 'Dockerfile'))) {
+      return allowDowngrade
+        ? res(true, '工作区未包含 Dockerfile，已按显式降级策略使用本地沙箱发布契约')
+        : res(false, '已选择 docker-local 但工作区缺少 Dockerfile，拒绝伪造发布成功（请补充 Dockerfile 或切换部署目标为 local-sandbox）');
+    }
+    if (!isDockerAvailable()) {
+      return allowDowngrade
+        ? res(true, '宿主机 Docker Daemon 未启动，已按显式降级策略使用本地沙箱发布契约')
+        : res(false, '宿主机 Docker Daemon 未启动，无法执行 docker-local 镜像构建（拒绝伪造发布成功）');
+    }
     const tag = `forgeflow/${project.slug}:v${run.iterationNo}`;
     try {
       await execFileAsync('docker', ['build', '-t', tag, '.'], { cwd: project.workspacePath, timeout: 120_000 });
@@ -126,16 +175,25 @@ export async function executeDeployAdapter(params: {
     try { endpoint = validateDeployEndpoint('ssh-docker', raw) ?? ''; }
     catch (err) { return res(false, `SSH 部署目标校验失败：${err instanceof Error ? err.message : String(err)}`); }
     const [sshHost, remoteDir = `/srv/${project.slug}`] = endpoint.split(':');
+    const cleanTag = releaseTag?.trim() || '';
+    const safeTag = cleanTag && /^[a-zA-Z0-9._/-]+$/.test(cleanTag) && !cleanTag.includes('..') && !cleanTag.startsWith('-') ? cleanTag : '';
+    const gitSyncCmd = safeTag
+      ? `git fetch --tags && (git checkout --detach ${safeTag} || git pull --ff-only)`
+      : 'git fetch --tags && git pull --ff-only';
     try {
-      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, `cd ${remoteDir} && git fetch --tags && git pull --ff-only && docker compose up -d --build`], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
-      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 Docker Compose 发布 (${environment})`);
+      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, `cd ${remoteDir} && ${gitSyncCmd} && docker compose up -d --build`], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
+      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 Docker Compose 发布 (${environment}${safeTag ? ` · ${safeTag}` : ''})`);
     } catch (err) {
       return res(false, `SSH 远程发布失败 (${sshHost})：${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
     }
   }
 
   const expoToken = env.EXPO_TOKEN || process.env.EXPO_TOKEN || '';
-  if (!expoToken) return res(true, '未配置隔离密钥 EXPO_TOKEN，已自动降级为本地 EAS 预发清单兜底（配置后自动触发云端 iOS/Android 打包）');
+  if (!expoToken) {
+    return process.env.FORGEFLOW_ALLOW_DEPLOY_DOWNGRADE === 'true'
+      ? res(true, '未配置隔离密钥 EXPO_TOKEN，已按显式降级策略生成本地 EAS 预发清单')
+      : res(false, '未配置隔离密钥 EXPO_TOKEN，无法提交云端 EAS 打包（若需本地沙箱降级请切换部署目标为 local-sandbox 或设置 FORGEFLOW_ALLOW_DEPLOY_DOWNGRADE=true）');
+  }
   const easProfile = environment === 'production' ? 'production' : 'preview';
   try {
     await execFileAsync('eas', ['build', '--platform', 'all', '--profile', easProfile, '--non-interactive', '--no-wait'], { cwd: path.join(project.workspacePath, 'app'), env: buildSafeSubprocessEnv({ EXPO_TOKEN: expoToken }), timeout: 120_000 });

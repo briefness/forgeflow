@@ -10,7 +10,7 @@ import { listAllAestheticElements, listAllInteractionTopologies, listAllMotionPr
 import { detectMobileToolchain } from '../../core/mobile-verifier.js';
 import { captureAdbScreenPng, dispatchAdbTouchOrKey, getAdbMirrorStatus } from '../../core/qa/adb-screen-bridge.js';
 import {
-  BACKEND_FRAMEWORKS, CSS_LIBRARIES, DATABASE_CHOICES, FRONTEND_FRAMEWORKS, UI_LIBRARIES,
+  ARCHITECTURE_PATTERNS, BACKEND_FRAMEWORKS, CSS_LIBRARIES, DATABASE_CHOICES, FRONTEND_FRAMEWORKS, UI_LIBRARIES,
 } from '../../core/profiles/framework-catalog.js';
 import { listProfiles } from '../../core/profiles/registry.js';
 import { isDockerAvailable } from '../../core/sandbox.js';
@@ -47,11 +47,12 @@ export function registerProjectAndRunRoutes(api: Hono<AppEnv>, deps: ServerRoute
       interactionPatterns: listInteractionDesignLibrary(),
     },
     frameworkCatalog: {
-      frontend: FRONTEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout }) => ({ id, name, shortName, tagline, bestFor, moduleLayout })),
-      backend: BACKEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout }) => ({ id, name, shortName, tagline, bestFor, moduleLayout })),
-      database: DATABASE_CHOICES.map(({ id, name, shortName, tagline }) => ({ id, name, shortName, tagline })),
-      uiLibraries: UI_LIBRARIES.map(({ id, name, shortName, tagline, bestFor, usesBuiltinUiKit }) => ({ id, name, shortName, tagline, bestFor, usesBuiltinUiKit })),
-      cssLibraries: CSS_LIBRARIES.map(({ id, name, shortName, githubRepo, tagline, bestFor, requiresBuild }) => ({ id, name, shortName, githubRepo, tagline, bestFor, requiresBuild })),
+      frontend: FRONTEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout, securityTier, performanceTier, securityNote, performanceNote, caution }) => ({ id, name, shortName, tagline, bestFor, moduleLayout, securityTier, performanceTier, securityNote, performanceNote, ...(caution ? { caution } : {}) })),
+      backend: BACKEND_FRAMEWORKS.map(({ id, name, shortName, tagline, bestFor, moduleLayout, securityTier, performanceTier, securityNote, performanceNote, caution }) => ({ id, name, shortName, tagline, bestFor, moduleLayout, securityTier, performanceTier, securityNote, performanceNote, ...(caution ? { caution } : {}) })),
+      database: DATABASE_CHOICES.map(({ id, name, shortName, tagline, securityTier, performanceTier, securityNote, performanceNote }) => ({ id, name, shortName, tagline, securityTier, performanceTier, securityNote, performanceNote })),
+      uiLibraries: UI_LIBRARIES.map(({ id, name, shortName, tagline, bestFor, usesBuiltinUiKit, securityTier, performanceTier, securityNote, performanceNote }) => ({ id, name, shortName, tagline, bestFor, usesBuiltinUiKit, securityTier, performanceTier, securityNote, performanceNote })),
+      cssLibraries: CSS_LIBRARIES.map(({ id, name, shortName, githubRepo, tagline, bestFor, requiresBuild, securityTier, performanceTier, securityNote, performanceNote }) => ({ id, name, shortName, githubRepo, tagline, bestFor, requiresBuild, securityTier, performanceTier, securityNote, performanceNote })),
+      architecturePatterns: ARCHITECTURE_PATTERNS.map(({ id, name, shortName, tagline, securityTier, performanceTier, coreInvariants }) => ({ id, name, shortName, tagline, securityTier, performanceTier, coreInvariants })),
     },
     queue: orchestrator.getQueueStatus(),
     teamAuthActive: auth.isTeamAuthActive(),

@@ -6,10 +6,10 @@ import { redactSecrets } from './security.js';
 export type ReviewFindingSeverity = 'critical' | 'high' | 'medium';
 export type ReviewFindingCategory = 'security' | 'idempotency' | 'race_condition' | 'edge_case' | 'logic';
 export interface CodeReviewFinding { severity: ReviewFindingSeverity; category: ReviewFindingCategory; file: string; title: string; detail: string; }
-export interface CodeReviewReport { generatedAt: string; reviewer: string; approved: boolean; summary: string; findings: CodeReviewFinding[]; }
+export interface CodeReviewReport { generatedAt: string; reviewer: string; approved: boolean; summary: string; findings: CodeReviewFinding[]; aiParseFailed?: boolean; }
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline', 'tests']);
-const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go']);
+const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go', '.rs', '.swift', '.kt', '.dart', '.java']);
 const BUILTIN_KIT_SKIP = new Set(['public/motion-kit.js', 'public/motion-kit.css', 'public/ui-kit.js', 'public/ui-kit.css', 'public/webgl-stage.js', 'public/globe-3d.js']);
 
 function getUnreferencedProtoScripts(ws: string): Set<string> {
@@ -65,6 +65,43 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
     if (/['"`]\s*DELETE\s+FROM\s+[a-zA-Z0-9_]+\s*;?\s*['"`]/i.test(c)) {
       push(rel, { severity: 'critical', category: 'logic', file: rel, title: '检测到无 WHERE 条件全表 DELETE 语句', detail: '业务代码中出现无条件 DELETE FROM，极易引发线上清库事故。' });
     }
+    const ext = path.extname(rel).toLowerCase();
+    if (ext === '.rs') {
+      if (/format!\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)\b/i.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Rust SQL 字符串格式化拼接风险', detail: '禁止用 format! 拼接 SQL 查询，请改用 sqlx::query / bind 参数化绑定。' });
+      }
+      if (/Command::new\s*\(\s*"(?:sh|bash)"\s*\)[\s\S]{0,160}format!/.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Rust Shell 命令注入风险', detail: '禁止将 format! 拼入 sh/bash -c 执行，请直接传递参数数组给 Command::new().arg(...)。' });
+      }
+      if (/\bunsafe\s*\{/.test(c)) {
+        push(rel, { severity: 'high', category: 'security', file: rel, title: '检测到 Rust unsafe 代码块', detail: '请确认 unsafe 内存安全不变式并附带 // SAFETY: 注释说明。' });
+      }
+    } else if (ext === '.go') {
+      if (/fmt\.Sprintf\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)\b/i.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Go SQL 字符串拼接风险', detail: '禁止用 fmt.Sprintf 拼接 SQL 语句，请改用占位符（$1 / ?）参数化查询。' });
+      }
+      if (/exec\.Command\s*\(\s*"(?:sh|bash)"\s*,\s*"-c"/.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Go Shell 命令注入风险', detail: '禁止通过 sh/bash -c 调用外部命令，请直接传递程序与参数列表。' });
+      }
+    } else if (ext === '.py') {
+      if (/(?:execute|executemany)\s*\(\s*(?:f['"][^'"]*(?:SELECT|INSERT|UPDATE|DELETE)\b|['"][^'"]*(?:SELECT|INSERT|UPDATE|DELETE)\b[^'"]*['"]\s*\.format\s*\()/i.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Python SQL 字符串插值拼接风险', detail: '请改用游标参数化绑定（如 execute(sql, params)），严禁 f-string 或 .format() 拼 SQL。' });
+      }
+      if (/subprocess\.[a-zA-Z_]+\([^)]*shell\s*=\s*True/.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Python subprocess shell=True 命令注入风险', detail: '请移除 shell=True 并使用参数列表调用子进程。' });
+      }
+      if (/\b(?:eval|exec|pickle\.loads)\s*\(/.test(c)) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 Python 高危动态执行或反序列化调用', detail: '禁止使用 eval / exec / pickle.loads 处理不可信输入。' });
+      }
+    } else if (ext === '.swift' || ext === '.kt' || ext === '.dart') {
+      const sensitiveKeyRe = /(?:token|secret|password|private[-_]?key|mnemonic)/i;
+      for (const m of c.matchAll(/(?:UserDefaults(?:\.standard)?\.(?:set|setValue)|SharedPreferences[\s\S]{0,80}\.putString)\s*\(([^\n;]{0,180})/g)) {
+        if (sensitiveKeyRe.test(m[1] ?? '')) {
+          push(rel, { severity: 'high', category: 'security', file: rel, title: '检测到明文持久化存储敏感凭据', detail: '敏感密钥/Token 禁止存入 UserDefaults 或 SharedPreferences，请改用 iOS Keychain / Android Keystore / flutter_secure_storage。' });
+          break;
+        }
+      }
+    }
     if (!touched) continue;
 
     if (/\bfetch\s*\(/.test(c) && !c.includes('AbortSignal.timeout') && !c.includes('AbortController') && !rel.startsWith('scripts/')) {
@@ -115,8 +152,9 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
 
 function buildCommittedSnapshot(ws: string, maxChars = 24_000): string {
   const skippedProto = getUnreferencedProtoScripts(ws);
-  const isCoreEntry = (r: string) => /(?:^|\/)(?:server|service|api|domain|repository|store|routes|auth)\.(?:mjs|js|ts)$/.test(r);
-  const rank = (r: string) => (isCoreEntry(r) ? -1 : /^(?:src|backend|server|app|lib)\//.test(r) ? 0 : r.startsWith('migrations/') ? 1 : r === 'public/index.html' ? 2 : r.startsWith('public/') ? 3 : 4);
+  const isCriticalFile = (r: string) => /(?:^|\/)(?:auth|ledger|payment|wallet|trade|order|security|migration|main\.rs|main\.go|main\.py)/i.test(r);
+  const isCoreEntry = (r: string) => /(?:^|\/)(?:server|service|api|domain|repository|store|routes|auth)\.(?:mjs|js|ts|go|rs|py)$/.test(r);
+  const rank = (r: string) => (isCriticalFile(r) ? -2 : isCoreEntry(r) ? -1 : /^(?:src|backend|server|app|lib)\//.test(r) ? 0 : r.startsWith('migrations/') ? 1 : r === 'public/index.html' ? 2 : r.startsWith('public/') ? 3 : 4);
   const extras: { abs: string; rel: string }[] = [];
   for (const r of ['public/index.html', 'package.json']) if (fs.existsSync(path.join(ws, r))) extras.push({ abs: path.join(ws, r), rel: r });
   const migDir = path.join(ws, 'migrations');
@@ -127,19 +165,32 @@ function buildCommittedSnapshot(ws: string, maxChars = 24_000): string {
     .filter(({ rel }) => !rel.startsWith('tests/') && !/\.(?:test|spec)\./.test(rel) && !BUILTIN_KIT_SKIP.has(rel) && !skippedProto.has(rel))
     .sort((a, b) => rank(a.rel) - rank(b.rel) || a.rel.localeCompare(b.rel));
 
-  const seen = new Set<string>(), blocks: string[] = [];
+  const seen = new Set<string>(), blocks: string[] = [], omitted: string[] = [];
   let budget = maxChars;
   for (const { abs, rel } of [...extras, ...code]) {
-    if (seen.has(rel) || budget <= 300) continue;
+    if (seen.has(rel)) continue;
     seen.add(rel);
+    if (budget <= 300) {
+      omitted.push(rel);
+      continue;
+    }
     try {
-      if (fs.statSync(abs).size > 96 * 1024) continue;
+      if (fs.statSync(abs).size > 96 * 1024) {
+        omitted.push(`${rel} (>96KB)`);
+        continue;
+      }
       const raw = redactSecrets(fs.readFileSync(abs, 'utf8'));
       const block = `--- FILE: ${rel} ---\n${raw.length > 8000 ? `${raw.slice(0, 8000)}\n/* ...truncated... */` : raw}`;
-      if (block.length > budget && blocks.length) continue;
+      if (block.length > budget && blocks.length) {
+        omitted.push(rel);
+        continue;
+      }
       blocks.push(block.slice(0, budget));
       budget -= block.length + 2;
     } catch { /* ignore */ }
+  }
+  if (omitted.length > 0) {
+    blocks.push(`--- OMITTED FILES DUE TO BUDGET (${omitted.length}) ---\n${omitted.slice(0, 40).join('\n')}`);
   }
   return blocks.join('\n\n');
 }
@@ -196,18 +247,34 @@ export function parseAdversarialReviewJson(raw: string): { approved: boolean; su
 
 export function buildCodeReviewReport(params: { workspacePath: string; reviewerName: string; aiReviewRaw?: string | null; changedFilesOnly?: string[] | null }): CodeReviewReport {
   const det = runDeterministicAdversarialAudit(params.workspacePath, { changedFilesOnly: params.changedFilesOnly });
-  const ai = params.aiReviewRaw ? parseAdversarialReviewJson(params.aiReviewRaw) : null;
-  const findings = [...det, ...(ai?.findings ?? [])];
+  const hasAiOutput = typeof params.aiReviewRaw === 'string' && params.aiReviewRaw.trim().length > 0;
+  const ai = hasAiOutput ? parseAdversarialReviewJson(params.aiReviewRaw!) : null;
+  const aiParseFailed = hasAiOutput && ai === null;
+  const findings: CodeReviewFinding[] = [...det, ...(ai?.findings ?? [])];
+  if (aiParseFailed) {
+    findings.push({
+      severity: 'high',
+      category: 'security',
+      file: '.pipeline/code-review.json',
+      title: '独立对抗式 AI 代码审查输出非合法 JSON（解析失败）',
+      detail: 'AI 审查器未能输出可解析的结构化 JSON 审查报告，已阻断静默放行，请重试或人工复核。',
+    });
+  }
   const blockingCount = findings.filter(isBlockingReviewFinding).length;
   const approved = blockingCount === 0;
-  const summary = approved
-    ? (ai && ai.approved === false
-      ? `独立对抗式代码审查放行（0 项阻断级安全/崩溃高危问题，保留 ${findings.length} 项非阻断优化建议）`
-      : ai?.summary || `独立对抗式代码审查通过（0 项阻断级问题，${findings.length} 项提示建议）`)
-    : ai?.summary || `独立对抗式代码审查拦截到 ${blockingCount} 项阻断级高危问题，需回流修复`;
+  const summary = aiParseFailed
+    ? '独立对抗式 AI 代码审查输出解析失败，已阻断静默放行'
+    : approved
+      ? (ai && ai.approved === false
+        ? `独立对抗式代码审查放行（0 项阻断级安全/崩溃高危问题，保留 ${findings.length} 项非阻断优化建议）`
+        : ai?.summary || `独立对抗式代码审查通过（0 项阻断级问题，${findings.length} 项提示建议）`)
+      : ai?.summary || `独立对抗式代码审查拦截到 ${blockingCount} 项阻断级高危问题，需回流修复`;
   return {
-    generatedAt: new Date().toISOString(), reviewer: params.reviewerName, approved,
+    generatedAt: new Date().toISOString(),
+    reviewer: params.reviewerName,
+    approved,
     summary,
     findings,
+    aiParseFailed,
   };
 }

@@ -243,7 +243,7 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     db.close();
   });
 
-  it('blocks destructive SQL DDL in migrations unless explicitly annotated', () => {
+  it('blocks destructive SQL DDL in migrations and rejects inline AI comment bypass by default', () => {
     const dir = makeTempDir('ff-sql-');
     fs.mkdirSync(path.join(dir, 'migrations'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'migrations/002_drop.sql'), 'DROP TABLE items;\n', 'utf8');
@@ -256,8 +256,13 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
       '-- forgeflow:allow-destructive\nDROP TABLE legacy_tmp;\n',
       'utf8'
     );
-    const allowed = scanDestructiveMigrations(dir);
-    expect(allowed.passed).toBe(true);
+    // Inline comments must NOT silently bypass GATE_DESTRUCTIVE_SQL
+    const stillBlocked = scanDestructiveMigrations(dir);
+    expect(stillBlocked.passed).toBe(false);
+    expect(stillBlocked.findings[0]!.rule).toBe('DROP_TABLE');
+
+    const legacyAllowed = scanDestructiveMigrations(dir, { allowLegacyCommentBypass: true });
+    expect(legacyAllowed.passed).toBe(true);
   });
 
   it('delivers unattended Webhook alerts on completion and enforces Team Multi-User RBAC', async () => {

@@ -238,7 +238,7 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
     };
     const webhookSecret = crypto.randomBytes(16).toString('hex');
     let balanceCents = 100;
-    const idem = new Map<string, { status: number; body: string }>();
+    const idem = new Map<string, { status: number; body: string; hash: string }>();
     const seenNonces = new Set<string>();
 
     const app = await startTestServer((req, res) => {
@@ -250,7 +250,7 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
       req.on('end', () => {
         const rawBuf = Buffer.concat(chunks);
         const raw = rawBuf.toString('utf8');
-        if (req.method === 'POST' && (req.headers['x-timestamp'] || req.headers['x-nonce'] || req.headers['x-payload-hash'])) {
+        if (req.method === 'POST' && (req.headers['x-timestamp'] || req.headers['x-nonce'] || req.headers['x-payload-hash'] || req.headers['x-signature'])) {
           const ts = Number(req.headers['x-timestamp'] ?? 0);
           const nonce = String(req.headers['x-nonce'] ?? '');
           if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 300_000 || !nonce) {
@@ -259,9 +259,17 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
           if (seenNonces.has(nonce)) {
             res.writeHead(409, secHeaders); return res.end(JSON.stringify({ error: 'Replayed nonce' }));
           }
+          const bodyHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
           const ph = String(req.headers['x-payload-hash'] ?? '');
-          if (ph && ph !== crypto.createHash('sha256').update(rawBuf).digest('hex')) {
+          if (ph && ph !== bodyHash) {
             res.writeHead(401, secHeaders); return res.end(JSON.stringify({ error: 'Payload tampered' }));
+          }
+          if (req.headers['x-signature']) {
+            const expectedSig = crypto.createHmac('sha256', webhookSecret).update(`${ts}.${nonce}.POST.${req.url}.${bodyHash}`).digest('hex');
+            const providedSig = String(req.headers['x-signature']);
+            if (providedSig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig))) {
+              res.writeHead(401, secHeaders); return res.end(JSON.stringify({ error: 'Invalid signature' }));
+            }
           }
           seenNonces.add(nonce);
         }
@@ -275,22 +283,28 @@ describe('Full-Stack 4-Layer & Bank-Grade Financial Security', () => {
         if (req.url === '/api/wallet/debit') {
           const key = String(req.headers['idempotency-key'] ?? '');
           if (!key) { res.writeHead(400, secHeaders); return res.end(JSON.stringify({ error: 'Missing Idempotency-Key' })); }
+          const payloadHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
           const cached = idem.get(key);
-          if (cached) { res.writeHead(cached.status, secHeaders); return res.end(cached.body); }
+          if (cached) {
+            if (cached.hash !== payloadHash) {
+              res.writeHead(409, secHeaders); return res.end(JSON.stringify({ error: 'Idempotency conflict' }));
+            }
+            res.writeHead(cached.status, secHeaders); return res.end(cached.body);
+          }
           const amt = body.amount_cents;
           if (typeof amt !== 'number' || !Number.isSafeInteger(amt) || amt <= 0) {
             const resp = JSON.stringify({ error: 'Invalid amount_cents' });
-            idem.set(key, { status: 400, body: resp });
+            idem.set(key, { status: 400, body: resp, hash: payloadHash });
             res.writeHead(400, secHeaders); return res.end(resp);
           }
           if (balanceCents < amt) {
             const resp = JSON.stringify({ error: 'Insufficient balance' });
-            idem.set(key, { status: 409, body: resp });
+            idem.set(key, { status: 409, body: resp, hash: payloadHash });
             res.writeHead(409, secHeaders); return res.end(resp);
           }
           balanceCents -= amt;
           const resp = JSON.stringify({ ok: true, balance_cents: balanceCents });
-          idem.set(key, { status: 200, body: resp });
+          idem.set(key, { status: 200, body: resp, hash: payloadHash });
           res.writeHead(200, secHeaders); return res.end(resp);
         }
         if (req.url === '/api/pay/webhook') {

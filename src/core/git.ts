@@ -168,6 +168,7 @@ export async function restoreFilesFromHeadAsync(ws: string, files: string[]): Pr
 
 export const createReleaseTag = (ws: string, tag: string): string | null => { try { ensureGitRepo(ws); runGit(ws, ['tag', '-f', tag]); return tag; } catch { return null; } };
 export const createReleaseTagAsync = async (ws: string, tag: string): Promise<string | null> => { try { await ensureGitRepoAsync(ws); await runGitAsync(ws, ['tag', '-f', tag]); return tag; } catch { return null; } };
+export const deleteReleaseTagAsync = async (ws: string, tag: string): Promise<boolean> => { try { if (!tag || tag.startsWith('-') || !fs.existsSync(path.join(ws, '.git'))) return false; await runGitAsync(ws, ['tag', '-d', tag]); return true; } catch { return false; } };
 export const listReleaseTags = (ws: string): string[] => fs.existsSync(path.join(ws, '.git')) ? (() => { try { return runGit(ws, ['tag', '--list', 'release/*', '--sort=-creatordate']).split('\n').filter(Boolean); } catch { return []; } })() : [];
 export const listReleaseTagsAsync = async (ws: string): Promise<string[]> => fs.existsSync(path.join(ws, '.git')) ? (await runGitAsync(ws, ['tag', '--list', 'release/*', '--sort=-creatordate']).catch(() => '')).split('\n').filter(Boolean) : [];
 export const rollbackToTag = (ws: string, tag: string): boolean => { try { ensureGitRepo(ws); runGit(ws, ['checkout', tag, '--', '.', ':(exclude).pipeline']); return true; } catch { return false; } };

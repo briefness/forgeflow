@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import { buildProductionLockAuditJs, loadPrototypeDomLock, WAIT_FOR_ASYNC_UI_SETTLE_JS } from './qa/prototype-dom-lock.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
@@ -138,6 +138,74 @@ export function detectBrowserToolchain(forceRefresh = false): BrowserToolchainSt
   return status;
 }
 
+const BROWSER_IDLE_CLOSE_MS = 45_000;
+interface PooledBrowserEntry {
+  browserPromise: Promise<Browser>;
+  activeContexts: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+const browserPool = new Map<string, PooledBrowserEntry>();
+
+async function acquirePooledBrowser(poolKey: string, exe: string, args: string[]): Promise<{ entry: PooledBrowserEntry; browser: Browser }> {
+  let entry = browserPool.get(poolKey);
+  if (entry) {
+    if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+    try {
+      const existing = await entry.browserPromise;
+      if (existing.isConnected()) {
+        entry.activeContexts += 1;
+        return { entry, browser: existing };
+      }
+    } catch { /* fall through to relaunch */ }
+    browserPool.delete(poolKey);
+  }
+  const browserPromise = chromium.launch({
+    executablePath: exe,
+    headless: true,
+    args,
+    env: buildSafeSubprocessEnv() as Record<string, string>,
+  });
+  entry = { browserPromise, activeContexts: 1, idleTimer: null };
+  browserPool.set(poolKey, entry);
+  try {
+    const browser = await browserPromise;
+    browser.once('disconnected', () => {
+      const current = browserPool.get(poolKey);
+      if (current === entry) {
+        if (current.idleTimer) clearTimeout(current.idleTimer);
+        browserPool.delete(poolKey);
+      }
+    });
+    return { entry, browser };
+  } catch (err) {
+    browserPool.delete(poolKey);
+    throw err;
+  }
+}
+
+function releasePooledBrowser(poolKey: string, entry: PooledBrowserEntry): void {
+  entry.activeContexts = Math.max(0, entry.activeContexts - 1);
+  if (entry.activeContexts > 0 || browserPool.get(poolKey) !== entry) return;
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    const current = browserPool.get(poolKey);
+    if (current !== entry || current.activeContexts > 0) return;
+    browserPool.delete(poolKey);
+    void current.browserPromise.then((b) => b.close()).catch(() => {});
+  }, BROWSER_IDLE_CLOSE_MS);
+  entry.idleTimer.unref();
+}
+
+export async function closePlaywrightBrowserPool(): Promise<void> {
+  const entries = [...browserPool.values()];
+  browserPool.clear();
+  await Promise.allSettled(entries.map(async (entry) => {
+    if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+    const b = await entry.browserPromise.catch(() => null);
+    await b?.close().catch(() => {});
+  }));
+}
+
 export async function withPlaywrightPage<T>(
   options: {
     executablePath?: string;
@@ -155,9 +223,12 @@ export async function withPlaywrightPage<T>(
   const exe = options.executablePath ?? detectBrowserToolchain(true).executablePath;
   if (!exe) throw new Error('未检测到可用 Chrome/Chromium 可执行文件');
   const args = [
-    '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+    '--disable-gpu', '--disable-dev-shm-usage',
     '--disable-extensions', '--disable-background-networking',
   ];
+  if (process.platform !== 'darwin') {
+    args.push('--no-sandbox');
+  }
   if (options.useFakeMediaDevices) {
     args.push('--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream');
   }
@@ -166,30 +237,44 @@ export async function withPlaywrightPage<T>(
   } else {
     args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost');
   }
+  const poolKey = `${exe}|${Boolean(options.allowPublicNetwork)}|${Boolean(options.useFakeMediaDevices)}`;
   return withBrowserSlot(async () => {
-    const browser = await chromium.launch({
-      executablePath: exe,
-      headless: true,
-      args,
-      env: buildSafeSubprocessEnv() as Record<string, string>,
-    });
-    const context = await browser.newContext({
-      viewport: options.viewport ?? { width: 1280, height: 800 },
-      deviceScaleFactor: options.deviceScaleFactor ?? 1,
-      isMobile: options.isMobile ?? false,
-      hasTouch: options.hasTouch ?? Boolean(options.isMobile),
-      ...(options.permissions?.length ? { permissions: options.permissions } : {}),
-      ...(options.geolocation ? { geolocation: options.geolocation } : {}),
-      ...(options.allowPublicNetwork
-        ? { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
-        : {}),
-    });
+    let acquired = await acquirePooledBrowser(poolKey, exe, args);
+    let context: BrowserContext;
+    try {
+      context = await acquired.browser.newContext({
+        viewport: options.viewport ?? { width: 1280, height: 800 },
+        deviceScaleFactor: options.deviceScaleFactor ?? 1,
+        isMobile: options.isMobile ?? false,
+        hasTouch: options.hasTouch ?? Boolean(options.isMobile),
+        ...(options.permissions?.length ? { permissions: options.permissions } : {}),
+        ...(options.geolocation ? { geolocation: options.geolocation } : {}),
+        ...(options.allowPublicNetwork
+          ? { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+          : {}),
+      });
+    } catch {
+      releasePooledBrowser(poolKey, acquired.entry);
+      browserPool.delete(poolKey);
+      acquired = await acquirePooledBrowser(poolKey, exe, args);
+      context = await acquired.browser.newContext({
+        viewport: options.viewport ?? { width: 1280, height: 800 },
+        deviceScaleFactor: options.deviceScaleFactor ?? 1,
+        isMobile: options.isMobile ?? false,
+        hasTouch: options.hasTouch ?? Boolean(options.isMobile),
+        ...(options.permissions?.length ? { permissions: options.permissions } : {}),
+        ...(options.geolocation ? { geolocation: options.geolocation } : {}),
+        ...(options.allowPublicNetwork
+          ? { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' }
+          : {}),
+      });
+    }
     const page = await context.newPage();
     try {
       return await fn(page, context);
     } finally {
       await context.close().catch(() => {});
-      await browser.close().catch(() => {});
+      releasePooledBrowser(poolKey, acquired.entry);
     }
   });
 }
@@ -337,6 +422,16 @@ const PERF_AUDIT_SCRIPT = `(() => {
   const fcp = (performance.getEntriesByType?.('paint') || []).find((p) => p.name === 'first-contentful-paint');
   const fcpMs = fcp ? Math.round(fcp.startTime) : 0;
   if (fcpMs > 3000) violations.push(\`首屏首次内容绘制过慢 (FCP=\${fcpMs}ms > 3000ms)\`);
+  const vitals = window.__ffVitals || { lcpMs: 0, cls: 0, tbtMs: 0, longTaskCount: 0 };
+  const lcpMs = Math.round(vitals.lcpMs || 0);
+  const cls = Number((vitals.cls || 0).toFixed(3));
+  const tbtMs = Math.round(vitals.tbtMs || 0);
+  if (lcpMs > 2500) violations.push(\`最大内容绘制过慢 (LCP=\${lcpMs}ms > 2500ms)\`);
+  if (cls > 0.15) violations.push(\`累计布局偏移过大 (CLS=\${cls} > 0.15)\`);
+  if (tbtMs > 600) violations.push(\`主线程长任务阻塞过长 (TBT=\${tbtMs}ms > 600ms)\`);
+  const mem = performance && 'memory' in performance ? performance.memory : null;
+  const heapMb = mem && mem.usedJSHeapSize ? Number((mem.usedJSHeapSize / (1024 * 1024)).toFixed(1)) : null;
+  if (heapMb !== null && heapMb > 128) violations.push(\`JS 堆内存占用过高 (\${heapMb}MB > 128MB)\`);
   const canvases = Array.from(document.querySelectorAll('canvas'));
   for (const cv of canvases) {
     if ((cv.width || 0) * (cv.height || 0) > 2560 * 2560) { violations.push(\`Canvas/WebGL 像素缓冲区过大 (\${cv.width}x\${cv.height})\`); break; }
@@ -359,7 +454,10 @@ const PERF_AUDIT_SCRIPT = `(() => {
     const hit = badProps.find((p) => kfs.some((kf) => Object.prototype.hasOwnProperty.call(kf, p)));
     if (hit) { violations.push(\`持续运行的动画直接修改非合成布局属性 ("\${hit}")，引发高频 Reflow 掉帧\`); break; }
   }
-  return { violations, summary: \`TTFB=\${ttfbMs}ms, 可交互=\${domInteractiveMs}ms, FCP=\${fcpMs}ms, DOM=\${domNodes} 节点, 循环动画=\${infinite.length}, 过渡动画=\${running.length - infinite.length}, Canvas=\${canvases.length}\` };
+  return {
+    violations,
+    summary: \`TTFB=\${ttfbMs}ms, FCP=\${fcpMs}ms, LCP=\${lcpMs}ms, CLS=\${cls}, TBT=\${tbtMs}ms, 可交互=\${domInteractiveMs}ms, DOM=\${domNodes} 节点\${heapMb !== null ? \`, Heap=\${heapMb}MB\` : ''}, 循环动画=\${infinite.length}, Canvas=\${canvases.length}\`,
+  };
 })()`;
 
 export async function runRealWebBrowserChecks(
@@ -382,7 +480,34 @@ export async function runRealWebBrowserChecks(
       const consoleErrors: string[] = [];
       const pageExceptions: string[] = [];
       const failedSubresources: string[] = [];
+      const uncompressedLargeAssets: string[] = [];
       let offlinePhase = false;
+
+      await page.addInitScript(`(() => {
+        const v = (window.__ffVitals = { lcpMs: 0, cls: 0, tbtMs: 0, longTaskCount: 0 });
+        try {
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              if (entry.startTime > v.lcpMs) v.lcpMs = entry.startTime;
+            }
+          }).observe({ type: 'largest-contentful-paint', buffered: true });
+        } catch {}
+        try {
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              if (!entry.hadRecentInput) v.cls += entry.value || 0;
+            }
+          }).observe({ type: 'layout-shift', buffered: true });
+        } catch {}
+        try {
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              v.longTaskCount += 1;
+              v.tbtMs += Math.max(0, (entry.duration || 0) - 50);
+            }
+          }).observe({ type: 'longtask', buffered: true });
+        } catch {}
+      })();`);
 
       page.on('console', (msg) => { if (!offlinePhase && msg.type() === 'error' && msg.args().length > 0) consoleErrors.push(msg.text()); });
       page.on('pageerror', (err) => { if (!offlinePhase) pageExceptions.push(err.message || String(err)); });
@@ -393,6 +518,16 @@ export async function runRealWebBrowserChecks(
           (['stylesheet', 'script', 'font', 'image'].includes(type) || /\.(?:css|mjs|js|woff2?|ttf|svg|png|jpe?g|webp)(?:\?|$)/i.test(url))) {
           const entry = `${status} ${url.slice(baseUrl.length) || '/'}`;
           if (!failedSubresources.includes(entry)) failedSubresources.push(entry);
+        }
+        if (url.startsWith(baseUrl) && status === 200) {
+          const hdrs = res.headers();
+          const ct = String(hdrs['content-type'] ?? '').toLowerCase();
+          const enc = String(hdrs['content-encoding'] ?? '').trim();
+          const len = Number(hdrs['content-length'] ?? 0);
+          if (!enc && len >= 65_536 && /(?:text\/html|javascript|text\/css|application\/json|image\/svg\+xml)/.test(ct)) {
+            const label = `${url.slice(baseUrl.length) || '/'} (${Math.round(len / 1024)}KB)`;
+            if (!uncompressedLargeAssets.includes(label)) uncompressedLargeAssets.push(label);
+          }
         }
       });
 
@@ -422,12 +557,15 @@ export async function runRealWebBrowserChecks(
 
       const tPerf = performance.now();
       const perfAudit = await page.evaluate(PERF_AUDIT_SCRIPT) as { violations: string[]; summary: string };
+      if (!options?.isBrownfield && uncompressedLargeAssets.length) {
+        perfAudit.violations.push(`静态资源未启用 Gzip/Brotli 压缩 (>=64KB): ${uncompressedLargeAssets.slice(0, 4).join(', ')}`);
+      }
       checks.push({
-        dimension: 'performance_baseline', id: 'WEB_FRONTEND_PERF_BUDGET', title: '真实浏览器前端渲染性能、FCP、DOM 规模与 GPU 合成层预算验收',
+        dimension: 'performance_baseline', id: 'WEB_FRONTEND_PERF_BUDGET', title: '真实浏览器 Core Web Vitals (LCP/CLS/TBT/FCP)、堆内存、压缩率与 GPU 合成预算验收',
         passed: options?.isBrownfield ? true : perfAudit.violations.length === 0,
         durationMs: Number((performance.now() - tPerf).toFixed(2)),
         detail: perfAudit.violations.length === 0
-          ? `前端渲染与动效合成性能达标（${perfAudit.summary}，零重排动画 / 零显存溢出）`
+          ? `前端 Core Web Vitals 与合成性能达标（${perfAudit.summary}，零重排动画 / 零未压缩大资源 / 零显存溢出）`
           : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}前端性能隐患：${perfAudit.violations.join('；')}`,
       });
 

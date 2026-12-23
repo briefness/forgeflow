@@ -184,7 +184,9 @@ export function buildPerLayerStandardsCharterBlock(input: {
         '- 数据库引擎兜底约束：钱包/账户余额列强制 `CHECK (balance_cents >= 0)`，流水/转账金额列强制 `CHECK (amount_cents > 0)`，并开启外键约束，从 DB 层封死负余额与负数冲正。',
         '- 负数盗币与边界防线：入参金额强制 `Number.isSafeInteger(amountCents) && amountCents > 0`（严防 `amount: -100` 反向加钱、`0`、`NaN`、`Infinity`、小数截断与超安全整数溢出）；价格/手续费/余额强制服务端权威计算，严禁信任客户端传入的 `price`/`fee`/`balance`/`role`。',
         '- 并发锁与试算平衡：扣款/转账必须使用 `BEGIN IMMEDIATE` / `FOR UPDATE` / `runInTransaction` 原子条件更新（`WHERE balance_cents >= ?`）并同步写入追加式不可篡改流水表（`ledger_entries` 禁 `DELETE`/`UPDATE` 金额），保证「期初余额 - 期末余额 === 成功扣款流水总和」。',
-        '- 幂等、回调防伪与防缓存：资金写接口强制校验 `Idempotency-Key` 防重扣；订单/支付状态机单向不可逆；Webhook 必验 HMAC/`crypto.timingSafeEqual` + 时间戳防重放窗口（`<= 300s`）+ 事件 ID 幂等去重；所有金融接口强制 `Cache-Control: no-store`，严禁在响应、日志或 `localStorage` 暴露私钥、助记词、CVV、支付密码。',
+        '- 幂等、回调防伪与防缓存：资金写接口强制校验 `Idempotency-Key` 防重扣（同一 `Idempotency-Key` 携带不同载荷必须返回 `409 Conflict`）；订单/支付状态机单向不可逆；Webhook 必验 HMAC/`crypto.timingSafeEqual` + 时间戳防重放窗口（`<= 300s`）+ 事件 ID 幂等去重；所有金融接口强制 `Cache-Control: no-store`，严禁在响应、日志或 `localStorage` 暴露私钥、助记词、CVV、支付密码。',
+        '- 金融测试契约：凡涉及真实资金/账本/撮合项目，必须在 `.pipeline/financial-contract.json` 声明 `setupEndpoint`、`balanceEndpoint`、`debitEndpoint`（可选 `transferEndpoint` / `transferPayloadAB` / `transferPayloadBA` / `balanceAEndpoint` / `balanceBEndpoint` / `webhookEndpoint`），确保 S5 实测直达真实资金路由而非回退通用接口。',
+        '- 金融风控与双人复核（`financial_strict` 分级按需启用）：高额出金与手工调账接入 `createFinancialVelocityAndApprovalGuard`，强制单笔限额、24h 滚动限频与制单人 ≠ 复核人（Maker-Checker 防自批）。',
       );
     }
     if (risks.rbacMultiTenant) {

@@ -43,6 +43,15 @@ export default defineConfig({
     outDir: path.resolve(import.meta.dirname, 'dist/web'),
     emptyOutDir: true,
     target: 'esnext',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/vue') || id.includes('node_modules/@vue/')) return 'vendor-vue';
+          if (id.includes('/web/src/i18n/')) return 'i18n';
+          if (id.includes('/src/core/profiles/')) return 'catalog';
+        },
+      },
+    },
   },
   server: {
     port: 5178,

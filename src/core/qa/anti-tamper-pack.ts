@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { isMobileLikeTerminal, type TerminalFormFactor } from '../profiles/terminal-standards.js';
 import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
 import { stripCommentsStringsAndRegex } from '../security.js';
 import type { TargetType } from '../types.js';
@@ -73,16 +74,20 @@ function collectClientFiles(ws: string): Array<{ rel: string; ext: string; conte
 export async function runAntiReverseAndTamperPack(
   ws: string,
   app: BootedTargetApp | null,
-  opts: { targetType: TargetType; isStaticMockOnly?: boolean; isBrownfield?: boolean }
+  opts: { targetType: TargetType; terminalFormFactor?: TerminalFormFactor; isStaticMockOnly?: boolean; isBrownfield?: boolean }
 ): Promise<VerificationCheckItem[]> {
+  const formFactor: TerminalFormFactor = opts.terminalFormFactor ?? (opts.targetType === 'mobile' ? 'mobile-cross' : opts.targetType === 'api' ? 'api' : 'web');
   const checks: VerificationCheckItem[] = [];
   const beText = collectBackendText(ws);
 
-  // 1. Client Anti-Reverse Baseline
+  // 1. Client Anti-Reverse Baseline (strictly platform-targeted)
   checks.push(await mkCheck(
     'SEC_CLIENT_ANTI_REVERSE',
     '客户端防逆向与反解包基线（零生产 SourceMap / App Hermes字节码+R8+禁备份 / 小程序混淆禁Map / 零调试后门）',
     () => {
+      if (formFactor === 'api') {
+        return { passed: true, detail: '纯 API 服务，跳过客户端防逆向检查（已保留服务端防抓包/防枚举探针）' };
+      }
       const issues: string[] = [];
       for (const dir of ['public', 'dist']) {
         for (const mapAbs of walkFiles(path.join(ws, dir), new Set(['.map']))) {
@@ -101,7 +106,7 @@ export async function runAntiReverseAndTamperPack(
         }
       }
       const appJsonPath = path.join(ws, 'app/app.json');
-      if (fs.existsSync(appJsonPath) && !opts.isBrownfield) {
+      if ((isMobileLikeTerminal(formFactor) && formFactor !== 'miniprogram' || fs.existsSync(appJsonPath)) && fs.existsSync(appJsonPath) && !opts.isBrownfield) {
         try {
           const cfg = JSON.parse(readSafe(appJsonPath)) as {
             expo?: { jsEngine?: string; android?: { usesCleartextTraffic?: boolean; allowBackup?: boolean } };
@@ -115,6 +120,7 @@ export async function runAntiReverseAndTamperPack(
       }
       for (const mpRel of ['project.config.json', 'miniprogram/project.config.json']) {
         const mpAbs = path.join(ws, mpRel);
+        if (formFactor !== 'miniprogram' && !fs.existsSync(mpAbs)) continue;
         if (!fs.existsSync(mpAbs)) continue;
         try {
           const cfg = JSON.parse(readSafe(mpAbs)) as { setting?: { uploadWithSourceMap?: boolean; urlCheck?: boolean } };
@@ -248,9 +254,30 @@ export async function runAntiReverseAndTamperPack(
         }
       }
 
+      // Attack 5: Forged keyed HMAC X-Signature rejection (proves keyed signing is active, not unkeyed SHA-256)
+      if (/createRequestIntegrityGuard|x-signature/i.test(beText)) {
+        const sigBody = JSON.stringify(app.createPayload('ForgedSig Probe'));
+        const sigHash = crypto.createHash('sha256').update(sigBody).digest('hex');
+        const sigRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-timestamp': String(Date.now()),
+            'x-nonce': `forgedsig-${crypto.randomUUID()}`,
+            'x-payload-hash': sigHash,
+            'x-signature': '0'.repeat(64),
+          },
+          body: sigBody,
+        });
+        await sigRes.text().catch(() => '');
+        if (sigRes.status !== 401) {
+          issues.push(`伪造 HMAC X-Signature 请求未被拦截（期望 401，实际 ${sigRes.status}）`);
+        }
+      }
+
       return issues.length
         ? { passed: false, detail: issues.join('；') }
-        : { passed: true, detail: '4 项实战攻防探测全拦截：扫描器UA(403) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(409)' };
+        : { passed: true, detail: '5 项实战攻防探测全拦截：扫描器UA(403) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(409) · 伪造HMAC签名(401)' };
     }
   ));
 

@@ -50,7 +50,7 @@ import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
-import { runInSandbox } from './sandbox.js';
+import { resolveDefaultSandboxImage, runInSandbox } from './sandbox.js';
 import { listProjectSecretKeys, loadProjectEnv, redactObject, redactSecrets } from './security.js';
 import {
   PIPELINE_STAGES, type AuditEventRecord, type CreateProjectInput, type GateAction,
@@ -471,10 +471,29 @@ export class PipelineOrchestrator extends EventEmitter {
         if (!run) return;
         const msg = redactSecrets(err instanceof Error ? err.message : String(err));
         if (controller.signal.aborted || msg === 'RUN_CANCELLED') return;
+        const rawStack = err instanceof Error && typeof err.stack === 'string' ? err.stack : '';
+        const frameMatch = rawStack.match(/(?:^|\s|\()([^\s()]*?(?:src|dist\/server)\/[^\s():]+:\d+:\d+)/);
+        const stackLoc = frameMatch?.[1]
+          ? redactSecrets(frameMatch[1].replace(/^.*?((?:src|dist\/server)\/)/, '$1'))
+          : null;
         this.markActiveRunningStages(run, 'failed', msg);
         this.db.updateRun(runId, { status: 'failed', errorMessage: msg, finishedAt: new Date().toISOString() });
         this.db.updateProject(run.projectId, { status: 'failed' });
-        this.recordAudit(run, 'run_failed', run.currentStage, 'orchestrator', `流水线异常终止：${msg}`, { error: msg });
+        this.recordAudit(
+          run,
+          'run_failed',
+          run.currentStage,
+          'orchestrator',
+          `流水线异常终止：${msg}`,
+          { error: msg, ...(stackLoc ? { location: stackLoc } : {}) }
+        );
+        this.appendLiveLog(
+          run,
+          run.currentStage,
+          'system:pipeline',
+          'stderr',
+          `✕ 流水线内部异常：${msg}${stackLoc ? ` (${stackLoc})` : ''}\n`
+        );
         this.emitStream('run_updated', run.projectId, runId, { status: 'failed', errorMessage: msg });
         void this.notify(run, 'run_failed', '流水线执行失败', msg);
       } finally {
@@ -599,7 +618,7 @@ export class PipelineOrchestrator extends EventEmitter {
     const env = { ...loadProjectEnv(liveProject.workspacePath), ...buildFeatureFlagEnv(liveProject.workspacePath) };
     const onLog = (chunk: string, stream: 'stdout' | 'stderr') => this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, liveProject.workspacePath);
     this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, liveProject.workspacePath);
-    const exec = () => runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? undefined, onLog });
+    const exec = () => runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? resolveDefaultSandboxImage(liveProject.workspacePath, liveProject.stackPreferences?.backendFramework), onLog });
     let result = await exec();
     if (!result.ok && isLikelyTransientFlake(result.output) && !signal?.aborted) {
       this.recordAudit(run, 'flake_retry', stageId, 'anti-loop-guard', `检测到疑似环境瞬态抖动 (${label})，300ms 后自动重试一次以防假性修复循环`, {});

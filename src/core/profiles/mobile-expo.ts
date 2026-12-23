@@ -1,4 +1,6 @@
 import { buildDataTierSecurityModule } from './data-security-template.js';
+import { resolveFrameworkPlan } from './framework-catalog.js';
+import { buildHardwareCryptoServerModule } from './hardware-crypto-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -40,7 +42,11 @@ export const mobileExpoProfile: StackProfile = {
   },
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
     const bundleId = `com.forgeflow.${ctx.slug.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
+    const fwPlan = resolveFrameworkPlan({ requirement: ctx.requirement, targetType: 'mobile', preferences: ctx.stackPreferences });
     return writeScaffoldFiles(workspacePath, {
+      ...(fwPlan.hardwareCrypto.tier !== 'standard'
+        ? { 'backend/src/hardware-crypto.mjs': buildHardwareCryptoServerModule(fwPlan.hardwareCrypto) }
+        : {}),
       'AGENTS.md': buildProjectAgentsCharter(ctx, 'mobile'),
       'package.json': `${JSON.stringify({
         name: ctx.slug, version: '0.1.0', private: true, type: 'module',

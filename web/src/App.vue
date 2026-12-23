@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ProjectRecord, StageId } from '../../src/core/types.js';
 import { api } from './lib/api.js';
 import {
@@ -10,22 +10,24 @@ import { useWorkspaceState } from './composables/useWorkspaceState.js';
 import { t } from './i18n/index.js';
 import { translateGateCopy, translateRunnerName, translateStackOption, translateStageMeta, translateTerminalBadge } from './i18n/meta-translations.js';
 import AuthLoginScreen from './components/AuthLoginScreen.vue';
-import CodeExplorerPane from './components/CodeExplorerPane.vue';
-import CommandPaletteModal from './components/CommandPaletteModal.vue';
 import ConfirmDialog from './components/ConfirmDialog.vue';
-import CreateProjectModal from './components/CreateProjectModal.vue';
-import DesignStudioModal, { type DesignStudioTab } from './components/DesignStudioModal.vue';
+import type { DesignStudioTab } from './components/DesignStudioModal.vue';
 import GateBanner from './components/GateBanner.vue';
 import LaunchpadComposer from './components/LaunchpadComposer.vue';
 import LiveActivityPane from './components/LiveActivityPane.vue';
-import OpsPanel from './components/OpsPanel.vue';
-import ProjectSettingsModal from './components/ProjectSettingsModal.vue';
 import ProjectSidebar from './components/ProjectSidebar.vue';
-import QualityVerificationPanel from './components/QualityVerificationPanel.vue';
-import RunnerSettingsModal from './components/RunnerSettingsModal.vue';
-import SecondaryWorkspaceTabs from './components/SecondaryWorkspaceTabs.vue';
-import TeamAuthModal from './components/TeamAuthModal.vue';
-import VirtualDeviceEmulator from './components/VirtualDeviceEmulator.vue';
+
+const CodeExplorerPane = defineAsyncComponent(() => import('./components/CodeExplorerPane.vue'));
+const CommandPaletteModal = defineAsyncComponent(() => import('./components/CommandPaletteModal.vue'));
+const CreateProjectModal = defineAsyncComponent(() => import('./components/CreateProjectModal.vue'));
+const DesignStudioModal = defineAsyncComponent(() => import('./components/DesignStudioModal.vue'));
+const OpsPanel = defineAsyncComponent(() => import('./components/OpsPanel.vue'));
+const ProjectSettingsModal = defineAsyncComponent(() => import('./components/ProjectSettingsModal.vue'));
+const QualityVerificationPanel = defineAsyncComponent(() => import('./components/QualityVerificationPanel.vue'));
+const RunnerSettingsModal = defineAsyncComponent(() => import('./components/RunnerSettingsModal.vue'));
+const SecondaryWorkspaceTabs = defineAsyncComponent(() => import('./components/SecondaryWorkspaceTabs.vue'));
+const TeamAuthModal = defineAsyncComponent(() => import('./components/TeamAuthModal.vue'));
+const VirtualDeviceEmulator = defineAsyncComponent(() => import('./components/VirtualDeviceEmulator.vue'));
 
 const VALID_TABS = new Set<ActiveTab>(['gate', 'files', 'logs', 'quality', 'ops', 'repairs', 'audit', 'secrets', 'profiles']);
 const readStoredTab = (): ActiveTab => {

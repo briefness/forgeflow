@@ -149,6 +149,12 @@ const BACKEND_STACK_EN: Readonly<Record<string, StackEntryEn>> = {
     tagline: 'Automatic OpenAPI docs, strict Pydantic validation, and native AI/data integration',
     moduleLayout: '`app/domain/`, `app/schemas/`, `app/repositories/`, `app/services/`, `app/api/routes/`, `app/core/`',
   },
+  'rust-axum': {
+    shortName: 'Rust (Axum)',
+    name: 'Rust + Axum + SQLx + Tokio (Memory-Safe Ultra-Low-Latency)',
+    tagline: 'Compile-time memory & concurrency safety, zero GC pauses, microsecond tail latency',
+    moduleLayout: '`src/domain/` (NewType strong types & fixed-point math), `src/risk/`, `src/repository/` (SQLx), `src/handlers/`, `src/main.rs`',
+  },
   'go-gin': {
     shortName: 'Go (Gin)',
     name: 'Go 1.23 + Gin / net/http (Clean Layout)',
@@ -534,4 +540,94 @@ export function translateEditorialRecipe(recipe: { id: string; name: string; sho
 export function translateUxFlow(flow: { id: string; name: string; shortName: string }): { shortName: string; name: string } {
   if (!isEn.value) return { shortName: flow.shortName, name: flow.name };
   return UX_FLOW_EN[flow.id] ?? { shortName: flow.shortName, name: flow.name };
+}
+
+const ARCHITECTURE_PATTERN_EN: Readonly<Record<string, { shortName: string; name: string; tagline: string; coreInvariants: string }>> = {
+  'financial-zero-trust-ledger': {
+    shortName: 'Zero-Trust Ledger',
+    name: 'Zero-Trust Financial Double-Entry Ledger Architecture',
+    tagline: 'Immutable double-entry journal, fixed-point precision, idempotency, isolated quote/trade lanes & tamper-evident audit chain',
+    coreInvariants: 'Append-only double-entry ledger (never overwrite balances) · Fixed-point integer/DECIMAL money (zero floats) · Idempotency-Key + optimistic locking · Pre-trade risk & isolated market/order lanes · T+0 reconciliation & hash-chained audit logs',
+  },
+  'high-concurrency-edge-cqrs': {
+    shortName: 'High-Concurrency CQRS',
+    name: 'High-Concurrency CQRS & Singleflight Cache Architecture',
+    tagline: 'Lean transactional write path paired with multi-tier cache, cursor pagination & backpressure resilience',
+    coreInvariants: 'Read/write separation + Singleflight + TTL jitter · Composite indexes + cursor pagination (zero N+1 / SELECT *) · Transactional Outbox + idempotent consumers + DLQ · Token-bucket rate limits & graceful circuit breakers',
+  },
+  'privacy-hardened-rbac': {
+    shortName: 'Privacy RBAC',
+    name: 'Privacy-Hardened Multi-Tenant RBAC Defense-in-Depth Architecture',
+    tagline: 'Field-level AES-256-GCM encryption, blind-index lookup, anti-IDOR ownership checks & hash-chained audit trail',
+    coreInvariants: 'Application-layer AES-256-GCM PII encryption + HMAC blind index · Strict RBAC & tenant/owner anti-IDOR checks · Hash-chained audit logs · Least-privilege responses & secret-redacted logs',
+  },
+  'zero-surface-static-edge': {
+    shortName: 'Zero-Surface Static',
+    name: 'Zero-Backend-Surface Static Edge Architecture',
+    tagline: 'Zero server runtime, zero DB exposure, top Core Web Vitals & strict offline CSP baseline',
+    coreInvariants: 'Zero server attack surface & zero DB exposure · Zero external CDN dependencies & strict CSP · Repository-abstracted client data · Minimal JS bundle & GPU-composited motion',
+  },
+  'hardened-modular-monolith': {
+    shortName: 'Hardened Monolith',
+    name: 'Security-Hardened Modular Monolith (Ports & Adapters)',
+    tagline: 'Acyclic hexagonal layering with built-in hardening, Singleflight cache, idempotency & low ops overhead',
+    coreInvariants: 'Unidirectional UI/Routes -> Services -> Domain <- Adapters · 100% parameterized SQL + WAL ACID transactions · Unified error boundaries, rate limits, body caps & security headers · Bounded LRU cache & ETag/304',
+  },
+};
+
+const ADVISORY_EN: Readonly<Record<string, { title: string; detail: string; recommendedLabel?: string }>> = {
+  ELECTRON_HEAVY_FOOTPRINT: {
+    title: 'Electron has higher memory footprint & attack surface',
+    detail: 'Without heavy Node native addons, prefer Tauri v2 (Rust) for S-tier capability isolation and smaller binaries.',
+    recommendedLabel: 'Upgrade to Tauri v2 (Rust)',
+  },
+  HYBRID_WEBVIEW_FINANCE_RISK: {
+    title: 'Avoid WebView hybrid shells for finance or high-sensitivity apps',
+    detail: 'JSBridge increases hook/debug surface and trails native/AOT frame pacing. Prefer Flutter or native iOS/Android.',
+    recommendedLabel: 'Upgrade to Flutter',
+  },
+  EXPRESS_WEAK_DEFAULTS: {
+    title: 'Express lacks built-in strict schema validation & modern defaults',
+    detail: 'For new projects, prefer Hono + Zod or Go/Rust for stronger input boundaries and throughput.',
+  },
+  SQLITE_HIGH_CONCURRENCY_LIMIT: {
+    title: 'Avoid SQLite as the production primary DB for finance/high concurrency',
+    detail: 'Single-writer locking cannot scale across multi-node ledger writes; prefer PostgreSQL (SQLite remains fine for local sandboxes).',
+    recommendedLabel: 'Upgrade to PostgreSQL',
+  },
+  STATIC_MOCK_FINANCE_LIMIT: {
+    title: 'Client-side Mock cannot back real trading or fund settlement',
+    detail: 'Real financial flows require server-side double-entry ledgers, idempotency & DB transactions. Safe to ignore for UI demos.',
+    recommendedLabel: 'Upgrade to Go + PostgreSQL',
+  },
+};
+
+const RATIONALE_EN: ReadonlyArray<[RegExp, string]> = [
+  [/撮合\/超低延迟/, 'Ultra-low-latency / matching engine detected — prioritizing zero-GC Rust (Axum) + PostgreSQL + zero-trust ledger'],
+  [/金融\/交易\/支付/, 'Finance / trading / payment domain detected — prioritizing strongly typed concurrent backend + PostgreSQL + double-entry ledger'],
+  [/高并发\/网关\/多租户/, 'High-concurrency / gateway / multi-tenant cues detected — prioritizing Go/Hono + PostgreSQL + CQRS separation'],
+  [/隐私\/医疗\/RBAC/, 'Privacy / medical / RBAC cues detected — prioritizing strict schema boundaries & defense-in-depth encryption'],
+  [/纯前端展示意图/, 'Static showcase intent detected — selecting zero-backend-surface edge architecture'],
+  [/默认选用 Tauri v2/, 'Security & performance first for desktop — defaulting to Tauri v2 (Rust) over Electron'],
+  [/文档\/博客内容站/, 'Docs / blog site detected — defaulting to Astro Islands zero-JS delivery'],
+];
+
+export function translateArchitecturePattern(pattern: { id: string; name: string; shortName: string; tagline: string; coreInvariants: string }) {
+  if (!isEn.value) return pattern;
+  return ARCHITECTURE_PATTERN_EN[pattern.id] ?? pattern;
+}
+
+export function translateStackAdvisory(adv: { code: string; title: string; detail: string; recommendedLabel?: string }) {
+  if (!isEn.value) return adv;
+  const hit = ADVISORY_EN[adv.code];
+  if (!hit) return adv;
+  const recommendedLabel = hit.recommendedLabel
+    ?? (adv.recommendedLabel?.includes('Go') ? 'Upgrade to Go (Gin)' : adv.recommendedLabel?.includes('Hono') ? 'Upgrade to Hono + Zod' : adv.recommendedLabel);
+  return { ...adv, title: hit.title, detail: hit.detail, ...(recommendedLabel ? { recommendedLabel } : {}) };
+}
+
+export function translateSelectionRationale(rationale: string): string {
+  if (!isEn.value) return rationale;
+  for (const [re, text] of RATIONALE_EN) if (re.test(rationale)) return text;
+  return 'Defaulting to zero-dependency hardened architecture (minimal supply-chain attack surface & fast startup)';
 }

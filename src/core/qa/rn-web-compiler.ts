@@ -45,7 +45,7 @@ function stripTsDeclarationsAndAnnotations(input: string): string {
   }
 
   // Strip generic type arguments (supports nested generics like useRef<Promise<void> | null>(null))
-  for (const fn of ['useState', 'useRef', 'useCallback', 'useMemo']) {
+  for (const fn of ['useState', 'useRef', 'useCallback', 'useMemo', 'useReducer', 'useSyncExternalStore']) {
     const re = new RegExp(`\\b${fn}\\s*<`, 'g');
     let next = '', pos = 0;
     for (const m of s.matchAll(re)) {
@@ -563,6 +563,52 @@ export function compileExpoRnWorkspaceToHtml(
           inst.deps[i] = d ? d.slice() : undefined;
           effects.push({ fn: fn, inst: inst, idx: i });
         }
+      },
+      useLayoutEffect: function(fn, d){ return ReactMod.useEffect(fn, d); },
+      useReducer: function(reducer, initArg, initFn){
+        var pair = ReactMod.useState(function(){ return typeof initFn === 'function' ? initFn(initArg) : initArg; });
+        var state = pair[0], setState = pair[1];
+        var dispatch = ReactMod.useCallback(function(action){ setState(function(prev){ return reducer(prev, action); }); }, [reducer]);
+        return [state, dispatch];
+      },
+      useSyncExternalStore: function(subscribe, getSnapshot){
+        var inst = activeInst(), i = inst.hookIdx++;
+        var snap = typeof getSnapshot === 'function' ? getSnapshot() : undefined;
+        if (!inst.refs[i]) inst.refs[i] = { snap: snap };
+        else inst.refs[i].snap = snap;
+        var slot = inst.refs[i];
+        ReactMod.useEffect(function(){
+          if (typeof subscribe !== 'function' || typeof getSnapshot !== 'function') return;
+          var check = function(){
+            var next = getSnapshot();
+            if (!Object.is(slot.snap, next)) { slot.snap = next; scheduleRender(); }
+          };
+          var unsub = subscribe(check);
+          check();
+          return typeof unsub === 'function' ? unsub : undefined;
+        }, [subscribe, getSnapshot]);
+        return snap;
+      },
+      useId: function(){
+        var inst = activeInst(), i = inst.hookIdx++;
+        if (!inst.refs[i]) inst.refs[i] = 'ff-rn-' + String(inst.key || 'root') + '-' + i;
+        return inst.refs[i];
+      },
+      useDeferredValue: function(val){ return val; },
+      useTransition: function(){ return [false, function(fn){ if (typeof fn === 'function') fn(); }]; },
+      useImperativeHandle: function(ref, createHandle, d){
+        ReactMod.useEffect(function(){
+          var handle = typeof createHandle === 'function' ? createHandle() : undefined;
+          if (typeof ref === 'function') { ref(handle); return function(){ ref(null); }; }
+          if (ref && typeof ref === 'object') { ref.current = handle; return function(){ ref.current = null; }; }
+        }, d);
+      },
+      startTransition: function(fn){ if (typeof fn === 'function') fn(); },
+      memo: function(Comp){ return Comp; },
+      forwardRef: function(render){
+        var wrapped = function(props){ return render(props, props && props.ref || null); };
+        wrapped._isHost = Boolean(render && render._isHost);
+        return wrapped;
       }
     };
     ReactMod.default = ReactMod;

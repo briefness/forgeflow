@@ -341,7 +341,7 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
         const maxDelta = Math.max(...centers.map((c) => c.cy)) - Math.min(...centers.map((c) => c.cy));
         const hasOverlapRow = centers.every((c) => c.top < centers[0].bot && c.bot > centers[0].top);
         if (hasOverlapRow && maxDelta > 8) {
-          add(\`水平工具栏顶层控件垂直中心线未对齐（最大偏差 \${Math.round(maxDelta)}px > 8px），请在工具栏容器启用 align-items: center（保持分段胶囊内部无边框子按钮结构不变）\`);
+          add(\`水平工具栏同行控件垂直未对齐（顶层控件中心线最大偏差 \${Math.round(maxDelta)}px > 8px），请在工具栏容器启用 align-items: center（保持分段胶囊内部无边框子按钮结构不变）\`);
           break;
         }
       }

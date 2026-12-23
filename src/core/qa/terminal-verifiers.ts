@@ -101,8 +101,11 @@ export async function runMiniProgramVerification(ws: string, appBaseUrl: string 
       if (/setData\s*\(\s*\{\s*\.\.\.this\.data\b/.test(raw)) issues.push(`${rel}: 检测到全量 setData({...this.data}) 反模式（易超 256KB 通信上限并造成卡顿）`);
       const httpHits = isNonLoopbackHttp(raw);
       if (httpHits.length) issues.push(`${rel}: 小程序端禁止非本地明文 HTTP 地址 (${httpHits.join(', ')})`);
+      if (/(?:wx|Taro|uni)\.setStorage(?:Sync)?\s*\([^)]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|pay[_-]?password|password|secret)/i.test(raw)) {
+        issues.push(`${rel}: 严禁在小程序本地存储 (setStorage) 中明文保存私钥/助记词/密码/密钥`);
+      }
     }
-    return issues.length ? { passed: false, detail: issues.join('；') } : { passed: true, detail: `已扫描 ${clientFiles.length} 个小程序端文件，零全量 setData、零明文外部 HTTP 接口` };
+    return issues.length ? { passed: false, detail: issues.join('；') } : { passed: true, detail: `已扫描 ${clientFiles.length} 个小程序端文件，零全量 setData、零明文外部 HTTP 接口、零明文敏感缓存` };
   }));
 
   // Performance: 2MB main package + config
@@ -188,14 +191,31 @@ export async function runMobileAndHybridVerification(
   const fw = opts.plan.frontendFramework;
   const isHybrid = opts.plan.activePackIds.includes('terminal-hybrid-app') || fw === 'capacitor-hybrid'
     || ['capacitor.config.ts', 'capacitor.config.js', 'capacitor.config.json'].some((r) => fs.existsSync(path.join(ws, r)));
+  const rnAsyncTargets = [
+    ...walkFiles(path.join(ws, 'app'), new Set(['.ts', '.tsx', '.js', '.jsx'])),
+    ...walkFiles(path.join(ws, 'src'), new Set(['.ts', '.tsx', '.js', '.jsx'])),
+  ].filter((abs) => !/(?:^|\/)(?:server|backend|api-server|service)\.(?:m?js|ts)$/i.test(path.relative(ws, abs).replace(/\\/g, '/')));
+  const asyncSecretIssues: string[] = [];
+  for (const abs of rnAsyncTargets) {
+    const raw = readSafe(abs);
+    if (/AsyncStorage\.setItem\s*\([^)]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|pay[_-]?password|password|refresh[_-]?token|secret)/i.test(raw)) {
+      asyncSecretIssues.push(`${path.relative(ws, abs)}: 严禁使用明文 AsyncStorage 存储敏感凭据/私钥/密码，请改用 expo-secure-store 或系统 Keychain/StrongBox`);
+    }
+  }
+  const asyncStorageCheck = await mkCheck('security_dast', 'MOBILE_SECURE_STORAGE_GUARD', '移动端敏感凭据安全存储检查（禁明文 AsyncStorage）', () =>
+    asyncSecretIssues.length
+      ? { passed: false, detail: asyncSecretIssues.slice(0, 5).join('；') }
+      : { passed: true, detail: `已扫描 ${rnAsyncTargets.length} 个移动端文件，未发现明文 AsyncStorage 存储敏感凭据` }
+  );
+
   if (fw === 'expo-rn' && !isHybrid) {
     const base = await runMobileChecks(ws, opts.mobile);
     const compliance = await runAppStoreAndPrivacyComplianceChecks(ws, { frontendFramework: fw, requirement: opts.requirement });
     const vdev = await runVirtualDeviceVerification(ws, appBaseUrl, { plan: opts.plan, projectName: opts.projectName });
-    return [...base, ...compliance, ...vdev];
+    return [...base, asyncStorageCheck, ...compliance, ...vdev];
   }
 
-  const checks: VerificationCheckItem[] = [];
+  const checks: VerificationCheckItem[] = [asyncStorageCheck];
   if (isHybrid) {
     const files = walkFiles(ws, new Set(['.ts', '.tsx', '.js', '.jsx', '.json', '.java', '.kt', '.swift', '.html', '.css']));
     checks.push(await mkCheck('security_dast', 'HYBRID_JSBRIDGE_SECURITY', 'Hybrid WebView JSBridge 白名单与防注入安全检查', () => {
@@ -287,6 +307,15 @@ export async function runDesktopVerification(ws: string, appBaseUrl: string | nu
       }
       if (/shell\.openExternal\s*\(/.test(raw) && !/https:|mailto:|startsWith\(['"]https:/.test(raw)) {
         issues.push(`${rel}: shell.openExternal 缺少 https:/mailto: 协议白名单校验`);
+      }
+      if (/\.listen\s*\([^)]*['"]0\.0\.0\.0['"]/.test(raw)) {
+        issues.push(`${rel}: 桌面端本地服务/IPC 严禁监听 0.0.0.0，请绑定 127.0.0.1`);
+      }
+    }
+    for (const rsAbs of walkFiles(path.join(ws, 'src-tauri/src'), new Set(['.rs']))) {
+      const rel = path.relative(ws, rsAbs), raw = readSafe(rsAbs);
+      if (/TcpListener::bind\s*\(\s*["']0\.0\.0\.0:/.test(raw)) {
+        issues.push(`${rel}: Tauri Rust 本地监听严禁绑定 0.0.0.0，请绑定 127.0.0.1`);
       }
     }
     if (fs.existsSync(tauriConfPath)) {

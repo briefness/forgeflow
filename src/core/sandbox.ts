@@ -1,4 +1,5 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { buildSafeSubprocessEnv, redactSecrets } from './security.js';
 
@@ -44,13 +45,87 @@ export function resolveDockerMountPath(workspacePath: string, env: NodeJS.Proces
   return resolved;
 }
 
+export interface ToolchainPreflightResult {
+  ok: boolean;
+  missing: Array<{ tool: string; reason: string; installHint: string }>;
+}
+
+const cachedToolBin = new Map<string, { exists: boolean; checkedAt: number }>();
+
+function hasHostBinary(bin: string): boolean {
+  const now = Date.now();
+  const prev = cachedToolBin.get(bin);
+  if (prev && now - prev.checkedAt < 60_000) return prev.exists;
+  let exists = false;
+  try {
+    execFileSync(process.platform === 'win32' ? 'where' : 'which', [bin], { stdio: 'ignore', timeout: 2000 });
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  cachedToolBin.set(bin, { exists, checkedAt: now });
+  return exists;
+}
+
+export function resolveDefaultSandboxImage(workspacePath: string, backendFramework?: string | null): string {
+  const has = (f: string) => fs.existsSync(workspacePath) && fs.existsSync(path.join(workspacePath, f));
+  if (backendFramework === 'rust-axum' || has('Cargo.toml')) return 'rust:1.85-alpine';
+  if (backendFramework === 'go-gin' || has('go.mod')) return 'golang:1.23-alpine';
+  if (backendFramework === 'python-fastapi' || has('pyproject.toml') || has('requirements.txt')) return 'python:3.12-slim';
+  if (has('pom.xml') || has('build.gradle') || has('build.gradle.kts')) return 'eclipse-temurin:21-jdk-alpine';
+  return process.env.FORGEFLOW_SANDBOX_IMAGE ?? 'node:22-alpine';
+}
+
+export function checkStackToolchainPreflight(params: {
+  workspacePath: string;
+  sandboxMode: SandboxMode;
+  backendFramework?: string | null;
+  frontendFramework?: string | null;
+  database?: string | null;
+}): ToolchainPreflightResult {
+  const missing: ToolchainPreflightResult['missing'] = [];
+  if (params.sandboxMode === 'docker') {
+    if (!isDockerAvailable()) {
+      missing.push({
+        tool: 'docker',
+        reason: '当前已启用 Docker 隔离沙箱，但宿主机 Docker Daemon 未启动',
+        installHint: '请启动 Docker Desktop / dockerd，或将项目沙箱模式切换为 host',
+      });
+    }
+    return { ok: missing.length === 0, missing };
+  }
+
+  const required: Array<{ bin: string; match: boolean; reason: string; installHint: string }> = [
+    { bin: 'cargo', match: params.backendFramework === 'rust-axum' || params.frontendFramework === 'tauri-desktop', reason: 'Rust / Tauri 编译与测试需要 cargo 工具链', installHint: '安装 Rustup: https://rustup.rs' },
+    { bin: 'go', match: params.backendFramework === 'go-gin', reason: 'Go Gin 后端编译与测试需要 go 工具链', installHint: '安装 Go 1.23+: https://go.dev/dl/' },
+    { bin: 'python3', match: params.backendFramework === 'python-fastapi', reason: 'Python FastAPI 运行与测试需要 python3 环境', installHint: '安装 Python 3.12+: https://www.python.org/downloads/' },
+    { bin: 'flutter', match: params.frontendFramework === 'flutter-mobile', reason: 'Flutter 构建与真机验收需要 flutter SDK', installHint: '安装 Flutter SDK: https://docs.flutter.dev' },
+  ];
+  for (const item of required) {
+    if (item.match && !hasHostBinary(item.bin)) {
+      missing.push({ tool: item.bin, reason: item.reason, installHint: item.installHint });
+    }
+  }
+  return { ok: missing.length === 0, missing };
+}
+
+function killProcessTree(child: ChildProcess, sig: NodeJS.Signals): void {
+  try {
+    if (process.platform !== 'win32' && child.pid) {
+      process.kill(-child.pid, sig);
+      return;
+    }
+  } catch { /* fall through to direct kill */ }
+  try { child.kill(sig); } catch { /* ignore already exited */ }
+}
+
 function runSpawned(p: {
   bin: string; args: string[]; cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number;
   signal?: AbortSignal; onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
     if (p.signal?.aborted) return resolve({ ok: false, output: 'RUN_CANCELLED' });
-    const child = spawn(p.bin, p.args, { cwd: p.cwd, env: p.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(p.bin, p.args, { cwd: p.cwd, env: p.env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const MAX = 512 * 1024;
     let captured = '', settled = false, timedOut = false;
 
@@ -77,9 +152,9 @@ function runSpawned(p: {
       p.signal?.removeEventListener('abort', onAbort);
       resolve({ ok, output: redactSecrets([captured.trim(), extra].filter(Boolean).join('\n').trim()) });
     };
-    const onAbort = () => { child.kill('SIGTERM'); finish(false, 'RUN_CANCELLED'); };
+    const onAbort = () => { killProcessTree(child, 'SIGTERM'); finish(false, 'RUN_CANCELLED'); };
     p.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); finish(false, `Command timed out after ${p.timeoutMs}ms`); }, p.timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; killProcessTree(child, 'SIGKILL'); finish(false, `Command timed out after ${p.timeoutMs}ms`); }, p.timeoutMs);
     child.on('error', (err) => finish(false, err.message));
     child.on('close', (code) => { if (!timedOut) finish(code === 0, code === 0 ? undefined : `Exited with code ${code ?? 'unknown'}`); });
   });
@@ -105,7 +180,7 @@ export async function runInSandbox(opts: SandboxExecOptions): Promise<{ ok: bool
     if (!isDockerAvailable()) {
       return { ok: false, output: 'Docker 沙箱不可用：宿主机未运行 Docker Daemon，无法在容器隔离模式下执行命令。', modeUsed: 'docker' };
     }
-    const image = opts.dockerImage ?? process.env.FORGEFLOW_SANDBOX_IMAGE ?? 'node:22-alpine';
+    const image = opts.dockerImage ?? resolveDefaultSandboxImage(opts.cwd);
     const args = buildHardenedDockerRunArgs({ cwd: opts.cwd, command: opts.command, image, env: opts.env, allowNetwork: process.env.FORGEFLOW_DOCKER_ALLOW_NETWORK === 'true' });
     return { ...(await runSpawned({ bin: 'docker', args, timeoutMs, signal: opts.signal, onLog: opts.onLog })), modeUsed: 'docker' };
   }

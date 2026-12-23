@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import type http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { Context } from 'hono';
@@ -58,6 +59,72 @@ export class LoginRateLimiter {
   }
 }
 
+export class ApiRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  private prune(now: number, windowMs: number): void {
+    if (this.buckets.size <= 1000) return;
+    for (const [k, list] of this.buckets) {
+      const fresh = list.filter((ts) => now - ts < windowMs);
+      if (fresh.length) this.buckets.set(k, fresh);
+      else this.buckets.delete(k);
+    }
+    while (this.buckets.size > 4000) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+  }
+
+  checkAndHit(key: string, maxRequests: number, windowMs = 60_000): { allowed: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    this.prune(now, windowMs);
+    const recent = (this.buckets.get(key) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+      this.buckets.set(key, recent);
+      return { allowed: false, retryAfterSec };
+    }
+    recent.push(now);
+    this.buckets.set(key, recent);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+export function isHttpsRequest(req: IncomingMessage): boolean {
+  return (
+    process.env.FORGEFLOW_COOKIE_SECURE === 'true' ||
+    (process.env.FORGEFLOW_TRUST_PROXY === 'true' && String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https')
+  );
+}
+
+export function hardenControlPlaneServerSockets(server: http.Server): http.Server {
+  server.keepAliveTimeout = 10_000;
+  server.headersTimeout = 20_000;
+  server.requestTimeout = 60_000;
+  server.maxHeadersCount = 64;
+  server.maxRequestsPerSocket = 2000;
+  if (server.listenerCount('clientError') === 0) {
+    server.on('clientError', (_err, socket) => {
+      if (socket && socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      else socket?.destroy();
+    });
+  }
+  return server;
+}
+
+export function sanitizeServerErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Internal server error');
+  const firstLine = raw.split(/\r?\n\s+at\s+/)[0] ?? 'Internal server error';
+  if (process.env.NODE_ENV === 'production') {
+    return firstLine
+      .replace(/(?:\/Users\/|\/home\/|\/var\/|\/opt\/|\/app\/|file:\/\/\/)[^\s:)"']+/g, '[path]')
+      .replace(/[A-Za-z]:\\[^\s:)"']+/g, '[path]');
+  }
+  return firstLine;
+}
+
 export const SECURITY_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
@@ -80,6 +147,12 @@ export const MIME_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 export const sanitizeDownloadFilename = (name: string): string =>
@@ -106,10 +179,7 @@ export function cacheableResponse(c: Context, buf: Buffer, headers: Record<strin
 }
 
 export function buildSessionCookie(req: IncomingMessage, value: string, maxAgeSeconds: number): string {
-  const isHttps =
-    process.env.FORGEFLOW_COOKIE_SECURE === 'true' ||
-    (process.env.FORGEFLOW_TRUST_PROXY === 'true' && String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https');
-  return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${isHttps ? '; Secure' : ''}`;
+  return `ff_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${isHttpsRequest(req) ? '; Secure' : ''}`;
 }
 
 export function getClientIp(req: IncomingMessage): string {

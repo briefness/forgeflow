@@ -189,7 +189,7 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
 
     // Hardened wallet server
     let safeBalance = 100;
-    const seenKeys = new Map<string, { status: number; body: string }>();
+    const seenKeys = new Map<string, { status: number; body: string; hash: string }>();
     const safeWs = makeTemp('ff-fin-safe-');
     write(safeWs, 'migrations/001.sql', 'CREATE TABLE wallets (id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL CHECK (balance_cents >= 0)); CREATE TABLE ledger_entries (id TEXT PRIMARY KEY, amount_cents INTEGER NOT NULL CHECK (amount_cents > 0));');
     write(safeWs, 'src/server.mjs', 'function debit(idemKey) { runInTransaction(() => { /* idempotency-key dedup */ }); }');
@@ -204,23 +204,31 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
         const chunks: Buffer[] = [];
         req.on('data', (c) => chunks.push(c));
         req.on('end', () => {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { amount_cents?: unknown };
+          const rawBuf = Buffer.concat(chunks);
+          const rawStr = rawBuf.toString('utf8') || '{}';
+          const parsed = JSON.parse(rawStr) as { amount_cents?: unknown };
           const key = String(req.headers['idempotency-key'] ?? '');
-          if (key && seenKeys.has(key)) { const c = seenKeys.get(key)!; res.writeHead(c.status, safeHeaders); res.end(c.body); return; }
+          if (key && seenKeys.has(key)) {
+            const c = seenKeys.get(key)!;
+            if (c.hash !== rawStr) {
+              res.writeHead(409, safeHeaders); res.end(JSON.stringify({ error: 'IDEMPOTENCY_CONFLICT' })); return;
+            }
+            res.writeHead(c.status, safeHeaders); res.end(c.body); return;
+          }
           const amt = parsed.amount_cents;
           if (typeof amt !== 'number' || !Number.isSafeInteger(amt) || amt <= 0) {
             const body = JSON.stringify({ error: 'INVALID_AMOUNT' });
-            if (key) seenKeys.set(key, { status: 400, body });
+            if (key) seenKeys.set(key, { status: 400, body, hash: rawStr });
             res.writeHead(400, safeHeaders); res.end(body); return;
           }
           if (safeBalance < amt) {
             const body = JSON.stringify({ error: 'INSUFFICIENT_FUNDS', balance_cents: safeBalance });
-            if (key) seenKeys.set(key, { status: 409, body });
+            if (key) seenKeys.set(key, { status: 409, body, hash: rawStr });
             res.writeHead(409, safeHeaders); res.end(body); return;
           }
           safeBalance -= amt;
           const body = JSON.stringify({ balance_cents: safeBalance });
-          if (key) seenKeys.set(key, { status: 200, body });
+          if (key) seenKeys.set(key, { status: 200, body, hash: rawStr });
           res.writeHead(200, safeHeaders); res.end(body);
         });
         return;
@@ -232,7 +240,7 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
       expect(checks.every((c) => c.passed)).toBe(true);
       const stress = await runAdaptiveStressSuite(safeApp, { tier: 'standard', isStaticMockOnly: false, p95LimitMs: 1000, childPid: safeApp.childPid });
       expect(stress.checks.map((c) => c.id)).toEqual([
-        'PERF_CONCURRENT_BURST', 'PERF_HOT_KEY_CONTENTION', 'PERF_STEPPED_RAMP_AND_BACKPRESSURE', 'PERF_MEMORY_LEAK_SLOPE',
+        'PERF_CONCURRENT_BURST', 'PERF_HOT_KEY_CONTENTION', 'PERF_STEPPED_RAMP_AND_BACKPRESSURE', 'PERF_MEMORY_LEAK_SLOPE', 'PERF_MIXED_RW_AND_EVENT_LOOP_LAG',
       ]);
       expect(stress.checks.every((c) => c.passed)).toBe(true);
     } finally { await safeApp.close(); }
@@ -258,12 +266,12 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
           res.writeHead(201, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id })); return;
         }
         const del = req.url?.match(/^\/api\/items\/([^/]+)$/);
-        if (del && req.method === 'DELETE') {
+        if (del && (req.method === 'GET' || req.method === 'PATCH' || req.method === 'DELETE')) {
           const row = notes.get(del[1]!);
           if (!row) { res.writeHead(404); res.end(); return; }
           if (enforceOwnership && row.owner !== auth) { res.writeHead(403); res.end(); return; }
-          notes.delete(del[1]!);
-          res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"deleted":true}'); return;
+          if (req.method === 'DELETE') notes.delete(del[1]!);
+          res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(row)); return;
         }
         res.writeHead(404); res.end();
       });

@@ -80,7 +80,7 @@ describe('Anti-Attack, Anti-Reverse-Engineering & Anti-AI-Cracking Hardening', (
       expect(app).not.toBeNull();
       try {
         const checks = await runFullStackSecurityPack(ws, app, { targetType });
-        expect(checks.length).toBe(9);
+        expect(checks.length).toBe(11);
         for (const c of checks) {
           expect(c.passed, `${profile.id} failed ${c.id}: ${c.detail}`).toBe(true);
         }

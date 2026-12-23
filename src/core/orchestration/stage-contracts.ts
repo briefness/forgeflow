@@ -7,6 +7,12 @@ import type { StackProfile } from '../profiles/types.js';
 import type { AgentRole } from '../runners/types.js';
 import type { StageId } from '../types.js';
 import { discoverWorkspaceTestFiles, loadNormalizedTaskSlicesOptional } from './task-slices.js';
+export {
+  inspectPreLockTestContracts,
+  inspectStageContractQuality,
+  listMaestroFlowFiles,
+  validateMaestroYamlContent,
+} from './test-contract-validators.js';
 
 function normalizeSafeRel(ws: string, raw: string): string | null {
   const clean = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
@@ -350,7 +356,7 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
       continue;
     }
 
-    // 2. Pure-artifact meta-subtest preflight: execute self-contained tests that only inspect 03-tasks.json / self source
+    // 2. Pure-artifact meta-subtest preflight + arithmetic & one-shot mock-reuse deadlock detectors
     const testHeaderRe = /^(?:test|it)\s*\(\s*(['"`])([^'"`]+)\1\s*,/gm;
     const headers: { title: string; index: number }[] = [];
     for (const m of cleaned.matchAll(testHeaderRe)) {
@@ -360,6 +366,44 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
       const cur = headers[i]!;
       const nextIdx = i + 1 < headers.length ? headers[i + 1]!.index : cleaned.length;
       const body = cleaned.slice(cur.index, nextIdx);
+
+      // 2a. Array literal sum vs .reduce(...) assertion contradiction (e.g. [4000,2500,2000,1200,800] vs 10000)
+      const arrayAssertRe = /\bassert\.deep(?:Strict)?Equal\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)(?:\.map\((?:[^()]|\([^()]*\))*\))?\s*,\s*\[\s*([0-9.,\s-]+)\s*\]/g;
+      for (const am of body.matchAll(arrayAssertRe)) {
+        const varName = am[1];
+        const rawNums = am[2];
+        if (!varName || !rawNums) continue;
+        const nums = rawNums.split(',').map((s) => Number(s.trim()));
+        if (nums.length < 2 || nums.some((n) => !Number.isFinite(n))) continue;
+        const sumRe = new RegExp(`\\bassert\\.(?:strict)?[Ee]qual\\s*\\(\\s*${escapeRegExp(varName)}\\.reduce\\([\\s\\S]{0,160}?\\)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*[,)]`);
+        const sm = body.match(sumRe);
+        if (!sm?.[1]) continue;
+        const expectedSum = Number(sm[1]);
+        const actualSum = nums.reduce((a, b) => a + b, 0);
+        if (Number.isFinite(expectedSum) && Math.abs(actualSum - expectedSum) > 1e-9) {
+          errors.push(
+            `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 存在算术自相矛盾：断言数组 [${nums.join(', ')}] 之和为 ${actualSum}，却同时断言 reduce 总和等于 ${expectedSum}，任何实现都无法同时满足，请修正测试数值`
+          );
+        }
+      }
+
+      // 2b. Consumed one-shot failFirst* mock reused in subsequent state-machine error assertion
+      const oneShotRe = /\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s+)?[^\n;]*\{[^}]*\bfailFirst[A-Za-z0-9_]*\s*:\s*true\b/g;
+      for (const om of body.matchAll(oneShotRe)) {
+        const varName = om[1];
+        if (!varName) continue;
+        const rejectMatch = new RegExp(`\\bassert\\.rejects\\s*\\(\\s*${escapeRegExp(varName)}\\.`).exec(body);
+        if (!rejectMatch) continue;
+        const afterReject = body.slice(rejectMatch.index + rejectMatch[0].length);
+        const reused = new RegExp(`(?:\\{\\s*[^}]*:\\s*|[(,]\\s*)${escapeRegExp(varName)}\\b`).test(afterReject);
+        const assertsErrorPhase = /['"]error['"]/.test(afterReject);
+        if (reused && assertsErrorPhase) {
+          errors.push(
+            `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 复用了已被前序 assert.rejects 消费的一次性失败 Mock "${varName}"（failFirst*: true），后续状态机 error 断言必然死锁；请为状态机失败分支单独新建 Mock 实例`
+          );
+        }
+      }
+
       const touchesMetaArtifact = body.includes('.pipeline/03-tasks.json') || body.includes('tests/acceptance.test');
       if (!touchesMetaArtifact || RUNTIME_IMPORT_RE.test(body)) continue;
       try {

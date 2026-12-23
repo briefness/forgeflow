@@ -177,8 +177,13 @@ export class ForgeFlowDB {
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864;');
     this.db.exec(DDL_SQL);
+    if (dbPath !== ':memory:' && process.platform !== 'win32') {
+      for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(f)) fs.chmodSync(f, 0o600); } catch { /* ignore */ }
+      }
+    }
     const colCache = new Map<string, Set<string>>();
     for (const [table, col, def] of MIGRATIONS) {
       let cols = colCache.get(table);
@@ -219,6 +224,20 @@ export class ForgeFlowDB {
   }
 
   close = () => this.db.close();
+
+  pruneOldAuditEvents(maxRows = 20_000, maxAgeDays = 90): number {
+    let removed = 0;
+    const cutoff = new Date(Date.now() - Math.max(1, maxAgeDays) * 86_400_000).toISOString();
+    removed += Number(this.db.prepare('DELETE FROM audit_events WHERE created_at < ?').run(cutoff).changes);
+    const total = Number((this.db.prepare('SELECT COUNT(*) AS cnt FROM audit_events').get() as { cnt?: number })?.cnt ?? 0);
+    if (total > maxRows) {
+      const excess = total - maxRows;
+      removed += Number(this.db.prepare(
+        'DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events ORDER BY created_at ASC LIMIT ?)'
+      ).run(excess).changes);
+    }
+    return removed;
+  }
 
   // ---- Users & Sessions ----
   countUsers = () => Number((this.db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt?: number })?.cnt ?? 0);

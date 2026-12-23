@@ -39,11 +39,12 @@ export interface MetaPayload {
     interactionPatterns?: readonly InteractionDesignEntry[];
   };
   frameworkCatalog?: {
-    frontend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string }[];
-    backend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string }[];
-    database: { id: string; name: string; shortName: string; tagline: string }[];
-    uiLibraries?: { id: string; name: string; shortName: string; tagline: string; bestFor: string; usesBuiltinUiKit: boolean }[];
-    cssLibraries?: { id: string; name: string; shortName: string; githubRepo: string; tagline: string; bestFor: string; requiresBuild: boolean }[];
+    frontend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string; securityTier?: 'S' | 'A' | 'B'; performanceTier?: 'S' | 'A' | 'B'; caution?: string }[];
+    backend: { id: string; name: string; shortName: string; tagline: string; bestFor: string; moduleLayout: string; securityTier?: 'S' | 'A' | 'B'; performanceTier?: 'S' | 'A' | 'B'; caution?: string }[];
+    database: { id: string; name: string; shortName: string; tagline: string; securityTier?: 'S' | 'A' | 'B'; performanceTier?: 'S' | 'A' | 'B' }[];
+    uiLibraries?: { id: string; name: string; shortName: string; tagline: string; bestFor: string; usesBuiltinUiKit: boolean; securityTier?: 'S' | 'A' | 'B'; performanceTier?: 'S' | 'A' | 'B' }[];
+    cssLibraries?: { id: string; name: string; shortName: string; githubRepo: string; tagline: string; bestFor: string; requiresBuild: boolean; securityTier?: 'S' | 'A' | 'B'; performanceTier?: 'S' | 'A' | 'B' }[];
+    architecturePatterns?: { id: string; name: string; shortName: string; tagline: string; securityTier: 'S' | 'A' | 'B'; performanceTier: 'S' | 'A' | 'B'; coreInvariants: string }[];
   };
   queue: QueueStatus;
   teamAuthActive: boolean;

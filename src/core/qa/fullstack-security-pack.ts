@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import type { TerminalFormFactor } from '../profiles/terminal-standards.js';
 import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
 import type { TargetType } from '../types.js';
 import { runAntiReverseAndTamperPack } from './anti-tamper-pack.js';
+import { runAstSecurityAudit, runSupplyChainScaAudit } from './ast-and-sca-audit.js';
 import { runDataTierSecurityPack } from './data-tier-security-pack.js';
+import { collectWorkspaceSqlText } from './sql-discovery.js';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'data', '.pipeline', 'tests', 'test', '__tests__', 'coverage']);
 const FE_EXTS = new Set(['.html', '.vue', '.tsx', '.jsx', '.js', '.mjs', '.cjs', '.ts']);
@@ -96,22 +99,29 @@ function hasCorsWildcardWithCreds(content: string): boolean {
 export async function runFullStackSecurityPack(
   ws: string,
   app: BootedTargetApp | null,
-  opts: { targetType: TargetType; isStaticMockOnly?: boolean; isBrownfield?: boolean }
+  opts: { targetType: TargetType; terminalFormFactor?: TerminalFormFactor; isStaticMockOnly?: boolean; isBrownfield?: boolean }
 ): Promise<VerificationCheckItem[]> {
+  const formFactor: TerminalFormFactor = opts.terminalFormFactor ?? (opts.targetType === 'mobile' ? 'mobile-cross' : opts.targetType === 'api' ? 'api' : 'web');
   const feFiles = collectFrontendFiles(ws);
   const beFiles = collectBackendFiles(ws);
   const beAll = beFiles.map((f) => f.content).join('\n');
   const checks: VerificationCheckItem[] = [];
 
-  // 1. Frontend Defense Layer
+  // 1. Frontend Defense Layer (strictly platform-targeted)
   checks.push(await mkCheck('SEC_FRONTEND_DEFENSE', '前端安全防线（CSP / 防点击劫持 / 防 Tabnabbing / 零敏感存储）', async () => {
+    if (formFactor === 'api') {
+      return { passed: true, detail: '纯 API 服务，跳过浏览器前端安全项' };
+    }
+    const isBrowserForm = formFactor === 'web' || formFactor === 'desktop';
     const issues: string[] = [];
     for (const f of feFiles) {
-      if (hasUnsafeTargetBlank(f.content)) issues.push(`${f.rel}: 存在 target="_blank" 未配置 rel="noopener noreferrer"（Tabnabbing 钓鱼风险）`);
+      if (formFactor !== 'miniprogram' && hasUnsafeTargetBlank(f.content)) {
+        issues.push(`${f.rel}: 存在 target="_blank" 未配置 rel="noopener noreferrer"（Tabnabbing 钓鱼风险）`);
+      }
       if (/\b(?:localStorage|sessionStorage)\.setItem\s*\(\s*['"][^'"]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|cvv|pay[_-]?password|card[_-]?number)[^'"]*['"]/i.test(f.content)) {
         issues.push(`${f.rel}: 禁止将私钥/助记词/CVV/支付密码写入 localStorage 或 sessionStorage`);
       }
-      if (/\blocation\.(?:href|replace|assign)\s*(?:=|\()\s*(?:new\s+URLSearchParams|req\.query|params\.get)/i.test(f.content) && !/startsWith\s*\(\s*['"]\/['"]\s*\)/.test(f.content)) {
+      if (isBrowserForm && /\blocation\.(?:href|replace|assign)\s*(?:=|\()\s*(?:new\s+URLSearchParams|req\.query|params\.get)/i.test(f.content) && !/startsWith\s*\(\s*['"]\/['"]\s*\)/.test(f.content)) {
         issues.push(`${f.rel}: 存在未校验同源路径的开放重定向 (Open Redirect)`);
       }
     }
@@ -123,7 +133,7 @@ export async function runFullStackSecurityPack(
         }
       }
     }
-    if (app && opts.targetType === 'web') {
+    if (app && isBrowserForm) {
       const res = await fetch(`${app.baseUrl}/`, { signal: AbortSignal.timeout(5000) });
       const xfo = (res.headers.get('x-frame-options') ?? '').toUpperCase();
       const csp = res.headers.get('content-security-policy') ?? '';
@@ -134,7 +144,10 @@ export async function runFullStackSecurityPack(
         issues.push(`CSP 策略存在高危宽松配置 (${csp.slice(0, 120)})`);
       }
     }
-    return issues.length ? { passed: false, detail: issues.slice(0, 5).join('；') } : { passed: true, detail: '前端 CSP/防点击劫持/防 Tabnabbing/防开放重定向与零敏感存储校验通过' };
+    const label = formFactor === 'miniprogram'
+      ? '小程序前端敏感存储与 SourceMap 密钥防泄露校验通过（已按端跳过 Web-only HTTP CSP/Tabnabbing）'
+      : '前端 CSP/防点击劫持/防 Tabnabbing/防开放重定向与零敏感存储校验通过';
+    return issues.length ? { passed: false, detail: issues.slice(0, 5).join('；') } : { passed: true, detail: label };
   }));
 
   // 2. Backend & Cryptography Layer
@@ -250,7 +263,7 @@ export async function runFullStackSecurityPack(
       if (!/journal_mode\s*=\s*WAL/i.test(beAll) || !/busy_timeout/i.test(beAll)) {
         issues.push('SQLite 未完整启用 journal_mode=WAL 与 busy_timeout 并发安全参数');
       }
-      const sqlDocs = walkFiles(path.join(ws, 'migrations'), new Set(['.sql'])).map(readSafe).join('\n');
+      const sqlDocs = collectWorkspaceSqlText(ws);
       if (/\bREFERENCES\b/i.test(sqlDocs) && !/foreign_keys\s*=\s*ON/i.test(beAll)) {
         issues.push('SQL Schema 声明了外键约束 (REFERENCES)，但 SQLite 未开启 PRAGMA foreign_keys = ON');
       }
@@ -265,6 +278,8 @@ export async function runFullStackSecurityPack(
 
   checks.push(...(await runAntiReverseAndTamperPack(ws, app, opts)));
   checks.push(...(await runDataTierSecurityPack(ws, app, opts)));
+  checks.push(runAstSecurityAudit(ws));
+  checks.push(runSupplyChainScaAudit(ws, { isBrownfield: opts.isBrownfield }));
 
   return checks;
 }

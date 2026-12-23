@@ -1,4 +1,6 @@
 import { buildDataTierSecurityModule } from './data-security-template.js';
+import { resolveFrameworkPlan } from './framework-catalog.js';
+import { buildHardwareCryptoServerModule } from './hardware-crypto-template.js';
 import {
   buildBoundedCacheModule,
   buildHealthcheckScript,
@@ -33,7 +35,11 @@ export const apiServiceProfile: StackProfile = {
     healthcheck: 'node scripts/healthcheck.mjs',
   },
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
+    const fwPlan = resolveFrameworkPlan({ requirement: ctx.requirement, targetType: 'api', preferences: ctx.stackPreferences });
     return writeScaffoldFiles(workspacePath, {
+      ...(fwPlan.hardwareCrypto.tier !== 'standard'
+        ? { 'src/hardware-crypto.mjs': buildHardwareCryptoServerModule(fwPlan.hardwareCrypto) }
+        : {}),
       'AGENTS.md': buildProjectAgentsCharter(ctx, 'api'),
       'package.json': `${JSON.stringify({
         name: ctx.slug, version: '0.1.0', private: true, type: 'module',
@@ -124,8 +130,6 @@ export function createApiService(dbPath) {
     }
     if (req.method === 'POST' && url.pathname === '/api/jobs') {
       const idemKey = req.headers['idempotency-key'];
-      const replay = idempotency.getReplay(idemKey);
-      if (replay) return sendJson(res, replay.status, replay.body, { 'x-idempotent-replay': '1' });
       const chunks = []; let total = 0, aborted = false;
       req.on('data', (c) => {
         if (aborted) return;
@@ -140,8 +144,10 @@ export function createApiService(dbPath) {
         if (!bodyChk.ok) return sendJson(res, bodyChk.status, { code: bodyChk.code, error: bodyChk.error });
         try {
           const parsed = parseAndSanitizeJsonBody(rawBuf.toString('utf8') || '{}');
+          const replay = idempotency.getReplay(idemKey, parsed);
+          if (replay) return sendJson(res, replay.status, replay.body, replay.conflict ? {} : { 'x-idempotent-replay': '1' });
           const body = { job: createJob(db, parsed.name, parsed.payload) };
-          idempotency.recordOutcome(idemKey, 201, body);
+          idempotency.recordOutcome(idemKey, 201, body, parsed);
           sendJson(res, 201, body);
         } catch (err) { sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' }); }
       });

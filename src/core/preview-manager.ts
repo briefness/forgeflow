@@ -12,7 +12,39 @@ interface PreviewEntry { info: LivePreviewInfo; app: BootedTargetApp; accessKey:
 
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 const MAX_PREVIEW_HTML_BYTES = 2 * 1024 * 1024;
-const PREVIEW_CSP = "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+const MAX_PREVIEW_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+const PREVIEW_UPSTREAM_TIMEOUT_MS = 30_000;
+function normalizeOrigin(raw?: string): string | null {
+  const candidate = (raw ?? '').trim();
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePreviewPublicUrl(runId: string): string {
+  const encoded = encodeURIComponent(runId);
+  const separateOrigin = normalizeOrigin(process.env.FORGEFLOW_PREVIEW_ORIGIN);
+  return separateOrigin ? `${separateOrigin}/preview/${encoded}/` : `/preview/${encoded}/`;
+}
+
+export function buildPreviewCsp(): string {
+  const allowRaw = process.env.FORGEFLOW_PREVIEW_CONNECT_ALLOWLIST?.trim() || '';
+  const extraOrigins: string[] = [];
+  if (allowRaw) {
+    for (const part of allowRaw.split(',')) {
+      const origin = normalizeOrigin(part);
+      if (origin) extraOrigins.push(origin);
+    }
+  }
+  const connectSrc = extraOrigins.length ? `'self' ${[...new Set(extraOrigins)].join(' ')}` : "'self'";
+  const appOrigin = normalizeOrigin(process.env.FORGEFLOW_APP_ORIGIN);
+  const frameAncestors = appOrigin ? `'self' ${appOrigin}` : "'self'";
+  return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+}
 const STRIPPED_HEADERS = new Set(['set-cookie', 'content-security-policy', 'cross-origin-resource-policy', 'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'x-frame-options']);
 
 export class LivePreviewManager {
@@ -41,7 +73,7 @@ export class LivePreviewManager {
     }
     if (!app) throw new Error('当前项目无法启动实时预览服务（未找到可运行入口或自定义启动命令未就绪）');
     const now = Date.now();
-    const info: LivePreviewInfo = { runId: params.runId, active: true, previewUrl: `/preview/${encodeURIComponent(params.runId)}/`, port: app.port, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.ttlMs).toISOString(), terminalFormFactor: formFactor };
+    const info: LivePreviewInfo = { runId: params.runId, active: true, previewUrl: resolvePreviewPublicUrl(params.runId), port: app.port, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.ttlMs).toISOString(), terminalFormFactor: formFactor };
     const expireTimer = setTimeout(() => { void this.stopPreview(params.runId); }, this.ttlMs);
     expireTimer.unref();
     this.explicitlyStopped.delete(params.runId);
@@ -90,6 +122,15 @@ export class LivePreviewManager {
     }
 
     this.refreshExpiry(runId, entry);
+    const declaredLen = Number(req.headers['content-length'] ?? 0);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_PREVIEW_PROXY_BODY_BYTES) {
+      res.writeHead(413, {
+        'content-type': 'text/plain; charset=utf-8',
+        'access-control-allow-origin': allowOrigin,
+      });
+      res.end('预览代理请求体超出 2 MiB 安全上限');
+      return;
+    }
     const prefix = `/preview/${encodeURIComponent(runId)}`;
     const fwd: http.OutgoingHttpHeaders = { ...req.headers, host: `127.0.0.1:${entry.app.port}`, 'accept-encoding': 'identity' };
     for (const k of ['cookie', 'authorization', 'x-ff-preview-key', 'if-none-match', 'if-modified-since']) delete fwd[k];
@@ -99,6 +140,7 @@ export class LivePreviewManager {
       fwd.authorization = Array.isArray(appAuth) ? appAuth[0] : appAuth;
     }
 
+    const previewCsp = buildPreviewCsp();
     const copyHeaders = (src: http.IncomingHttpHeaders, stripLength: boolean) => {
       const out: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(src)) {
@@ -107,7 +149,7 @@ export class LivePreviewManager {
       }
       out['x-content-type-options'] = 'nosniff';
       out['referrer-policy'] = 'same-origin';
-      out['content-security-policy'] = PREVIEW_CSP;
+      out['content-security-policy'] = previewCsp;
       return out;
     };
 
@@ -187,11 +229,41 @@ export class LivePreviewManager {
       });
     });
 
-    up.on('error', (err) => {
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(`预览服务转发失败：${err.message}`);
+    let timedOut = false;
+    up.setTimeout(PREVIEW_UPSTREAM_TIMEOUT_MS, () => {
+      timedOut = true;
+      up.destroy(new Error('PREVIEW_UPSTREAM_TIMEOUT'));
     });
-    req.pipe(up);
+    up.on('error', (err) => {
+      if (!res.headersSent) {
+        res.writeHead(timedOut ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(timedOut ? '预览上游响应超时' : `预览服务转发失败：${err.message}`);
+      }
+    });
+
+    let reqBytes = 0;
+    let bodyOverflow = false;
+    req.on('aborted', () => { if (!up.destroyed) up.destroy(); });
+    req.on('data', (chunk: Buffer) => {
+      if (bodyOverflow) return;
+      reqBytes += chunk.length;
+      if (reqBytes > MAX_PREVIEW_PROXY_BODY_BYTES) {
+        bodyOverflow = true;
+        up.destroy();
+        if (!res.headersSent) {
+          res.writeHead(413, {
+            'content-type': 'text/plain; charset=utf-8',
+            'access-control-allow-origin': allowOrigin,
+          });
+          res.end('预览代理请求体超出 2 MiB 安全上限');
+        }
+        req.resume();
+        return;
+      }
+      if (!up.write(chunk)) req.pause();
+    });
+    up.on('drain', () => { if (!bodyOverflow) req.resume(); });
+    req.on('end', () => { if (!bodyOverflow && !up.destroyed) up.end(); });
   }
 
   private refreshExpiry(runId: string, entry: PreviewEntry): void {

@@ -16,6 +16,7 @@ import type { StackPreferences } from './profiles/framework-catalog.js';
 import type { TerminalFormFactor } from './profiles/terminal-standards.js';
 import { runFinancialLedgerPack, runRbacIdorPack } from './qa/domain-risk-packs.js';
 import { runFullStackSecurityPack } from './qa/fullstack-security-pack.js';
+import { auditSqliteQueryPlans } from './qa/sqlite-query-plan-audit.js';
 import { evaluateRealEnvVerificationScores } from './qa/real-env-scoring.js';
 import { runAdaptiveStressSuite, type ExtendedPerformanceMetrics } from './qa/stress-profiler.js';
 import {
@@ -113,7 +114,8 @@ async function bootDockerServer(p: {
   const close = async () => { await execFileAsync('docker', ['rm', '-f', name], { timeout: 8000 }).catch(() => {}); };
   try {
     await execFileAsync('docker', [
-      'run', '-d', '--rm', '--name', name, '--cap-drop=ALL', '--security-opt=no-new-privileges',
+      'run', '-d', '--rm', '--name', name, '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=128m',
+      '--cap-drop=ALL', '--security-opt=no-new-privileges',
       '--memory=512m', '--cpus=1', '--pids-limit=128', '-p', `127.0.0.1:${port}:${port}`,
       '-v', `${resolveDockerMountPath(p.workspacePath)}:/workspace`, '-w', '/workspace',
       '-e', 'HOME=/tmp', '-e', `PORT=${port}`, '-e', 'HOST=0.0.0.0', '-e', 'NODE_ENV=test',
@@ -285,7 +287,7 @@ export async function runRuntimeVerification(
           pushCheck({ dimension: 'ui_contract', id: 'BOOT_SERVER_SKIPPED', title: '存量仓库 HTTP 探针（未配置启动命令）', passed: true, durationMs: 0, detail: d });
         }
         emit('↳ 执行全栈四层静态安全基线（前端 · 后端与密码学 · 中间件容器 · 数据库）');
-        pushChecks(await runFullStackSecurityPack(workspacePath, null, { targetType, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
+        pushChecks(await runFullStackSecurityPack(workspacePath, null, { targetType, terminalFormFactor: plan.terminalFormFactor, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
         if (plan.activePackIds.includes('domain-financial-ledger')) pushChecks(await runFinancialLedgerPack(workspacePath, null));
         if (plan.activePackIds.includes('domain-rbac-idor')) pushChecks(await runRbacIdorPack(workspacePath, null));
         if (!checks.some((c) => c.dimension === 'security_dast')) pushCheck({ dimension: 'security_dast', id: 'DAST_SKIPPED_NO_SERVER', title: '动态 DAST 渗透（无运行中 HTTP 服务）', passed: true, durationMs: 0, detail: d });
@@ -351,7 +353,7 @@ export async function runRuntimeVerification(
       }
 
       emit('↳ 执行全栈四层纵深安全基线（前端防篡改 · 后端密码学与防堆栈泄露 · 中间件容器隔离 · 数据库完整性）');
-      pushChecks(await runFullStackSecurityPack(workspacePath, app, { targetType, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
+      pushChecks(await runFullStackSecurityPack(workspacePath, app, { targetType, terminalFormFactor: plan.terminalFormFactor, isStaticMockOnly: plan.isStaticMockOnly, isBrownfield: options?.isBrownfield }));
 
       if (plan.activePackIds.includes('domain-financial-ledger')) {
         emit('↳ 执行金融级核心资金攻防专项（零浮点与DB约束 · 负数盗币/NaN/篡改价格拦截 · 20路防双花试算平衡 · 幂等防重 · 伪造回调拦截 · no-store防缓存）');
@@ -420,6 +422,9 @@ export async function runRuntimeVerification(
       const stressRes = await runAdaptiveStressSuite(app, { tier: plan.stressTier, isStaticMockOnly: plan.isStaticMockOnly, p95LimitMs: p95Limit, childPid: app.childPid });
       perfMetrics = stressRes.metrics;
       pushChecks(stressRes.checks);
+      if (!plan.isStaticMockOnly && !options?.isBrownfield) {
+        pushCheck(auditSqliteQueryPlans(workspacePath));
+      }
 
       // ---- [3/3] USER EXPERIENCE & TERMINAL CONTRACT (Weight 20%) ----
       emit('── [3/3 用户体验与终端契约] 启动目标端专属验收与真实交互校验 ──');
@@ -461,7 +466,8 @@ export async function runRuntimeVerification(
       }
 
       if (!plan.activePackIds.includes('terminal-api')) {
-        const sr = await runAcceptanceScenarios(workspacePath, app.baseUrl, { terminalFormFactor: plan.terminalFormFactor });
+        const isPureMobileOrMp = !plan.activePackIds.includes('terminal-web') && !plan.activePackIds.includes('terminal-desktop') && (plan.activePackIds.includes('terminal-mobile-app') || plan.activePackIds.includes('terminal-miniprogram'));
+        const sr = await runAcceptanceScenarios(workspacePath, app.baseUrl, { terminalFormFactor: plan.terminalFormFactor, apiOnly: isPureMobileOrMp });
         pushChecks(sr.checks); scenarioResults.push(...sr.results);
       }
 

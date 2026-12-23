@@ -55,7 +55,7 @@ describe('Advanced Virtual Real-Device Upgrade (WXML Dual-Thread, RN-Web TSX, In
       tokens: { primaryColor: '#07c160', bgColor: '#0f172a', surfaceColor: '#1e293b', textColor: '#f8fafc', mutedColor: '#94a3b8' },
     });
     expect(html).toContain('data-ff-compiler="wxml-dual-thread"');
-    expect(html).toContain('calc(24 * 100vw / 750)');
+    expect(html).toContain('calc(24 * min(100vw, 390px) / 750)');
     expect(html).not.toContain('innerHTML');
     expect(html).not.toContain('new Function');
 

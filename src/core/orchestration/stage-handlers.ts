@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ACCEPTANCE_SCENARIOS_FILE } from '../acceptance-runner.js';
+import { ACCEPTANCE_SCENARIOS_FILE, validateAcceptanceScenariosFile } from '../acceptance-runner.js';
 import { extractLiveWebsiteStyleDna, findFirstPublicHttpsReferenceUrl } from '../aesthetic-intelligence.js';
 import {
   computeAdaptiveBlastRadiusLimits,
@@ -18,7 +18,7 @@ import {
 } from '../anti-loop.js';
 import { captureBrownfieldBaseline, hasExistingCodebase, loadBrownfieldBaseline } from '../brownfield.js';
 import { buildCodeReviewReport, isBlockingReviewFinding, type CodeReviewReport } from '../code-reviewer.js';
-import { executeDeployAdapter } from '../deploy-adapter.js';
+import { executeDeployAdapter, verifyDeployedUrlHealth } from '../deploy-adapter.js';
 import {
   DESIGN_PROTOTYPE_REL,
   attachVisualDnaToDesignSpec,
@@ -34,6 +34,7 @@ import {
   commitAllAsync,
   computeTestLock,
   createReleaseTagAsync,
+  deleteReleaseTagAsync,
   getWorkingDiffAsync,
   listReleaseTagsAsync,
   pushBranchAndCreatePr,
@@ -49,14 +50,19 @@ import { evaluateWorkspaceQuality, formatQualityGateFailure, type QualityScoreca
 import { evaluateFreezeWindow } from '../release-policy.js';
 import { runRuntimeVerification, type RuntimeVerificationReport } from '../runtime-verifier.js';
 import { loadProjectEnv, redactSecrets, scanWorkspaceSecurity } from '../security.js';
+import { checkStackToolchainPreflight } from '../sandbox.js';
 import { saveVisualBaselines } from '../shadow-replay.js';
 import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, StageId } from '../types.js';
 import { captureAndCritiqueDesignPrototype, extractDesignVisualDnaWithVlm } from '../visual-qa.js';
 import { runVerificationGates, trimGateExcerpt } from './stage-s4-heal.js';
+import { MAX_QA_ARBITRATION_ROUNDS, tryIndependentQaTestArbitration } from './qa-arbitration.js';
 import {
   inspectMissingStageDeliverables,
+  inspectPreLockTestContracts,
   inspectReadonlyKitTestDeadlocks,
   inspectSelfContradictoryTestDeadlocks,
+  inspectStageContractQuality,
+  listMaestroFlowFiles,
   stripFailingReadonlyKitAssertions,
 } from './stage-contracts.js';
 import { discoverWorkspaceTestFiles } from './task-slices.js';
@@ -79,6 +85,19 @@ export async function runS1PrdStack(
   host.db.updateProject(project.id, { resolvedProfileId: selected.id });
   host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `▶ 任务目标：解析业务需求与匹配技术栈架构\n  ↳ ${reason}\n`, ws);
   host.recordAudit(run, 'profile_selected', stageId, 'product-analyst', reason, { profileId: selected.id, targetType: selected.targetType });
+  const s1Plan = resolveFrameworkPlan({ requirement: project.requirement, targetType: selected.targetType, preferences: project.stackPreferences ?? null });
+  const preflight = checkStackToolchainPreflight({
+    workspacePath: ws,
+    sandboxMode: project.sandboxMode,
+    backendFramework: s1Plan.backend.id,
+    frontendFramework: s1Plan.frontend.id,
+    database: s1Plan.database.id,
+  });
+  if (!preflight.ok) {
+    const missingSummary = preflight.missing.map((m) => `${m.tool}（${m.installHint}）`).join('；');
+    host.appendLiveLog(run, stageId, 'system:pipeline', 'stderr', `⚠ 环境工具链预检提醒：当前选型缺少本地/沙箱依赖 ${missingSummary}\n`, ws);
+    host.recordAudit(run, 'toolchain_preflight_warning', stageId, 'sandbox-preflight', `所选技术栈缺少执行工具链：${missingSummary}`, { missing: preflight.missing, sandboxMode: project.sandboxMode });
+  }
   const res = await host.invokeRunner(project, run, {
     role: 'product-analyst', stageId, projectName: project.name, slug: project.slug,
     requirement: project.requirement, profile: selected, workspacePath: ws, humanFeedback, signal,
@@ -93,6 +112,18 @@ export async function runS1PrdStack(
     })).filesWritten);
   }
   host.assertRequiredFiles(ws, ['.pipeline/01-prd.md'], { runnerId: project.runnerId, rawOutput: res.rawOutput });
+  const s1Issues = inspectStageContractQuality({
+    stageId, workspacePath: ws, requirement: project.requirement, targetType: selected.targetType,
+    stackPreferences: project.stackPreferences ?? null, isBrownfield: baseline.isBrownfield,
+  });
+  if (s1Issues.length > 0 && host.runners.get(project.runnerId).info.kind !== 'builtin' && !signal.aborted) {
+    host.recordAudit(run, 's1_contract_quality_heal', stageId, 'product-analyst', `S1 PRD 结构化契约校验发现缺项，自动触发 1 轮补齐：${s1Issues.join('；')}`, { issues: s1Issues });
+    res.filesWritten.push(...(await host.invokeRunner(project, run, {
+      role: 'product-analyst', stageId, projectName: project.name, slug: project.slug,
+      requirement: project.requirement, profile: selected, workspacePath: ws, signal,
+      humanFeedback: `Contract quality check failed on .pipeline/01-prd.md. Update it immediately to fix:\n- ${s1Issues.join('\n- ')}`,
+    })).filesWritten);
+  }
   return { summary: res.summary, artifacts: res.filesWritten };
 }
 
@@ -209,6 +240,17 @@ export async function runS2ArchDesign(
     })).filesWritten);
   }
   host.assertRequiredFiles(ws, ['.pipeline/02-spec.md'], { runnerId: project.runnerId, rawOutput: res.rawOutput });
+  const s2Issues = inspectStageContractQuality({
+    stageId, workspacePath: ws, requirement: project.requirement, targetType: profile.targetType,
+    stackPreferences: project.stackPreferences ?? null, isBrownfield,
+  });
+  if (s2Issues.length > 0 && isGenerative && !signal.aborted) {
+    host.recordAudit(run, 's2_contract_quality_heal', stageId, 'solution-architect', `S2 架构规格契约校验发现缺项，自动触发 1 轮补齐：${s2Issues.join('；')}`, { issues: s2Issues });
+    res.filesWritten.push(...(await host.invokeRunner(project, run, {
+      ...baseCtx, role: 'solution-architect',
+      humanFeedback: `Contract quality check failed on .pipeline/02-spec.md. Update it immediately to fix:\n- ${s2Issues.join('\n- ')}`,
+    })).filesWritten);
+  }
 
   host.recordAudit(run, 'design_spec_prepared', stageId, 'design-system', designOut.spec.summary, {
     mode: designOut.spec.mode, authoredBy: designOut.spec.authoredBy, topology: designOut.spec.topology, isBrownfield,
@@ -288,34 +330,53 @@ export async function runS3TasksAndTests(
       }
     }
     if (fs.existsSync(path.join(ws, ACCEPTANCE_SCENARIOS_FILE))) set.add(ACCEPTANCE_SCENARIOS_FILE);
+    for (const mf of listMaestroFlowFiles(ws)) set.add(mf);
     return [...set];
   };
 
   let lockedFiles = resolveLockCandidates();
-  const preLockErrors: string[] = [];
-  for (const rel of lockedFiles) {
-    const abs = path.join(ws, rel);
-    if (!fs.existsSync(abs)) {
-      preLockErrors.push(`${rel}: 声明的验收测试文件不存在`);
-      continue;
+  const collectPreLockErrors = (candidates: string[]): string[] => {
+    const errs: string[] = [];
+    for (const rel of candidates) {
+      const abs = path.join(ws, rel);
+      if (!fs.existsSync(abs)) {
+        errs.push(`${rel}: 声明的验收测试文件不存在`);
+        continue;
+      }
+      if (rel.endsWith('.json')) { try { JSON.parse(fs.readFileSync(abs, 'utf8')); } catch (e) { errs.push(`${rel}: JSON 解析失败 (${e instanceof Error ? e.message : String(e)})`); } }
+      else if (/\.(?:m?js|cjs)$/i.test(rel)) {
+        try { execFileSync(process.execPath, ['--check', abs], { stdio: 'pipe', timeout: 10_000 }); }
+        catch (e: unknown) { errs.push(`${rel}: JS 语法校验失败 (${String((e as { stderr?: Buffer | string })?.stderr ?? e).trim().slice(0, 260)})`); }
+      }
     }
-    if (rel.endsWith('.json')) { try { JSON.parse(fs.readFileSync(abs, 'utf8')); } catch (e) { preLockErrors.push(`${rel}: JSON 解析失败 (${e instanceof Error ? e.message : String(e)})`); } }
-    else if (/\.(?:m?js|cjs)$/i.test(rel)) {
-      try { execFileSync(process.execPath, ['--check', abs], { stdio: 'pipe', timeout: 10_000 }); }
-      catch (e: unknown) { preLockErrors.push(`${rel}: JS 语法校验失败 (${String((e as { stderr?: Buffer | string })?.stderr ?? e).trim().slice(0, 260)})`); }
-    }
-  }
-  const existingForSec = lockedFiles.filter((rel) => fs.existsSync(path.join(ws, rel)));
-  const preSec = scanWorkspaceSecurity(ws, { changedFilesOnly: existingForSec });
-  if (!preSec.passed) preLockErrors.push(...preSec.findings.map((f) => `[L1_SECURITY ${f.rule}] ${f.file}: ${f.detail}`));
-  preLockErrors.push(...inspectReadonlyKitTestDeadlocks(ws, existingForSec));
-  preLockErrors.push(...inspectSelfContradictoryTestDeadlocks(ws, existingForSec));
+    const existingForSec = candidates.filter((rel) => fs.existsSync(path.join(ws, rel)));
+    const preSec = scanWorkspaceSecurity(ws, { changedFilesOnly: existingForSec });
+    if (!preSec.passed) errs.push(...preSec.findings.map((f) => `[L1_SECURITY ${f.rule}] ${f.file}: ${f.detail}`));
+    errs.push(...inspectReadonlyKitTestDeadlocks(ws, existingForSec));
+    errs.push(...inspectSelfContradictoryTestDeadlocks(ws, existingForSec));
+    errs.push(...inspectPreLockTestContracts(ws, existingForSec));
+    return errs;
+  };
 
-  const hasSyntaxOrSecErrors = preLockErrors.some((e) => !e.endsWith('声明的验收测试文件不存在'));
-  if (preLockErrors.length && isNonBuiltin && (!didHealMissing || hasSyntaxOrSecErrors) && !signal.aborted) {
-    host.recordAudit(run, 'test_prelock_syntax_heal', stageId, 'qa-engineer', `加锁前检测到验收测试/剧本缺失、语法异常或只读底座白盒断言死锁，自动触发 1 轮修复后再加锁：${preLockErrors.join('；')}`, { errors: preLockErrors });
-    res.filesWritten.push(...(await host.invokeRunner(project, run, { ...baseCtx, humanFeedback: `Pre-lock check failed on your generated test/scenario files — fix these missing/syntax/JSON/read-only-kit errors cleanly before locking:\n${preLockErrors.join('\n')}` })).filesWritten);
-    lockedFiles = resolveLockCandidates().filter((rel) => fs.existsSync(path.join(ws, rel)));
+  let preLockErrors = collectPreLockErrors(lockedFiles);
+  const maxPreLockRounds = isNonBuiltin && !signal.aborted ? 2 : 0;
+  for (let round = 1; round <= maxPreLockRounds && preLockErrors.length > 0; round++) {
+    const hasSyntaxOrSecErrors = preLockErrors.some((e) => !e.endsWith('声明的验收测试文件不存在'));
+    if (round === 1 && didHealMissing && !hasSyntaxOrSecErrors) break;
+    host.recordAudit(run, 'test_prelock_syntax_heal', stageId, 'qa-engineer', `加锁前检测到验收测试/剧本缺失、语法异常或契约缺陷（第 ${round}/${maxPreLockRounds} 轮），自动触发修复并复验：${preLockErrors.join('；')}`, { round, errors: preLockErrors });
+    res.filesWritten.push(...(await host.invokeRunner(project, run, { ...baseCtx, humanFeedback: `Pre-lock check failed (round ${round}/${maxPreLockRounds}) on your generated test/scenario files — fix EVERY error below cleanly before locking:\n${preLockErrors.join('\n')}` })).filesWritten);
+    lockedFiles = resolveLockCandidates();
+    preLockErrors = collectPreLockErrors(lockedFiles);
+  }
+  lockedFiles = lockedFiles.filter((rel) => fs.existsSync(path.join(ws, rel)));
+
+  const remainingScenarioErrors = preLockErrors.filter((e) => e.includes('ACCEPTANCE_SCENARIO_SCHEMA_ERROR'));
+  if (remainingScenarioErrors.length > 0 && isNonBuiltin) {
+    const msg = `S3 验收剧本在 2 轮自动修复后仍存在格式/占位符缺陷，已拒绝加锁防止流入 S4/S5 引发假性熔断：${remainingScenarioErrors.slice(0, 6).join('；')}`;
+    host.appendLiveLog(run, stageId, 'system:pipeline', 'stderr', `⛔ ${msg}\n`, ws);
+    host.recordAudit(run, 's3_scenario_contract_blocked', stageId, 'guardrail', msg, { errors: remainingScenarioErrors });
+    host.pauseAtGate(run, stageId, 'GATE_LOOP_GUARD', 'S3 验收剧本契约校验未通过（锁定前拦截）', msg);
+    return { summary: msg, artifacts: [...scaffoldFiles, ...res.filesWritten], pausedForGate: true };
   }
 
   const prunedKitTests = stripFailingReadonlyKitAssertions(ws, lockedFiles);
@@ -399,6 +460,8 @@ export async function runS5StageVerify(
   guard.hydrateFromPersistedAttempts(persisted, { clearTerminalBlockForHumanOverride: overrides > 0 });
   const lockManifest = fs.existsSync(path.join(ws, '.pipeline/test-lock.json')) ? host.loadTestLock(ws) : null;
   const lockedTestFiles = lockManifest ? Object.keys(lockManifest.files) : [];
+  const isNonBuiltin = host.runners.get(project.runnerId).info.kind !== 'builtin';
+  let s5QaArbitrationRounds = 0, s5EmptyPatchRetries = 0, s5EmptyPatchNudge = false;
 
   const verifyRel = '.pipeline/verification-report.json', qualRel = '.pipeline/quality-report.json', revRel = '.pipeline/code-review.json';
   let verification: RuntimeVerificationReport | null = null, scorecard: QualityScorecard | null = null, codeReview: CodeReviewReport | null = null;
@@ -469,6 +532,15 @@ export async function runS5StageVerify(
       } else {
         const reviewRes = await host.invokeRunner(curProject, curRun, { role: 'code-reviewer', stageId, projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, signal });
         codeReview = buildCodeReviewReport({ workspacePath: ws, reviewerName: `adversarial-reviewer(${curProject.runnerId})`, aiReviewRaw: reviewRes.rawOutput, changedFilesOnly: liveBf.changedFilesOnly });
+        if (codeReview.aiParseFailed && host.runners.get(curProject.runnerId).info.kind !== 'builtin' && !signal.aborted) {
+          host.recordAudit(curRun, 'code_review_json_retry', stageId, 'code-reviewer', 'AI 审查器首次返回非合法 JSON，已自动触发 1 轮严格 JSON 格式重试', {});
+          const retryRes = await host.invokeRunner(curProject, curRun, {
+            role: 'code-reviewer', stageId, projectName: curProject.name, slug: curProject.slug,
+            requirement: curProject.requirement, profile, workspacePath: ws, signal,
+            humanFeedback: 'Your previous output could not be parsed as valid JSON. Respond STRICTLY with a single JSON object matching { "approved": boolean, "summary": string, "findings": [...] } and no surrounding prose.',
+          });
+          codeReview = buildCodeReviewReport({ workspacePath: ws, reviewerName: `adversarial-reviewer(${curProject.runnerId})`, aiReviewRaw: retryRes.rawOutput, changedFilesOnly: liveBf.changedFilesOnly });
+        }
         logS5(curRun, `${codeReview.approved ? '✓' : '✕'} [独立对抗式审查] ${codeReview.summary}`, codeReview.approved ? 'stdout' : 'stderr');
       }
       prevReviewApproved = codeReview.approved;
@@ -549,6 +621,34 @@ export async function runS5StageVerify(
       );
     }
 
+    // Anti-Loop Guard 2c: Locked acceptance-scenario DSL/placeholder defects cannot be fixed by editing app code in S5
+    const onlyScenarioFailed =
+      scorecard.passed &&
+      codeReview.approved &&
+      failedChecksForGuard.length > 0 &&
+      failedChecksForGuard.every((c) => c.id.startsWith('SCENARIO_')) &&
+      lockedTestFiles.length > 0;
+    if (onlyScenarioFailed) {
+      const failedScenarioIds = new Set(verification.scenarioResults.filter((s) => !s.passed).map((s) => s.id));
+      const scenarioSchemaErrors = validateAcceptanceScenariosFile(ws).filter(
+        (err) => !err.includes(' [') || [...failedScenarioIds].some((id) => err.includes(`[${id} `))
+      );
+      const hasUnresolvedPlaceholder = verification.scenarioResults
+        .filter((s) => !s.passed)
+        .some((s) => s.steps.some((st) => /未解析的模板占位符|\{\{[a-zA-Z0-9_.-]+\}\}/.test(st.error ?? '')));
+      if (scenarioSchemaErrors.length > 0 || hasUnresolvedPlaceholder) {
+        const detail = scenarioSchemaErrors.length > 0
+          ? scenarioSchemaErrors.slice(0, 4).join('；')
+          : trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 320), 260);
+        return pauseS5Circuit(
+          latestRun,
+          'GATE_LOOP_GUARD',
+          '锁定验收剧本存在格式/占位符缺陷（需回退 S3 修正）',
+          `S5 其余门禁均已通过，仅锁定验收剧本自身存在语法或未解析占位符缺陷（S5 无权修改锁定剧本，继续改业务代码无效）。请点击「+ 回退 S3 修正锁定测试」修复剧本：${detail}`
+        );
+      }
+    }
+
     // Anti-Loop Guard 3: Hard S5 cap & global budget cap
     if (s5Attempt >= liveMaxRepairs) {
       return pauseS5Circuit(latestRun, 'GATE_CIRCUIT_BREAKER', `S5 验收自愈达到上限熔断 (${liveMaxRepairs} 轮)`, `已执行 ${liveMaxRepairs} 轮自动修复仍未全部通过，已停止重试转人工审阅：${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 340), 280)}`);
@@ -563,12 +663,16 @@ export async function runS5StageVerify(
     const failureFp = !seeded ? guard.recordInitialFailure('L3_E2E', combinedError) : normalizeErrorFingerprint('L3_E2E', combinedError);
     seeded = true;
     const strategy = selectRepairStrategy(((attemptNo - 1) % 3) + 1);
+    const effectiveInstruction = s5EmptyPatchNudge
+      ? `${strategy.instruction}\n\nIMPORTANT: Your previous turn produced ZERO file edits (empty patch). You MUST call your file-editing tool right now to apply a concrete root-cause fix on disk.`
+      : strategy.instruction;
+    s5EmptyPatchNudge = false;
     logS5(latestRun, `↻ 触发 S5 自愈修复 #${localRound}/${liveMaxRepairs}（${strategy.strategy} · 失败集合 fp=${canonicalFp}）`);
     host.recordAudit(latestRun, 's5_repair_triggered', stageId, 'repair-engineer', `S5 真实验收未通过，自动回流 S4 启动第 ${localRound}/${liveMaxRepairs} 轮现场自愈（累计 #${attemptNo} · fp=${canonicalFp} · ${strategy.strategy}）`, { repairRound: localRound, attemptNo, errorFingerprint: canonicalFp, error: combinedError.slice(0, 600) });
 
     const repairRes = await host.invokeRunner(latestProject, latestRun, {
       role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: latestProject.name, slug: latestProject.slug, requirement: latestProject.requirement, profile, workspacePath: ws, signal,
-      repairContext: { attemptNo, gateLayer: 'L3_E2E', errorFingerprint: failureFp, errorOutput: combinedError, lockedTestFiles, strategyInstruction: strategy.instruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: maxFiles, maxLinesBudget: maxLines },
+      repairContext: { attemptNo, gateLayer: 'L3_E2E', errorFingerprint: failureFp, errorOutput: combinedError, lockedTestFiles, strategyInstruction: effectiveInstruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: maxFiles, maxLinesBudget: maxLines },
     });
     await host.flushRunLogWrites(run.id);
     const postLock = lockManifest ? verifyTestLock(ws, lockManifest) : { valid: true, tamperedFiles: [] as string[] };
@@ -582,6 +686,34 @@ export async function runS5StageVerify(
       return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', '安全熔断：S5 自愈企图篡改锁定测试', `已自动还原：${postLock.tamperedFiles.join(', ')}`);
     }
     if (!diff || diff === '(no working diff captured)') {
+      const staticDeadlocks = lockedTestFiles.length > 0 ? inspectSelfContradictoryTestDeadlocks(ws, lockedTestFiles) : [];
+      const conflictMsg = repairRes.lockedConstraintReason
+        || (repairRes.skippedReadonlyFiles?.length ? `只读内置文件冲突: ${repairRes.skippedReadonlyFiles.join(', ')}` : '')
+        || staticDeadlocks[0]
+        || '';
+      if (conflictMsg && lockManifest && lockedTestFiles.length > 0 && s5QaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS && !signal.aborted) {
+        s5QaArbitrationRounds++;
+        const arb = await tryIndependentQaTestArbitration({
+          host, project: latestProject, run: latestRun, profile, stageId: 'S5_STAGE_VERIFY',
+          lockedTestFiles, lockManifest, conflictSummary: conflictMsg, errorOutput: combinedError,
+          round: s5QaArbitrationRounds, signal,
+        });
+        if (arb.resolved) {
+          reusePreRevert = false;
+          visitedS5States.clear();
+          seenS5Fingerprints.clear();
+          s5Attempt--;
+          continue;
+        }
+      } else if (!conflictMsg && isNonBuiltin && s5EmptyPatchRetries < 1 && !signal.aborted) {
+        s5EmptyPatchRetries++;
+        s5EmptyPatchNudge = true;
+        reusePreRevert = true;
+        s5Attempt--;
+        logS5(latestRun, '↻ S5 检测到非预期空补丁（第 1 次），自动补充定向落盘提示重试 1 轮');
+        continue;
+      }
+
       const rec: RepairAttemptRecord = { id: crypto.randomUUID(), runId: run.id, sliceId: 'S5_VERIFY', attemptNo, gateLayer: 'L3_E2E', testLockValid: true, errorFingerprint: canonicalFp, loopVerdict: 'stop_no_op', errorSummary: redactSecrets(combinedError).slice(0, 1200), rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary), gitDiff: '(no working diff captured)', passed: false, createdAt: new Date().toISOString() };
       host.db.insertRepairAttempt(rec); host.emitStream('repair_recorded', project.id, run.id, { repair: rec });
       if (repairRes.lockedConstraintReason) {
@@ -699,7 +831,8 @@ export async function runS6DeployVerify(
   host.recordAudit(run, 'release_tagged', stageId, 'release-verifier', `生产验证通过，已创建可回滚 Release Tag: ${tagName}`, { tagName });
 
   const deployProject = host.db.getProject(project.id) ?? liveProject;
-  if (deployProject.repoUrl) {
+  const pushRemoteIfConfigured = async () => {
+    if (!deployProject.repoUrl) return;
     if (deployProject.gitDeliveryMode === 'pull-request') {
       const projEnv = loadProjectEnv(ws);
       const pr = await pushBranchAndCreatePr({
@@ -715,12 +848,56 @@ export async function runS6DeployVerify(
       host.appendLiveLog(run, stageId, 'system:pipeline', 'stdout', `🚀 ${pushed.detail}\n`, ws);
       host.recordAudit(run, pushed.pushed ? 'release_pushed' : 'release_push_skipped', stageId, 'git-remote', pushed.detail, { tagName, pushed: pushed.pushed });
     }
+  };
+
+  // ssh-docker pulls from git remote on the target host, so push before invoking it.
+  let pushedBeforeDeploy = false;
+  if (deployProject.deployTarget === 'ssh-docker' && deployProject.repoUrl) {
+    await pushRemoteIfConfigured();
+    pushedBeforeDeploy = true;
   }
+
+  const rollbackFailedProdDeploy = async (reason: string) => {
+    await deleteReleaseTagAsync(ws, tagName);
+    host.db.updateRun(run.id, { releaseTag: null });
+    const rbTag = prevTags[0] ?? null;
+    if (rbTag) {
+      const localOk = await rollbackToTagAsync(ws, rbTag);
+      host.invalidateWorkspaceView(ws);
+      let remoteDetail = '无需远端回滚';
+      if (deployProject.deployTarget !== 'local-sandbox') {
+        const rbRes = await executeDeployAdapter({ project: deployProject, run, environment: 'production', releaseTag: rbTag }).catch((e) => ({ ok: false, detail: e instanceof Error ? e.message : String(e) }));
+        remoteDetail = rbRes.ok ? `远端已回滚至 ${rbTag}` : `远端回滚异常：${rbRes.detail}`;
+      }
+      const msg = localOk
+        ? `生产发布/探针失败，已撤回标签 ${tagName} 并回滚至 ${rbTag}（${remoteDetail}）`
+        : `生产发布/探针失败，已撤回标签 ${tagName}，但本地回滚至 ${rbTag} 失败`;
+      host.recordAudit(run, 'rollback_executed', stageId, 'release-guard', msg, { failedTag: tagName, rollbackTag: rbTag, reason, remoteDetail });
+      void host.notify(run, 'rollback_executed', '生产发布失败已触发回滚', msg);
+    } else {
+      host.recordAudit(run, 'release_tag_reverted', stageId, 'release-guard', `生产发布/探针失败，已撤回未生效标签 ${tagName}（无更早历史标签可回滚）`, { failedTag: tagName, reason });
+    }
+  };
 
   const prodDeploy = await executeDeployAdapter({ project: deployProject, run, environment: 'production', releaseTag: tagName });
   host.appendLiveLog(run, stageId, 'system:pipeline', prodDeploy.ok ? 'stdout' : 'stderr', `${prodDeploy.ok ? '🚀 生产环境部署核验完成：' : '✕ 生产环境部署失败：'}${prodDeploy.detail}\n`, ws);
   host.recordAudit(run, prodDeploy.ok ? 'production_deployed' : 'production_deploy_failed', stageId, `deploy(${prodDeploy.target})`, prodDeploy.detail, { environment: 'production', tagName, deployedUrl: prodDeploy.deployedUrl });
-  if (!prodDeploy.ok) throw new Error(`生产环境外部发布失败：${prodDeploy.detail}`);
+  if (!prodDeploy.ok) {
+    await rollbackFailedProdDeploy(prodDeploy.detail);
+    throw new Error(`生产环境外部发布失败：${prodDeploy.detail}`);
+  }
+
+  if (deployProject.deployTarget !== 'local-sandbox' && deployProject.deployTarget !== 'eas-build' && prodDeploy.deployedUrl) {
+    const liveProbe = await verifyDeployedUrlHealth(prodDeploy.deployedUrl);
+    host.appendLiveLog(run, stageId, 'system:pipeline', liveProbe.ok ? 'stdout' : 'stderr', `${liveProbe.ok ? '✓' : '✕'} 部署后线上探针：${liveProbe.detail}\n`, ws);
+    host.recordAudit(run, liveProbe.ok ? 'post_deploy_probe_passed' : 'post_deploy_probe_failed', stageId, 'release-guard', liveProbe.detail, { deployedUrl: prodDeploy.deployedUrl, statusCode: liveProbe.statusCode, tagName });
+    if (!liveProbe.ok) {
+      await rollbackFailedProdDeploy(liveProbe.detail);
+      throw new Error(`部署后线上探针校验失败（已触发回滚保护）：${liveProbe.detail}`);
+    }
+  }
+
+  if (!pushedBeforeDeploy && deployProject.repoUrl) await pushRemoteIfConfigured();
   if (prodDeploy.deployedUrl && !deployProject.productionUrl) host.db.updateProjectSettings(deployProject.id, { productionUrl: prodDeploy.deployedUrl });
   saveVisualBaselines(ws);
   return { summary: `${res.summary} (Tag: ${tagName})`, artifacts: res.filesWritten };

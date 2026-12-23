@@ -47,8 +47,12 @@ export function detectProjectCommands(ws: string): { stack: string; commands: Pr
 
   if (has('package.json')) {
     try {
-      const scripts = (JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};
-      const pm = has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : 'npm';
+      const pkg = JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')) as {
+        scripts?: Record<string, string>;
+        workspaces?: string[] | { packages?: string[] };
+      };
+      const scripts = pkg.scripts ?? {};
+      const pm = (has('bun.lockb') || has('bun.lock')) ? 'bun' : has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : 'npm';
       const run = (s: string) => (pm === 'yarn' ? `yarn ${s}` : `${pm} run ${s}`);
       const cmds: ProjectCustomCommands = {};
       const tc = scripts.typecheck ? 'typecheck' : scripts['type-check'] ? 'type-check' : scripts.lint ? 'lint' : '';
@@ -61,7 +65,38 @@ export function detectProjectCommands(ws: string): { stack: string; commands: Pr
       if (scripts.build) cmds.build = run('build');
       if (scripts.deploy) cmds.deploy = run('deploy');
       if (scripts.healthcheck) cmds.healthcheck = run('healthcheck');
-      return { stack: `node (${pm})`, commands: cmds };
+
+      const isMonorepo = has('pnpm-workspace.yaml') || has('turbo.json') || has('nx.json') || Boolean(pkg.workspaces);
+      if (isMonorepo && (!cmds.typecheck || !cmds.test || !cmds.build)) {
+        const subScripts = new Set<string>();
+        let inspected = 0;
+        for (const rootDir of ['apps', 'packages', 'services']) {
+          const absRoot = path.join(ws, rootDir);
+          if (!fs.existsSync(absRoot)) continue;
+          for (const ent of fs.readdirSync(absRoot, { withFileTypes: true })) {
+            if (!ent.isDirectory() || inspected >= 20) continue;
+            const subPkgPath = path.join(absRoot, ent.name, 'package.json');
+            if (!fs.existsSync(subPkgPath)) continue;
+            inspected++;
+            try {
+              const subPkg = JSON.parse(fs.readFileSync(subPkgPath, 'utf8')) as { scripts?: Record<string, string> };
+              for (const k of Object.keys(subPkg.scripts ?? {})) subScripts.add(k);
+            } catch { /* ignore */ }
+          }
+        }
+        const runWs = (s: string) =>
+          pm === 'pnpm' ? `pnpm -r run ${s}`
+            : pm === 'yarn' ? `yarn workspaces run ${s}`
+              : pm === 'bun' ? `bun run --filter '*' ${s}`
+                : `npm --workspaces --if-present run ${s}`;
+        if (!cmds.typecheck) {
+          const subTc = subScripts.has('typecheck') ? 'typecheck' : subScripts.has('type-check') ? 'type-check' : subScripts.has('lint') ? 'lint' : '';
+          if (subTc) cmds.typecheck = runWs(subTc);
+        }
+        if (!cmds.test && subScripts.has('test')) cmds.test = runWs('test');
+        if (!cmds.build && subScripts.has('build')) cmds.build = runWs('build');
+      }
+      return { stack: isMonorepo ? `node (${pm} monorepo)` : `node (${pm})`, commands: cmds };
     } catch { return { stack: 'node', commands: {} }; }
   }
   if (has('pyproject.toml') || has('requirements.txt')) return { stack: 'python', commands: { typecheck: 'python3 -m compileall -q .', test: 'pytest' } };
@@ -71,6 +106,20 @@ export function detectProjectCommands(ws: string): { stack: string; commands: Pr
   if (has('build.gradle') || has('build.gradle.kts')) {
     const g = has('gradlew') ? './gradlew' : 'gradle';
     return { stack: 'java-gradle', commands: { test: `${g} test`, build: `${g} build -x test` } };
+  }
+  if (has('Makefile')) {
+    try {
+      const mk = fs.readFileSync(path.join(ws, 'Makefile'), 'utf8');
+      const targets = new Set([...mk.matchAll(/^([a-zA-Z0-9_-]+)\s*:/gm)].map((m) => m[1]!));
+      const cmds: ProjectCustomCommands = {};
+      if (targets.has('typecheck')) cmds.typecheck = 'make typecheck';
+      else if (targets.has('lint')) cmds.typecheck = 'make lint';
+      if (targets.has('migrate')) cmds.migrate = 'make migrate';
+      if (targets.has('test')) cmds.test = 'make test';
+      if (targets.has('build')) cmds.build = 'make build';
+      if (targets.has('healthcheck')) cmds.healthcheck = 'make healthcheck';
+      if (Object.keys(cmds).length > 0) return { stack: 'makefile', commands: cmds };
+    } catch { /* ignore */ }
   }
   return { stack: 'unknown', commands: {} };
 }

@@ -222,7 +222,7 @@ ${layoutGuide}
 - Enforce CSP, \`X-Content-Type-Options: nosniff\`, \`X-Frame-Options: DENY\`, \`X-Permitted-Cross-Domain-Policies: none\`, sliding-window rate limiting, payload size caps, RBAC/ownership checks (anti-IDOR), non-enumerable CSPRNG UUID/ULID primary keys, and loopback/internal-network binding for DB/Redis/MQ.
 - Wire \`createRequestIntegrityGuard\` across all servers: validate \`X-Timestamp\` replay window, bounded LRU \`X-Nonce\`, constant-time \`crypto.timingSafeEqual\` \`X-Payload-Hash\` (SHA-256) / \`X-Signature\` (HMAC-SHA256), block automated exploit scanners and \`/.env\`/\`/.git\`/\`*.map\`/\`*.sqlite\` exposure, and strip \`X-Powered-By\`.
 - Zero production \`.map\` SourceMaps or client-embedded \`AppSecret\`/\`API_SIGNING_SECRET\`; App builds require Hermes bytecode (\`jsEngine: "hermes"\`), Android R8/ProGuard + \`allowBackup: false\`, and runtime anti-hook guard; Mini-Program builds require \`uploadWithSourceMap: false\` + \`uglifyFileName: true\` + \`urlCheck: true\`.
-- Wire \`data-security.mjs\` across database/API layers: lock SQLite/WAL/SHM to \`0o600\` with \`PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF;\`, encrypt PII columns with \`createFieldCipher\` (AES-256-GCM + key rotation + HMAC blind index), store only SHA-256 hashes of opaque session tokens + dual-dimension exponential brute-force lockout, write hash-chained tamper-evident \`audit_logs\` (\`verifyAuditChain\`), parse all JSON via \`parseAndSanitizeJsonBody\`, apply \`hardenHttpServerSockets\`, validate outbound URLs via \`safeOutboundFetch\`, and check uploads via \`verifyUploadMagicBytes\`.
+- Wire \`data-security.mjs\` across database/API layers: lock SQLite/WAL/SHM to \`0o600\` with \`PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF;\`, encrypt PII columns with \`createFieldCipher\` (AES-256-GCM + key rotation + HMAC blind index), store only SHA-256 hashes of opaque session tokens + dual-dimension exponential brute-force lockout, write hash-chained tamper-evident \`audit_logs\` (\`verifyAuditChain\`), parse all JSON via \`parseAndSanitizeJsonBody\`, apply \`hardenHttpServerSockets\`, validate outbound URLs via \`safeOutboundFetch\`, and check uploads via \`verifyUploadMagicBytes\`.${frameworkPlan.hardwareCrypto.tier !== 'standard' ? `\n- **Hardware Cryptography (${frameworkPlan.hardwareCrypto.tier})**: Wire \`hardware-crypto.mjs\` (\`createKmsEnvelopeProvider\` with fail-closed prod KMS/HSM & zeroized LRU DEK cache, \`createWebAuthnPasskeyGuard\` anti-phishing/clone-guarded Passkey assertions${frameworkPlan.hardwareCrypto.enableTxStepUp ? ' + tx payload-hash step-up signing' : ''}, \`createDpopVerifier\` RFC 9449 sender-constrained token proofs${frameworkPlan.hardwareCrypto.enableDeviceAttestation ? ', and `verifyDeviceAttestationPolicy` fail-closed App Attest / Play Integrity / TEE check' : ''})${targetType === 'web' && (frameworkPlan.hardwareCrypto.enableWebAuthn || frameworkPlan.hardwareCrypto.enableDpop) ? '; pair browser flows with `public/hardware-auth.js` (`extractable: false` Web Crypto P-256 key in IndexedDB).' : '.'}` : ''}
 
 ## 7. Full-Stack Observability
 - Propagate \`X-Request-Id\` across frontend, backend logs, and outbox events; emit secret-redacted JSON logs; expose non-sensitive readiness metrics on \`GET /api/health\`.
@@ -399,22 +399,35 @@ export function runInTransaction(db, work) {
   }
 }
 
-/** Bounded Idempotency-Key deduplication store for POST/PATCH retries. */
+/** Bounded Idempotency-Key deduplication store for POST/PATCH retries (with payload fingerprint conflict detection). */
 export function createIdempotencyGuard({ maxEntries = 512, ttlMs = 10 * 60_000 } = {}) {
   const records = new Map();
   const norm = (k) => (typeof k === 'string' ? k.trim().slice(0, 128) : '');
-  function getReplay(rawKey) {
+  const hashFp = (fp) => {
+    if (fp === undefined || fp === null) return '';
+    const raw = typeof fp === 'string' ? fp : (Buffer.isBuffer(fp) ? fp : JSON.stringify(fp));
+    return crypto.createHash('sha256').update(raw).digest('hex');
+  };
+  function getReplay(rawKey, fingerprint) {
     const key = norm(rawKey);
     const entry = key ? records.get(key) : null;
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) { records.delete(key); return null; }
+    const fp = hashFp(fingerprint);
+    if (entry.fingerprint && fp && entry.fingerprint !== fp) {
+      return {
+        status: 409,
+        conflict: true,
+        body: { code: 'IDEMPOTENCY_CONFLICT', error: 'Idempotency-Key reused with different request payload' },
+      };
+    }
     return { status: entry.status, body: structuredClone(entry.body) };
   }
-  function recordOutcome(rawKey, status, body) {
+  function recordOutcome(rawKey, status, body, fingerprint) {
     const key = norm(rawKey);
     if (!key) return;
     if (records.size >= maxEntries && !records.has(key)) records.delete(records.keys().next().value);
-    records.set(key, { status, body: structuredClone(body), expiresAt: Date.now() + ttlMs });
+    records.set(key, { status, body: structuredClone(body), fingerprint: hashFp(fingerprint), expiresAt: Date.now() + ttlMs });
   }
   return { getReplay, recordOutcome };
 }

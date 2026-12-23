@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { FrontendFrameworkId } from './profiles/framework-catalog.js';
+import { resolveFrameworkPlan, type FrontendFrameworkId } from './profiles/framework-catalog.js';
+import { buildBrowserHardwareAuthModule } from './profiles/hardware-crypto-template.js';
 import { extractApiRouteSnapshot, extractSchemaSnapshot, type TableSchemaInfo } from './iteration-drift.js';
 import {
   buildAndroidInteractiveActivity,
@@ -143,6 +144,17 @@ export function buildTerminalExportFiles(input: TerminalExportInput): TerminalEx
   const tables = input.tables ?? {};
   const apiRoutes = input.apiRoutes ?? [];
   const screenCtx = extractDomainScreenContext({ projectName: input.projectName, tables, apiRoutes, tokensCss: input.tokensCss });
+  const inferredTarget = input.terminalFormFactor === 'desktop'
+    ? 'desktop'
+    : input.terminalFormFactor === 'web'
+      ? 'web'
+      : 'mobile';
+  const hwPolicy = resolveFrameworkPlan({
+    requirement: input.requirement,
+    targetType: inferredTarget,
+    preferences: { frontendFramework: input.frontendFramework },
+  }).hardwareCrypto;
+  const hwEnabled = hwPolicy.tier !== 'standard';
 
   let files: TerminalExportFile[];
   if (input.terminalFormFactor === 'miniprogram') {
@@ -150,27 +162,47 @@ export function buildTerminalExportFiles(input: TerminalExportInput): TerminalEx
       ...buildMiniProgramFiles(input, pkg).map((f) => f.path === 'src/pages/index/index.tsx' ? { ...f, content: buildTaroInteractiveScreen(screenCtx) } : f),
       { path: 'src/domain/models.ts', content: buildModels(tables, 'ts') },
       { path: 'src/domain/routes.ts', content: `export const BACKEND_API_ROUTES = ${json(apiRoutes)} as const;\n` },
+      ...(hwEnabled ? [{
+        path: 'src/adapters/soter-auth.ts',
+        content: `import Taro from '@tarojs/taro';\nexport async function verifySoterBiometricChallenge(challenge: string, authContent = '确认敏感操作'): Promise<{ ok: boolean; resultJSON?: string; resultJSONSignature?: string; reason?: string }> {\n  try {\n    const support = await Taro.checkIsSupportSoterAuthentication();\n    const modes = support.supportMode ?? [];\n    if (!modes.length) return { ok: false, reason: 'SOTER_UNSUPPORTED_DEVICE' };\n    const res = await Taro.startSoterAuthentication({ requestAuthModes: modes, challenge, authContent });\n    return { ok: true, resultJSON: res.resultJSON, resultJSONSignature: res.resultJSONSignature };\n  } catch (err) { return { ok: false, reason: err instanceof Error ? err.message : 'SOTER_FAILED' }; }\n}\n`,
+      }] : []),
     ];
   } else if (input.terminalFormFactor === 'native-ios') {
     files = [
       ...buildNativeIosFiles(toPascal(pkg)).map((f) => f.path === 'Sources/Presentation/HomeView.swift' ? { ...f, content: buildSwiftInteractiveView(screenCtx) } : f),
       { path: 'Sources/Domain/Models.swift', content: buildModels(tables, 'swift') },
+      ...(hwEnabled ? [{
+        path: 'Sources/Data/SecureEnclaveVault.swift',
+        content: `import Foundation\nimport Security\n\n/// Hardware-backed ECDSA P-256 key inside Apple Secure Enclave (private key never leaves chip).\npublic enum SecureEnclaveVault {\n  public static func createOrLoadKey(tag: String) throws -> SecKey {\n    let tagData = Data(tag.utf8)\n    let query: [String: Any] = [kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: tagData, kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom, kSecReturnRef as String: true]\n    var item: CFTypeRef?\n    if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let existing = item { return existing as! SecKey }\n    var error: Unmanaged<CFError>?\n    guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .biometryCurrentSet], &error) else { throw error!.takeRetainedValue() }\n    let attrs: [String: Any] = [\n      kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,\n      kSecAttrKeySizeInBits as String: 256,\n      kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,\n      kSecPrivateKeyAttrs as String: [kSecAttrIsPermanent as String: true, kSecAttrApplicationTag as String: tagData, kSecAttrAccessControl as String: access],\n    ]\n    guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else { throw error!.takeRetainedValue() }\n    return key\n  }\n  public static func signChallenge(_ payload: Data, tag: String) throws -> Data {\n    let key = try createOrLoadKey(tag: tag)\n    var error: Unmanaged<CFError>?\n    guard let sig = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, payload as CFData, &error) else { throw error!.takeRetainedValue() }\n    return sig as Data\n  }\n}\n`,
+      }] : []),
     ];
   } else if (input.terminalFormFactor === 'native-android') {
     const a = buildNativeAndroidFiles(pkg);
     files = [
       ...a.files.map((f) => f.path.endsWith('/MainActivity.kt') ? { ...f, content: buildAndroidInteractiveActivity(a.androidPkg, screenCtx) } : f),
       { path: `app/src/main/java/${a.pkgPath}/domain/Models.kt`, content: buildModels(tables, 'kotlin', a.androidPkg) },
+      ...(hwEnabled ? [{
+        path: `app/src/main/java/${a.pkgPath}/security/HardwareKeystore.kt`,
+        content: `package ${a.androidPkg}.security\n\nimport android.security.keystore.KeyGenParameterSpec\nimport android.security.keystore.KeyProperties\nimport java.security.KeyPairGenerator\nimport java.security.KeyStore\nimport java.security.Signature\n\nobject HardwareKeystore {\n  private const val PROVIDER = "AndroidKeyStore"\n  fun ensureSigningKey(alias: String) {\n    val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }\n    if (ks.containsAlias(alias)) return\n    val gen = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER)\n    fun buildSpec(strongBox: Boolean) = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)\n      .setDigests(KeyProperties.DIGEST_SHA256)\n      .setUserAuthenticationRequired(true)\n      .apply { if (strongBox) setIsStrongBoxBacked(true) }\n      .build()\n    try { gen.initialize(buildSpec(true)); gen.generateKeyPair() }\n    catch (_: Exception) { gen.initialize(buildSpec(false)); gen.generateKeyPair() }\n  }\n  fun signChallenge(alias: String, payload: ByteArray): ByteArray {\n    ensureSigningKey(alias)\n    val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }\n    val pk = ks.getKey(alias, null) as java.security.PrivateKey\n    return Signature.getInstance("SHA256withECDSA").apply { initSign(pk); update(payload) }.sign()\n  }\n}\n`,
+      }] : []),
     ];
   } else if (input.terminalFormFactor === 'hybrid-mobile') {
     files = [
       { path: 'capacitor.config.ts', content: `import type { CapacitorConfig } from '@capacitor/cli';\nconst config: CapacitorConfig = {\n  appId: 'com.forgeflow.${pkg.replace(/-/g, '')}',\n  appName: ${JSON.stringify(input.projectName)},\n  webDir: 'dist',\n  server: { androidScheme: 'https', allowNavigation: ['api.example.com'] },\n};\nexport default config;\n` },
       { path: 'src/bridge/native-bridge.ts', content: `const ALLOWED_ORIGINS = new Set(['https://app.example.com', 'capacitor://localhost']);\nexport function listenNativeMessage(handler: (payload: unknown) => void): () => void {\n  const onMsg = (ev: MessageEvent) => { if (!ALLOWED_ORIGINS.has(ev.origin)) return; handler(ev.data); };\n  window.addEventListener('message', onMsg);\n  return () => window.removeEventListener('message', onMsg);\n}\n` },
       ...buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f),
+      ...(hwEnabled ? [{ path: 'src/security/hardware-auth.ts', content: buildBrowserHardwareAuthModule() }] : []),
     ];
   } else if (input.terminalFormFactor === 'desktop') {
     const desktopExtra: TerminalExportFile[] = input.frontendFramework === 'tauri-desktop'
       ? [
+          { path: 'src-tauri/Cargo.toml', content: `[package]\nname = "${pkg.replace(/-/g, '_')}"\nversion = "0.1.0"\nedition = "2021"\n\n[build-dependencies]\ntauri-build = { version = "2", features = [] }\n\n[dependencies]\ntauri = { version = "2", features = [] }\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[profile.release]\nlto = true\ncodegen-units = 1\npanic = "abort"\nstrip = true\n` },
+          { path: 'src-tauri/build.rs', content: `fn main() {\n  tauri_build::build();\n}\n` },
+          { path: 'src-tauri/src/main.rs', content: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]\n${hwEnabled ? 'mod keystore;\n' : ''}\n#[tauri::command]\nfn app_health() -> serde_json::Value {\n  serde_json::json!({ "ok": true, "status": "ok", "app": ${JSON.stringify(input.projectName)} })\n}\n\nfn main() {\n  tauri::Builder::default()\n    .invoke_handler(tauri::generate_handler![app_health])\n    .run(tauri::generate_context!())\n    .expect("error while running tauri application");\n}\n` },
+          ...(hwEnabled ? [{
+            path: 'src-tauri/src/keystore.rs',
+            content: `/// OS Keyring / TPM 2.0 / Apple Secure Enclave adapter boundary.\n/// Wire the \`keyring\` crate or platform TPM/SE API here so master keys never hit plaintext disk.\npub fn keystore_backend() -> &'static str {\n  #[cfg(target_os = "macos")]\n  { "apple-keychain-secure-enclave" }\n  #[cfg(target_os = "windows")]\n  { "windows-credential-manager-tpm" }\n  #[cfg(not(any(target_os = "macos", target_os = "windows")))]\n  { "linux-secret-service" }\n}\n`,
+          }] : []),
           { path: 'src-tauri/tauri.conf.json', content: json({ productName: input.projectName, version: '0.1.0', identifier: `com.forgeflow.${pkg.replace(/-/g, '')}`, build: { frontendDist: '../dist' }, app: { windows: [{ title: input.projectName, width: 1280, height: 800, minWidth: 1024, minHeight: 680 }], security: { csp: "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" } } }) },
           { path: 'src-tauri/capabilities/default.json', content: json({ identifier: 'default', description: 'Least-privilege desktop capability', windows: ['main'], permissions: ['core:default'] }) },
         ]
@@ -180,7 +212,10 @@ export function buildTerminalExportFiles(input: TerminalExportInput): TerminalEx
         ];
     files = [...desktopExtra, ...buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f)];
   } else if (input.terminalFormFactor === 'web') {
-    files = buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f);
+    files = [
+      ...buildWebViteStackFiles(input, pkg).map((f) => f.path === 'src/App.tsx' ? { ...f, content: buildWebInteractiveAppTsx(screenCtx) } : f),
+      ...(hwEnabled ? [{ path: 'src/security/hardware-auth.ts', content: buildBrowserHardwareAuthModule() }] : []),
+    ];
   } else {
     files = [...buildCrossMobileFiles(input, pkg), { path: 'src/domain/models.ts', content: buildModels(tables, 'ts') }];
   }

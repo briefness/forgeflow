@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import { getRequestListener } from '@hono/node-server';
 import { Hono, type Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
@@ -15,9 +17,11 @@ import { isPathInsideRoot } from '../core/security.js';
 import { resolveControlPlaneStorageConfig } from '../core/storage-port.js';
 import type { PipelineStreamEvent, ProjectRecord } from '../core/types.js';
 import { ProductionWatchdog } from '../core/watchdog.js';
+import { closePlaywrightBrowserPool } from '../core/web-browser-verifier.js';
 import {
-  checkPreviewIsolationAndCsrf, HTML_CSP_HEADER, HttpError, LoginRateLimiter,
-  MAX_JSON_BODY_BYTES, MAX_SSE_CLIENT_BUFFER_BYTES, MIME_TYPES, resolveRepoRootDir,
+  ApiRateLimiter, checkPreviewIsolationAndCsrf, getClientIp, hardenControlPlaneServerSockets,
+  HTML_CSP_HEADER, HttpError, isHttpsRequest, LoginRateLimiter, MAX_JSON_BODY_BYTES,
+  MAX_SSE_CLIENT_BUFFER_BYTES, MIME_TYPES, resolveRepoRootDir, sanitizeServerErrorMessage,
   SECURITY_HEADERS, sendJson,
 } from './http-helpers.js';
 import { registerPublicAndAuthRoutes } from './routes/auth-routes.js';
@@ -69,7 +73,42 @@ export function createForgeFlowServer(options?: {
   orchestrator.setPreviewManager(previewManager);
   watchdog.start();
   const loginLimiter = new LoginRateLimiter();
+  const apiLimiter = new ApiRateLimiter();
+  const apiRateLimitMax = Math.max(60, Number(process.env.FORGEFLOW_API_RATE_LIMIT_MAX ?? 600) || 600);
+  const COMPRESSIBLE_EXT = new Set(['.html', '.js', '.css', '.svg', '.json', '.txt']);
+  interface StaticCacheEntry {
+    mtimeMs: number;
+    size: number;
+    rawBuf: Buffer;
+    gzipBuf: Buffer | null;
+    brBuf: Buffer | null;
+    etag: string;
+  }
+  const staticCache = new Map<string, StaticCacheEntry>();
+  const getStaticEntry = async (absPath: string, ext: string): Promise<StaticCacheEntry | null> => {
+    const st = await fs.promises.stat(absPath).catch(() => null);
+    if (!st || !st.isFile()) return null;
+    const hit = staticCache.get(absPath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      staticCache.delete(absPath);
+      staticCache.set(absPath, hit);
+      return hit;
+    }
+    const rawBuf = await fs.promises.readFile(absPath);
+    const etag = `W/"${crypto.createHash('sha1').update(rawBuf).digest('base64url')}"`;
+    const shouldCompress = rawBuf.length >= 512 && COMPRESSIBLE_EXT.has(ext);
+    const brBuf = shouldCompress ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }) : null;
+    const gzipBuf = shouldCompress ? zlib.gzipSync(rawBuf, { level: 6 }) : null;
+    if (staticCache.size >= 128) {
+      const oldest = staticCache.keys().next().value;
+      if (oldest !== undefined) staticCache.delete(oldest);
+    }
+    const entry: StaticCacheEntry = { mtimeMs: st.mtimeMs, size: st.size, rawBuf, gzipBuf, brBuf, etag };
+    staticCache.set(absPath, entry);
+    return entry;
+  };
   db.pruneExpiredSessions();
+  db.pruneOldAuditEvents();
   orchestrator.recoverInterruptedRuns();
 
   const sseClients = new Set<ServerResponse>();
@@ -89,6 +128,7 @@ export function createForgeFlowServer(options?: {
   let ticks = 0;
   const sseHeartbeat = setInterval(() => {
     if (++ticks % 30 === 0) db.pruneExpiredSessions();
+    if (ticks % 180 === 0) db.pruneOldAuditEvents();
     for (const c of sseClients) {
       if (c.writableEnded || c.destroyed) sseClients.delete(c);
       else c.write(': ping\n\n');
@@ -98,7 +138,8 @@ export function createForgeFlowServer(options?: {
 
   const app = new Hono<AppEnv>();
   const json = (c: Context<AppEnv>, body: unknown, status: ContentfulStatusCode = 200, extra?: Record<string, string>) => {
-    for (const [k, v] of Object.entries({ ...SECURITY_HEADERS, 'cache-control': 'no-store', ...extra })) c.header(k, v);
+    const hsts = isHttpsRequest(c.env.incoming) ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' } : {};
+    for (const [k, v] of Object.entries({ ...SECURITY_HEADERS, ...hsts, 'cache-control': 'no-store', ...extra })) c.header(k, v);
     return c.json(body, status);
   };
 
@@ -116,6 +157,13 @@ export function createForgeFlowServer(options?: {
   app.use('/api/*', async (c, next) => {
     const blocked = checkPreviewIsolationAndCsrf(c.env.incoming, c.req.method, c.req.path);
     if (blocked) return json(c, { error: blocked }, 403);
+    if (c.req.path !== '/api/health' && c.req.path !== '/api/events') {
+      const ip = getClientIp(c.env.incoming);
+      const rl = apiLimiter.checkAndHit(ip, apiRateLimitMax, 60_000);
+      if (!rl.allowed) {
+        return json(c, { error: '请求过于频繁，请稍后重试' }, 429, { 'retry-after': String(rl.retryAfterSec) });
+      }
+    }
     await next();
   });
 
@@ -135,17 +183,45 @@ export function createForgeFlowServer(options?: {
   api.all('*', (c) => json(c, { error: `Unknown API route: ${c.req.method} ${c.req.path}` }, 404));
   app.route('/api', api);
 
-  app.all('*', (c) => {
+  app.all('*', async (c) => {
     if (fs.existsSync(staticDir)) {
       const rel = c.req.path === '/' ? 'index.html' : c.req.path.replace(/^\/+/, '');
       const candidate = path.resolve(staticDir, rel);
-      const target = isPathInsideRoot(staticDir, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-        ? candidate : path.join(staticDir, 'index.html');
-      if (fs.existsSync(target)) {
-        const ext = path.extname(target);
-        const headers: Record<string, string> = { ...SECURITY_HEADERS, 'content-type': MIME_TYPES[ext] ?? 'application/octet-stream' };
+      const candidateIsFile = isPathInsideRoot(staticDir, candidate)
+        && Boolean(await fs.promises.stat(candidate).then((s) => s.isFile()).catch(() => false));
+      const target = candidateIsFile ? candidate : path.join(staticDir, 'index.html');
+      const ext = path.extname(target).toLowerCase();
+      const entry = await getStaticEntry(target, ext);
+      if (entry) {
+        const hsts: Record<string, string> = isHttpsRequest(c.env.incoming) ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' } : {};
+        const isHashedAsset = candidateIsFile && c.req.path.startsWith('/assets/');
+        const cacheControl = isHashedAsset ? 'public, max-age=31536000, immutable' : ext === '.html' ? 'no-cache' : 'public, max-age=3600';
+        const headers: Record<string, string> = {
+          ...SECURITY_HEADERS,
+          ...hsts,
+          'content-type': MIME_TYPES[ext] ?? 'application/octet-stream',
+          etag: entry.etag,
+          'cache-control': cacheControl,
+          vary: 'Accept-Encoding',
+        };
         if (ext === '.html') headers['content-security-policy'] = HTML_CSP_HEADER;
-        return new Response(new Uint8Array(fs.readFileSync(target)), { status: 200, headers });
+        const inm = c.req.header('if-none-match')?.trim();
+        if (inm && (inm === entry.etag || inm === entry.etag.replace(/^W\//, ''))) {
+          return new Response(null, { status: 304, headers });
+        }
+        const acceptEnc = String(c.req.header('accept-encoding') ?? '').toLowerCase();
+        if (entry.brBuf && /\bbr\b/.test(acceptEnc)) {
+          headers['content-encoding'] = 'br';
+          headers['content-length'] = String(entry.brBuf.length);
+          return new Response(new Uint8Array(entry.brBuf), { status: 200, headers });
+        }
+        if (entry.gzipBuf && /\bgzip\b/.test(acceptEnc)) {
+          headers['content-encoding'] = 'gzip';
+          headers['content-length'] = String(entry.gzipBuf.length);
+          return new Response(new Uint8Array(entry.gzipBuf), { status: 200, headers });
+        }
+        headers['content-length'] = String(entry.rawBuf.length);
+        return new Response(new Uint8Array(entry.rawBuf), { status: 200, headers });
       }
     }
     return json(c, {
@@ -154,9 +230,27 @@ export function createForgeFlowServer(options?: {
     });
   });
 
+  const classifyErrorStatus = (err: unknown): ContentfulStatusCode => {
+    const msg = err instanceof Error ? err.message : '';
+    if (/^(?:NOT_FOUND|Project not found|Run not found|File not found|成员不存在)/i.test(msg)) return 404;
+    if (
+      err instanceof TypeError
+      || err instanceof ReferenceError
+      || err instanceof RangeError
+      || err instanceof URIError
+      || err instanceof EvalError
+    ) return 500;
+    const code = (err as { code?: unknown } | null)?.code;
+    if (typeof code === 'string' && /^(?:E(?:NOENT|ACCES|PERM|MFILE|NFILE|NOSPC|ISDIR|NOTDIR|CONN|PIPE|ADDR|TIMEDOUT)|SQLITE_|ERR_)/i.test(code)) {
+      return 500;
+    }
+    return 400;
+  };
+
   app.onError((err, c) => {
-    if (err instanceof HttpError) return json(c, { error: err.message }, err.status as ContentfulStatusCode);
-    return json(c, { error: err instanceof Error ? err.message : 'Internal server error' }, 400);
+    if (err instanceof HttpError) return json(c, { error: sanitizeServerErrorMessage(err) }, err.status as ContentfulStatusCode);
+    const status = classifyErrorStatus(err);
+    return json(c, { error: sanitizeServerErrorMessage(err) }, status);
   });
 
   const honoListener = getRequestListener(app.fetch);
@@ -202,6 +296,8 @@ export function createForgeFlowServer(options?: {
         const actor = auth.authenticate(req);
         if (!actor) return sendJson(res, 401, { error: '未登录或会话已过期，请先登录团队账号' });
         if (pathname === '/api/events') {
+          req.setTimeout(0);
+          res.setTimeout(0);
           res.writeHead(200, {
             ...SECURITY_HEADERS,
             'content-type': 'text/event-stream; charset=utf-8',
@@ -226,20 +322,21 @@ export function createForgeFlowServer(options?: {
 
       await honoListener(req, res);
     } catch (err) {
-      if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
-      sendJson(res, 400, { error: err instanceof Error ? err.message : 'Internal server error' });
+      if (err instanceof HttpError) return sendJson(res, err.status, { error: sanitizeServerErrorMessage(err) });
+      sendJson(res, classifyErrorStatus(err), { error: sanitizeServerErrorMessage(err) });
     }
   });
+  hardenControlPlaneServerSockets(server);
 
   server.on('close', () => {
-    clearInterval(sseHeartbeat); watchdog.stop(); void previewManager.stopAll();
+    clearInterval(sseHeartbeat); watchdog.stop(); void previewManager.stopAll(); void closePlaywrightBrowserPool();
     orchestrator.off('stream', onStream);
     for (const c of sseClients) c.end();
     sseClients.clear();
   });
 
   const gracefulShutdown = async (signalName = 'SIGTERM'): Promise<void> => {
-    watchdog.stop(); await previewManager.stopAll(); await orchestrator.shutdown(signalName);
+    watchdog.stop(); await previewManager.stopAll(); await closePlaywrightBrowserPool(); await orchestrator.shutdown(signalName);
     await new Promise<void>((resolve) => {
       if (!server.listening) return resolve();
       const t = setTimeout(resolve, 5000); t.unref();

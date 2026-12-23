@@ -75,13 +75,50 @@ function collectFiles(workspacePath: string): string[] {
   return files;
 }
 
-function checkAcTraceability(ws: string, allFiles: string[]) {
-  const specPath = path.join(ws, '.pipeline/02-spec.md');
-  if (!fs.existsSync(specPath)) return { specAcIds: [] as string[], coveredAcIds: [] as string[], missingAcIds: [] as string[], issues: [] as QualityIssue[] };
-  const specAcIds = [...new Set(fs.readFileSync(specPath, 'utf8').match(/\bAC-\d+\b/g) ?? [])].sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)));
-  if (!specAcIds.length) return { specAcIds, coveredAcIds: [] as string[], missingAcIds: [] as string[], issues: [] as QualityIssue[] };
+const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go', '.rs', '.swift', '.kt', '.dart', '.java']);
+const TEST_FILE_RE = /^(?:tests?|test|__tests__)\/|(?:\.|_)(?:test|spec)\.[a-z]+$|Tests?\.swift$|Test\.kt$|_test\.(?:go|py|dart)$|^test_.*\.py$|^\.maestro\/.*\.ya?ml$/i;
+const TEST_MARKER_RE = /\b(?:test|it)\s*\(|#\[\s*(?:tokio::)?test\s*\]|\bfunc\s+Test|\bdef\s+test_|@Test\b|assertVisible\s*:/;
 
-  const testFiles = allFiles.filter((f) => { const r = path.relative(ws, f).replace(/\\/g, '/'); return r.startsWith('tests/') || r.includes('.test.') || r.startsWith('.maestro/'); });
+function isStaticNoBackendWorkspace(ws: string): boolean {
+  const stackPath = path.join(ws, '.pipeline/stack.json');
+  if (fs.existsSync(stackPath)) {
+    try {
+      const s = JSON.parse(fs.readFileSync(stackPath, 'utf8')) as {
+        backendFramework?: string; backend?: string; databaseChoice?: string; database?: string;
+      };
+      const joined = [s.backendFramework, s.backend, s.databaseChoice, s.database].filter(Boolean).join(' ');
+      if (/static[-_ ]?mock|\bnone\b|纯前端|无后端|无需后端|不要后端|mock\s*适配器|no[-_ ]?backend/i.test(joined)) return true;
+    } catch { /* ignore */ }
+  }
+  const readExcerpt = (rel: string) => {
+    const p = path.join(ws, rel);
+    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').slice(0, 4000) : '';
+  };
+  return /不要后端|无后端|无需后端|纯web|纯页面|纯前端|数据可以mock|mock数据|静态页|static\s*only|no\s*backend|ui\s*only/i.test(
+    `${readExcerpt('.pipeline/01-prd.md')}\n${readExcerpt('.pipeline/02-spec.md')}`
+  );
+}
+
+function checkAcTraceability(ws: string, allFiles: string[], isBrownfield: boolean) {
+  const specPath = path.join(ws, '.pipeline/02-spec.md');
+  if (!fs.existsSync(specPath)) {
+    return { specAcIds: [] as string[], coveredAcIds: [] as string[], missingAcIds: [] as string[], hasMissingSpecAcs: false, issues: [] as QualityIssue[] };
+  }
+  const specAcIds = [...new Set(fs.readFileSync(specPath, 'utf8').match(/\bAC-\d+\b/g) ?? [])].sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)));
+  if (!specAcIds.length) {
+    const issues: QualityIssue[] = isBrownfield
+      ? []
+      : [{
+          severity: 'blocker',
+          category: 'ac_coverage',
+          file: '.pipeline/02-spec.md',
+          rule: 'MISSING_ACCEPTANCE_CRITERIA',
+          detail: '规格文档缺少可追溯的编号化验收标准（AC-1..N），无法验证需求覆盖率',
+        }];
+    return { specAcIds, coveredAcIds: [] as string[], missingAcIds: [] as string[], hasMissingSpecAcs: !isBrownfield, issues };
+  }
+
+  const testFiles = allFiles.filter((f) => TEST_FILE_RE.test(path.relative(ws, f).replace(/\\/g, '/')));
   const scenPath = path.join(ws, '.pipeline/acceptance-scenarios.json');
   const verText = [...testFiles.map((f) => fs.readFileSync(f, 'utf8')), fs.existsSync(scenPath) ? fs.readFileSync(scenPath, 'utf8') : ''].join('\n');
 
@@ -92,35 +129,34 @@ function checkAcTraceability(ws: string, allFiles: string[]) {
       const abs = path.resolve(ws, clean);
       if (!clean || !abs.startsWith(path.resolve(ws) + path.sep) || !fs.existsSync(abs)) return false;
       const src = fs.readFileSync(abs, 'utf8');
-      return /\b(?:test|it)\s*\(/.test(src) && !/\b(?:test|it|describe)\.(?:skip|only)\s*\(/.test(src);
+      return TEST_MARKER_RE.test(src) && !/\b(?:test|it|describe)\.(?:skip|only)\s*\(/.test(src);
     });
     if (hasValid) for (const line of task.acceptanceCriteria) for (const m of String(line).match(/\bAC-\d+\b/gi) ?? []) taskMapped.add(m.toUpperCase());
   }
 
-  const hasMig = allFiles.some((f) => path.relative(ws, f).includes('migrate'));
-  const hasHealth = allFiles.some((f) => path.relative(ws, f).includes('healthcheck'));
   const coveredAcIds: string[] = [], missingAcIds: string[] = [], issues: QualityIssue[] = [];
   for (const id of specAcIds) {
-    if (new RegExp(`\\b${id}\\b`, 'i').test(verText) || taskMapped.has(id.toUpperCase()) || (id === 'AC-1' && hasMig) || (id === 'AC-4' && hasHealth)) {
+    if (new RegExp(`\\b${id}\\b`, 'i').test(verText) || taskMapped.has(id.toUpperCase())) {
       coveredAcIds.push(id);
     } else {
       missingAcIds.push(id);
       issues.push({ severity: 'blocker', category: 'ac_coverage', file: '.pipeline/02-spec.md', rule: 'UNCOVERED_ACCEPTANCE_CRITERION', detail: `验收标准 ${id} 未在 tests/ 自动化用例或验收剧本中覆盖，存在需求遗漏风险` });
     }
   }
-  return { specAcIds, coveredAcIds, missingAcIds, issues };
+  return { specAcIds, coveredAcIds, missingAcIds, hasMissingSpecAcs: false, issues };
 }
 
 function checkProductReadiness(ws: string, targetType: TargetType, allFiles: string[]): QualityIssue[] {
   const issues: QualityIssue[] = [];
   const rels = allFiles.map((f) => path.relative(ws, f).replace(/\\/g, '/'));
   const relSet = new Set(rels);
-  if (!rels.some((r) => r.endsWith('.sql'))) {
+  const isStatic = isStaticNoBackendWorkspace(ws);
+  if (!isStatic && !rels.some((r) => r.endsWith('.sql'))) {
     issues.push({ severity: 'blocker', category: 'product_readiness', file: 'migrations/', rule: 'MISSING_DB_MIGRATION', detail: '未检测到任何 SQL 数据库迁移文件' });
   }
   if (targetType === 'web') {
-    const be = allFiles.filter((f) => /^src\/.*\.(?:mjs|js|cjs|ts|tsx)$/.test(path.relative(ws, f).replace(/\\/g, '/')));
-    if (be.length && !be.map((f) => fs.readFileSync(f, 'utf8')).join('\n').includes('/api/health')) {
+    const be = allFiles.filter((f) => /^src\/.*\.(?:mjs|js|cjs|ts|tsx|go|rs|py)$/.test(path.relative(ws, f).replace(/\\/g, '/')));
+    if (!isStatic && be.length && !be.map((f) => fs.readFileSync(f, 'utf8')).join('\n').includes('/api/health')) {
       issues.push({ severity: 'blocker', category: 'product_readiness', file: 'src/server.mjs', rule: 'MISSING_HEALTH_ENDPOINT', detail: 'Web 服务缺少 /api/health 健康探针接口' });
     }
     const ui = allFiles.filter((f) => /^(?:public|src|web)\/.*\.(?:html|vue|tsx|jsx|mjs|js|ts)$/.test(path.relative(ws, f).replace(/\\/g, '/')));
@@ -186,7 +222,7 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
       }
     }
 
-    if (!['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go'].includes(ext)) continue;
+    if (!CODE_EXTS.has(ext)) continue;
     const isTestOrScript = /^(?:tests?|scripts)\/|\.(?:test|spec)\./.test(rel);
     const content = fs.readFileSync(abs, 'utf8'), lines = content.split('\n').length;
 
@@ -211,7 +247,7 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
     }
   }
 
-  const ac = checkAcTraceability(workspacePath, allFiles);
+  const ac = checkAcTraceability(workspacePath, allFiles, isBrownfield);
   for (const iss of [...ac.issues, ...checkProductReadiness(workspacePath, targetType, allFiles)]) {
     if (iss.severity === 'blocker' && !isBrownfield) blockers.push(iss);
     else warnings.push({ ...iss, severity: 'warning', detail: isBrownfield ? `[存量仓库提示] ${iss.detail}` : iss.detail });
@@ -228,7 +264,11 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
   const legacyWarns = warnings.filter((i) => i.rule.startsWith('LEGACY_')).length;
   const codeWarnPenalty = codeBlockers === 0 ? Math.min(18, warnedCodeFiles * 4) : activeCodeWarns.length * 5;
   const codeQualityScore = Math.max(0, 100 - codeBlockers * 25 - codeWarnPenalty - Math.min(10, legacyWarns * 2));
-  const acCoveragePercent = !ac.specAcIds.length ? 100 : Math.max(isBrownfield ? 80 : 0, Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100));
+  const acCoveragePercent = ac.hasMissingSpecAcs
+    ? 0
+    : !ac.specAcIds.length
+      ? 100
+      : Math.max(isBrownfield ? 80 : 0, Math.round((ac.coveredAcIds.length / ac.specAcIds.length) * 100));
   const prodBlockers = blockers.filter((i) => i.category === 'product_readiness').length;
   const prodWarns = warnings.filter((i) => i.category === 'product_readiness').length;
   const prodWarnPenalty = prodBlockers === 0 ? Math.min(18, prodWarns * 6) : (isBrownfield ? Math.min(10, prodWarns * 5) : prodWarns * 10);

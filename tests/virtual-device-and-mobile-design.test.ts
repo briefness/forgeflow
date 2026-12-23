@@ -64,7 +64,7 @@ describe('Built-In Virtual Real-Device Twin, Hardware Bus & Mobile-First Design'
     const mpHtml = fs.readFileSync(path.join(wsMp, '.pipeline/design-prototype.html'), 'utf8');
     expect(mpHtml).toContain('data-ff-terminal="miniprogram"');
     expect(mpHtml).toContain('mp-capsule');
-    expect(mpHtml).toContain('max-width: 430px');
+    expect(mpHtml).toContain('max-width: 393px');
     expect(mpHtml).toContain('tabbar');
 
     const mpSvg = buildFigmaExportSvg({
@@ -88,7 +88,7 @@ describe('Built-In Virtual Real-Device Twin, Hardware Bus & Mobile-First Design'
       targetType: 'mobile',
     });
     const appHtml = fs.readFileSync(path.join(wsApp, '.pipeline/design-prototype.html'), 'utf8');
-    expect(appHtml).toContain('max-width: 430px');
+    expect(appHtml).toContain('max-width: 393px');
     expect(appHtml).not.toContain('mp-capsule');
     const appSvg = buildFigmaExportSvg({
       projectName: '星轨钱包App',
@@ -112,7 +112,7 @@ describe('Built-In Virtual Real-Device Twin, Hardware Bus & Mobile-First Design'
     const html = compileVirtualDeviceSurfaceHtml(ws, { terminalFormFactor: 'miniprogram', projectName: '咖啡' });
     expect(html).toContain('精品咖啡小程序');
     expect(html).toContain('ff-wx-capsule');
-    expect(html).toContain('calc(24 * 100vw / 750)');
+    expect(html).toContain('calc(24 * min(100vw, 390px) / 750)');
     expect(html).toContain('wx.request');
     expect(html).not.toContain('innerHTML');
   });

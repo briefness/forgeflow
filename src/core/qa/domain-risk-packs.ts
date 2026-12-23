@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
+import { collectWorkspaceSqlText, discoverAllVersionedRoutes, discoverVersionedRoute } from './sql-discovery.js';
 
 export { runFinancialLedgerPack, type FinancialContract } from './financial-security-pack.js';
 
@@ -24,14 +25,6 @@ function walk(root: string, exts: Set<string>): string[] {
 }
 
 const readSafe = (abs: string) => { try { return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : ''; } catch { return ''; } };
-
-function collectSql(ws: string): string {
-  const parts: string[] = [];
-  const schema = path.join(ws, '.pipeline/schema.sql');
-  if (fs.existsSync(schema)) parts.push(readSafe(schema));
-  for (const abs of walk(path.join(ws, 'migrations'), new Set(['.sql']))) parts.push(readSafe(abs));
-  return parts.join('\n');
-}
 
 function collectBackendFiles(ws: string): { rel: string; content: string }[] {
   return [...walk(path.join(ws, 'src'), CODE_EXTS), ...walk(path.join(ws, 'backend'), CODE_EXTS)]
@@ -56,7 +49,7 @@ interface AuthContract {
 }
 
 export async function runRbacIdorPack(ws: string, app: BootedTargetApp | null): Promise<VerificationCheckItem[]> {
-  const sqlText = collectSql(ws);
+  const sqlText = collectWorkspaceSqlText(ws);
   const backendFiles = collectBackendFiles(ws);
   const backendAll = backendFiles.map((f) => f.content).join('\n');
   let contract: AuthContract | null = null;
@@ -83,16 +76,14 @@ export async function runRbacIdorPack(ws: string, app: BootedTargetApp | null): 
 
   checks.push(await mkCheck('security_dast', 'AUTH_LIVE_IDOR_AND_ANON_PROBE', '匿名越权探测与双账号 A/B IDOR 隔离实测', async () => {
     if (!app) return { passed: true, detail: '未启动 HTTP 沙箱服务，已完成静态归属权审计' };
-    const protectedPaths = contract?.protectedEndpoints ?? [...new Set(
-      [...backendAll.matchAll(/['"`](\/api\/(?:me|profile|account|admin|private)(?:\/[a-zA-Z0-9_-]*)?)['"`]/g)].map((m) => m[1]!)
-    )];
+    const protectedPaths = contract?.protectedEndpoints ?? discoverAllVersionedRoutes(backendAll, 'me|profile|account|admin|private|wallet|orders|portfolio|transactions');
     for (const ep of protectedPaths.slice(0, 6)) {
       const r = await fetch(`${app.baseUrl}${ep}`, { signal: AbortSignal.timeout(4000) });
       if (r.status === 200 || r.status >= 500) {
         return { passed: false, detail: `高危未授权访问：受保护端点 ${ep} 在无凭据匿名请求下返回 HTTP ${r.status}` };
       }
     }
-    const regPath = contract?.registerEndpoint ?? (backendAll.includes('/api/auth/register') ? '/api/auth/register' : null);
+    const regPath = contract?.registerEndpoint ?? discoverVersionedRoute(backendAll, 'auth/register');
     const resEp = contract?.createResourceEndpoint ?? contract?.resourceBaseEndpoint ?? app.collectionPath;
     if (regPath && resEp && resEp !== app.healthPath) {
       const mkUser = async (tag: string) => {
@@ -113,13 +104,27 @@ export async function runRbacIdorPack(ws: string, app: BootedTargetApp | null): 
         const targetId = created?.id ?? created?.item?.id ?? created?.data?.id;
         if (targetId) {
           const baseEp = (contract?.resourceBaseEndpoint ?? resEp).replace(/\/$/, '');
-          const attackDel = await fetch(`${app.baseUrl}${baseEp}/${encodeURIComponent(targetId)}`, {
-            method: 'DELETE', headers: { authorization: `Bearer ${tokB}` }, signal: AbortSignal.timeout(4000),
-          });
-          if (attackDel.status >= 200 && attackDel.status < 300) {
-            return { passed: false, detail: `高危 IDOR 越权漏洞：用户 B 使用自身 Token 成功删除了用户 A 的资源 (${baseEp}/${targetId})` };
+          const itemUrl = `${app.baseUrl}${baseEp}/${encodeURIComponent(targetId)}`;
+          const authB = { authorization: `Bearer ${tokB}` };
+          const attackGet = await fetch(itemUrl, { method: 'GET', headers: authB, signal: AbortSignal.timeout(4000) });
+          await attackGet.text().catch(() => '');
+          if (attackGet.status >= 200 && attackGet.status < 300) {
+            return { passed: false, detail: `高危读越权 Read-IDOR 漏洞：用户 B 成功读取了用户 A 的私有资源 (${baseEp}/${targetId})` };
           }
-          return { passed: true, detail: `双账号 A/B 跨用户 IDOR 实测通过（匿名受阻 + B 访问 A 资源返回 HTTP ${attackDel.status}）` };
+          const attackPatch = await fetch(itemUrl, {
+            method: 'PATCH', headers: { ...authB, 'content-type': 'application/json' },
+            body: JSON.stringify({ title: 'idor-tampered' }), signal: AbortSignal.timeout(4000),
+          });
+          await attackPatch.text().catch(() => '');
+          if (attackPatch.status >= 200 && attackPatch.status < 300) {
+            return { passed: false, detail: `高危写越权 Write-IDOR 漏洞：用户 B 成功修改了用户 A 的私有资源 (${baseEp}/${targetId})` };
+          }
+          const attackDel = await fetch(itemUrl, { method: 'DELETE', headers: authB, signal: AbortSignal.timeout(4000) });
+          await attackDel.text().catch(() => '');
+          if (attackDel.status >= 200 && attackDel.status < 300) {
+            return { passed: false, detail: `高危删越权 Write-IDOR 漏洞：用户 B 使用自身 Token 成功删除了用户 A 的资源 (${baseEp}/${targetId})` };
+          }
+          return { passed: true, detail: `双账号 A/B 跨用户 Read/Write/Delete IDOR 实测通过（GET ${attackGet.status} / PATCH ${attackPatch.status} / DELETE ${attackDel.status}）` };
         }
       }
     }
