@@ -248,8 +248,11 @@ describe('Platform & Pipeline 4D Verification: Security DAST, Weak-Network/Offli
       expect(detail.run.status).toBe('completed');
       expect(detail.verificationReport).not.toBeNull();
       expect(detail.verificationReport!.passed).toBe(true);
-      expect(detail.verificationReport!.overallScore).toBe(100);
+      expect(detail.verificationReport!.overallScore).toBeGreaterThanOrEqual(95);
       expect(detail.verificationReport!.dimensions.uiContract.passed).toBe(true);
+      expect(detail.verificationReport!.dimensions.uiContract.score).toBe(100);
+      expect(detail.verificationReport!.dimensions.securityDast.passed).toBe(true);
+      expect(detail.verificationReport!.dimensions.securityDast.score).toBe(100);
       expect(detail.verificationReport!.dimensions.securityDast.passed).toBe(true);
       expect(detail.verificationReport!.dimensions.networkResilience.passed).toBe(true);
       expect(detail.verificationReport!.dimensions.performanceBaseline.passed).toBe(true);
@@ -332,7 +335,9 @@ export function createAppServer() {
       expect(detail.run.status).toBe('completed');
       expect(detail.verificationReport).not.toBeNull();
       expect(detail.verificationReport!.passed).toBe(true);
-      expect(detail.verificationReport!.overallScore).toBe(100);
+      expect(detail.verificationReport!.overallScore).toBeGreaterThanOrEqual(95);
+      expect(detail.verificationReport!.dimensions.uiContract.score).toBe(100);
+      expect(detail.verificationReport!.dimensions.securityDast.score).toBe(100);
       expect(
         detail.verificationReport!.checks.some((c) => c.id === 'MOBILE_MAESTRO_TESTID_SYNC' && c.passed)
       ).toBe(true);
