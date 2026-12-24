@@ -6,6 +6,9 @@ final class EngineSidecarManager: ObservableObject {
     @Published private(set) var baseURL: URL?
     @Published private(set) var isReady = false
     @Published private(set) var lastError: String?
+    @Published private(set) var activeEngineVersion: String
+    @Published private(set) var isUsingHotUpdate = false
+    @Published private(set) var lastRollbackMessage: String?
 
     let desktopToken: String
     let dataDir: URL
@@ -15,9 +18,15 @@ final class EngineSidecarManager: ObservableObject {
     private var stderrTail = ""
     private var readyContinuation: CheckedContinuation<URL, Error>?
     private var isShuttingDown = false
+    private let bundledVersion: String
 
     init() {
         self.desktopToken = Self.generateHexToken(bytes: 32)
+        let info = Bundle.main.infoDictionary ?? [:]
+        let fallback = (info["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
+        self.bundledVersion = ((info["ForgeFlowEngineVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        self.activeEngineVersion = self.bundledVersion
+
         if let envData = ProcessInfo.processInfo.environment["FORGEFLOW_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envData.isEmpty {
             self.dataDir = URL(fileURLWithPath: envData, isDirectory: true)
@@ -32,21 +41,96 @@ final class EngineSidecarManager: ObservableObject {
         if let existing = baseURL, isReady { return existing }
         isShuttingDown = false
         lastError = nil
+        lastRollbackMessage = nil
 
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         guard let nodeURL = Self.resolveNodeBinary() else {
-            let msg = "未找到 Node.js 22 运行时，请先安装 Node 22 或使用 scripts/build-macos-app.sh --bundle-node 打包。"
+            let msg = DesktopL10n.t(
+                "未找到 Node.js 22 运行时，请先安装 Node 22 或使用 scripts/build-macos-app.sh --bundle-node 打包。",
+                "Node.js 22 runtime not found. Install Node 22 or rebuild with scripts/build-macos-app.sh --bundle-node."
+            )
             lastError = msg
             throw NSError(domain: "ForgeFlowDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 
+        // Try Ed25519-verified hot-update overlay first when bundled node_modules exist
+        if let overlay = EngineUpdateManager.resolveActiveOverlay(in: dataDir),
+           let bundledRoot = Self.resolveBundledEngineRoot() {
+            let overlayEntry = overlay.dir.appendingPathComponent("dist/server/server/index.js")
+            let bundledModules = bundledRoot.appendingPathComponent("node_modules", isDirectory: true)
+            if FileManager.default.fileExists(atPath: overlayEntry.path)
+                && FileManager.default.fileExists(atPath: bundledModules.path) {
+                do {
+                    Self.ensureNodeModulesSymlink(at: overlay.dir, target: bundledModules)
+                    let url = try await bootEngine(
+                        nodeURL: nodeURL,
+                        engineRoot: overlay.dir,
+                        serverEntry: overlayEntry,
+                        isOverlay: true,
+                        timeoutSeconds: 15
+                    )
+                    self.activeEngineVersion = overlay.version
+                    self.isUsingHotUpdate = true
+                    self.baseURL = url
+                    self.isReady = true
+                    return url
+                } catch {
+                    // Automatic fail-safe rollback to built-in healthy engine
+                    shutdown()
+                    isShuttingDown = false
+                    EngineUpdateManager.markVersionBad(overlay.version, in: dataDir)
+                    EngineUpdateManager.clearActiveOverlay(in: dataDir)
+                    lastRollbackMessage = DesktopL10n.t(
+                        "热更版本 v\(overlay.version) 启动异常，已自动回滚至内置 v\(bundledVersion)",
+                        "Update v\(overlay.version) failed to start; rolled back to built-in v\(bundledVersion)"
+                    )
+                    fputs("[EngineSidecarManager] \(lastRollbackMessage!): \(error.localizedDescription)\n", stderr)
+                }
+            }
+        }
+
         guard let (engineRoot, serverEntry) = Self.resolveEngineEntry() else {
-            let msg = "未找到 ForgeFlow 引擎入口 (dist/server/server/index.js)，请先执行 pnpm build:web && pnpm build:server。"
+            let msg = DesktopL10n.t(
+                "未找到 ForgeFlow 引擎入口 (dist/server/server/index.js)，请先执行 pnpm build:web && pnpm build:server。",
+                "ForgeFlow engine entry missing (dist/server/server/index.js). Run pnpm build:web && pnpm build:server first."
+            )
             lastError = msg
             throw NSError(domain: "ForgeFlowDesktop", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
         }
 
+        let url = try await bootEngine(
+            nodeURL: nodeURL,
+            engineRoot: engineRoot,
+            serverEntry: serverEntry,
+            isOverlay: false,
+            timeoutSeconds: 18
+        )
+        self.activeEngineVersion = bundledVersion
+        self.isUsingHotUpdate = false
+        self.baseURL = url
+        self.isReady = true
+        return url
+    }
+
+    func restartForUpdate(targetVersion: String) async throws -> URL {
+        EngineUpdateManager.activateVersion(targetVersion, in: dataDir)
+        shutdown()
+        baseURL = nil
+        let url = try await start()
+        if let rollback = lastRollbackMessage {
+            throw NSError(domain: "ForgeFlowUpdate", code: 20, userInfo: [NSLocalizedDescriptionKey: rollback])
+        }
+        return url
+    }
+
+    private func bootEngine(
+        nodeURL: URL,
+        engineRoot: URL,
+        serverEntry: URL,
+        isOverlay: Bool,
+        timeoutSeconds: UInt64
+    ) async throws -> URL {
         let proc = Process()
         proc.executableURL = nodeURL
         proc.arguments = [serverEntry.path]
@@ -57,6 +141,11 @@ final class EngineSidecarManager: ObservableObject {
         env["PORT"] = "0"
         env["FORGEFLOW_DESKTOP_TOKEN"] = desktopToken
         env["FORGEFLOW_DATA_DIR"] = dataDir.path
+        if isOverlay {
+            env["FORGEFLOW_ROOT_DIR"] = engineRoot.path
+        } else {
+            env.removeValue(forKey: "FORGEFLOW_ROOT_DIR")
+        }
         env["PATH"] = Self.augmentedPATH(existing: env["PATH"])
         proc.environment = env
 
@@ -94,7 +183,9 @@ final class EngineSidecarManager: ObservableObject {
                 self.isReady = false
                 if !self.isShuttingDown {
                     let detail = self.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let msg = detail.isEmpty ? "本地引擎意外退出 (code \(p.terminationStatus))" : "本地引擎异常退出：\(detail.prefix(240))"
+                    let msg = detail.isEmpty
+                        ? DesktopL10n.t("本地引擎意外退出 (code \(p.terminationStatus))", "Local engine exited unexpectedly (code \(p.terminationStatus))")
+                        : DesktopL10n.t("本地引擎异常退出：\(detail.prefix(240))", "Local engine exited: \(detail.prefix(240))")
                     self.lastError = msg
                     self.readyContinuation?.resume(throwing: NSError(domain: "ForgeFlowDesktop", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg]))
                     self.readyContinuation = nil
@@ -111,17 +202,16 @@ final class EngineSidecarManager: ObservableObject {
         let readyURL: URL = try await withCheckedThrowingContinuation { cont in
             self.readyContinuation = cont
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 18_000_000_000)
+                try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
                 guard let self, let pending = self.readyContinuation else { return }
                 self.readyContinuation = nil
-                let msg = self.stderrTail.isEmpty ? "等待本地引擎启动超时 (18s)" : "启动超时：\(self.stderrTail.prefix(200))"
+                let msg = self.stderrTail.isEmpty
+                    ? DesktopL10n.t("等待本地引擎启动超时 (\(timeoutSeconds)s)", "Timed out waiting for local engine (\(timeoutSeconds)s)")
+                    : DesktopL10n.t("启动超时：\(self.stderrTail.prefix(200))", "Startup timeout: \(self.stderrTail.prefix(200))")
                 self.lastError = msg
                 pending.resume(throwing: NSError(domain: "ForgeFlowDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: msg]))
             }
         }
-
-        self.baseURL = readyURL
-        self.isReady = true
         return readyURL
     }
 
@@ -201,6 +291,24 @@ final class EngineSidecarManager: ObservableObject {
             return URL(fileURLWithPath: path)
         }
         return nil
+    }
+
+    private static func resolveBundledEngineRoot() -> URL? {
+        guard let resURL = Bundle.main.resourceURL else { return nil }
+        let bundledRoot = resURL.appendingPathComponent("engine", isDirectory: true)
+        let bundledEntry = bundledRoot.appendingPathComponent("dist/server/server/index.js")
+        return FileManager.default.fileExists(atPath: bundledEntry.path) ? bundledRoot : nil
+    }
+
+    private static func ensureNodeModulesSymlink(at overlayDir: URL, target bundledModules: URL) {
+        let fm = FileManager.default
+        let linkURL = overlayDir.appendingPathComponent("node_modules")
+        if let existingDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path),
+           existingDest == bundledModules.path {
+            return
+        }
+        try? fm.removeItem(at: linkURL)
+        try? fm.createSymbolicLink(at: linkURL, withDestinationURL: bundledModules)
     }
 
     private static func resolveEngineEntry() -> (URL, URL)? {

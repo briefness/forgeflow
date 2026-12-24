@@ -93,6 +93,7 @@ final class NotchPanelController: ObservableObject {
     }
 
     private let store: ForgeFlowStore
+    private let updater: EngineUpdateManager
     private let panel: NonActivatingNotchPanel
     private var hitFilterView: NotchHitFilterView?
     private var hostingView: NSHostingView<NotchIslandView>?
@@ -107,8 +108,9 @@ final class NotchPanelController: ObservableObject {
 
     var onOpenMainWindow: ((String?, String?, String?) -> Void)?
 
-    init(store: ForgeFlowStore) {
+    init(store: ForgeFlowStore, updater: EngineUpdateManager) {
         self.store = store
+        self.updater = updater
         let initialScreen = NSScreen.main ?? NSScreen.screens.first!
         self.metrics = NotchMetrics.measure(for: initialScreen)
 
@@ -127,7 +129,7 @@ final class NotchPanelController: ObservableObject {
         panel.hidesOnDeactivate = false
         panel.onEscape = { [weak self] in self?.collapse() }
 
-        let host = NSHostingView(rootView: NotchIslandView(store: store, controller: self))
+        let host = NSHostingView(rootView: NotchIslandView(store: store, controller: self, updater: updater))
         self.hostingView = host
         let filter = NotchHitFilterView(hostedView: host)
         filter.onHoverChanged = { [weak self] hovering in

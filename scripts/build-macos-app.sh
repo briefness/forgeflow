@@ -3,15 +3,38 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE_NODE=false
+MAKE_ZIP=false
+APP_VERSION=""
 
-for arg in "$@"; do
-  case "$arg" in
-    --bundle-node) BUNDLE_NODE=true ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bundle-node)
+      BUNDLE_NODE=true
+      shift
+      ;;
+    --zip)
+      MAKE_ZIP=true
+      shift
+      ;;
+    --version)
+      APP_VERSION="${2:-}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
   esac
 done
 
-echo "[forgeflow-mac] 1/5 Building Web console & Node engine..."
 cd "$REPO_ROOT"
+if [[ -z "$APP_VERSION" ]]; then
+  APP_VERSION="$(node -p 'require("./package.json").version')"
+fi
+PROD_DEPS_SHA256="$(node --input-type=module -e 'import fs from "node:fs"; import { computeProdDepsSha256 } from "./scripts/desktop-update-sign.mjs"; console.log(computeProdDepsSha256(JSON.parse(fs.readFileSync("package.json", "utf8"))));')"
+UPDATE_FEED_URL="${FORGEFLOW_UPDATE_FEED_URL:-https://github.com/briefness/forgeflow/releases/latest/download/update-manifest.json}"
+UPDATE_PUBKEY="${FORGEFLOW_UPDATE_PUBKEY:-}"
+
+echo "[forgeflow-mac] 1/5 Building Web console & Node engine (v${APP_VERSION})..."
 pnpm build:web
 pnpm build:server
 
@@ -53,13 +76,18 @@ if [[ "$BUNDLE_NODE" == "true" ]]; then
 fi
 
 echo "[forgeflow-mac] 5/5 Writing Info.plist..."
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
+  <string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh_CN</string>
+  </array>
   <key>CFBundleDisplayName</key>
   <string>ForgeFlow</string>
   <key>CFBundleExecutable</key>
@@ -75,9 +103,19 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_VERSION}</string>
+  <key>ForgeFlowShellVersion</key>
+  <string>${APP_VERSION}</string>
+  <key>ForgeFlowEngineVersion</key>
+  <string>${APP_VERSION}</string>
+  <key>ForgeFlowProdDepsSha256</key>
+  <string>${PROD_DEPS_SHA256}</string>
+  <key>ForgeFlowUpdateFeedURL</key>
+  <string>${UPDATE_FEED_URL}</string>
+  <key>ForgeFlowUpdatePublicKey</key>
+  <string>${UPDATE_PUBKEY}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
@@ -91,6 +129,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "[forgeflow-mac] ✅ Standalone bundle ready: $APP_DIR"
+if [[ "$MAKE_ZIP" == "true" ]]; then
+  ZIP_PATH="$REPO_ROOT/dist/macos/ForgeFlow-v${APP_VERSION}-macos-arm64.zip"
+  rm -f "$ZIP_PATH"
+  echo "[forgeflow-mac] Creating release archive -> $ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+fi
+
+echo "[forgeflow-mac] ✅ Standalone bundle ready: $APP_DIR (v${APP_VERSION})"
 du -sh "$APP_DIR"
 echo "[forgeflow-mac] Launch with: open \"$APP_DIR\""

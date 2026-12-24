@@ -26,25 +26,27 @@ enum IslandStageInfo: String, CaseIterable, Identifiable {
 
     var shortCode: String { "S\(index + 1)" }
 
+    @MainActor
     var shortLabel: String {
         switch self {
         case .s1: return "PRD"
-        case .s2: return "设计"
-        case .s3: return "契约"
-        case .s4: return "编码"
-        case .s5: return "验收"
-        case .s6: return "发布"
+        case .s2: return DesktopL10n.t("设计", "Design")
+        case .s3: return DesktopL10n.t("契约", "Spec")
+        case .s4: return DesktopL10n.t("编码", "Code")
+        case .s5: return DesktopL10n.t("验收", "Verify")
+        case .s6: return DesktopL10n.t("发布", "Ship")
         }
     }
 
+    @MainActor
     var activeVerb: String {
         switch self {
-        case .s1: return "拆解需求与技术选型"
-        case .s2: return "构思视觉与冻结架构"
-        case .s3: return "生成红灯测试与剧本"
-        case .s4: return "模块化编码与自愈"
-        case .s5: return "四维安全/性能/视觉验收"
-        case .s6: return "准备交付与健康核验"
+        case .s1: return DesktopL10n.t("拆解需求与技术选型", "Analyzing requirements & stack")
+        case .s2: return DesktopL10n.t("构思视觉与冻结架构", "Crafting design & architecture")
+        case .s3: return DesktopL10n.t("生成红灯测试与剧本", "Generating red-green tests")
+        case .s4: return DesktopL10n.t("模块化编码与自愈", "Building modules & self-healing")
+        case .s5: return DesktopL10n.t("四维安全/性能/视觉验收", "4D security, perf & visual QA")
+        case .s6: return DesktopL10n.t("准备交付与健康核验", "Preparing release & health check")
         }
     }
 
@@ -90,16 +92,17 @@ enum MascotMood: Equatable {
         }
     }
 
+    @MainActor
     var caption: String {
         switch self {
-        case .sleeping: return "休眠待命中"
-        case .paused: return "已暂停 · 可续跑"
-        case .thinking: return "灵感构思中"
-        case .forging: return "正在锻造源码"
-        case .inspecting: return "实机验收巡检"
-        case .waitingGate: return "等你一键拍板"
-        case .celebrating: return "全绿交付完成"
-        case .alert: return "需要留意异常"
+        case .sleeping: return DesktopL10n.t("休眠待命中", "Standing by")
+        case .paused: return DesktopL10n.t("已暂停 · 可续跑", "Paused · Resumable")
+        case .thinking: return DesktopL10n.t("灵感构思中", "Thinking")
+        case .forging: return DesktopL10n.t("正在锻造源码", "Forging code")
+        case .inspecting: return DesktopL10n.t("实机验收巡检", "Verifying live")
+        case .waitingGate: return DesktopL10n.t("等你一键拍板", "Awaiting approval")
+        case .celebrating: return DesktopL10n.t("全绿交付完成", "All green")
+        case .alert: return DesktopL10n.t("需要留意异常", "Attention needed")
         }
     }
 }
@@ -113,11 +116,20 @@ enum IslandPresentationMode: Equatable {
 }
 
 enum IslandDeepTab: String, CaseIterable, Identifiable {
-    case overview = "概览"
-    case logs = "日志"
-    case gateDetail = "详情"
+    case overview = "overview"
+    case logs = "logs"
+    case gateDetail = "details"
 
     var id: String { rawValue }
+
+    @MainActor
+    var label: String {
+        switch self {
+        case .overview: return DesktopL10n.t("概览", "Overview")
+        case .logs: return DesktopL10n.t("日志", "Logs")
+        case .gateDetail: return DesktopL10n.t("详情", "Details")
+        }
+    }
 }
 
 enum IslandDisplayPolicy: String, CaseIterable {
@@ -125,11 +137,12 @@ enum IslandDisplayPolicy: String, CaseIterable {
     case primaryScreen
     case hidden
 
+    @MainActor
     var label: String {
         switch self {
-        case .followActiveScreen: return "跟随当前活跃屏幕"
-        case .primaryScreen: return "固定显示在主屏幕"
-        case .hidden: return "暂时隐藏灵动岛"
+        case .followActiveScreen: return DesktopL10n.t("跟随当前活跃屏幕", "Follow active display")
+        case .primaryScreen: return DesktopL10n.t("固定显示在主屏幕", "Pin to primary display")
+        case .hidden: return DesktopL10n.t("暂时隐藏灵动岛", "Hide Dynamic Island")
         }
     }
 }

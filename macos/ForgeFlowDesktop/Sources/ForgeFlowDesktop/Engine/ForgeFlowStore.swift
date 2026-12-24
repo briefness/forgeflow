@@ -277,10 +277,12 @@ final class ForgeFlowStore: ObservableObject {
             method: "POST",
             body: body
         ) else {
-            lastActionFeedback = "审批请求失败，请打开主窗口重试"
+            lastActionFeedback = DesktopL10n.t("审批请求失败，请打开主窗口重试", "Approval failed — please retry in workspace")
             return false
         }
-        lastActionFeedback = action == "approve" ? "已批准放行，流水线继续推进" : "已反馈修改意见"
+        lastActionFeedback = action == "approve"
+            ? DesktopL10n.t("已批准放行，流水线继续推进", "Approved — pipeline continuing")
+            : DesktopL10n.t("已反馈修改意见", "Revision feedback sent")
         await refreshRunDetail(runId: runId)
         return true
     }
@@ -293,10 +295,10 @@ final class ForgeFlowStore: ObservableObject {
             method: "POST",
             body: [:]
         ) else {
-            lastActionFeedback = "断点续跑失败，请打开主窗口重试"
+            lastActionFeedback = DesktopL10n.t("断点续跑失败，请打开主窗口重试", "Resume failed — please retry in workspace")
             return false
         }
-        lastActionFeedback = "已从断点恢复执行"
+        lastActionFeedback = DesktopL10n.t("已从断点恢复执行", "Resumed from checkpoint")
         await refreshRunDetail(runId: runId)
         return true
     }
@@ -347,11 +349,11 @@ final class ForgeFlowStore: ObservableObject {
             "autoStart": true,
         ]
         guard let _: [String: AnyCodable] = await requestJSON(path: "/api/projects", method: "POST", body: body) else {
-            lastActionFeedback = "创建失败，请检查模型配置"
+            lastActionFeedback = DesktopL10n.t("创建失败，请检查模型配置", "Creation failed — check model settings")
             return false
         }
         await refreshProjects()
-        lastActionFeedback = "已创建并启动流水线"
+        lastActionFeedback = DesktopL10n.t("已创建并启动流水线", "Project created & pipeline started")
         return true
     }
 

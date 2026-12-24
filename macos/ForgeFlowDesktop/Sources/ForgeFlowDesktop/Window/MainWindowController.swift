@@ -14,8 +14,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
     override init() {
         let config = WKWebViewConfiguration()
         let contentController = WKUserContentController()
+        let initialLocale = DesktopL10n.shared.locale.rawValue
         let desktopMarkerScript = WKUserScript(
-            source: "try { document.documentElement.dataset.ffDesktop = 'macos'; } catch {}",
+            source: "try { document.documentElement.dataset.ffDesktop = 'macos'; document.documentElement.dataset.ffLocale = '\(initialLocale)'; } catch {}",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -58,6 +59,11 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         if let authURL = comps.url {
             webView.load(URLRequest(url: authURL))
         }
+    }
+
+    func reloadEngine(baseURL: URL, token: String) {
+        hasLoadedAuth = false
+        loadEngine(baseURL: baseURL, token: token)
     }
 
     func showAndFocus(projectId: String? = nil, runId: String? = nil, tab: String? = nil) {
@@ -137,6 +143,11 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
             let pid = body["projectId"] as? String
             let rid = body["runId"] as? String
             onSelectContext?(pid, rid)
+        case "set_locale":
+            if let raw = body["locale"] as? String,
+               let next = AppLocale(rawValue: raw) {
+                DesktopL10n.shared.setLocale(next)
+            }
         default:
             break
         }

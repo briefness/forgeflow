@@ -34,7 +34,7 @@ function submit() {
     >{{ locale === 'zh' ? 'EN' : '中' }}</button>
     <div class="space-y-1">
       <div class="h-10 w-10 rounded-xl ff-btn-primary grid place-items-center mb-3" aria-hidden="true">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" /></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6.7 4H19.3L18.3 8H9.7L8.7 12H4.7Z" /><path d="M10.9 10H18.1L17.1 14H13.5L12 20H8.4Z" opacity="0.82" /></svg>
       </div>
       <h1 class="text-xl font-bold tracking-tight">{{ t('登录 ForgeFlow 团队云端平台', 'Sign in to ForgeFlow') }}</h1>
       <p class="text-xs text-[var(--text-muted)]">{{ t('已启用团队多用户 RBAC 鉴权。请使用管理员分配的账号登录。', 'Team RBAC authentication is active. Sign in with your workspace account.') }}</p>

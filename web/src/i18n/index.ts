@@ -13,6 +13,12 @@ function readInitialLocale(): Locale {
   } catch {
     // Ignore storage access errors in restricted sandbox contexts.
   }
+  if (typeof document !== 'undefined') {
+    const hostLocale = document.documentElement?.dataset?.ffLocale;
+    if (hostLocale === 'en' || hostLocale === 'zh') return hostLocale;
+    const navLang = typeof navigator !== 'undefined' ? String(navigator.language || '').toLowerCase() : '';
+    if (navLang) return navLang.startsWith('zh') ? 'zh' : 'en';
+  }
   return 'zh';
 }
 
@@ -22,9 +28,18 @@ export const isEn = computed(() => locale.value === 'en');
 export function syncDocumentLocale(next: Locale = locale.value): void {
   if (typeof document === 'undefined') return;
   document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
+  document.documentElement.dataset.ffLocale = next;
   document.title = next === 'en'
     ? 'ForgeFlow — Autonomous Software Engineering Platform'
     : 'ForgeFlow — 全自动软件工程流水线平台';
+  try {
+    const bridge = (window as unknown as {
+      webkit?: { messageHandlers?: { forgeflow?: { postMessage: (msg: unknown) => void } } };
+    }).webkit?.messageHandlers?.forgeflow;
+    bridge?.postMessage({ type: 'set_locale', locale: next });
+  } catch {
+    // Ignore bridge errors outside the macOS desktop shell.
+  }
 }
 
 syncDocumentLocale(locale.value);

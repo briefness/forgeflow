@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import Foundation
 import UserNotifications
 
@@ -7,16 +8,41 @@ import UserNotifications
 final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
     private let sidecar = EngineSidecarManager()
     private let store = ForgeFlowStore()
+    private var updater: EngineUpdateManager!
     private var islandController: NotchPanelController!
     private var mainWindow: MainWindowController!
     private var menuBar: MenuBarController!
     private var hotKeyRefs: [EventHotKeyRef?] = []
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         setupMainMenu()
 
-        islandController = NotchPanelController(store: store)
+        DesktopL10n.shared.$locale
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setupMainMenu()
+            }
+            .store(in: &cancellables)
+
+        updater = EngineUpdateManager(dataDir: sidecar.dataDir)
+        updater.onUpdateReady = { [weak self] version in
+            self?.postNotification(
+                title: DesktopL10n.t("ForgeFlow · 新引擎已就绪", "ForgeFlow · Engine Update Ready"),
+                body: DesktopL10n.t(
+                    "v\(version) 已通过 Ed25519 验签下载，随时可在灵动岛或菜单栏一键热更。",
+                    "v\(version) is verified (Ed25519) and ready to hot-swap from the Dynamic Island or menu bar."
+                )
+            )
+            self?.islandController.triggerAlert(tone: .success, autoExpand: false)
+        }
+        updater.onApplyRequested = { [weak self] version in
+            await self?.applyEngineHotUpdate(targetVersion: version)
+        }
+
+        islandController = NotchPanelController(store: store, updater: updater)
         mainWindow = MainWindowController()
         mainWindow.onShowIsland = { [weak self] in self?.islandController.expand() }
         mainWindow.onSelectContext = { [weak self] pid, rid in
@@ -31,27 +57,32 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
         store.onGateCreated = { [weak self] item in
             self?.islandController.triggerAlert(tone: .gate, autoExpand: true)
             self?.postNotification(
-                title: "ForgeFlow · 待审批卡点",
-                body: "\(item.project.name)：\(item.pendingGate?.title ?? "请确认后继续推进")"
+                title: DesktopL10n.t("ForgeFlow · 待审批卡点", "ForgeFlow · Approval Needed"),
+                body: "\(item.project.name)：\(item.pendingGate?.title ?? DesktopL10n.t("请确认后继续推进", "Please review to continue"))"
             )
         }
         store.onRunCompleted = { [weak self] item in
             self?.islandController.triggerAlert(tone: .success, autoExpand: true)
             self?.postNotification(
-                title: "ForgeFlow · 交付完成",
-                body: "\(item.project.name) 已全绿通过验收（运行时 \(item.verification?.overallScore ?? 100)/100）"
+                title: DesktopL10n.t("ForgeFlow · 交付完成", "ForgeFlow · Delivery Complete"),
+                body: DesktopL10n.t(
+                    "\(item.project.name) 已全绿通过验收（运行时 \(item.verification?.overallScore ?? 100)/100）",
+                    "\(item.project.name) passed all checks (runtime \(item.verification?.overallScore ?? 100)/100)"
+                )
             )
         }
         store.onRunFailed = { [weak self] item in
             self?.islandController.triggerAlert(tone: .error, autoExpand: true)
             self?.postNotification(
-                title: "ForgeFlow · 运行异常",
-                body: "\(item.project.name)：\(item.run.errorMessage ?? "请打开主窗口排查")"
+                title: DesktopL10n.t("ForgeFlow · 运行异常", "ForgeFlow · Run Failed"),
+                body: "\(item.project.name)：\(item.run.errorMessage ?? DesktopL10n.t("请打开主窗口排查", "Open main window to inspect"))"
             )
         }
 
         menuBar = MenuBarController(
             store: store,
+            sidecar: sidecar,
+            updater: updater,
             island: islandController,
             dataDir: sidecar.dataDir,
             onOpenWindow: { [weak self] in self?.mainWindow.showAndFocus() },
@@ -69,14 +100,19 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
         Task {
             do {
                 let url = try await sidecar.start()
+                updater.syncActiveEngineVersion(sidecar.activeEngineVersion)
+                if let rollback = sidecar.lastRollbackMessage {
+                    postNotification(title: DesktopL10n.t("ForgeFlow · 自动回滚保护", "ForgeFlow · Auto-Rollback"), body: rollback)
+                }
                 mainWindow.loadEngine(baseURL: url, token: sidecar.desktopToken)
                 store.connect(baseURL: url, token: sidecar.desktopToken)
+                updater.startPeriodicChecks()
             } catch {
                 let alert = NSAlert()
                 alert.alertStyle = .critical
-                alert.messageText = "ForgeFlow 本地引擎启动失败"
+                alert.messageText = DesktopL10n.t("ForgeFlow 本地引擎启动失败", "ForgeFlow Engine Failed to Start")
                 alert.informativeText = error.localizedDescription
-                alert.addButton(withTitle: "退出")
+                alert.addButton(withTitle: DesktopL10n.t("退出", "Quit"))
                 alert.runModal()
                 NSApp.terminate(nil)
             }
@@ -90,8 +126,40 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         unregisterGlobalHotKeys()
+        updater?.stopPeriodicChecks()
         store.shutdown()
         sidecar.shutdown()
+    }
+
+    private func applyEngineHotUpdate(targetVersion: String) async {
+        guard store.runningCount == 0 else {
+            updater.reportApplyFailure(DesktopL10n.t("当前有流水线正在运行，完成后再热更", "A pipeline is running — apply update once finished"))
+            return
+        }
+        updater.setApplying(version: targetVersion)
+        store.shutdown()
+        do {
+            let newURL = try await sidecar.restartForUpdate(targetVersion: targetVersion)
+            updater.reportApplied(version: sidecar.activeEngineVersion)
+            mainWindow.reloadEngine(baseURL: newURL, token: sidecar.desktopToken)
+            store.connect(baseURL: newURL, token: sidecar.desktopToken)
+            postNotification(
+                title: DesktopL10n.t("ForgeFlow · 热更完成", "ForgeFlow · Update Applied"),
+                body: DesktopL10n.t(
+                    "引擎已无缝升级至 v\(sidecar.activeEngineVersion)",
+                    "Engine upgraded seamlessly to v\(sidecar.activeEngineVersion)"
+                )
+            )
+        } catch {
+            // EngineSidecarManager already rolled back to the built-in healthy engine if restart failed
+            if let fallbackURL = sidecar.baseURL, sidecar.isReady {
+                updater.syncActiveEngineVersion(sidecar.activeEngineVersion)
+                mainWindow.reloadEngine(baseURL: fallbackURL, token: sidecar.desktopToken)
+                store.connect(baseURL: fallbackURL, token: sidecar.desktopToken)
+            }
+            updater.reportApplyFailure(error.localizedDescription)
+            postNotification(title: DesktopL10n.t("ForgeFlow · 热更已回滚", "ForgeFlow · Update Rolled Back"), body: error.localizedDescription)
+        }
     }
 
     private func postNotification(title: String, body: String) {
@@ -109,21 +177,22 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "打开主工作台", action: #selector(openMainAction), keyEquivalent: "0")
-        appMenu.addItem(withTitle: "展开灵动岛", action: #selector(openIslandAction), keyEquivalent: "i")
+        appMenu.addItem(withTitle: DesktopL10n.t("打开主工作台", "Open Workspace"), action: #selector(openMainAction), keyEquivalent: "0")
+        appMenu.addItem(withTitle: DesktopL10n.t("展开灵动岛", "Expand Dynamic Island"), action: #selector(openIslandAction), keyEquivalent: "i")
+        appMenu.addItem(withTitle: DesktopL10n.t("检查更新…", "Check for Updates…"), action: #selector(checkUpdatesAction), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "关闭窗口（保持后台）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        appMenu.addItem(withTitle: "退出 ForgeFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: DesktopL10n.t("关闭窗口（保持后台）", "Close Window (Keep Running)"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: DesktopL10n.t("退出 ForgeFlow", "Quit ForgeFlow"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: DesktopL10n.t("编辑", "Edit"))
+        editMenu.addItem(withTitle: DesktopL10n.t("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: DesktopL10n.t("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: DesktopL10n.t("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: DesktopL10n.t("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: DesktopL10n.t("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
@@ -131,6 +200,9 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openMainAction() { mainWindow.showAndFocus() }
     @objc private func openIslandAction() { islandController.expand() }
+    @objc private func checkUpdatesAction() {
+        Task { await updater.checkForUpdates(manual: true) }
+    }
 
     private func registerGlobalHotKeys() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))

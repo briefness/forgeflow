@@ -1,8 +1,13 @@
 import AppKit
 import Foundation
 
-// Renders a crisp obsidian-glass macOS AppIcon with a luminous forge-amber lightning spark
-// across every required Apple iconset resolution, then compiles it to AppIcon.icns.
+// Renders ForgeFlow's original Dual-Blade "FF" brand mark (Forge + Flow interlocking
+// geometric blades on an exact 24×24 SVG grid, slope dx/dy = -0.25) across every required
+// Apple iconset resolution, then compiles it to AppIcon.icns.
+//
+// Single Source of Truth (matches MenuBarController.swift, ProjectSidebar.vue, AuthLoginScreen.vue, index.html):
+//   Upper Blade (Forge): M 6.7 4 L 19.3 4 L 18.3 8 L 9.7 8 L 8.7 12 L 4.7 12 Z
+//   Lower Blade (Flow):  M 10.9 10 L 18.1 10 L 17.1 14 L 13.5 14 L 12.0 20 L 8.4 20 Z
 
 guard CommandLine.arguments.count >= 2 else {
     fputs("Usage: swift generate-macos-icon.swift <output-icns-path>\n", stderr)
@@ -15,6 +20,26 @@ let tempDir = fm.temporaryDirectory.appendingPathComponent("ff-icon-\(UUID().uui
 let iconsetDir = tempDir.appendingPathComponent("AppIcon.iconset", isDirectory: true)
 try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
 defer { try? fm.removeItem(at: tempDir) }
+
+let upperBladeSVG: [(CGFloat, CGFloat)] = [
+    (6.7, 4.0), (19.3, 4.0), (18.3, 8.0), (9.7, 8.0), (8.7, 12.0), (4.7, 12.0),
+]
+let lowerBladeSVG: [(CGFloat, CGFloat)] = [
+    (10.9, 10.0), (18.1, 10.0), (17.1, 14.0), (13.5, 14.0), (12.0, 20.0), (8.4, 20.0),
+]
+
+func svgPoly(_ pts: [(CGFloat, CGFloat)], in rect: CGRect) -> NSBezierPath {
+    let p = NSBezierPath()
+    for (i, (x, y)) in pts.enumerated() {
+        let gp = CGPoint(
+            x: rect.minX + (x / 24.0) * rect.width,
+            y: rect.minY + ((24.0 - y) / 24.0) * rect.height
+        )
+        if i == 0 { p.move(to: gp) } else { p.line(to: gp) }
+    }
+    p.close()
+    return p
+}
 
 func renderIcon(size: Int) -> Data? {
     let s = CGFloat(size)
@@ -69,74 +94,60 @@ func renderIcon(size: Int) -> Data? {
     let bgGrad = NSGradient(colors: [
         NSColor(red: 0.145, green: 0.155, blue: 0.205, alpha: 1.0),
         NSColor(red: 0.055, green: 0.060, blue: 0.082, alpha: 1.0),
-        NSColor(red: 0.028, green: 0.030, blue: 0.042, alpha: 1.0),
+        NSColor(red: 0.026, green: 0.029, blue: 0.040, alpha: 1.0),
     ])!
     bgGrad.draw(in: tileRect, angle: -90)
 
-    // Warm forge radial glow behind the spark
-    let glowCenter = CGPoint(x: s * 0.5, y: s * 0.48)
-    let glowGrad = NSGradient(colors: [
-        NSColor(red: 1.00, green: 0.68, blue: 0.24, alpha: 0.34),
-        NSColor(red: 1.00, green: 0.46, blue: 0.18, alpha: 0.10),
-        NSColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0),
-    ])!
-    glowGrad.draw(
-        fromCenter: glowCenter, radius: 0,
-        toCenter: glowCenter, radius: tileRect.width * 0.46,
-        options: []
-    )
+    // Subtle dual-tone ambient glow (warm amber top-left, cool cyan bottom-right)
+    let warmCenter = CGPoint(x: tileRect.minX + tileRect.width * 0.36, y: tileRect.minY + tileRect.height * 0.62)
+    NSGradient(colors: [
+        NSColor(red: 1.00, green: 0.60, blue: 0.22, alpha: 0.24),
+        NSColor(red: 1.00, green: 0.46, blue: 0.18, alpha: 0.0),
+    ])!.draw(fromCenter: warmCenter, radius: 0, toCenter: warmCenter, radius: tileRect.width * 0.48, options: [])
 
-    // Crisp ForgeFlow lightning spark mark
-    let bolt = NSBezierPath()
-    func pt(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
-        CGPoint(x: tileRect.minX + tileRect.width * nx, y: tileRect.minY + tileRect.height * ny)
-    }
-    bolt.move(to: pt(0.56, 0.80))
-    bolt.line(to: pt(0.28, 0.46))
-    bolt.line(to: pt(0.49, 0.46))
-    bolt.line(to: pt(0.43, 0.20))
-    bolt.line(to: pt(0.72, 0.55))
-    bolt.line(to: pt(0.51, 0.55))
-    bolt.close()
+    let coolCenter = CGPoint(x: tileRect.minX + tileRect.width * 0.60, y: tileRect.minY + tileRect.height * 0.34)
+    NSGradient(colors: [
+        NSColor(red: 0.26, green: 0.86, blue: 0.84, alpha: 0.20),
+        NSColor(red: 0.18, green: 0.62, blue: 0.86, alpha: 0.0),
+    ])!.draw(fromCenter: coolCenter, radius: 0, toCenter: coolCenter, radius: tileRect.width * 0.46, options: [])
 
+    let markRect = tileRect.insetBy(dx: tileRect.width * 0.115, dy: tileRect.height * 0.115)
+
+    // Upper Blade: Forge (warm amber -> molten orange)
+    let upperPath = svgPoly(upperBladeSVG, in: markRect)
     cg.saveGState()
     if size >= 64 {
         cg.setShadow(
-            offset: CGSize(width: 0, height: -s * 0.01),
-            blur: s * 0.05,
-            color: NSColor(red: 1.0, green: 0.66, blue: 0.20, alpha: 0.55).cgColor
+            offset: CGSize(width: 0, height: -s * 0.008),
+            blur: s * 0.04,
+            color: NSColor(red: 1.0, green: 0.58, blue: 0.20, alpha: 0.42).cgColor
         )
     }
-    let boltGrad = NSGradient(colors: [
-        NSColor(red: 1.00, green: 0.88, blue: 0.54, alpha: 1.0),
-        NSColor(red: 1.00, green: 0.64, blue: 0.22, alpha: 1.0),
-        NSColor(red: 0.96, green: 0.44, blue: 0.18, alpha: 1.0),
-    ])!
-    boltGrad.draw(in: bolt, angle: -80)
+    NSGradient(colors: [
+        NSColor(red: 1.00, green: 0.84, blue: 0.46, alpha: 1.0),
+        NSColor(red: 0.99, green: 0.58, blue: 0.22, alpha: 1.0),
+        NSColor(red: 0.94, green: 0.42, blue: 0.18, alpha: 1.0),
+    ])!.draw(in: upperPath, angle: -42)
     cg.restoreGState()
 
-    // Inner tiny cyan satellite spark (top right) for ForgeFlow identity
-    let starSize = tileRect.width * 0.085
-    let starCenter = pt(0.71, 0.72)
-    let star = NSBezierPath()
-    star.move(to: CGPoint(x: starCenter.x, y: starCenter.y + starSize))
-    star.curve(to: CGPoint(x: starCenter.x + starSize, y: starCenter.y),
-               controlPoint1: CGPoint(x: starCenter.x + starSize * 0.15, y: starCenter.y + starSize * 0.15),
-               controlPoint2: CGPoint(x: starCenter.x + starSize * 0.15, y: starCenter.y + starSize * 0.15))
-    star.curve(to: CGPoint(x: starCenter.x, y: starCenter.y - starSize),
-               controlPoint1: CGPoint(x: starCenter.x + starSize * 0.15, y: starCenter.y - starSize * 0.15),
-               controlPoint2: CGPoint(x: starCenter.x + starSize * 0.15, y: starCenter.y - starSize * 0.15))
-    star.curve(to: CGPoint(x: starCenter.x - starSize, y: starCenter.y),
-               controlPoint1: CGPoint(x: starCenter.x - starSize * 0.15, y: starCenter.y - starSize * 0.15),
-               controlPoint2: CGPoint(x: starCenter.x - starSize * 0.15, y: starCenter.y - starSize * 0.15))
-    star.curve(to: CGPoint(x: starCenter.x, y: starCenter.y + starSize),
-               controlPoint1: CGPoint(x: starCenter.x - starSize * 0.15, y: starCenter.y + starSize * 0.15),
-               controlPoint2: CGPoint(x: starCenter.x - starSize * 0.15, y: starCenter.y + starSize * 0.15))
-    star.close()
-    NSColor(red: 0.34, green: 0.88, blue: 0.84, alpha: 0.92).setFill()
-    star.fill()
+    // Lower Blade: Flow (luminous cyan -> crisp sky teal)
+    let lowerPath = svgPoly(lowerBladeSVG, in: markRect)
+    cg.saveGState()
+    if size >= 64 {
+        cg.setShadow(
+            offset: CGSize(width: 0, height: -s * 0.008),
+            blur: s * 0.04,
+            color: NSColor(red: 0.24, green: 0.84, blue: 0.84, alpha: 0.36).cgColor
+        )
+    }
+    NSGradient(colors: [
+        NSColor(red: 0.46, green: 0.94, blue: 0.88, alpha: 1.0),
+        NSColor(red: 0.24, green: 0.80, blue: 0.86, alpha: 1.0),
+        NSColor(red: 0.16, green: 0.62, blue: 0.84, alpha: 1.0),
+    ])!.draw(in: lowerPath, angle: -42)
+    cg.restoreGState()
 
-    // Top specular glass rim inside squircle
+    // Specular 1px glass inner rim
     let rimPath = NSBezierPath(roundedRect: tileRect.insetBy(dx: max(0.75, s * 0.008), dy: max(0.75, s * 0.008)), xRadius: radius, yRadius: radius)
     rimPath.lineWidth = max(1.0, s * 0.012)
     NSColor(white: 1.0, alpha: 0.16).setStroke()

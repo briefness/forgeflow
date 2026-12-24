@@ -1,0 +1,113 @@
+name: macOS Desktop Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      min_shell_version:
+        description: 'Minimum compatible ForgeFlow shell version (defaults to release version)'
+        required: false
+        type: string
+      release_notes:
+        description: 'Optional release notes shown in Dynamic Island / Menu Bar'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate update signing secrets
+        env:
+          PUBKEY: ${{ secrets.FORGEFLOW_UPDATE_PUBKEY }}
+          PRIVKEY: ${{ secrets.FORGEFLOW_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$PUBKEY" ] || [ -z "$PRIVKEY" ]; then
+            echo "::error::Missing FORGEFLOW_UPDATE_PUBKEY or FORGEFLOW_UPDATE_SIGNING_KEY repository secrets."
+            echo "Run 'pnpm desktop:update:keygen' locally and add both values in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(node -p 'require("./package.json").version')"
+            TAG="v${VER}"
+          fi
+          MIN_SHELL="${{ github.event.inputs.min_shell_version }}"
+          if [ -z "$MIN_SHELL" ]; then
+            MIN_SHELL="$VER"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "min_shell=$MIN_SHELL" >> "$GITHUB_OUTPUT"
+
+      - name: Build standalone ForgeFlow.app and zip
+        env:
+          FORGEFLOW_UPDATE_PUBKEY: ${{ secrets.FORGEFLOW_UPDATE_PUBKEY }}
+          FORGEFLOW_UPDATE_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+        run: bash scripts/build-macos-app.sh --bundle-node --zip --version "${{ steps.meta.outputs.version }}"
+
+      - name: Package and Ed25519-sign engine hot-update bundle
+        env:
+          FORGEFLOW_UPDATE_SIGNING_KEY: ${{ secrets.FORGEFLOW_UPDATE_SIGNING_KEY }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          node scripts/desktop-update-sign.mjs package \
+            --version "$VER" \
+            --min-shell "${{ steps.meta.outputs.min_shell }}" \
+            --download-url "https://github.com/${REPO}/releases/download/${TAG}/forgeflow-engine-v${VER}.tar.gz" \
+            --shell-url "https://github.com/${REPO}/releases/download/${TAG}/ForgeFlow-v${VER}-macos-arm64.zip" \
+            --notes "${{ github.event.inputs.release_notes }}" \
+            --out-dir dist/macos
+
+      - name: Verify signed manifest before publishing
+        env:
+          FORGEFLOW_UPDATE_PUBKEY: ${{ secrets.FORGEFLOW_UPDATE_PUBKEY }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          node scripts/desktop-update-sign.mjs verify \
+            --manifest dist/macos/update-manifest.json \
+            --tarball "dist/macos/forgeflow-engine-v${VER}.tar.gz" \
+            --pubkey "$FORGEFLOW_UPDATE_PUBKEY"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "ForgeFlow ${TAG}" --generate-notes
+          gh release upload "$TAG" --clobber \
+            "dist/macos/ForgeFlow-v${VER}-macos-arm64.zip" \
+            "dist/macos/forgeflow-engine-v${VER}.tar.gz" \
+            "dist/macos/update-manifest.json"

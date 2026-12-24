@@ -27,7 +27,8 @@
     "test": "vitest run",
     "desktop:build:swift": "swift build --package-path macos/ForgeFlowDesktop",
     "desktop:dev": "pnpm build:web && pnpm build:server && swift run --package-path macos/ForgeFlowDesktop",
-    "desktop:bundle": "bash scripts/build-macos-app.sh --bundle-node"
+    "desktop:bundle": "bash scripts/build-macos-app.sh --bundle-node",
+    "desktop:update:keygen": "node scripts/desktop-update-sign.mjs keygen"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",

@@ -3,6 +3,8 @@ import SwiftUI
 struct NotchIslandView: View {
     @ObservedObject var store: ForgeFlowStore
     @ObservedObject var controller: NotchPanelController
+    @ObservedObject var updater: EngineUpdateManager
+    @ObservedObject private var l10n = DesktopL10n.shared
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rejectNote = ""
@@ -41,6 +43,15 @@ struct NotchIslandView: View {
         metrics.hasNotch ? max(536, metrics.notchWidth + 260) : 536
     }
 
+    private var hasUpdateBanner: Bool {
+        switch updater.state {
+        case .readyToApply, .shellUpdateRequired, .engineUpdateAvailableNoKey:
+            return true
+        default:
+            return false
+        }
+    }
+
     private var targetSize: CGSize {
         let notchPad = notchTopSafeHeight
         switch mode {
@@ -53,6 +64,7 @@ struct NotchIslandView: View {
             return CGSize(width: compactWidth, height: 36)
         case .expanded:
             let hasThumb = currentThumbnail != nil
+            let bannerPad: CGFloat = hasUpdateBanner ? 42 : 0
             let baseH: CGFloat = {
                 guard let item else { return 230 }
                 if item.isWaitingGate {
@@ -65,7 +77,7 @@ struct NotchIslandView: View {
                 if item.isFailed { return 244 }
                 return 258
             }()
-            return CGSize(width: expandedWidth, height: baseH + notchPad)
+            return CGSize(width: expandedWidth, height: baseH + notchPad + bannerPad)
         case .deepExpanded:
             return CGSize(width: deepExpandedWidth, height: 476 + notchPad)
         case .quickCapture:
@@ -95,6 +107,7 @@ struct NotchIslandView: View {
     }
 
     var body: some View {
+        let _ = l10n.locale
         ZStack(alignment: .top) {
             if mode != .dormant {
                 islandShell
@@ -206,7 +219,17 @@ struct NotchIslandView: View {
             HStack(spacing: 6) {
                 ForgeSparkMascot(mood: mood, size: 17, isActive: mode == .compact)
                 if let item {
-                    Text(item.isWaitingGate ? "待拍板" : item.isCompleted ? "已完成" : item.isInterrupted ? "可续跑" : item.isFailed ? "需处理" : "\(item.currentStageInfo.shortCode) \(item.currentStageInfo.shortLabel)")
+                    Text(
+                        item.isWaitingGate
+                            ? DesktopL10n.t("待拍板", "Review")
+                            : item.isCompleted
+                                ? DesktopL10n.t("已完成", "Done")
+                                : item.isInterrupted
+                                    ? DesktopL10n.t("可续跑", "Resume")
+                                    : item.isFailed
+                                        ? DesktopL10n.t("需处理", "Alert")
+                                        : "\(item.currentStageInfo.shortCode) \(item.currentStageInfo.shortLabel)"
+                    )
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundColor(
                             item.isWaitingGate || item.isInterrupted
@@ -327,20 +350,20 @@ struct NotchIslandView: View {
 
     private func notchFlankActionButtons(isDeep: Bool) -> some View {
         Group {
-            headerIconButton(systemName: "plus", help: "新建任务 (⌥⇧F)", size: 21) {
+            headerIconButton(systemName: "plus", help: DesktopL10n.t("新建任务 (⌥⇧F)", "New Task (⌥⇧F)"), size: 21) {
                 controller.openQuickCapture()
             }
             if item != nil {
                 headerIconButton(
                     systemName: isDeep ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    help: isDeep ? "收起详情" : "展开更多信息",
+                    help: isDeep ? DesktopL10n.t("收起详情", "Collapse Details") : DesktopL10n.t("展开更多信息", "Expand Details"),
                     size: 21
                 ) {
                     if isDeep { controller.collapseToExpanded() }
                     else { controller.expandDeep() }
                 }
             }
-            headerIconButton(systemName: "macwindow", help: "打开主窗口", size: 21) {
+            headerIconButton(systemName: "macwindow", help: DesktopL10n.t("打开主窗口", "Open Workspace"), size: 21) {
                 controller.openMainWindow(projectId: item?.project.id, runId: item?.id, tab: item?.isWaitingGate == true ? "gate" : nil)
             }
         }
@@ -358,6 +381,10 @@ struct NotchIslandView: View {
 
             VStack(alignment: .leading, spacing: 11) {
                 headerBar(isDeep: false)
+
+                if hasUpdateBanner {
+                    updateBanner
+                }
 
                 if let item {
                     stageRail(for: item)
@@ -414,7 +441,7 @@ struct NotchIslandView: View {
                             Button {
                                 deepTab = tab
                             } label: {
-                                Text(tab.rawValue)
+                                Text(tab.label)
                                     .font(.system(size: 11.5, weight: deepTab == tab ? .semibold : .medium))
                                     .foregroundColor(deepTab == tab ? .black : Color.white.opacity(0.72))
                                     .frame(maxWidth: .infinity)
@@ -441,11 +468,11 @@ struct NotchIslandView: View {
 
                     // Persistent footer bar
                     HStack(spacing: 8) {
-                        islandButton(label: "主窗口", icon: "macwindow", style: .subtle) {
+                        islandButton(label: DesktopL10n.t("主窗口", "Workspace"), icon: "macwindow", style: .subtle) {
                             controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: item.isWaitingGate ? "gate" : "files")
                         }
                         if item.isCompleted || item.livePreviewURL != nil {
-                            islandButton(label: "实时预览", icon: "arrow.up.right.square", style: .primary(mood.accentColor)) {
+                            islandButton(label: DesktopL10n.t("实时预览", "Live Preview"), icon: "arrow.up.right.square", style: .primary(mood.accentColor)) {
                                 Task { await store.openLivePreview(runId: item.id) }
                             }
                         }
@@ -455,7 +482,7 @@ struct NotchIslandView: View {
                             }
                         }
                         Spacer()
-                        islandButton(label: "收起详情", icon: "arrow.down.right.and.arrow.up.left", style: .ghost) {
+                        islandButton(label: DesktopL10n.t("收起详情", "Collapse"), icon: "arrow.down.right.and.arrow.up.left", style: .ghost) {
                             controller.collapseToExpanded()
                         }
                     }
@@ -484,7 +511,7 @@ struct NotchIslandView: View {
                             .background(Circle().fill(Color.white.opacity(0.10)))
                     }
                     .buttonStyle(.plain)
-                    .help("关闭 (Esc)")
+                    .help(DesktopL10n.t("关闭 (Esc)", "Close (Esc)"))
                 }
             }
 
@@ -492,10 +519,10 @@ struct NotchIslandView: View {
                 HStack(spacing: 10) {
                     ForgeSparkMascot(mood: .thinking, size: 28, isActive: true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("一句话新建锻造任务")
+                        Text(DesktopL10n.t("一句话新建锻造任务", "Quick Forge a New Project"))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
-                        Text("回车即刻在后台启动全自动 6 阶段流水线")
+                        Text(DesktopL10n.t("回车即刻在后台启动全自动 6 阶段流水线", "Press Return to start the autonomous 6-stage pipeline"))
                             .font(.system(size: 10.5))
                             .foregroundColor(Color.white.opacity(0.55))
                     }
@@ -512,7 +539,7 @@ struct NotchIslandView: View {
                     }
                 }
 
-                TextField("例如：做一个支持多币种记账的极简桌面工具…", text: $quickReq)
+                TextField(DesktopL10n.t("例如：做一个支持多币种记账的极简桌面工具…", "e.g., A minimal multi-currency expense tracker…"), text: $quickReq)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .foregroundColor(.white)
@@ -532,7 +559,7 @@ struct NotchIslandView: View {
                 HStack(spacing: 6) {
                     ForEach([
                         ("web-fullstack", "Web"),
-                        ("miniprogram", "小程序"),
+                        ("miniprogram", DesktopL10n.t("小程序", "MiniApp")),
                         ("mobile-expo", "App"),
                         ("desktop-app", "Desktop"),
                     ], id: \.0) { id, label in
@@ -551,7 +578,11 @@ struct NotchIslandView: View {
                         .buttonStyle(.plain)
                     }
                     Spacer()
-                    islandButton(label: store.actionBusy ? "创建中…" : "立即锻造", icon: "sparkles", style: .primary(Color(red: 1.0, green: 0.72, blue: 0.28))) {
+                    islandButton(
+                        label: store.actionBusy ? DesktopL10n.t("创建中…", "Creating…") : DesktopL10n.t("立即锻造", "Forge Now"),
+                        icon: "sparkles",
+                        style: .primary(Color(red: 1.0, green: 0.72, blue: 0.28))
+                    ) {
                         submitQuickCreate()
                     }
                     .disabled(store.actionBusy || quickReq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -600,7 +631,7 @@ struct NotchIslandView: View {
                 ForgeSparkMascot(mood: mood, size: 30, isActive: true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item?.project.name ?? "ForgeFlow 灵动岛")
+                    Text(item?.project.name ?? DesktopL10n.t("ForgeFlow 灵动岛", "ForgeFlow Island"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
@@ -622,19 +653,19 @@ struct NotchIslandView: View {
 
                 if !metrics.hasNotch {
                     HStack(spacing: 5) {
-                        headerIconButton(systemName: "plus", help: "新建任务 (⌥⇧F)") {
+                        headerIconButton(systemName: "plus", help: DesktopL10n.t("新建任务 (⌥⇧F)", "New Task (⌥⇧F)")) {
                             controller.openQuickCapture()
                         }
                         if item != nil {
                             headerIconButton(
                                 systemName: isDeep ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                                help: isDeep ? "收起详情" : "展开更多信息"
+                                help: isDeep ? DesktopL10n.t("收起详情", "Collapse Details") : DesktopL10n.t("展开更多信息", "Expand Details")
                             ) {
                                 if isDeep { controller.collapseToExpanded() }
                                 else { controller.expandDeep() }
                             }
                         }
-                        headerIconButton(systemName: "macwindow", help: "打开主窗口") {
+                        headerIconButton(systemName: "macwindow", help: DesktopL10n.t("打开主窗口", "Open Workspace")) {
                             controller.openMainWindow(projectId: item?.project.id, runId: item?.id, tab: item?.isWaitingGate == true ? "gate" : nil)
                         }
                     }
@@ -653,6 +684,71 @@ struct NotchIslandView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        switch updater.state {
+        case .readyToApply(let version, _):
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color(red: 0.28, green: 0.86, blue: 0.56))
+                    .frame(width: 6, height: 6)
+                Text(DesktopL10n.t("新引擎 v\(version) 已验签就绪", "Engine v\(version) verified & ready"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.62, green: 0.96, blue: 0.78))
+                    .lineLimit(1)
+                Spacer()
+                if store.runningCount > 0 {
+                    Text(DesktopL10n.t("等待任务完成", "Waiting for run"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.60))
+                } else {
+                    islandButton(label: DesktopL10n.t("立即热更", "Update"), icon: "arrow.triangle.2.circlepath", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
+                        Task { await updater.onApplyRequested?(version) }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.16, green: 0.42, blue: 0.28).opacity(0.32)))
+        case .shellUpdateRequired(let version, let url, _):
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color(red: 1.0, green: 0.74, blue: 0.24))
+                    .frame(width: 6, height: 6)
+                Text(DesktopL10n.t("桌面壳新版 v\(version) 可用", "Desktop app v\(version) available"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.54))
+                    .lineLimit(1)
+                Spacer()
+                islandButton(label: DesktopL10n.t("去下载", "Download"), icon: "arrow.up.right.square", style: .subtle) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.45, green: 0.30, blue: 0.08).opacity(0.36)))
+        case .engineUpdateAvailableNoKey(let version, let url, _):
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color(red: 0.55, green: 0.74, blue: 1.0))
+                    .frame(width: 6, height: 6)
+                Text(DesktopL10n.t("发现新版 v\(version)", "New version v\(version)"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.74, green: 0.86, blue: 1.0))
+                    .lineLimit(1)
+                Spacer()
+                islandButton(label: DesktopL10n.t("查看发布", "Release"), icon: "arrow.up.right.square", style: .subtle) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.14, green: 0.26, blue: 0.48).opacity(0.36)))
+        default:
+            EmptyView()
+        }
     }
 
     private func stageRail(for item: ActiveIslandItem) -> some View {
@@ -703,7 +799,7 @@ struct NotchIslandView: View {
                             Task { await store.resolveGate(gateId: gate.id, runId: item.id, action: opt.action, note: opt.note) }
                         } label: {
                             HStack(spacing: 8) {
-                                Text(opt.recommended == true ? "推荐" : "选项")
+                                Text(opt.recommended == true ? DesktopL10n.t("推荐", "Best") : DesktopL10n.t("选项", "Opt"))
                                     .font(.system(size: 9.5, weight: .bold))
                                     .foregroundColor(opt.recommended == true ? .black : Color.white.opacity(0.72))
                                     .padding(.horizontal, 5.5)
@@ -728,13 +824,13 @@ struct NotchIslandView: View {
                 }
             } else {
                 if let thumb = store.thumbnailsByRunId[item.id] {
-                    thumbnailPreviewButton(image: thumb, height: 92, label: "设计稿预览 · 点击看大图") {
+                    thumbnailPreviewButton(image: thumb, height: 92, label: DesktopL10n.t("设计稿预览 · 点击看大图", "Prototype · Click to enlarge")) {
                         controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "gate")
                     }
                 }
                 if showRejectInput {
                     HStack(spacing: 6) {
-                        TextField("一句话说明修改方向，回车打回…", text: $rejectNote)
+                        TextField(DesktopL10n.t("一句话说明修改方向，回车打回…", "One-line revision note, press Return…"), text: $rejectNote)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
                             .foregroundColor(.white)
@@ -743,19 +839,19 @@ struct NotchIslandView: View {
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.09)))
                             .focused($rejectFocused)
                             .onSubmit { submitReject(item: item, gate: gate) }
-                        islandButton(label: "发送", icon: "paperplane.fill", style: .primary(Color(red: 1.0, green: 0.56, blue: 0.34))) {
+                        islandButton(label: DesktopL10n.t("发送", "Send"), icon: "paperplane.fill", style: .primary(Color(red: 1.0, green: 0.56, blue: 0.34))) {
                             submitReject(item: item, gate: gate)
                         }
                     }
                 }
 
                 HStack(spacing: 7) {
-                    islandButton(label: store.actionBusy ? "处理中…" : "批准放行", icon: "checkmark", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
+                    islandButton(label: store.actionBusy ? DesktopL10n.t("处理中…", "Working…") : DesktopL10n.t("批准放行", "Approve"), icon: "checkmark", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
                         Task { await store.resolveGate(gateId: gate.id, runId: item.id, action: "approve") }
                     }
                     .disabled(store.actionBusy)
 
-                    islandButton(label: showRejectInput ? "收起输入" : "打回修改", icon: "arrow.uturn.backward", style: .subtle) {
+                    islandButton(label: showRejectInput ? DesktopL10n.t("收起输入", "Hide") : DesktopL10n.t("打回修改", "Revise"), icon: "arrow.uturn.backward", style: .subtle) {
                         showRejectInput.toggle()
                         if showRejectInput {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { rejectFocused = true }
@@ -764,7 +860,7 @@ struct NotchIslandView: View {
 
                     Spacer()
 
-                    islandButton(label: item.hasDesignPrototype ? "看设计稿" : "展开详情", icon: "eye", style: .ghost) {
+                    islandButton(label: item.hasDesignPrototype ? DesktopL10n.t("看设计稿", "Design") : DesktopL10n.t("展开详情", "Details"), icon: "eye", style: .ghost) {
                         controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "gate")
                     }
                 }
@@ -783,7 +879,7 @@ struct NotchIslandView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Spacer()
-                Text("查看全部日志")
+                Text(DesktopL10n.t("查看全部日志", "View Logs"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(Color.white.opacity(0.55))
                     .onTapGesture {
@@ -794,7 +890,7 @@ struct NotchIslandView: View {
 
             let recent = Array(item.logs.suffix(2))
             if recent.isEmpty {
-                Text("正在同步引擎实时进度…")
+                Text(DesktopL10n.t("正在同步引擎实时进度…", "Syncing live engine progress…"))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundColor(Color.white.opacity(0.45))
             } else {
@@ -814,16 +910,16 @@ struct NotchIslandView: View {
             }
 
             HStack(spacing: 7) {
-                islandButton(label: "展开详情", icon: "list.bullet.rectangle", style: .subtle) {
+                islandButton(label: DesktopL10n.t("展开详情", "Details"), icon: "list.bullet.rectangle", style: .subtle) {
                     deepTab = .overview
                     controller.expandDeep()
                 }
-                islandButton(label: "实时预发", icon: "play.circle", style: .subtle) {
+                islandButton(label: DesktopL10n.t("实时预发", "Preview"), icon: "play.circle", style: .subtle) {
                     Task { await store.openLivePreview(runId: item.id) }
                 }
                 Spacer()
                 islandButton(
-                    label: confirmCancelArmed ? "确认中止?" : "中止",
+                    label: confirmCancelArmed ? DesktopL10n.t("确认中止?", "Confirm?") : DesktopL10n.t("中止", "Stop"),
                     icon: confirmCancelArmed ? "exclamationmark.triangle" : "stop.circle",
                     style: confirmCancelArmed ? .primary(Color(red: 1.0, green: 0.36, blue: 0.40)) : .ghost
                 ) {
@@ -848,20 +944,20 @@ struct NotchIslandView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 if let thumb = store.thumbnailsByRunId[item.id] {
-                    thumbnailPreviewButton(image: thumb, height: 68, label: "大图") {
+                    thumbnailPreviewButton(image: thumb, height: 68, label: DesktopL10n.t("大图", "Open")) {
                         controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "quality")
                     }
                     .frame(width: 112)
                 }
                 HStack(spacing: 6) {
-                    metricChip(label: "运行时", value: "\(item.verification?.overallScore ?? 100)", accent: Color(red: 0.28, green: 0.86, blue: 0.56))
-                    metricChip(label: "质量", value: "\(item.quality?.overallScore ?? 100)", accent: Color(red: 0.44, green: 0.72, blue: 1.0))
-                    metricChip(label: "AC 覆盖", value: "\(item.quality?.acCoveragePercent ?? 100)%", accent: Color(red: 0.76, green: 0.62, blue: 1.0))
+                    metricChip(label: DesktopL10n.t("运行时", "Runtime"), value: "\(item.verification?.overallScore ?? 100)", accent: Color(red: 0.28, green: 0.86, blue: 0.56))
+                    metricChip(label: DesktopL10n.t("质量", "Quality"), value: "\(item.quality?.overallScore ?? 100)", accent: Color(red: 0.44, green: 0.72, blue: 1.0))
+                    metricChip(label: DesktopL10n.t("AC 覆盖", "AC Cov."), value: "\(item.quality?.acCoveragePercent ?? 100)%", accent: Color(red: 0.76, green: 0.62, blue: 1.0))
                 }
             }
 
             HStack(spacing: 7) {
-                islandButton(label: "打开预览", icon: "arrow.up.right.square", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
+                islandButton(label: DesktopL10n.t("打开预览", "Open Preview"), icon: "arrow.up.right.square", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
                     Task { await store.openLivePreview(runId: item.id) }
                 }
                 if let wsPath = item.project.workspacePath {
@@ -870,7 +966,7 @@ struct NotchIslandView: View {
                     }
                 }
                 Spacer()
-                islandButton(label: "知道了", icon: "checkmark.circle", style: .ghost) {
+                islandButton(label: DesktopL10n.t("知道了", "Dismiss"), icon: "checkmark.circle", style: .ghost) {
                     store.dismissFinishedItem(runId: item.id)
                     controller.collapse()
                 }
@@ -886,25 +982,32 @@ struct NotchIslandView: View {
                 Circle()
                     .fill(Color(red: 0.96, green: 0.68, blue: 0.28))
                     .frame(width: 6, height: 6)
-                Text("流水线在 \(item.currentStageInfo.shortCode) 中断，可从断点一键续跑")
+                Text(DesktopL10n.t("流水线在 \(item.currentStageInfo.shortCode) 中断，可从断点一键续跑", "Pipeline paused at \(item.currentStageInfo.shortCode) — ready to resume"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.52))
                     .lineLimit(1)
             }
-            Text("服务重启或手动暂停保留了已完成阶段快照，续跑将从 \(item.currentStageInfo.shortCode) \(item.currentStageInfo.shortLabel) 继续。")
+            Text(DesktopL10n.t(
+                "服务重启或手动暂停保留了已完成阶段快照，续跑将从 \(item.currentStageInfo.shortCode) \(item.currentStageInfo.shortLabel) 继续。",
+                "Completed stage snapshots are preserved. Resuming continues from \(item.currentStageInfo.shortCode) \(item.currentStageInfo.shortLabel)."
+            ))
                 .font(.system(size: 10.5))
                 .foregroundColor(Color.white.opacity(0.66))
                 .lineLimit(2)
             HStack(spacing: 7) {
-                islandButton(label: store.actionBusy ? "恢复中…" : "断点续跑", icon: "play.fill", style: .primary(Color(red: 0.98, green: 0.70, blue: 0.28))) {
+                islandButton(
+                    label: store.actionBusy ? DesktopL10n.t("恢复中…", "Resuming…") : DesktopL10n.t("断点续跑", "Resume"),
+                    icon: "play.fill",
+                    style: .primary(Color(red: 0.98, green: 0.70, blue: 0.28))
+                ) {
                     Task { await store.resumeRun(runId: item.id) }
                 }
                 .disabled(store.actionBusy)
-                islandButton(label: "打开主窗口", icon: "macwindow", style: .subtle) {
+                islandButton(label: DesktopL10n.t("打开主窗口", "Open Workspace"), icon: "macwindow", style: .subtle) {
                     controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "logs")
                 }
                 Spacer()
-                islandButton(label: "收起", icon: "chevron.up", style: .ghost) {
+                islandButton(label: DesktopL10n.t("收起", "Dismiss"), icon: "chevron.up", style: .ghost) {
                     store.dismissFinishedItem(runId: item.id)
                     controller.collapse()
                 }
@@ -916,16 +1019,16 @@ struct NotchIslandView: View {
 
     private func failedCard(item: ActiveIslandItem) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(item.run.errorMessage ?? "流水线执行遇到异常，请查看主窗口日志。")
+            Text(item.run.errorMessage ?? DesktopL10n.t("流水线执行遇到异常，请查看主窗口日志。", "Pipeline encountered an error. Check logs in the workspace."))
                 .font(.system(size: 11))
                 .foregroundColor(Color(red: 1.0, green: 0.68, blue: 0.70))
                 .lineLimit(2)
             HStack(spacing: 7) {
-                islandButton(label: "查看排查详情", icon: "exclamationmark.triangle", style: .primary(Color(red: 1.0, green: 0.38, blue: 0.42))) {
+                islandButton(label: DesktopL10n.t("查看排查详情", "Inspect Logs"), icon: "exclamationmark.triangle", style: .primary(Color(red: 1.0, green: 0.38, blue: 0.42))) {
                     controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "logs")
                 }
                 Spacer()
-                islandButton(label: "忽略", icon: "xmark", style: .ghost) {
+                islandButton(label: DesktopL10n.t("忽略", "Dismiss"), icon: "xmark", style: .ghost) {
                     store.dismissFinishedItem(runId: item.id)
                     controller.collapse()
                 }
@@ -939,20 +1042,20 @@ struct NotchIslandView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("当前没有运行中的流水线")
+                    Text(DesktopL10n.t("当前没有运行中的流水线", "No active pipelines"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.white)
-                    Text("按 ⌥⇧F 或点下方按钮，随时召唤 ForgeSpark 启动新项目")
+                    Text(DesktopL10n.t("按 ⌥⇧F 或点下方按钮，随时召唤 ForgeSpark 启动新项目", "Press ⌥⇧F or click below to launch a new project with ForgeSpark"))
                         .font(.system(size: 10.5))
                         .foregroundColor(Color.white.opacity(0.56))
                 }
                 Spacer()
             }
             HStack(spacing: 7) {
-                islandButton(label: "一句话新建项目", icon: "sparkles", style: .primary(Color(red: 1.0, green: 0.72, blue: 0.28))) {
+                islandButton(label: DesktopL10n.t("一句话新建项目", "Quick Forge"), icon: "sparkles", style: .primary(Color(red: 1.0, green: 0.72, blue: 0.28))) {
                     controller.openQuickCapture()
                 }
-                islandButton(label: "打开主工作台", icon: "macwindow", style: .subtle) {
+                islandButton(label: DesktopL10n.t("打开主工作台", "Open Workspace"), icon: "macwindow", style: .subtle) {
                     controller.openMainWindow(projectId: nil, runId: nil, tab: nil)
                 }
                 Spacer()
@@ -970,10 +1073,10 @@ struct NotchIslandView: View {
                 // 4D Verification Scorecard
                 let dims = item.verification?.dimensions
                 HStack(spacing: 6) {
-                    metricChip(label: "UI 契约", value: dims?.uiContract?.score.map(String.init) ?? "—", accent: Color(red: 0.44, green: 0.72, blue: 1.0))
-                    metricChip(label: "安全 DAST", value: dims?.securityDast?.score.map(String.init) ?? "—", accent: Color(red: 0.28, green: 0.86, blue: 0.56))
-                    metricChip(label: "弱网韧性", value: dims?.networkResilience?.score.map(String.init) ?? "—", accent: Color(red: 0.26, green: 0.86, blue: 0.82))
-                    metricChip(label: "性能基线", value: dims?.performanceBaseline?.score.map(String.init) ?? "—", accent: Color(red: 0.99, green: 0.72, blue: 0.30))
+                    metricChip(label: DesktopL10n.t("UI 契约", "UI"), value: dims?.uiContract?.score.map(String.init) ?? "—", accent: Color(red: 0.44, green: 0.72, blue: 1.0))
+                    metricChip(label: DesktopL10n.t("安全 DAST", "DAST"), value: dims?.securityDast?.score.map(String.init) ?? "—", accent: Color(red: 0.28, green: 0.86, blue: 0.56))
+                    metricChip(label: DesktopL10n.t("弱网韧性", "Resilience"), value: dims?.networkResilience?.score.map(String.init) ?? "—", accent: Color(red: 0.26, green: 0.86, blue: 0.82))
+                    metricChip(label: DesktopL10n.t("性能基线", "Perf"), value: dims?.performanceBaseline?.score.map(String.init) ?? "—", accent: Color(red: 0.99, green: 0.72, blue: 0.30))
                 }
 
                 // All 6 stage cards
@@ -1008,7 +1111,7 @@ struct NotchIslandView: View {
                 if let acIds = item.quality?.specAcIds, !acIds.isEmpty {
                     let covered = Set(item.quality?.coveredAcIds ?? [])
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("验收标准覆盖 (\(covered.count)/\(acIds.count))")
+                        Text(DesktopL10n.t("验收标准覆盖 (\(covered.count)/\(acIds.count))", "Acceptance Criteria (\(covered.count)/\(acIds.count))"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundColor(Color.white.opacity(0.66))
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 5)], spacing: 5) {
@@ -1034,7 +1137,7 @@ struct NotchIslandView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 4) {
                 if item.logs.isEmpty {
-                    Text("暂无实时日志流，流水线运行后将自动汇总关键里程碑。")
+                    Text(DesktopL10n.t("暂无实时日志流，流水线运行后将自动汇总关键里程碑。", "No live logs yet. Key milestones appear here while running."))
                         .font(.system(size: 11))
                         .foregroundColor(Color.white.opacity(0.48))
                         .padding(10)
@@ -1067,25 +1170,25 @@ struct NotchIslandView: View {
                 if let gate = item.pendingGate {
                     gateCard(item: item, gate: gate)
                 } else if let thumb = store.thumbnailsByRunId[item.id] {
-                    thumbnailPreviewButton(image: thumb, height: 150, label: "实机验收截图 · 点击在主窗口查看") {
+                    thumbnailPreviewButton(image: thumb, height: 150, label: DesktopL10n.t("实机验收截图 · 点击在主窗口查看", "Verification screenshot · Open in workspace")) {
                         controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "quality")
                     }
                 }
                 if let digest = item.gateDigest {
                     let highlights = digest.displayHighlights
                     if !highlights.isEmpty {
-                        detailBulletSection(title: "亮点摘要", items: highlights, color: Color(red: 0.34, green: 0.90, blue: 0.62))
+                        detailBulletSection(title: DesktopL10n.t("亮点摘要", "Highlights"), items: highlights, color: Color(red: 0.34, green: 0.90, blue: 0.62))
                     }
                     let risks = digest.displayRisks
                     if !risks.isEmpty {
-                        detailBulletSection(title: "需关注风险", items: risks, color: Color(red: 1.0, green: 0.74, blue: 0.28))
+                        detailBulletSection(title: DesktopL10n.t("需关注风险", "Risks"), items: risks, color: Color(red: 1.0, green: 0.74, blue: 0.28))
                     }
                     let dels = digest.displayDeliverables
                     if !dels.isEmpty {
-                        detailBulletSection(title: "核心交付物", items: Array(dels.prefix(10)), color: Color.white.opacity(0.72))
+                        detailBulletSection(title: DesktopL10n.t("核心交付物", "Deliverables"), items: Array(dels.prefix(10)), color: Color.white.opacity(0.72))
                     }
                 } else if item.pendingGate == nil {
-                    Text("当前无待审批卡点，可切回「概览」或「日志」查看最新进度。")
+                    Text(DesktopL10n.t("当前无待审批卡点，可切回「概览」或「日志」查看最新进度。", "No pending gate. Switch to Overview or Logs for progress."))
                         .font(.system(size: 11))
                         .foregroundColor(Color.white.opacity(0.5))
                         .padding(10)
@@ -1193,12 +1296,12 @@ struct NotchIslandView: View {
 
     private func stageBadgeText(_ raw: String) -> String {
         switch raw {
-        case "completed": return "完成"
-        case "running": return "进行中"
-        case "waiting_gate": return "待审批"
-        case "failed": return "异常"
-        case "blocked": return "已暂停"
-        default: return "待开始"
+        case "completed": return DesktopL10n.t("完成", "Done")
+        case "running": return DesktopL10n.t("进行中", "Running")
+        case "waiting_gate": return DesktopL10n.t("待审批", "Review")
+        case "failed": return DesktopL10n.t("异常", "Failed")
+        case "blocked": return DesktopL10n.t("已暂停", "Paused")
+        default: return DesktopL10n.t("待开始", "Pending")
         }
     }
 

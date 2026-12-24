@@ -63,7 +63,7 @@ const filteredProjects = computed(() => {
       <div class="flex items-center justify-between gap-2 px-0.5">
         <button type="button" class="flex items-center gap-2 min-w-0 text-left ff-press" @click="emit('goHome'); emit('update:mobileOpen', false)">
           <span class="h-6 w-6 rounded-md ff-btn-primary grid place-items-center shrink-0" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" /></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6.7 4H19.3L18.3 8H9.7L8.7 12H4.7Z" /><path d="M10.9 10H18.1L17.1 14H13.5L12 20H8.4Z" opacity="0.82" /></svg>
           </span>
           <span class="text-[13px] font-semibold tracking-tight truncate">ForgeFlow</span>
         </button>
