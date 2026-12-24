@@ -10,6 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { PNG } from 'pngjs';
+import {
+  buildProductionCaddyfile,
+  buildProductionComposeYaml,
+  detectWorkspaceDeployTopology,
+} from './deploy-topology.js';
 import { extractApiRouteSnapshot, extractSchemaSnapshot } from './iteration-drift.js';
 import { resolveAdbBinary } from './mobile-verifier.js';
 import { resolveFrameworkPlan } from './profiles/framework-catalog.js';
@@ -638,9 +643,22 @@ ${buildStep}
 
 function buildSubmissionChecklistMd(project: ProjectRecord, ff: TerminalFormFactor, cfg: ReleaseConfig, secrets: ReleaseSecretPresence): string {
   const mark = (ok: boolean) => (ok ? '[x]' : '[ ]');
+  const topology = detectWorkspaceDeployTopology(project.workspacePath, project);
+  const topoLabel = topology.mode === 'split-frontend-backend'
+    ? `双容器分流（前端 \`${topology.frontendDir}/\` → \`${topology.frontendPort}\` + 后端 \`${topology.backendDir}/\` → \`${topology.backendPort}\`，Caddy \`/api/*\` 分流）`
+    : `单容器一体化（\`app:${topology.backendPort}\`）`;
+  const dbLabel = topology.database.engine === 'none'
+    ? '无独立数据库'
+    : topology.database.engine === 'sqlite'
+      ? 'SQLite（`app_data:/app/data` 持久化卷）'
+      : topology.database.externalDatabaseUrlConfigured
+        ? `${topology.database.engine.toUpperCase()}（外部云 RDS/CDB \`.env DATABASE_URL\`）`
+        : `${topology.database.engine.toUpperCase()}（同机内网容器 \`db\` + \`db_data\` 持久化卷，零公网暴露）`;
   return `# ${project.name} — 发布与上架自检清单
 
 - 项目终端形态：\`${ff}\`
+- 自动探测部署拓扑：${topoLabel}
+- 数据库部署策略：${dbLabel}${topology.database.migrateCommand ? ` · 迁移命令 \`${topology.database.migrateCommand}\`` : ''}
 - 当前版本：App \`${cfg.mobile.version}\` / 小程序 \`${cfg.miniprogram.version}\`
 - 线上生产域名：${cfg.cloud.productionDomain || '待配置（部署云端后端后自动回填）'}
 
@@ -815,40 +833,9 @@ export function ensureReleaseArtifacts(
   if (cfg.cloud.deployTarget === 'ssh-docker' && cfg.cloud.autoHttpsCaddy && cfg.cloud.productionDomain) {
     let host = 'app.example.com';
     try { host = new URL(cfg.cloud.productionDomain).hostname; } catch { /* ignore */ }
-    writeIfSafe(workspacePath, 'Caddyfile', `${host} {\n  encode zstd gzip\n  header {\n    Strict-Transport-Security "max-age=31536000; includeSubDomains"\n    X-Content-Type-Options "nosniff"\n    X-Frame-Options "DENY"\n    Referrer-Policy "strict-origin-when-cross-origin"\n  }\n  reverse_proxy app:3000\n}\n`, written);
-    writeIfSafe(workspacePath, 'docker-compose.prod.yml', `services:
-  app:
-    build: .
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp
-    environment:
-      NODE_ENV: production
-      PORT: "3000"
-    networks:
-      - internal
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on:
-      - app
-    networks:
-      - internal
-volumes:
-  caddy_data:
-  caddy_config:
-networks:
-  internal:
-    driver: bridge
-`, written);
+    const topology = detectWorkspaceDeployTopology(workspacePath, project);
+    writeIfSafe(workspacePath, 'Caddyfile', buildProductionCaddyfile(host, topology), written);
+    writeIfSafe(workspacePath, 'docker-compose.prod.yml', buildProductionComposeYaml(topology, project.slug), written);
   }
 
   if (!fs.existsSync(path.join(workspacePath, '.github/workflows/ci-release.yml'))) {

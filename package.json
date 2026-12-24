@@ -2,7 +2,7 @@
   "name": "forgeflow",
   "version": "1.0.0",
   "description": "Local & cloud team autonomous SDLC orchestration platform with multi-device verification, deploy adapters, and Day-2 incident ops",
-  "license": "AGPL-3.0-only",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.12.2",

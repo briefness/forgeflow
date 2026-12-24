@@ -5,9 +5,9 @@
 **本地 & 云端自托管全生命周期（S1–S6 + Day-2 运维）自主研发平台 — 1:1 Figma 双向桥接、内置虚拟真机、安全一票否决与线上秒级止损**
 
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3%20%2B%20商业授权-blue.svg)](./LICENSE)
+[![License: PolyForm Noncommercial 1.0.0 + 商业授权](https://img.shields.io/badge/协议-仅限个人学习%20%2F%20商用须授权-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(SQLite%20WAL%20%2B%20轻量依赖)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/全链路与安全测试-30%20Suites%20%2F%20187%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/全链路与安全测试-58%20Suites%20%2F%20373%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/部署-单条%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **[English](./README.md)** · **简体中文**
@@ -33,8 +33,9 @@
 | **技术栈与 UI 组件库写死、代码堆成巨型单文件** | 千篇一律模板，难维护难扩展 | **五维动态技术栈选择器**（前端 Web / 小程序 / 移动 App / 桌面端 / API、CSS 样式库、UI 组件库、后端、数据库）+ **Ports & Adapters 模块拆分治理** |
 | **生成产物易被攻击、被 AI 逆向破解** | 暴露 SourceMap、SQL 拼接、IDOR 越权、数据库裸露 `0.0.0.0` | **防 AI 逆向与反篡改门禁**（去 SourceMap、代码混淆、请求签名防重放、防调试）+ **数据端 6 层纵深防御**（仅绑 `127.0.0.1`、列级加密与盲索引、防 IDOR、CSP、参数化 SQL、金融级幂等与审计） |
 | **存量旧项目（Brownfield）被乱改风格** | 强塞新组件库、全仓扫描被历史债卡死 | **自动识别 `preserve-existing` 保持原风格**、**Diff-Only 增量门禁**、自动探测 `Node/Python/Go/Rust/Java` 原生命令并支持**隔离分支自动提 GitHub PR** |
-| **报错死循环烧光预算，甚至误写 `DROP TABLE`** | 同错反复横跳烧钱，或自动迁移直接删线上表 | **6 层防死循环引擎**（错误指纹去重 / Git 状态振荡 / 爆炸半径拦截）+ **执行迁移前 `GATE_DESTRUCTIVE_SQL` 高危人工审批** + 美元预算硬熔断 |
-| **Mock 测试全绿，真浏览器/弱网/手机一跑就白屏** | 缺少真浏览器、虚拟真机、动态安全与并发实测 | **安全/性能/体验三柱独立验收驾驶舱**、**内置虚拟真机测试台**（App/小程序）、**Playwright 无头 Chromium**、**VLM 视觉 QA**、**DAST**、**弱网/离线/TCP 混沌**与 **自适应阶梯压测** |
+| **需求模糊导致架构跑偏** | 盲猜硬写或连问 10 个琐碎问题 | **红灯架构分叉 + 冻结契约**：常规细节 0 交互静默补全，不可逆架构分叉只弹 1–3 道带默认值的单选题，并只读冻结 `.pipeline/02-spec.md` 与 `.pipeline/design-brief.json` |
+| **报错死循环烧光预算，甚至误写 `DROP TABLE`** | 同错反复横跳烧钱，或自动迁移直接删线上表 | **自治工厂级自愈**：**Fast AutoFix** 快修分层路由、**L2 死路回滚与换路重写**（《死路备忘录》）、**智能升级 A/B/C 选项卡片**、**6 层防死循环引擎**、**`GATE_DESTRUCTIVE_SQL` 高危人工审批**与美元预算硬熔断 |
+| **Mock 测试全绿，真浏览器/弱网/手机一跑就白屏** | 缺少真浏览器、虚拟真机、动态安全与并发实测 | **真可用与后端 Day-1 铁律**（刷新持久化、防连点重复提交、请求风暴守卫、后端 5 条红线否决、`X-Request-Id`）、**安全/性能/体验三柱驾驶舱**、**内置虚拟真机**、**Playwright 无头 Chromium**、**双关 VLM 视觉评审**与 **DAST / 混沌注入** |
 | **上线后半夜崩了没人管** | 依赖人工起床救火排查 | **Watchdog 线上探活** → **一键秒级回滚历史 Release Tag** → **原生接警 Sentry / Alertmanager** → **AI 自动热修并锁死复现回归测试** |
 
 ---
@@ -100,20 +101,21 @@ flowchart LR
 
 ### 1. 千人千面反 AI 味设计系统 & 1:1 Figma 双向桥接（`src/core/design-system.ts`、[figma-plugin/](./figma-plugin/README.md)）
 
-- **独立艺术主创 + 多终端字体布局自适应**：S2 将系统架构与 `creative-director` 艺术主创解耦——按 Web / 小程序（自动预留微信胶囊安全区）/ 原生移动 App 规范自适应字号、字体与交互原型 `.pipeline/design-prototype.html`，并自动拉起无头 Chromium 渲染截图交由多模态 VLM 自审打磨；内置 Anti-Slop 门禁（拦截紫蓝渐变、悬浮光球、裸 `outline-none`、`transition: all` 与假大空文案）。
+- **独立艺术主创 + 全端审美控制体系**：S2 在共享 `brandDna` 上叠加 **4 套原生 `Platform Adapter`**（Web / 桌面端 / 小程序 / 移动端 App），内置 **原子化润色特征池**（2–3 项配额 + 互斥矩阵 + 门面/干活区分区降维）、OKLCH 色彩/渐变/Token 纪律、定量 **动效配额门禁**、挤干水分的 **诚实多维评分与模式封顶**、只读冻结 `.pipeline/design-brief.json`，以及 **VLM 双关盲测（审美关 + 3 秒法则需求匹配关）**。
 - **1:1 Figma 双向桥接插件（免费版桌面端即用）**：安装内置 [ForgeFlow 1:1 Figma Bridge 插件](./figma-plugin/README.md)（`Plugins → Development → Import plugin from manifest...`），通过 `.figma-scene.json` 实现像素级双向导入/导出，完整还原画板、矢量 SVG、渐变、阴影、毛玻璃、字体与 W3C Variables。
 - **多画板矢量 SVG 与双向设计工作台**：同时自动生成纯矢量多画板 **`.pipeline/design-figma.svg`（色板与 WCAG 对比度 + Desktop `1440×900` + Mobile `390×844`）** 与 **`.pipeline/design-tokens.figma.json`**，支持一键 **`复制至 Figma (⌘V)`** 及随时导出/编辑/重导 `.html`、`.svg`、`.json`/`.css` 与最多 4 张参考图；既有 `repoUrl` 自动进入 `preserve-existing` 保持原风格。
 
 ![ForgeFlow 自动生成的三画板 Figma 可编辑矢量分层设计稿预览](./docs/assets/figma-artboards-preview.svg)
 
-### 2. 五维多终端动态技术栈选择器（`src/core/profiles/framework-catalog.ts`）
+### 2. 「安全与性能优先」动态技术栈选型引擎（`src/core/profiles/framework-catalog.ts`）
 
-支持按需求智能推断，或随时手动自由组合 **5 个独立维度**：
-- **前端 / 客户端（16 项）**：Web（`原生 ESM`、`Vue 3`、`React + Vite`、`Next.js`、`Astro`、`SvelteKit`）、小程序（`Taro 4`、`UniApp Vue 3`）、移动端（`Expo RN`、`Flutter`、`原生 iOS SwiftUI`、`原生 Android Compose`、`Capacitor Hybrid`）、桌面端（`Electron`、`Tauri v2`）、`纯后端 / API`。
+通过 **6 维需求画像** 在 **5 个技术栈维度 + 5 种架构模式** 间动态路由，内置安全/性能评级、风险提示、按需 **硬件加密（KMS / HSM / TEE）** 策略与 `OUT_OF_WHITELIST_STACK` 越界确认：
+- **前端 / 客户端（16 项）**：Web（`原生 ESM`、`Vue 3`、`React + Vite`、`Next.js`、`Astro`、`SvelteKit`）、小程序（`Taro 4`、`UniApp Vue 3`）、移动端（`Expo RN`、`Flutter`、`原生 iOS SwiftUI`、`原生 Android Compose`、`Capacitor Hybrid` — 按普通/中心化金融原生安全壳/非托管 Rust 核心分级）、桌面端（默认优先 `Tauri v2`，重音视频选 `Electron`）、`纯后端 / API`。
 - **CSS 样式库（6 项）**：`Tailwind v4`、`UnoCSS`、`Tailwind + DaisyUI`、`Open Props Tokens`、`CSS Modules`、`Pico CSS`。
-- **UI 组件库与图标（9 项）**：`内置 UI Kit`、`shadcn/ui`、`shadcn-vue`、`Magic / Aceternity`、`Element Plus`、`Naive UI`、`Ant Design`、`DaisyUI`、`无 UI 库（纯手写 Tokens）`。
-- **后端框架（8 项）**：`纯前端 Mock`、`Node Native (node:sqlite)`、`Hono`、`Fastify`、`Express`、`NestJS`、`Python FastAPI`、`Go (Gin)`。
-- **数据库（3 项）**：`无 DB (Mock)`、`SQLite WAL`、`PostgreSQL`。
+- **UI 组件库与图标（9 项）**：`内置 UI Kit`、`shadcn/ui`、`shadcn-vue`（ToC 强定制）、`Naive UI`、`Ant Design`、`Element Plus`（ToB 中后台）、`Magic / Aceternity`、`DaisyUI`、`无 UI 库（纯手写 Tokens）`（严禁混用两套 UI 库）。
+- **后端框架（10 项）**：`纯前端 Mock`、`Node Native (node:sqlite)`、`Hono`、`Fastify`、`Express`、`NestJS`、`Python FastAPI`、`Go (Gin)`、`Java Spring Boot` 等。
+- **数据库（4 项）**：`无 DB (Mock)`、`SQLite WAL`、`PostgreSQL`、`MySQL 8`。
+- **架构模式（5 项）**：配合按需中间件纪律（Redis 必须设 TTL、MQ 必须配重试退避与 DLQ）。
 
 ### 3. 内置虚拟真机测试台 & 双语控制台体验
 
@@ -139,6 +141,7 @@ flowchart LR
 
 - **按需可配的常规卡点**：`GATE_0_PRD`（可选）、`GATE_1_SPEC`（默认开启，分屏审阅 + 原型 + Figma 导出）、`GATE_1B_TESTS`（可选，SHA-256 测试锁）、`GATE_2_RELEASE`（默认开启，三柱验收驾驶舱 + `/preview/:runId/` 或虚拟真机试玩）。
 - **零配置高危风险拦截**：`GATE_DESTRUCTIVE_SQL`（迁移前拦截 `DROP`/`TRUNCATE`/无条件 `DELETE`）、`GATE_LOOP_GUARD`、`GATE_CIRCUIT_BREAKER`、`GATE_BUDGET_EXCEEDED` 与 `GATE_FREEZE_WINDOW`（P0 紧急热修自动破窗）。
+- **「AI 准备发布物 · CI 执行上架」与自动拓扑部署**：自动生成 `.github/workflows/ci-release.yml` 与桌面端 Tauri/Electron 公证发布流（`latest.json`）、`CHANGELOG.md`、本地 USB/LAN 二维码真机调试、Expo EAS / 微信 `miniprogram-ci` 上架通道，以及国内云指引（**阿里云 ECS / 云效 Flow**、**腾讯云 CVM / CODING**）。支持**非固定目录自动探测单容器或前后端双容器**（Caddy `/api/*` 路径分流）、**3 种数据库形态自动适配**（SQLite 持久化卷 / 内网零公网暴露 Postgres·MySQL 容器 / 外部云 RDS `DATABASE_URL`）与 **SSH 有序发布（破坏性 SQL 拦截 → DB 就绪 → 迁移 → 滚动上线）**。
 - **团队安全、发布适配器与运维闭环**：`admin` / `developer` / `viewer` RBAC、`HttpOnly` 会话、`ff_pat_*` Token、防爆破 `429`、包体上限 `413`、**AES-256-GCM** 密钥加密（`FORGEFLOW_MASTER_KEY`）、多目标发布（`local-sandbox`、`webhook-cd` 金丝雀、`ssh-docker`、`docker-local`、`eas-build`）、**7 种移动端真机池策略**（`auto`、`local-usb`、`remote-adb`、`appium-farm`、`cloud-farm`、`redroid-docker`、`contract-only`）、免发版特性开关（`FF_FLAG_*`）、飞书/Slack ChatOps 与跨迭代踩坑免疫记忆库（`.pipeline/lessons-learned.md`）。
 
 ---
@@ -162,7 +165,7 @@ flowchart LR
 
 ```bash
 pnpm typecheck   # TypeScript 前后端严格类型检查
-pnpm test        # 30 个测试套件 / 187 项测试（防死循环 / 1:1 Figma 桥接 / 虚拟真机 / 防逆向与数据层安全 / 双语零残留 / CDP / DAST / RBAC / Day-2 运维）
+pnpm test        # 58 个测试套件 / 373 项测试（防死循环 / 自治自愈 / 诚实设计评分 / 四端适配 / 1:1 Figma 桥接 / 双容器拓扑与 DB 守卫 / 防逆向与数据层安全 / 双语零残留 / CDP / DAST / RBAC / Day-2 运维）
 pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 ```
 
@@ -170,11 +173,11 @@ pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 
 欢迎提交 Issue 与 PR！请参阅 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [行为准则 (CODE_OF_CONDUCT.md)](./CODE_OF_CONDUCT.md)。若发现安全漏洞，请按 [SECURITY.md](./SECURITY.md) 私密上报。
 
-## 开源协议与商业授权（双许可）
+## 许可协议与商业授权
 
-本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 与 **商业授权（Commercial License）** 双许可模式（Copyright © 2026 `briefness`）：
+本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)** 与 **商业授权（Commercial License）** 双轨许可模式（Copyright © 2026 `briefness`）：
 
-- **个人学习与开源使用（遵循 AGPL-3.0）**：你可以免费下载、学习、研究与修改本项目代码。请注意 `AGPL-3.0` 具有**强传染性（Copyleft）**：如果你基于本项目进行二次开发、分发或对外提供网络/SaaS 服务，**必须保留原作者版权声明，并将修改及衍生代码的全部源码以 AGPL-3.0 协议同等开源**。
-- **商业闭源授权（企业/SaaS/免开源义务）**：如企业、团队或个人希望将本项目用于闭源商业产品、商业化 SaaS 运营、企业内部定制集成且不希望受 AGPL-3.0 源码公开条款约束，或需要去除/定制品牌标识，**必须提前联系作者获取正式商业授权**：
+- **个人学习与非商业使用（免费）**：你可以依据 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/) 免费阅读、运行、学习与修改本项目代码，但**仅限个人学习、研究与非商业用途**。
+- **二次开发与商业化（须事先取得书面授权）**：本项目**允许二次开发与商业化**，但无论是否将修改后的代码开源，任何商业用途（包括但不限于商业 SaaS 运营、收费产品、外包/客户项目交付、盈利性企业内部业务部署及品牌定制），**都必须事先联系作者取得正式书面商业授权**：
   - GitHub 主页：[@briefness](https://github.com/briefness)
   - 授权咨询：可通过 [GitHub Issues](https://github.com/briefness/forgeflow/issues) 留言或直接联系作者。

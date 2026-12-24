@@ -5,9 +5,9 @@
 **Self-Hosted Autonomous SDLC Platform — From Anti-Slop 1:1 Figma Design & Virtual Device QA to Tamper-Proof Security & Day-2 Auto-Rollback**
 
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
+[![License: PolyForm Noncommercial 1.0.0 + Commercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0%20%2B%20Commercial-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(SQLite%20WAL%20%2B%20Lean%20Runtime)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/Tests-30%20Suites%20%2F%20187%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/Tests-58%20Suites%20%2F%20373%20Passing-10b981)](./tests)
 [![Docker](https://img.shields.io/badge/Deploy-Single%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **English** · **[简体中文](./README.zh-CN.md)**
@@ -33,8 +33,9 @@ Most AI coding agents stop at generating code snippets and trust the LLM when it
 | **Locked into one rigid framework or hand-rolled UI** | One-size-fits-all template with monolithic files | **5-Dimension Dynamic Stack Picker** (Frontend Web / Mini-Programs / Mobile App / Desktop / API, CSS Library, UI Kit, Backend, Database) + **Ports & Adapters Modular Architecture Charter** |
 | **Generated apps fail real-world attacks & AI reverse-engineering** | Exposed SourceMaps, SQL injection, IDOR, `0.0.0.0` DBs | **Anti-Reverse-Engineering & Anti-Tamper Gates** (SourceMap stripping, obfuscation, signing/anti-replay, anti-debug) + **6-Layer Data-Tier Security** (loopback `127.0.0.1` binding, column encryption & blind index, anti-IDOR, CSP, parameterized SQL, financial idempotency) |
 | **Legacy (Brownfield) repos** get restyled or broken | Overwrites existing UI frameworks & fails on old tech debt | **Auto `preserve-existing` Style Detection**, **Diff-Only Quality/Security Gates**, native `Node/Python/Go/Rust/Java` command discovery & **GitHub PR delivery** |
-| **Infinite repair loops** burn $50 in tokens or run `DROP TABLE` | Loops on the same stack trace or wipes production data | **6-Layer Anti-Loop Engine** (fingerprint dedup, Git state oscillation, blast-radius cap) + **Pre-Migration `GATE_DESTRUCTIVE_SQL` Human Guard** + hard USD budget cap |
-| **"Works in mocked tests," crashes in browsers or phones** | No real browser, mobile emulator, weak-net, or security check | **3-Pillar Quality Cockpit** (Security Veto + Real-Env 6-Factor Performance + Experience), **Built-in Virtual Device Emulator** (App & Mini-Program), **Headless Playwright Chromium**, **VLM Visual QA**, **DAST**, **Chaos TCP faults** & **adaptive stress tiers** |
+| **Ambiguous prompts lead to wrong architecture** | Guesses silently or asks 10 tedious questions | **Red-Light Requirement Forks + Frozen Contracts**: 0-click smart defaults for minor details, 1–3 fork questions for irreversible architecture choices, and read-only frozen `.pipeline/02-spec.md` & `.pipeline/design-brief.json` |
+| **Infinite repair loops** burn $50 in tokens or run `DROP TABLE` | Loops on the same stack trace or wipes production data | **Autonomous Factory Self-Healing**: **Fast AutoFix** tiered model routing, **L2 Dead-End Reset & Architectural Pivot** (`Dead-End Memo`), **Smart Escalation A/B/C cards**, **6-Layer Anti-Loop Engine**, **Pre-Migration `GATE_DESTRUCTIVE_SQL` Guard**, and hard USD budget cap |
+| **"Works in mocked tests," crashes in browsers or phones** | No real browser, mobile emulator, weak-net, or security check | **Real-Product & Backend Day-1 Iron Rules** (reload persistence, double-submit & API storm guards, Backend 5-Redline Veto, `X-Request-Id`), **3-Pillar Quality Cockpit** (Security Veto + Real-Env 6-Factor Performance + Experience), **Built-in Virtual Device Emulator**, **Headless Playwright Chromium**, **VLM Dual-Gate Visual QA**, **DAST** & **Chaos TCP faults** |
 | **3 AM production outage** after deployment | Manual firefighting | **Synthetic Production Watchdog** → **1-Click Git Tag Rollback** → **Sentry / Alertmanager Webhook Intake** → **AI Auto-Hotfix** with locked regression test |
 
 ---
@@ -100,20 +101,21 @@ flowchart LR
 
 ### 1. Bespoke Anti-Slop UI Design & 1:1 Bidirectional Figma Bridge (`src/core/design-system.ts`, [figma-plugin/](./figma-plugin/README.md))
 
-- **Creative Art Director + Terminal-Aware Typography**: Stage S2 decouples system architecture from a dedicated `creative-director` pass that derives domain metaphors, authors `DESIGN.md`, single-source `.pipeline/design-tokens.css`, and an interactive `.pipeline/design-prototype.html` adapted to Web, Mini-Program (WeChat capsule safe-area), or native mobile guidelines, then renders it in headless Chromium for VLM aesthetic critique and polish.
+- **Creative Art Director + Multi-Platform Aesthetic Control System**: Stage S2 decouples architecture from a dedicated `creative-director` pass using **shared `brandDna` + 4 native `Platform Adapters`** (`Web`, `Desktop`, `Mini-Program`, `Mobile App`). Features an **Atomic Trait Pool** (2–3 trait quota + mutual-exclusion matrix + Facade/Workbench Zone Demotion), OKLCH color/gradient/token discipline, quantitative **Motion Budget Gate**, honest multi-dimensional variant & prototype scoring (mode-capped with transparent penalties), frozen `.pipeline/design-brief.json`, and **Dual-Gate VLM Review** (Aesthetic Craft + 3-Second Requirement Fit).
 - **1:1 Bidirectional Figma Bridge Plugin (Free Figma Desktop)**: Install the bundled [ForgeFlow 1:1 Figma Bridge Plugin](./figma-plugin/README.md) (`Plugins → Development → Import plugin from manifest...`) to round-trip pixel-accurate `.figma-scene.json` designs between ForgeFlow and Figma — preserving frames, vector SVGs, gradients, shadows, blur/glassmorphism, typography, and W3C Variables in both directions.
 - **Multi-Artboard Vector SVG & Bidirectional Design Studio**: Also generates editable `.pipeline/design-figma.svg` (**Design System & WCAG Swatches + Desktop `1440×900` + Mobile `390×844`**) and W3C DTCG `.pipeline/design-tokens.figma.json` for 1-click **Copy to Figma (`⌘V`)**. Export, edit, and re-import `.html` prototypes, `.svg`, `.json`/`.css` tokens, or up to 4 reference images (`exact-mockup` vs `style-moodboard`) anytime. Existing repositories imported via `repoUrl` automatically enter `preserve-existing` mode.
 
 ![ForgeFlow Generated 3-Artboard Editable Figma Vector Output](./docs/assets/figma-artboards-preview.svg)
 
-### 2. 5-Dimension Multi-Terminal Dynamic Stack Picker (`src/core/profiles/framework-catalog.ts`)
+### 2. Dynamic Security- & Performance-First Stack Picker (`src/core/profiles/framework-catalog.ts`)
 
-Mix and match across **5 independent dimensions** (auto-inferred from requirements or manually overridden anytime):
-- **Frontend / Client (16 options)**: Web (`Vanilla ESM`, `Vue 3`, `React + Vite`, `Next.js`, `Astro`, `SvelteKit`), Mini-Programs (`Taro 4`, `UniApp Vue 3`), Mobile (`Expo RN`, `Flutter`, `Native iOS SwiftUI`, `Native Android Jetpack Compose`, `Capacitor Hybrid`), Desktop (`Electron`, `Tauri v2`), or `Headless / API`.
+Mix and match across **5 independent dimensions + 5 architecture patterns** (auto-inferred via 6D requirement profiling with selective **Hardware Crypto KMS/HSM/TEE** policies & `OUT_OF_WHITELIST_STACK` escalation):
+- **Frontend / Client (16 options)**: Web (`Vanilla ESM`, `Vue 3`, `React + Vite`, `Next.js`, `Astro`, `SvelteKit`), Mini-Programs (`Taro 4`, `UniApp Vue 3`), Mobile (`Expo RN`, `Flutter`, `Native iOS SwiftUI`, `Native Android Jetpack Compose`, `Capacitor Hybrid` — tiered by regular / centralized finance native security / non-custodial Rust core), Desktop (`Tauri v2` default for security & footprint, `Electron` for heavy media/rendering), or `Headless / API`.
 - **CSS Styling (6 options)**: `Tailwind CSS v4`, `UnoCSS`, `Tailwind + DaisyUI`, `Open Props Tokens`, `CSS Modules`, `Pico CSS`.
-- **UI Kit & Icons (9 options)**: `Built-in ForgeFlow UI Kit`, `shadcn/ui`, `shadcn-vue`, `Magic / Aceternity`, `Element Plus`, `Naive UI`, `Ant Design`, `DaisyUI`, or `None (custom CSS tokens)`.
-- **Backend (8 options)**: `Client Mock`, `Node Native (node:sqlite)`, `Hono`, `Fastify`, `Express`, `NestJS`, `Python FastAPI`, `Go (Gin)`.
-- **Database (3 options)**: `No DB (Mock)`, `SQLite WAL`, `PostgreSQL`.
+- **UI Kit & Icons (9 options)**: `Built-in ForgeFlow UI Kit`, `shadcn/ui`, `shadcn-vue` (ToC bespoke), `Naive UI`, `Ant Design`, `Element Plus` (ToB enterprise), `Magic / Aceternity`, `DaisyUI`, or `None (custom CSS tokens)` — with mixed-UI-library blocking.
+- **Backend (10 options)**: `Client Mock`, `Node Native (node:sqlite)`, `Hono`, `Fastify`, `Express`, `NestJS`, `Python FastAPI`, `Go (Gin)`, `Java Spring Boot`, and more.
+- **Database (4 options)**: `No DB (Mock)`, `SQLite WAL`, `PostgreSQL`, `MySQL 8`.
+- **Architecture Patterns (5 options)**: Dynamic routing with security/performance ratings, risk advisories, and on-demand middleware discipline (Redis TTL & MQ DLQ checks).
 
 ### 3. Built-in Virtual Device Emulator & Multi-Terminal Console Experience
 
@@ -139,6 +141,7 @@ Every project automatically selects **only the verification packs that match its
 
 - **Routine Checkpoints (Configurable per project)**: `GATE_0_PRD` (optional), `GATE_1_SPEC` (default ON — split review studio + prototype + Figma export), `GATE_1B_TESTS` (optional — SHA-256 test locks), `GATE_2_RELEASE` (default ON — 3-pillar cockpit + live `/preview/:runId/` or virtual device).
 - **Always-On Risk Interceptors**: `GATE_DESTRUCTIVE_SQL` (blocks `DROP`/`TRUNCATE`/unbounded `DELETE` before migration), `GATE_LOOP_GUARD`, `GATE_CIRCUIT_BREAKER`, `GATE_BUDGET_EXCEEDED`, and `GATE_FREEZE_WINDOW` (auto-bypassed for P0 hotfixes).
+- **AI-Prepares / CI-Executes Release Center & Auto-Topology Deploy**: Generates deterministic `.github/workflows/ci-release.yml` and Desktop Tauri/Electron notarization workflows (`latest.json`), `CHANGELOG.md`, local USB/LAN QR real-device testing, Expo EAS / WeChat `miniprogram-ci` submission, and domestic cloud guidance (`Aliyun ECS / Flow`, `Tencent CVM / CODING`). Automatically detects **single-app vs split frontend+backend topologies** (`web/frontend/client/apps/web` + `server/backend/api/apps/api`) to generate Caddy `/api/*` path-split routing, **safe database wiring** (SQLite named volume, internal-only Postgres/MySQL container with zero public ports, or external cloud RDS `DATABASE_URL`), and **ordered SSH rollout** (pre-deploy destructive SQL block → DB healthy → migration → `up -d`).
 - **Team RBAC, Vault & Ops**: `admin` / `developer` / `viewer` RBAC, `HttpOnly` sessions, `ff_pat_*` tokens, rate limiting (`429`), payload caps (`413`), **AES-256-GCM** encrypted secrets (`FORGEFLOW_MASTER_KEY`), multi-target deploys (`local-sandbox`, `webhook-cd` canary, `ssh-docker`, `docker-local`, `eas-build`), **7 mobile device farm targets** (`auto`, `local-usb`, `remote-adb`, `appium-farm`, `cloud-farm`, `redroid-docker`, `contract-only`), feature kill-switches (`FF_FLAG_*`), Feishu/Slack ChatOps, and cross-iteration `.pipeline/lessons-learned.md` immunity memory.
 
 ---
@@ -162,7 +165,7 @@ All generative runners support **Aider-style `SEARCH/REPLACE` surgical blocks**,
 
 ```bash
 pnpm typecheck   # Strict TypeScript check across server & Vue 3 web client
-pnpm test        # 30 test suites / 187 tests (anti-loop, 1:1 Figma bridge, virtual device, anti-reverse & data-tier security, i18n zero-CJK, CDP, DAST, RBAC, Day-2 ops)
+pnpm test        # 58 test suites / 373 tests (anti-loop, autonomous self-heal, honest design scoring, platform adapters, 1:1 Figma bridge, deploy topology & DB guards, anti-reverse & data-tier security, i18n zero-CJK, CDP, DAST, RBAC, Day-2 ops)
 pnpm build       # Production Vite bundle + server compile + typecheck
 ```
 
@@ -172,9 +175,9 @@ We welcome contributions! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and o
 
 ## License & Commercial Licensing
 
-ForgeFlow is dual-licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** and a separate **Commercial License** (Copyright © 2026 `briefness`):
+ForgeFlow is dual-licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** and a separate **Commercial License** (Copyright © 2026 `briefness`):
 
-- **Open Source & Personal Learning (`AGPL-3.0`)**: Free to use, study, and modify under the terms of [AGPL-3.0](./LICENSE). As a strong copyleft license, any modification, derivative work, or network/SaaS deployment of modified code **must** retain original copyright notices and disclose its full source code under AGPL-3.0.
-- **Commercial License (Closed-Source / Enterprise / SaaS)**: If your company or organization wishes to embed ForgeFlow into a proprietary product, deploy customized versions commercially without AGPL-3.0 source-disclosure obligations, or remove/customize branding, please contact the author for a separate written **Commercial License**:
+- **Personal Learning & Non-Commercial Use (Free)**: You may freely view, run, study, and modify ForgeFlow strictly for personal learning, research, and non-commercial purposes under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/).
+- **Secondary Development & Commercial Use (Prior Written Authorization Required)**: Secondary development and commercial use — including commercial SaaS, paid products, outsourcing/client delivery, or internal for-profit enterprise deployment, **whether distributed as open source or closed source** — are permitted **only after obtaining prior written Commercial License authorization** from the copyright holder:
   - GitHub: [@briefness](https://github.com/briefness)
   - Inquiries: Open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues) or contact the author directly.

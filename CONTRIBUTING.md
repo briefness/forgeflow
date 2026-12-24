@@ -60,10 +60,10 @@ pnpm build
 
 ## Licensing of Contributions (Dual-License Agreement)
 
-ForgeFlow is dual-licensed under **AGPL-3.0** and a separate **Commercial License**. By submitting a Pull Request, patch, or other contribution to this repository, you agree that:
+ForgeFlow is dual-licensed under **PolyForm Noncommercial License 1.0.0** and a separate **Commercial License**. By submitting a Pull Request, patch, or other contribution to this repository, you agree that:
 
 1. Your contribution is your original work (or you have the legal right to submit it).
-2. You grant the copyright holder (`briefness`) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to use, modify, distribute, and **sublicense your contribution under both AGPL-3.0 and any commercial/proprietary license terms** offered for ForgeFlow.
+2. You grant the copyright holder (`briefness`) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to use, modify, distribute, and **sublicense your contribution under both PolyForm Noncommercial 1.0.0 and any commercial/proprietary license terms** offered for ForgeFlow.
 
 ## Reporting Security Issues
 

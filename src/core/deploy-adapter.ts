@@ -4,6 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  detectWorkspaceDeployTopology,
+  isSafeMigrateCommand,
+  type WorkspaceDeployTopology,
+} from './deploy-topology.js';
+import { scanDestructiveMigrations } from './migration-guard.js';
 import { ensureReleaseArtifacts, loadReleaseConfig, resolveMiniprogramCiBinary } from './release-center.js';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
 import { isDockerAvailable } from './sandbox.js';
@@ -170,6 +176,36 @@ export async function verifyDeployedUrlHealth(
   return { ok: false, statusCode: lastStatus, detail: `生产部署线上探针失败：${lastErr || 'unknown'}` };
 }
 
+export function buildSshDockerDeployCommand(input: {
+  remoteDir: string;
+  releaseTag?: string | null;
+  hasProdCompose: boolean;
+  topology: WorkspaceDeployTopology;
+}): string {
+  const { remoteDir, releaseTag, hasProdCompose, topology } = input;
+  const cleanTag = releaseTag?.trim() || '';
+  const safeTag = cleanTag && /^[a-zA-Z0-9._/-]+$/.test(cleanTag) && !cleanTag.includes('..') && !cleanTag.startsWith('-') ? cleanTag : '';
+  const gitSyncCmd = safeTag
+    ? `git fetch --tags && (git checkout --detach ${safeTag} || git pull --ff-only)`
+    : 'git fetch --tags && git pull --ff-only';
+  const flag = hasProdCompose ? '-f docker-compose.prod.yml' : '';
+  const composePrefix = flag ? `docker compose ${flag}` : 'docker compose';
+  const steps = [
+    `cd ${remoteDir}`,
+    gitSyncCmd,
+    `${composePrefix} build`,
+  ];
+  if (topology.database.needsSelfHostedDbContainer) {
+    steps.push(`${composePrefix} up -d --wait db`);
+  }
+  if (topology.database.hasMigrations && isSafeMigrateCommand(topology.database.migrateCommand)) {
+    const depFlag = topology.database.needsSelfHostedDbContainer ? '' : ' --no-deps';
+    steps.push(`${composePrefix} run --rm${depFlag} ${topology.backendServiceName} sh -lc '${topology.database.migrateCommand}'`);
+  }
+  steps.push(`${composePrefix} up -d --remove-orphans`);
+  return steps.join(' && ');
+}
+
 export async function executeDeployAdapter(params: {
   project: ProjectRecord; run: RunRecord; environment: 'staging' | 'production'; releaseTag?: string | null;
 }): Promise<DeployExecutionResult> {
@@ -272,6 +308,13 @@ export async function executeDeployAdapter(params: {
   }
 
   if (target === 'ssh-docker') {
+    if (environment === 'production') {
+      const migAudit = scanDestructiveMigrations(project.workspacePath);
+      if (!migAudit.passed) {
+        const preview = migAudit.findings.slice(0, 3).map((f) => `${f.file} [${f.rule}]`).join('、');
+        return res(false, `检测到破坏性数据库迁移，已阻断自动生产部署（请改用 Expand-Contract 兼容迁移或人工审批）：${preview}`);
+      }
+    }
     const raw = project.deployEndpoint || process.env.FORGEFLOW_SSH_DEPLOY_TARGET?.trim() || '';
     if (!raw) return res(false, '已选择 ssh-docker 模式但未配置目标主机（user@host:/dir）');
     let endpoint = '';
@@ -280,16 +323,18 @@ export async function executeDeployAdapter(params: {
     const [sshHost, remoteDir = `/srv/${project.slug}`] = endpoint.split(':');
     const cleanTag = releaseTag?.trim() || '';
     const safeTag = cleanTag && /^[a-zA-Z0-9._/-]+$/.test(cleanTag) && !cleanTag.includes('..') && !cleanTag.startsWith('-') ? cleanTag : '';
-    const gitSyncCmd = safeTag
-      ? `git fetch --tags && (git checkout --detach ${safeTag} || git pull --ff-only)`
-      : 'git fetch --tags && git pull --ff-only';
     const hasProdCompose = fs.existsSync(path.join(project.workspacePath, 'docker-compose.prod.yml'));
-    const composeCmd = hasProdCompose ? 'docker compose -f docker-compose.prod.yml up -d --build' : 'docker compose up -d --build';
+    const topology = detectWorkspaceDeployTopology(project.workspacePath, project);
+    const remoteCmd = buildSshDockerDeployCommand({ remoteDir, releaseTag: safeTag, hasProdCompose, topology });
     const cfg = loadReleaseConfig(project.workspacePath, project);
     const liveUrl = project.productionUrl || (cfg.cloud.productionDomain.startsWith('https://') ? cfg.cloud.productionDomain : null);
+    const topoNote = topology.mode === 'split-frontend-backend' ? '双容器分流' : '单容器';
+    const migNote = topology.database.hasMigrations && isSafeMigrateCommand(topology.database.migrateCommand)
+      ? ` · 已执行迁移 (${topology.database.migrateCommand})`
+      : '';
     try {
-      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, `cd ${remoteDir} && ${gitSyncCmd} && ${composeCmd}`], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
-      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 Docker Compose 发布 (${environment}${safeTag ? ` · ${safeTag}` : ''}${hasProdCompose ? ' · 自动 HTTPS' : ''})`, liveUrl);
+      await execFileAsync('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', sshHost!, remoteCmd], { env: buildSafeSubprocessEnv(), timeout: 120_000 });
+      return res(true, `已通过 SSH (${sshHost}) 在 ${remoteDir} 完成 ${topoNote} Docker Compose 发布 (${environment}${safeTag ? ` · ${safeTag}` : ''}${hasProdCompose ? ' · 自动 HTTPS' : ''}${migNote})`, liveUrl);
     } catch (err) {
       return res(false, `SSH 远程发布失败 (${sshHost})：${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
     }
