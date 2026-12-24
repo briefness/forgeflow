@@ -728,11 +728,13 @@ export async function runS5StageVerify(
 
   const verifyRel = '.pipeline/verification-report.json', qualRel = '.pipeline/quality-report.json', revRel = '.pipeline/code-review.json';
   let verification: RuntimeVerificationReport | null = null, scorecard: QualityScorecard | null = null, codeReview: CodeReviewReport | null = null;
+  let prevVerification: RuntimeVerificationReport | null = null, prevScorecard: QualityScorecard | null = null, prevCodeReview: CodeReviewReport | null = null;
   let seeded = false, reusePreRevert = false, prevMutationPassed = false, prevReviewApproved = false;
   let pendingS5CommitMsg: string | null = null;
   const visitedS5States = new Set<string>([computeWorkspaceStateHash(ws)]);
   const seenS5Fingerprints = new Set<string>();
   let prevFailedCount: number | null = null;
+  let s5RegressionReverts = 0, s5RegressionNote = '';
   const getMaxS5Repairs = (curRun: RunRecord) => Math.min(2, Math.max(0, curRun.maxRepairAttempts)) + overrides * 2;
   const buildCanonicalS5Fp = (v: RuntimeVerificationReport, sc: QualityScorecard, cr: CodeReviewReport) =>
     computeS5FailureFingerprint(v, sc, cr);
@@ -848,12 +850,67 @@ export async function runS5StageVerify(
           pendingS5CommitMsg = null;
           host.invalidateWorkspaceView(ws);
         }
+        const hasLockedTestCoupledFailure = verification.checks.some(
+          (c) => !c.passed && (c.id.startsWith('SCENARIO_') || c.id === 'VDEV_MAESTRO_TOUCH_FLOW')
+        );
+        if (
+          hasLockedTestCoupledFailure &&
+          isNonBuiltin &&
+          lockManifest &&
+          lockedTestFiles.length > 0 &&
+          s5QaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS &&
+          !signal.aborted
+        ) {
+          s5QaArbitrationRounds++;
+          const arb = await tryIndependentQaTestArbitration({
+            host,
+            project: latestProject,
+            run: latestRun,
+            profile,
+            stageId: 'S5_STAGE_VERIFY',
+            lockedTestFiles,
+            lockManifest,
+            conflictSummary: 'S5 连续修复后仍重复出现相同的锁定验收剧本或 Maestro 用例失败，请独立核查锁定测试中的 selector / testID / 断言是否与规格存在笔误或冲突',
+            errorOutput: combinedError,
+            round: s5QaArbitrationRounds,
+            signal,
+          });
+          if (arb.resolved) {
+            seenS5Fingerprints.clear();
+            prevFailedCount = null;
+            prevVerification = null;
+            prevScorecard = null;
+            prevCodeReview = null;
+            reusePreRevert = false;
+            s5Attempt--;
+            continue;
+          }
+        }
         return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈未收敛已自动熔断 (stop_duplicate_error)', `连续修复后仍出现完全相同的失败集合 (fp=${canonicalFp} · ${curFailedCount} 项未通过)，立即停止循环并转人工拍板：${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 320), 260)}`);
       }
       if (prevFailedCount !== null && curFailedCount > prevFailedCount) {
         await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
         pendingS5CommitMsg = null;
         host.invalidateWorkspaceView(ws);
+        s5RegressionReverts++;
+        if (
+          s5RegressionReverts <= 1 &&
+          s5Attempt < liveMaxRepairs &&
+          prevVerification &&
+          prevScorecard &&
+          prevCodeReview &&
+          !signal.aborted
+        ) {
+          const msg = `S5 本轮修复导致失败项从 ${prevFailedCount} 增至 ${curFailedCount}，已自动回滚并切换策略重试（第 ${s5RegressionReverts}/1 次容错）`;
+          logS5(latestRun, `↺ ${msg}`, 'stderr');
+          host.recordAudit(latestRun, 's5_regression_reverted_retry', stageId, 'anti-loop-guard', msg, { prevFailedCount, curFailedCount, attempt: s5Attempt, revertCount: s5RegressionReverts });
+          s5RegressionNote = `IMPORTANT: Your previous repair attempt was reverted because failures regressed from ${prevFailedCount} to ${curFailedCount} (${trimGateExcerpt(extractSalientErrorExcerpt(combinedError, 260), 220)}). Take a strictly smaller, orthogonal root-cause fix.`;
+          verification = prevVerification;
+          scorecard = prevScorecard;
+          codeReview = prevCodeReview;
+          reusePreRevert = true;
+          continue;
+        }
         return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈引发失败项激增已回滚熔断', `修复后失败项从 ${prevFailedCount} 项恶化至 ${curFailedCount} 项，已自动回滚并熔断停止无休止修补。`);
       }
       if (pendingS5CommitMsg) {
@@ -864,6 +921,9 @@ export async function runS5StageVerify(
       }
       seenS5Fingerprints.add(canonicalFp);
       prevFailedCount = curFailedCount;
+      prevVerification = verification;
+      prevScorecard = scorecard;
+      prevCodeReview = codeReview;
     }
 
     // Anti-Loop Guard 2b: Locked-test-only mutation failure cannot be fixed by editing production code in S5
@@ -926,10 +986,12 @@ export async function runS5StageVerify(
     const failureFp = !seeded ? guard.recordInitialFailure('L3_E2E', combinedError) : normalizeErrorFingerprint('L3_E2E', combinedError);
     seeded = true;
     const strategy = selectRepairStrategy(((attemptNo - 1) % 3) + 1);
-    const effectiveInstruction = s5EmptyPatchNudge
+    const baseInstruction = s5EmptyPatchNudge
       ? `${strategy.instruction}\n\nIMPORTANT: Your previous turn produced ZERO file edits (empty patch). You MUST call your file-editing tool right now to apply a concrete root-cause fix on disk.`
       : strategy.instruction;
+    const effectiveInstruction = s5RegressionNote ? `${baseInstruction}\n\n${s5RegressionNote}` : baseInstruction;
     s5EmptyPatchNudge = false;
+    s5RegressionNote = '';
     logS5(latestRun, `↻ 触发 S5 自愈修复 #${localRound}/${liveMaxRepairs}（${strategy.strategy} · 失败集合 fp=${canonicalFp}）`);
     host.recordAudit(latestRun, 's5_repair_triggered', stageId, 'repair-engineer', `S5 真实验收未通过，自动回流 S4 启动第 ${localRound}/${liveMaxRepairs} 轮现场自愈（累计 #${attemptNo} · fp=${canonicalFp} · ${strategy.strategy}）`, { repairRound: localRound, attemptNo, errorFingerprint: canonicalFp, error: combinedError.slice(0, 600) });
 
@@ -998,10 +1060,6 @@ export async function runS5StageVerify(
     const blast = measureDiffBlastRadius(diff);
     const allowSplit = combinedError.includes('GOD_FILE_MONOLITH');
     const effMaxFiles = allowSplit ? Math.max(maxFiles, 16) : maxFiles, effMaxLines = allowSplit ? Math.max(maxLines, 1600) : maxLines;
-    if (isBlastRadiusExceeded(blast, { maxFiles: effMaxFiles, maxLines: effMaxLines })) {
-      await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']); host.invalidateWorkspaceView(ws);
-      return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈爆炸半径熔断 (stop_blast_radius)', `单轮改动过大（${formatBlastRadiusSummary(blast)}，上限 ${effMaxFiles} 文件 / ${effMaxLines} 行），已回滚防止越修越烂。`);
-    }
     const bandAidSmells = detectBandAidPatchSmells(diff);
     if (bandAidSmells.length) {
       await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']); host.invalidateWorkspaceView(ws);
@@ -1010,22 +1068,36 @@ export async function runS5StageVerify(
       reusePreRevert = true;
       continue;
     }
-    visitedS5States.add(postStateHash);
 
     const reg = await runVerificationGates(host, latestProject, latestRun, profile, signal);
+    let s5AutoAcceptedBlast = false;
+    if (isBlastRadiusExceeded(blast, { maxFiles: effMaxFiles, maxLines: effMaxLines })) {
+      const existingUnits = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;
+      if (reg === null && existingUnits <= Math.max(effMaxFiles * 2, 24) && blast.linesChanged <= Math.max(effMaxLines * 3, 2400)) {
+        s5AutoAcceptedBlast = true;
+        const msg = `本轮 S5 修复改动较大（${formatBlastRadiusSummary(blast)}），但已干净通过全部门禁且无创可贴异味，已自动放行进入复验`;
+        logS5(latestRun, `ⓘ ${msg}`);
+        host.recordAudit(latestRun, 's5_blast_radius_auto_accepted', stageId, 'orchestrator', msg, { attemptNo, repairRound: localRound, blast });
+      } else {
+        await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']); host.invalidateWorkspaceView(ws);
+        return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', 'S5 验收自愈爆炸半径熔断 (stop_blast_radius)', `单轮改动过大（${formatBlastRadiusSummary(blast)}，上限 ${effMaxFiles} 文件 / ${effMaxLines} 行），已回滚防止越修越烂。`);
+      }
+    }
+    visitedS5States.add(postStateHash);
+
     const ev = guard.evaluateAttempt({ attemptNo, previousLayer: 'L3_E2E', nextLayer: reg?.layer ?? null, nextError: reg?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash, allowModularRefactorSplit: allowSplit });
     const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid')
       ? `[REVERTED ${ev.verdict} -> ${reg?.layer ?? 'L3_E2E'}] ${extractSalientErrorExcerpt(reg?.output || ev.reason, 900)}` : combinedError;
     const rec: RepairAttemptRecord = {
       id: crypto.randomUUID(), runId: run.id, sliceId: 'S5_VERIFY', attemptNo, gateLayer: 'L3_E2E', testLockValid: true,
-      errorFingerprint: canonicalFp, loopVerdict: ev.verdict, errorSummary: redactSecrets(errSum).slice(0, 1200),
+      errorFingerprint: canonicalFp, loopVerdict: s5AutoAcceptedBlast && ev.verdict === 'stop_blast_radius' ? 'continue' : ev.verdict, errorSummary: redactSecrets(errSum).slice(0, 1200),
       rootCause: redactSecrets(repairRes.rootCause ?? repairRes.summary), gitDiff: diff.slice(0, 4000) || '(no working diff captured)',
-      passed: reg === null && ev.verdict === 'continue', createdAt: new Date().toISOString(),
+      passed: reg === null && (ev.verdict === 'continue' || (s5AutoAcceptedBlast && ev.verdict === 'stop_blast_radius')), createdAt: new Date().toISOString(),
     };
     host.db.insertRepairAttempt(rec);
     host.emitStream('repair_recorded', project.id, run.id, { repair: rec });
 
-    if (TERMINAL_STOP_VERDICTS.has(ev.verdict)) {
+    if (TERMINAL_STOP_VERDICTS.has(ev.verdict) && !(ev.verdict === 'stop_blast_radius' && s5AutoAcceptedBlast)) {
       if (ev.verdict === 'stop_blast_radius') { await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']); host.invalidateWorkspaceView(ws); }
       const reason = ev.verdict === 'stop_no_op' && repairRes.skippedReadonlyFiles?.length ? `检测到只读文件死锁：修复 Agent 试图修改只读内置引擎文件（${repairRes.skippedReadonlyFiles.join(', ')}）被安全护栏拦截为空改动。` : ev.reason;
       return pauseS5Circuit(latestRun, 'GATE_LOOP_GUARD', `S5 回流防死循环熔断 (${ev.verdict})`, reason);

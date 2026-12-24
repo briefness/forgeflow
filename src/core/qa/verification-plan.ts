@@ -113,6 +113,14 @@ function detectTerminalPack(formFactor: TerminalFormFactor, ws: string): Verific
   return 'terminal-web';
 }
 
+function stripNegatedClauses(text: string): string {
+  const negatedRe = /(?:不建设|不提供|不设登录墙|不包含|不含|不涉及|不支持|不做|不接入|禁止提供|禁止接入|无真实|非真实|无托管|无交易|无支付|仅作展示|仅展示|示例数据|不构成|后续再做|后续再考虑|若后续|二期再|does\s+not\s+(?:provide|include|support|process|offer)|no\s+real\s+(?:money|funds|payment|trading|custody)|without\s+(?:real\s+)?(?:payment|trading|custody)|non-goals|out\s+of\s+scope)/i;
+  return text
+    .split(/[\n。！？!?；;]/)
+    .filter((clause) => !negatedRe.test(clause))
+    .join('\n');
+}
+
 export function resolveVerificationPlan(
   workspacePath: string,
   options?: {
@@ -182,11 +190,12 @@ export function resolveVerificationPlan(
   }
 
   // Domain Risk Pack 1: Financial & Ledger Integrity
-  const mockNegated = /无真实资金|仅展示|纯前端\s*mock|无后端/i.test(reqText);
   const hasFinancialSql = /\bCREATE\s+TABLE\b[^;]*\b(?:wallets?|ledger_entries|ledger|journal_entries|payments?|withdrawals?|transfers?|settlements?|account_entries|invoices?)\b/i.test(sqlText)
-    || /\b(?:balance_cents|amount_cents|available_balance|frozen_balance|fee_cents|price_cents|satoshi|wei)\b/i.test(sqlText)
+    || /\b(?:balance_cents|amount_cents|available_balance|frozen_balance|fee_cents|satoshi|wei)\b/i.test(sqlText)
     || (/\bCREATE\s+TABLE\b[^;]*\b(?:orders?|accounts?)\b/i.test(sqlText) && /\b(?:balance|amount|price|fee|total)\b/i.test(sqlText));
-  const hasFinancialReq = !mockNegated && /支付结算|转账|提现|充值|账本|复式记账|钱包余额|撮合交易|清结算|收银台|计费扣款|\bledger\b|\bwallet\s+balance\b|\bpayment\s+settlement\b|\bdouble[\s-]?entry\b/i.test(`${reqText}\n${specText}`);
+  const mockNegated = !hasFinancialSql && /无真实资金|仅展示|纯前端\s*mock|无后端|不建设[^。\n]{0,40}(?:交易所|撮合|支付结算|钱包托管)|不提供真实交易|无托管\s*\/\s*无交易/i.test(`${reqText}\n${specText}`);
+  const affirmativeFinText = stripNegatedClauses(`${reqText}\n${specText}`);
+  const hasFinancialReq = !mockNegated && /支付结算|转账|提现|充值|账本|复式记账|钱包余额|撮合交易|清结算|收银台|计费扣款|\bledger\b|\bwallet\s+balance\b|\bpayment\s+settlement\b|\bdouble[\s-]?entry\b/i.test(affirmativeFinText);
   const finAuto = !isStaticMockOnly && (hasFinancialSql || hasFinancialReq);
   decisions.push(
     forceOff.has('domain-financial-ledger')
@@ -201,8 +210,8 @@ export function resolveVerificationPlan(
   // Domain Risk Pack 2: Multi-Tenant RBAC & IDOR
   const hasAuthSql = /\bCREATE\s+TABLE\b[^;]*\b(?:users?|roles?|tenants?|memberships?|organizations?)\b/i.test(sqlText)
     || /\b(?:user_id|owner_id|tenant_id|org_id)\b/i.test(sqlText);
-  const hasAuthRoutes = /\/api\/(?:v\d+\/)?(?:auth|login|register)\b|\bauthorization\b|\bgetCurrentUser\b/i.test(serverText);
-  const hasAuthReq = /多租户|角色权限|\brbac\b|多角色|权限隔离|子账号|\bmulti[\s-]?tenant\b/i.test(reqText);
+  const hasAuthRoutes = /\/api\/(?:v\d+\/)?(?:auth|login|register)\b|\b(?:req|request)\.headers(?:\[['"]authorization['"]\]|\.authorization)\b|\b(?:requireAuth|verifyJwt|authenticateRequest|getCurrentUser)\b/i.test(serverText);
+  const hasAuthReq = /多租户|角色权限|\brbac\b|多角色|权限隔离|子账号|\bmulti[\s-]?tenant\b/i.test(stripNegatedClauses(reqText));
   const rbacAuto = !isStaticMockOnly && (hasAuthSql || hasAuthRoutes || hasAuthReq);
   decisions.push(
     forceOff.has('domain-rbac-idor')

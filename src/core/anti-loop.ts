@@ -309,6 +309,15 @@ export function isBlastRadiusExceeded(
   return false;
 }
 
+function isIgnoredBlastArtifactPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (norm === '.pipeline' || norm.startsWith('.pipeline/')) return true;
+  if (/(?:^|\/)(?:dist|build|coverage|data|node_modules|\.next|\.nuxt|\.expo)\//.test(norm)) return true;
+  if (/\.(?:sqlite|sqlite-wal|sqlite-shm|db|db-wal|db-shm)$/i.test(norm)) return true;
+  if (/(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock|Podfile\.lock)$/.test(norm)) return true;
+  return false;
+}
+
 export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics {
   const allLines = gitDiff.split('\n');
   if (!allLines.some((line) => line.startsWith('diff --git '))) {
@@ -332,7 +341,7 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
   let current: { relPath: string; isNewFile: boolean; linesChanged: number; inHeader: boolean } | null = null;
   const flush = () => {
     if (!current) return;
-    if (current.relPath !== '.pipeline' && !current.relPath.startsWith('.pipeline/')) {
+    if (!isIgnoredBlastArtifactPath(current.relPath)) {
       blocks.push({ relPath: current.relPath, isNewFile: current.isNewFile, linesChanged: current.linesChanged });
     }
     current = null;

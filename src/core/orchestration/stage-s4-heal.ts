@@ -426,11 +426,16 @@ export async function runBuildAndSelfHealStage(
         rawEv.verdict === 'stop_blast_radius' &&
         postLock.valid &&
         recheck === null &&
-        existingUnitsChanged <= lgLimits.maxFilesPerRepair &&
-        blast.linesChanged <= lgLimits.maxLinesPerRepair * 2 &&
+        existingUnitsChanged <= Math.max(lgLimits.maxFilesPerRepair * 2, 24) &&
+        blast.linesChanged <= Math.max(lgLimits.maxLinesPerRepair * 3, 2400) &&
         detectBandAidPatchSmells(diff).length === 0;
       const ev = autoAcceptCleanPass
-        ? { ...rawEv, verdict: 'continue' as const, errorFingerprint: 'PASSED', reason: `本轮修复已通过全部门禁（${formatBlastRadiusSummary(blast)}），现有代码影响可控，已自动保留并推进后续切片` }
+        ? {
+            ...rawEv,
+            verdict: 'continue' as const,
+            errorFingerprint: 'PASSED',
+            reason: `本轮修复已通过全部门禁（${formatBlastRadiusSummary(blast)}），无创可贴异味，已自动保留并推进后续切片`,
+          }
         : rawEv;
       if (autoAcceptCleanPass) {
         host.recordAudit(curRun, 'blast_radius_auto_accepted', 'S4_BUILD_HEAL', 'orchestrator', ev.reason, { sliceId: slice.id, attemptNo: attempt, blast });
