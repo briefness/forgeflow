@@ -1908,7 +1908,13 @@ try {
           { executablePath: browser.executablePath, viewport: { width: 1280, height: 800 } },
           async (page) => {
             await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 15_000 });
-            await page.waitForTimeout(450);
+            await page.waitForFunction(
+              () =>
+                Number((window as unknown as { __springSettled?: number }).__springSettled ?? 0) >= 80 &&
+                Boolean(document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed')) &&
+                (document.getElementById('price-ticker')?.textContent ?? '').includes('$67,240.50'),
+              { timeout: 3000 }
+            ).catch(() => {});
             return page.evaluate(() => ({
               motionReady: document.documentElement.classList.contains('ff-motion-ready'),
               revealed: document.querySelector('[data-ff-reveal]')?.classList.contains('is-revealed') ?? false,
