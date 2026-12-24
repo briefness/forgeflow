@@ -179,5 +179,6 @@ ForgeFlow is dual-licensed under the **[PolyForm Noncommercial License 1.0.0](./
 
 - **Personal Learning & Non-Commercial Use (Free)**: You may freely view, run, study, and modify ForgeFlow strictly for personal learning, research, and non-commercial purposes under [PolyForm Noncommercial 1.0.0](./LICENSE).
 - **Secondary Development & Commercial Use (Prior Written Authorization Required)**: Secondary development and commercial use — including commercial SaaS, paid products, outsourcing/client delivery, or internal for-profit enterprise deployment, **whether distributed as open source or closed source** — are permitted **only after obtaining prior written Commercial License authorization**. See **[COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md)** for full details:
+  - Email: [briefnessmory@gmail.com](mailto:briefnessmory@gmail.com)
   - GitHub: [@briefness](https://github.com/briefness)
-  - Inquiries: Open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues) or contact the author directly.
+  - Inquiries: Email above or open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues).

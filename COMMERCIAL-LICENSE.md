@@ -33,8 +33,9 @@ Depending on the executed agreement:
 - Priority support and technical consultation.
 
 ### 4. How to Request Authorization
+- Email: [briefnessmory@gmail.com](mailto:briefnessmory@gmail.com)
 - GitHub: [@briefness](https://github.com/briefness)
-- Inquiries: Open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues) or contact the author directly.
+- Inquiries: Email above or open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues).
 
 ---
 
@@ -67,5 +68,6 @@ ForgeFlow 采用双轨许可模式：
 - 优先技术支持与定制咨询。
 
 ### 四、申请授权方式
+- 联系邮箱：[briefnessmory@gmail.com](mailto:briefnessmory@gmail.com)
 - GitHub 主页：[@briefness](https://github.com/briefness)
-- 授权咨询：请在 [GitHub Issues](https://github.com/briefness/forgeflow/issues) 提交商业授权咨询或直接联系作者。
+- 授权咨询：请发送邮件至上述邮箱或在 [GitHub Issues](https://github.com/briefness/forgeflow/issues) 提交商业授权咨询。
