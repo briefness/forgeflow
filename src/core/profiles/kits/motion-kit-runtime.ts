@@ -330,21 +330,22 @@ export function pulseStage(detail = {}) {
 
 let stageCausalityBound = false;
 export function mountDeclarativeStages(root = document) {
-  for (const cv of root.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe], canvas[data-webgl], canvas[data-globe]')) {
+  for (const cv of root.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-scene], canvas[data-ff-globe], canvas[data-webgl], canvas[data-globe]')) {
     if (cv.dataset.ffStageBound === '1') continue;
     cv.dataset.ffStageBound = '1';
     const d = cv.dataset;
     const opts = {
       primaryColor: d.ffPrimary || d.primary || undefined, accentColor: d.ffAccent || d.accent || undefined,
       bgColor: d.ffBg || undefined, mode: d.ffMode || undefined,
+      scene: cv.getAttribute('data-ff-scene') || undefined,
       intensity: d.ffIntensity !== undefined ? Number(d.ffIntensity) : undefined,
       speed: d.ffSpeed !== undefined ? Number(d.ffSpeed) : undefined,
       scale: d.ffScale !== undefined ? Number(d.ffScale) : undefined,
       offsetX: d.ffOffsetX !== undefined ? Number(d.ffOffsetX) : undefined,
       offsetY: d.ffOffsetY !== undefined ? Number(d.ffOffsetY) : undefined,
     };
-    if (cv.hasAttribute('data-ff-webgl') || cv.hasAttribute('data-webgl')) {
-      mountWebglStage(cv, { preset: (d.ffWebgl || d.webgl || 'beams').trim().toLowerCase(), ...opts });
+    if (cv.hasAttribute('data-ff-webgl') || cv.hasAttribute('data-webgl') || cv.hasAttribute('data-ff-scene')) {
+      mountWebglStage(cv, { preset: (d.ffWebgl || d.webgl || 'orbital-sculpture').trim().toLowerCase(), ...opts });
     } else mountInteractiveGlobe(cv, opts);
   }
   if (!stageCausalityBound && typeof document !== 'undefined') {
@@ -353,7 +354,13 @@ export function mountDeclarativeStages(root = document) {
       const tr = e.target?.closest?.('[data-ff-stage-trigger], [data-ff-tabs] > button, [data-ff-story-step]');
       if (!tr) return;
       const isTrigger = tr.hasAttribute('data-ff-stage-trigger');
-      pulseStage({ intensity: isTrigger ? 0.78 : 0.42, spin: isTrigger ? 0.032 : 0.014, primaryColor: tr.dataset.ffStagePrimary || undefined, accentColor: tr.dataset.ffStageAccent || undefined });
+      pulseStage({
+        intensity: isTrigger ? 0.78 : 0.42,
+        spin: isTrigger ? 0.032 : 0.014,
+        zoom: tr.dataset.ffStageZoom !== undefined ? Number(tr.dataset.ffStageZoom) : undefined,
+        primaryColor: tr.dataset.ffStagePrimary || undefined,
+        accentColor: tr.dataset.ffStageAccent || undefined,
+      });
     }, { passive: true });
   }
 }

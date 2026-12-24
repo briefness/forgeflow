@@ -37,6 +37,7 @@ export interface ParsedActivityLog {
   milestones: string[];
   inspections: string[];
   notices: string[];
+  warnings: string[];
   terminalLines: string[];
   completion: string | null;
   hasStructured: boolean;
@@ -44,7 +45,7 @@ export interface ParsedActivityLog {
 
 const RETRY_LINE_RE = /^(?:↻\s*|\[[^\]]+\]\s*(?:HTTP\s+\d+|Network\/timeout).*retrying\s*\(\d+\/\d+\)|\[[^\]]+\]\s*单轮输出达到\s*max_tokens\s*上限)/i;
 const BOGUS_ROOT_CAUSE_RE = /^(?:<<<|<<<<<<<|---|none|n\/a|null|nil|无|暂无|not\s+applicable)\b/i;
-const MILESTONE_LINE_RE = /^(?:🔒|🏷|🚀|⏸|🖥|🎨|🏗|↺)\s+/u;
+const MILESTONE_LINE_RE = /^(?:🔒|🏷|🚀|⏸|🖥|🎨|🏗|↺|⚡|🏆|🎯|🖼)\s+/u;
 const VERIFIER_CHECK_RE = /^([✓✕])\s*\[([^\]]+)\]\s*(.+?)(?:\s*\(([0-9.]+ms)\))?(?:\s*—\s*(.+))?$/;
 const TAP_NOISE_RE = /^(?:TAP version \d+|\d+\.\.\d+|#\s*(?:Subtest:|tests\s+\d+|suites\s+\d+|pass\s+\d+|fail\s+\d+|cancelled\s+\d+|skipped\s+\d+|todo\s+\d+|duration_ms\s+))/i;
 const TAP_RESULT_RE = /^(\s*)(not ok|ok)\s+\d+\s*-\s*(.+)$/;
@@ -108,6 +109,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     milestones: [],
     inspections: [],
     notices: [],
+    warnings: [],
     terminalLines: [],
     completion: null,
     hasStructured: false,
@@ -116,6 +118,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
   const thoughtSet = new Set<string>();
   const fileMap = new Map<string, ParsedFileChange>();
   const noticeSet = new Set<string>();
+  const warningSet = new Set<string>();
   const milestoneSet = new Set<string>();
   let activeCommand: string | null = null;
   const selfCheckIndexByCmd = new Map<string, number>();
@@ -302,6 +305,10 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       result.completion = line.replace(/^✓\s*/, '').trim();
       continue;
     }
+    if (line.startsWith('✓ 已选定概念方案')) {
+      pushMilestone(line);
+      continue;
+    }
     if (line === '✓ 命令校验通过') {
       const cmdTitle = activeCommand ?? result.command ?? t('命令校验通过', 'Command check passed');
       const prevIdx = selfCheckIndexByCmd.get(cmdTitle);
@@ -358,6 +365,14 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       }
       continue;
     }
+    if (line.startsWith('⚠ ')) {
+      const cleaned = line.replace(/^⚠\s*/u, '').trim();
+      if (cleaned && !warningSet.has(cleaned)) {
+        warningSet.add(cleaned);
+        result.warnings.push(cleaned);
+      }
+      continue;
+    }
 
     result.terminalLines.push(line);
   }
@@ -373,6 +388,8 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     result.checks.length ||
     result.milestones.length ||
     result.inspections.length ||
+    result.notices.length ||
+    result.warnings.length ||
     result.completion
   );
   return result;
@@ -414,6 +431,7 @@ export function summarizeParsedActivity(parsed: ParsedActivityLog, isRunning = f
   }
   if (isRunning && parsed.terminalLines.length) return parsed.terminalLines[parsed.terminalLines.length - 1]!;
   if (parsed.objective) return parsed.objective;
+  if (parsed.warnings.length) return parsed.warnings[parsed.warnings.length - 1]!;
   if (parsed.terminalLines.length) return parsed.terminalLines[parsed.terminalLines.length - 1]!;
   if (parsed.notices.length) return parsed.notices[parsed.notices.length - 1]!;
   return isRunning ? t('正在执行当前阶段任务…', 'Executing current stage…') : t('已完成执行', 'Execution complete');

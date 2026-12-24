@@ -179,7 +179,7 @@ describe('P1 Performance, Core Web Vitals, Trace, Query Plan, AST/SCA & Maker-Ch
       db.insertProject({
         id: 'p1', name: 'P1', slug: 'p1', requirement: 'test', requestedProfileId: 'web', resolvedProfileId: 'web-fullstack',
         stackPreferences: null, workspacePath: dir, runnerId: 'deterministic', sandboxMode: 'host', sandboxImage: null,
-        customCommands: null, designMode: 'auto', webhookUrl: null, repoUrl: null, gitDeliveryMode: 'direct-push',
+        customCommands: null, designMode: 'auto', designCreativity: 50, webhookUrl: null, repoUrl: null, gitDeliveryMode: 'direct-push',
         canaryEnabled: false, freezeWindows: null, mobileTestTarget: 'auto', mobileDeviceEndpoint: null,
         mobileStrictRealDevice: false, verificationPolicy: null, deployTarget: 'local-sandbox', deployEndpoint: null,
         appStartCommand: null, appHealthPath: null, productionUrl: null, autoRollbackOnIncident: true,

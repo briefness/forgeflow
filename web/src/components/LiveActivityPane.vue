@@ -56,11 +56,18 @@ function setStageFilter(stage: StageId | 'ALL') {
   emit('update:stageFilter', stage);
 }
 
-const hasIssue = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
-  sec.stream === 'stderr'
-  || parsed.checks.some((c) => !c.passed)
+const isRealError = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
+  parsed.checks.some((c) => !c.passed)
   || Boolean(parsed.rootCause)
-  || sec.source.includes('repair-engineer');
+  || (sec.stream === 'stderr' && (parsed.terminalLines.length > 0 || !parsed.hasStructured));
+
+const hasSoftWarning = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
+  !isRealError(sec, parsed)
+  && (parsed.warnings.length > 0 || sec.stream === 'stderr')
+  && !parsed.completion;
+
+const hasIssue = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
+  isRealError(sec, parsed) || sec.source.includes('repair-engineer');
 
 const parsedSections = computed(() =>
   props.sections.map((sec, idx) => {
@@ -68,8 +75,10 @@ const parsedSections = computed(() =>
     const isLatestRunning = props.canCancel && idx === props.sections.length - 1;
     const changedCount = parsed.fileChanges.filter((f) => f.kind !== 'read' && f.kind !== 'skipped').length;
     const failedChecksCount = parsed.checks.filter((c) => !c.passed).length;
+    const realError = isRealError(sec, parsed);
+    const softWarning = hasSoftWarning(sec, parsed);
     const isIssue = hasIssue(sec, parsed);
-    return { sec, parsed, isLatestRunning, changedCount, failedChecksCount, isIssue };
+    return { sec, parsed, isLatestRunning, changedCount, failedChecksCount, realError, softWarning, isIssue };
   })
 );
 
@@ -79,7 +88,7 @@ const stageChips = computed(() => {
     const prev = counts.get(item.sec.stageId) ?? { count: 0, hasFail: false, isRunning: false };
     counts.set(item.sec.stageId, {
       count: prev.count + 1,
-      hasFail: prev.hasFail || item.sec.stream === 'stderr' || item.failedChecksCount > 0,
+      hasFail: prev.hasFail || item.realError || item.failedChecksCount > 0,
       isRunning: prev.isRunning || (props.canCancel && item.isLatestRunning),
     });
   }
@@ -104,12 +113,12 @@ watch(parsedSections, (list) => {
   for (const item of list) {
     if (!seenAutoIds.has(item.sec.id)) {
       seenAutoIds.add(item.sec.id);
-      if (item.sec.id === lastId || item.failedChecksCount > 0 || item.sec.stream === 'stderr') {
+      if (item.sec.id === lastId || item.realError) {
         next.add(item.sec.id);
         changed = true;
       }
     }
-    if ((item.failedChecksCount > 0 || item.sec.stream === 'stderr') && !seenErrorIds.has(item.sec.id)) {
+    if (item.realError && !seenErrorIds.has(item.sec.id)) {
       seenErrorIds.add(item.sec.id);
       if (!next.has(item.sec.id)) {
         next.add(item.sec.id);
@@ -261,11 +270,11 @@ function fileBadgeClass(kind: FileChangeKind): string {
           {{ sections.length ? t('当前筛选条件下没有匹配的步骤记录。', 'No steps match the current filter.') : t('暂无执行记录。启动流水线或提交增量迭代后，AI 思考过程、文件修改记录与自动化校验结果将按步骤实时呈现在此。', 'No execution logs yet. Start a run to stream AI reasoning, file edits, and verification results step by step.') }}
         </div>
         <div v-else ref="feedContentRef" class="max-w-4xl mx-auto space-y-3">
-          <article v-for="({ sec, parsed, isLatestRunning, changedCount, failedChecksCount }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
+          <article v-for="({ sec, parsed, isLatestRunning, changedCount, failedChecksCount, realError, softWarning }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
             <button type="button" class="w-full px-3.5 py-2.5 flex items-start justify-between gap-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" @click="toggleSection(sec.id)">
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-2 text-xs">
-                  <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isLatestRunning ? 'bg-blue-500 animate-pulse' : (failedChecksCount > 0 || sec.stream === 'stderr') ? 'bg-rose-500' : 'bg-emerald-500'"></span>
+                  <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isLatestRunning ? 'bg-blue-500 animate-pulse' : realError ? 'bg-rose-500' : softWarning ? 'bg-amber-500' : 'bg-emerald-500'"></span>
                   <span class="font-mono text-[11px] text-[var(--text-muted)]">{{ formatStageLabel(sec.stageId) }}</span>
                   <span class="font-medium text-[var(--text-primary)]">{{ formatSourceLabel(sec.source) }}</span>
                   <span v-if="changedCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ changedCount }} {{ t('个文件变更', 'files changed') }}</span>
@@ -333,7 +342,18 @@ function fileBadgeClass(kind: FileChangeKind): string {
               </div>
 
               <div v-if="parsed.inspections.length" class="flex flex-wrap gap-1.5"><span v-for="(item, idx) in parsed.inspections" :key="idx" class="inline-flex items-center px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.06] text-[11px] text-[var(--text-muted)]">{{ item }}</span></div>
-              <div v-if="parsed.notices.length" class="flex flex-wrap gap-1.5"><span v-for="(notice, idx) in parsed.notices" :key="idx" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-300"><span class="h-1 w-1 rounded-full bg-amber-500 shrink-0"></span><span>{{ notice }}</span></span></div>
+              <ul v-if="parsed.notices.length" class="space-y-1.5">
+                <li v-for="(notice, idx) in parsed.notices" :key="idx" class="rounded-lg px-2.5 py-1.5 bg-sky-500/[0.06] border border-sky-500/15 text-[12px] text-sky-900 dark:text-sky-200 leading-relaxed flex items-start gap-2">
+                  <span class="mt-1.5 h-1.5 w-1.5 rounded-full bg-sky-500 shrink-0"></span>
+                  <span class="min-w-0 break-words">{{ notice }}</span>
+                </li>
+              </ul>
+              <ul v-if="parsed.warnings.length" class="space-y-1.5">
+                <li v-for="(warn, idx) in parsed.warnings" :key="idx" class="rounded-lg px-2.5 py-1.5 bg-amber-500/[0.08] border border-amber-500/20 text-[12px] text-amber-900 dark:text-amber-200 leading-relaxed flex items-start gap-2">
+                  <span class="mt-1.5 h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0"></span>
+                  <span class="min-w-0 break-words">{{ warn }}</span>
+                </li>
+              </ul>
 
               <div v-if="parsed.terminalLines.length" class="rounded-lg bg-zinc-950 text-zinc-200 font-mono text-[11.5px] overflow-hidden">
                 <pre data-ff-auto-box class="p-3 m-0 leading-relaxed whitespace-pre-wrap break-words max-h-[220px] overflow-auto scroller scroller-dark" :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-zinc-200'">{{ parsed.terminalLines.join('\n') }}</pre>

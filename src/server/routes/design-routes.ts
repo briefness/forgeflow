@@ -1,13 +1,24 @@
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
+import { extractLiveWebsiteStyleDna } from '../../core/aesthetic-intelligence.js';
 import type { DesignUploadInput } from '../../core/design-system.js';
+import {
+  getImageGenSettingsSummary,
+  loadTasteProfile,
+  saveImageGenSettings,
+  saveTasteProfile,
+  type ImageGenProvider,
+  type TasteProfile,
+} from '../../core/design/taste-and-inspiration.js';
+import { isValidVariantId } from '../../core/design/variant-explorer.js';
 import { cacheableResponse, readContextJson, sanitizeDownloadFilename, SECURITY_HEADERS } from '../http-helpers.js';
 import type { AppEnv, ServerRouteDeps } from './context.js';
 
 const DESIGN_ARTIFACT_KINDS = new Set(['prototype', 'figma-svg', 'figma-tokens', 'tokens-css', 'design-md']);
-const PROTO_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
+const PROTO_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src 'self' data:; frame-ancestors 'self'";
 const SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'";
 
 export function registerDesignRoutes(api: Hono<AppEnv>, deps: ServerRouteDeps): void {
@@ -97,10 +108,68 @@ export function registerDesignRoutes(api: Hono<AppEnv>, deps: ServerRouteDeps): 
   api.get('/runs/:runId/design-prototype', (c) => {
     const runId = c.req.param('runId'), wantDownload = c.req.query('download') === '1';
     const hostedInDeviceFrame = !wantDownload && c.req.query('deviceFrame') === '1';
-    const html = orchestrator.readDesignPrototypeHtmlForRun(runId, c.req.query('direction') ?? null, c.req.query('topology') ?? null, { rawDownload: wantDownload, hostedInDeviceFrame });
+    const inspectorMode = !wantDownload && c.req.query('inspect') === '1';
+    const rawVariant = c.req.query('variant')?.trim() ?? null;
+    const variantId = rawVariant && isValidVariantId(rawVariant) ? rawVariant : null;
+    const html = orchestrator.readDesignPrototypeHtmlForRun(runId, c.req.query('direction') ?? null, c.req.query('topology') ?? null, { rawDownload: wantDownload, hostedInDeviceFrame, inspectorMode, variantId });
     const headers: Record<string, string> = { 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': PROTO_CSP, 'content-type': 'text/html; charset=utf-8' };
     if (wantDownload) headers['content-disposition'] = `attachment; filename="${sanitizeDownloadFilename(`forgeflow-${slugForRun(runId)}-prototype.html`)}"`;
     return cacheableResponse(c, Buffer.from(html, 'utf8'), headers);
+  });
+  api.get('/runs/:runId/design-variants', (c) => json(c, { manifest: orchestrator.getDesignVariantsForRun(c.req.param('runId')) }));
+  api.get('/runs/:runId/design-variants/:variantId/:kind', (c) => {
+    const variantId = c.req.param('variantId');
+    const kind = c.req.param('kind');
+    if (!isValidVariantId(variantId) || (kind !== 'html' && kind !== 'png')) {
+      return json(c, { error: 'Invalid variant id or kind' }, 400);
+    }
+    const out = orchestrator.readDesignVariantForRun(c.req.param('runId'), variantId, kind);
+    const headers: Record<string, string> = { 'content-type': out.contentType };
+    if (kind === 'html') { headers['x-frame-options'] = 'SAMEORIGIN'; headers['content-security-policy'] = PROTO_CSP; }
+    return cacheableResponse(c, out.buffer, headers);
+  });
+  api.get('/runs/:runId/design-assets/:filename', (c) => {
+    const asset = orchestrator.readDesignAssetForRun(c.req.param('runId'), c.req.param('filename'));
+    return cacheableResponse(c, asset.buffer, { 'content-type': asset.mimeType });
+  });
+  api.get('/projects/:projectId/design-assets/:filename', (c) => {
+    const asset = orchestrator.readProjectDesignAsset(c.req.param('projectId'), c.req.param('filename'));
+    return cacheableResponse(c, asset.buffer, { 'content-type': asset.mimeType });
+  });
+
+  api.get('/design-studio/taste', (c) => json(c, { profile: loadTasteProfile(deps.db, deps.db.getDataDir()) }));
+  api.put('/design-studio/taste', async (c) => {
+    needWrite(c, '权限不足：viewer 角色不可修改个人审美档案');
+    const body = await readContextJson<Partial<TasteProfile>>(c, maxBodyBytes);
+    return json(c, { profile: saveTasteProfile(deps.db, body, deps.db.getDataDir()) });
+  });
+  api.get('/design-studio/inspirations', (c) => json(c, { inspirations: deps.db.listDesignInspirations() }));
+  api.post('/design-studio/inspirations/extract', async (c) => {
+    needWrite(c, '权限不足：viewer 角色不可添加设计灵感');
+    const body = await readContextJson<{ url?: string; name?: string; category?: string; tags?: string[]; crossDomainNote?: string }>(c, maxBodyBytes);
+    const rawUrl = String(body.url ?? '').trim();
+    if (!/^https:\/\//i.test(rawUrl)) return json(c, { error: '请输入合法的 https:// 公开参考网址' }, 400);
+    const dna = await extractLiveWebsiteStyleDna(rawUrl);
+    if (!dna) return json(c, { error: '无法通过无头浏览器提取该网站视觉 DNA（可能受反爬或网络阻断）' }, 422);
+    const id = `insp-${crypto.randomBytes(4).toString('hex')}`;
+    const name = String(body.name ?? '').trim() || dna.title || new URL(rawUrl).hostname;
+    deps.db.insertDesignInspiration({
+      id, name, sourceUrl: dna.url || rawUrl, category: body.category || 'general',
+      tags: Array.isArray(body.tags) ? body.tags.map(String) : [], dna: dna as unknown as Record<string, unknown>,
+      crossDomainNote: String(body.crossDomainNote ?? ''),
+    });
+    return json(c, { id, inspirations: deps.db.listDesignInspirations() }, 201);
+  });
+  api.delete('/design-studio/inspirations/:id', (c) => {
+    needWrite(c, '权限不足：viewer 角色不可删除设计灵感');
+    const deleted = deps.db.deleteDesignInspiration(c.req.param('id'));
+    return json(c, { deleted, inspirations: deps.db.listDesignInspirations() });
+  });
+  api.get('/design-studio/image-gen', (c) => json(c, { settings: getImageGenSettingsSummary(deps.db) }));
+  api.put('/design-studio/image-gen', async (c) => {
+    needWrite(c, '权限不足：viewer 角色不可修改生图配置');
+    const body = await readContextJson<{ enabled?: boolean; provider?: ImageGenProvider; baseUrl?: string; model?: string; apiKey?: string | null; clearApiKey?: boolean }>(c, maxBodyBytes);
+    return json(c, { settings: saveImageGenSettings(deps.db, body) });
   });
   api.get('/runs/:runId/design-figma.svg', (c) => {
     const runId = c.req.param('runId'), wantDownload = c.req.query('download') === '1';

@@ -307,8 +307,9 @@ export function createRecord(db, title) {
   return { id, title: clean, status: 'synced', createdAt };
 }
 
-export function listRecords(db) {
-  return getCache(db).getOrLoad('records:list', () => db.prepare('SELECT id, title, status, created_at AS createdAt FROM records ORDER BY created_at DESC').all());
+export function listRecords(db, options = {}) {
+  const limit = Math.min(200, Math.max(1, Number(options.limit ?? 200)));
+  return getCache(db).getOrLoad(\`records:list:\${limit}\`, () => db.prepare('SELECT id, title, status, created_at AS createdAt FROM records ORDER BY created_at DESC LIMIT ?').all(limit));
 }
 `,
       'public/motion-kit.css': buildMotionKitCss(),
@@ -323,7 +324,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeWeakEtag, isFreshEtag } from './cache.mjs';
 import { hardenHttpServerSockets, parseAndSanitizeJsonBody } from './data-security.mjs';
-import { createRequestIntegrityGuard } from './resilience.mjs';
+import { createObservabilityTracker, createRequestIntegrityGuard } from './resilience.mjs';
 import { openMobileDb, createRecord, listRecords } from './store.mjs';
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public');
@@ -348,7 +349,9 @@ function tryServePublic(req, res, pathname) {
 export function createMobileApiServer(dbPath) {
   const db = openMobileDb(dbPath);
   const integrity = createRequestIntegrityGuard();
+  const obs = createObservabilityTracker({ serviceName: '${ctx.slug}' });
   const server = http.createServer((req, res) => {
+    obs.beginRequest(req, res);
     req.on('error', () => {});
     const rawUrl = req.url || '/';
     if (rawUrl.includes('\\0') || /(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)|%2e%2e/i.test(rawUrl) || /^\\/\\.(?:env|git)(?:\\/|$|\\.)/i.test(rawUrl) || /\\.(?:js|mjs|ts|css)\\.map(?:\\?|$)/i.test(rawUrl)) {

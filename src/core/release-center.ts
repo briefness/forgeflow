@@ -525,6 +525,117 @@ function buildPrivacyInfoXml(): string {
 `;
 }
 
+function buildWebCiReleaseWorkflow(project: ProjectRecord): string {
+  return `name: CI & Controlled Release (${project.slug})
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'release/*'
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies (if lockfile present)
+        run: |
+          if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile;
+          elif [ -f package-lock.json ]; then npm ci;
+          else echo "Zero-dependency workspace"; fi
+      - name: Static destructive SQL audit
+        run: |
+          if [ -d migrations ]; then
+            if grep -RniE 'DROP[[:space:]]+TABLE|DROP[[:space:]]+COLUMN|TRUNCATE[[:space:]]+TABLE' migrations/*.sql; then
+              echo "::error::Destructive SQL detected — require manual approval before release."; exit 1;
+            fi
+          fi
+      - name: Typecheck, test & build
+        run: |
+          npm run typecheck --if-present
+          npm test --if-present
+          npm run build --if-present
+
+  deploy_production:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Trigger deterministic CD webhook (no prod secrets exposed to AI)
+        env:
+          DEPLOY_WEBHOOK_URL: \${{ secrets.DEPLOY_WEBHOOK_URL }}
+          DEPLOY_TOKEN: \${{ secrets.DEPLOY_TOKEN }}
+          HEALTHCHECK_URL: \${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$DEPLOY_WEBHOOK_URL" ]; then
+            echo "Set DEPLOY_WEBHOOK_URL secret in CI to enable automated rollout (or bind Aliyun Flow / Tencent CODING)."
+            exit 0
+          fi
+          curl -fsSL -X POST "$DEPLOY_WEBHOOK_URL" -H "Authorization: Bearer $DEPLOY_TOKEN" -H "content-type: application/json" -d '{"ref":"'\${{ github.ref_name }}'"}'
+          if [ -n "$HEALTHCHECK_URL" ]; then curl -fsSL "$HEALTHCHECK_URL"; fi
+`;
+}
+
+function buildDesktopReleaseWorkflow(project: ProjectRecord, isElectron: boolean): string {
+  const buildStep = isElectron
+    ? `      - name: Build & package Electron app
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          CSC_LINK: \${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: \${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: \${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: \${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: \${{ secrets.APPLE_TEAM_ID }}
+        run: npx electron-builder --publish always`
+    : `      - name: Build, notarize & publish Tauri v2 (generates latest.json updater manifest)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: \${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: \${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: \${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: \${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: \${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: \${{ github.ref_name }}
+          releaseName: '${project.name} \${{ github.ref_name }}'
+          includeUpdaterJson: true`;
+  return `name: Desktop Release Matrix (${project.slug})
+
+on:
+  push:
+    tags:
+      - 'release/*'
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest, ubuntu-22.04]
+    runs-on: \${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+${buildStep}
+`;
+}
+
 function buildSubmissionChecklistMd(project: ProjectRecord, ff: TerminalFormFactor, cfg: ReleaseConfig, secrets: ReleaseSecretPresence): string {
   const mark = (ok: boolean) => (ok ? '[x]' : '[ ]');
   return `# ${project.name} — 发布与上架自检清单
@@ -555,6 +666,11 @@ function buildSubmissionChecklistMd(project: ProjectRecord, ff: TerminalFormFact
 - ${mark(secrets.wechatPrivateKey)} 微信代码上传私钥已加密保存（记得在微信公众平台配置本机 IP 白名单）
 - ${mark(fs.existsSync(path.join(project.workspacePath, 'miniprogram/src/components/PrivacyAuthModal.tsx')))} 微信官方隐私保护授权弹窗组件
 - 外部人工前置：小程序主体认证与 ICP 备案、在微信公众平台后台添加合法 \`request\` HTTPS 域名、上传体验版后由管理员确认最终“提交审核”。
+
+## 五、确定性 CI/CD 与国内云零停机发布顺序
+- ${mark(fs.existsSync(path.join(project.workspacePath, '.github/workflows/ci-release.yml')))} 确定性 CI/CD 发布工作流（\`.github/workflows/ci-release.yml\`，零生产密钥给 AI）
+- **不可颠倒 5 步发布顺序**：① RDS/数据库快照备份 → ② 独立 Job 执行向后兼容 Migration（先扩后缩）→ ③ 新实例 \`/api/health\` 返回 \`200 OK\` → ④ 灰度 10% 流量与冒烟验证 → ⑤ 切 100% 流量，旧实例 \`SIGTERM\` 优雅排空退出。
+- **国内云推荐**：优先绑定 **阿里云云效 Flow**（OSS+CDN / FC \`s.yaml\` / SAE / 云助手）或 **腾讯云 CODING**（COS+EdgeOne / 云托管 / TKE / TAT），在云内网完成构建与推送以规避跨境超时。
 `;
 }
 
@@ -735,6 +851,15 @@ networks:
 `, written);
   }
 
+  if (!fs.existsSync(path.join(workspacePath, '.github/workflows/ci-release.yml'))) {
+    writeIfSafe(workspacePath, '.github/workflows/ci-release.yml', buildWebCiReleaseWorkflow(project), written);
+  }
+  const shouldHydrateDesktop = ff === 'desktop' || fs.existsSync(path.join(workspacePath, 'src-tauri'));
+  if (shouldHydrateDesktop && !fs.existsSync(path.join(workspacePath, '.github/workflows/desktop-release.yml'))) {
+    const deskPlan = resolveFrameworkPlan({ requirement: project.requirement, targetType: 'desktop', preferences: project.stackPreferences ?? null });
+    writeIfSafe(workspacePath, '.github/workflows/desktop-release.yml', buildDesktopReleaseWorkflow(project, deskPlan.frontend.id === 'electron-desktop'), written);
+  }
+
   writeIfSafe(workspacePath, 'STORE_SUBMISSION_CHECKLIST.md', buildSubmissionChecklistMd(project, ff, cfg, secrets), written);
   return { filesWritten: written, config: cfg };
 }
@@ -763,8 +888,9 @@ export function runReleasePreflight(workspacePath: string, project: ProjectRecor
   } else if (cfg.cloud.deployTarget === 'ssh-docker') {
     push({ id: 'cloud_ssh', group: 'cloud', status: cfg.cloud.deployEndpoint ? 'pass' : 'fail', title: 'SSH 服务器目标', detail: cfg.cloud.deployEndpoint || '请填写 user@host:/srv/app 格式的云服务器目标。', fieldHint: 'cloud.deployEndpoint' });
     push({ id: 'cloud_https', group: 'cloud', status: cfg.cloud.productionDomain.startsWith('https://') ? 'pass' : 'warn', title: '自动 HTTPS 域名', detail: cfg.cloud.productionDomain.startsWith('https://') ? cfg.cloud.productionDomain : '配置正式 https:// 域名后可一键生成 Caddy 自动签发 SSL 配置。', autoFixable: Boolean(cfg.cloud.productionDomain), fieldHint: 'cloud.productionDomain' });
+    push({ id: 'cloud_ssh_key_advisory', group: 'cloud', status: 'warn', title: '免 SSH 私钥安全建议', detail: '生产环境建议优先使用 Webhook CD / 阿里云云效 Flow / 腾讯云 CODING / 容器托管，避免长期托管 SSH 私钥。' });
   } else if (cfg.cloud.deployTarget === 'webhook-cd') {
-    push({ id: 'cloud_webhook', group: 'cloud', status: cfg.cloud.deployEndpoint.startsWith('https://') ? 'pass' : 'fail', title: '云端 CD Webhook 地址', detail: cfg.cloud.deployEndpoint || '请填写 Vercel / Fly.io / GitHub Actions 部署 Webhook URL。', fieldHint: 'cloud.deployEndpoint' });
+    push({ id: 'cloud_webhook', group: 'cloud', status: cfg.cloud.deployEndpoint.startsWith('https://') ? 'pass' : 'fail', title: '云端 CD Webhook 地址', detail: cfg.cloud.deployEndpoint || '请填写阿里云云效 Flow / 腾讯云 CODING / Vercel / GitHub Actions 部署 Webhook URL。', fieldHint: 'cloud.deployEndpoint' });
   } else if (cfg.cloud.deployTarget === 'docker-local') {
     push({ id: 'cloud_docker', group: 'cloud', status: toolchain.docker ? 'pass' : 'fail', title: '宿主机 Docker Daemon', detail: toolchain.docker ? 'Docker 已就绪' : '宿主机未启动 Docker Daemon' });
   }
@@ -795,6 +921,9 @@ export function runReleasePreflight(workspacePath: string, project: ProjectRecor
     push({ id: 'mp_api', group: 'miniprogram', status: mpApiOk ? 'pass' : 'warn', title: '小程序合法 HTTPS 请求域名', detail: mpApiOk ? cfg.miniprogram.apiBaseUrl : '生产上传前需配置已在微信公众平台加白名单的 HTTPS 域名。', fieldHint: 'miniprogram.apiBaseUrl' });
   }
 
+  const ciFileRel = ff === 'desktop' ? '.github/workflows/desktop-release.yml' : '.github/workflows/ci-release.yml';
+  const hasCiWorkflow = fs.existsSync(path.join(workspacePath, ciFileRel));
+  push({ id: 'common_ci_workflow', group: 'common', status: hasCiWorkflow ? 'pass' : 'warn', title: '确定性 CI/CD 发布工作流模板', detail: hasCiWorkflow ? `${ciFileRel} 已就绪（零生产密钥给 AI）` : `点击「一键补齐工程件」自动生成 ${ciFileRel}。`, autoFixable: !hasCiWorkflow });
   push({ id: 'common_checklist', group: 'common', status: fs.existsSync(path.join(workspacePath, 'STORE_SUBMISSION_CHECKLIST.md')) ? 'pass' : 'warn', title: '项目专属上架自检清单', detail: fs.existsSync(path.join(workspacePath, 'STORE_SUBMISSION_CHECKLIST.md')) ? 'STORE_SUBMISSION_CHECKLIST.md 已生成' : '点击「一键补齐工程件」自动生成。', autoFixable: !fs.existsSync(path.join(workspacePath, 'STORE_SUBMISSION_CHECKLIST.md')) });
 
   const passWeight = items.reduce((acc, it) => acc + (it.status === 'pass' ? 1 : it.status === 'warn' ? 0.5 : 0), 0);

@@ -32,9 +32,9 @@ export const EDITORIAL_RECIPES: readonly EditorialRecipe[] = [
     shortName: 'SSENSE 单色画廊',
     sourceBenchmarks: 'SSENSE · Jil Sander · Minimal Gallery',
     cssClass: 'ff-editorial-ssense',
-    gridLaw: '1px 发丝线无阴影画廊网格（零圆角、零悬浮投影），左右 1fr/3fr 规格索引栏 + 4 列齐边陈列',
+    gridLaw: '1px 发丝线精密画廊网格（允许 1px 顶部高光边与克制接触阴影），左右 1fr/3fr 规格索引栏 + 4 列齐边陈列',
     typographyScaleRule: '中英混排紧字距无衬线，11px 大写等宽索引编号与 13px 克制正文形成画廊级秩序',
-    antiTemplateRule: '禁用大圆角卡片、彩色按钮渐变与多余装饰图标；以留白、齐边线与图像比例建立高级感',
+    antiTemplateRule: '禁用浮夸彩色按钮渐变与多余装饰图标；以同极性 4 阶表面层级、留白与齐边线建立高级感',
     recommendedPrimitives: ['[data-ff-hover-preview]', '[data-ff-line-mask]', '[data-ff-tabs]'],
     cssTokens: {
       '--ff-editorial-gap': '0px',
@@ -83,9 +83,9 @@ export const EDITORIAL_RECIPES: readonly EditorialRecipe[] = [
     shortName: 'Minimal 目录索引',
     sourceBenchmarks: 'Minimal Gallery · SiteInspire · Recent',
     cssClass: 'ff-editorial-index',
-    gridLaw: '顶部精炼筛选栏 + 单列发丝线索引列表（编号/标题/领域/年份），悬停跟手微缩预览卡',
+    gridLaw: '顶部精炼筛选栏 + 单列发丝线索引列表（编号/标题/领域/年份），悬停跟手微缩预览卡并辅以同极性光学层级',
     typographyScaleRule: '极简中性 sans 体系，正文与索引统一基线对齐，数值强制 tabular-nums',
-    antiTemplateRule: '禁用厚重嵌套边框卡片与满屏徽章堆砌；把视觉焦点留给单行微交互与预览图',
+    antiTemplateRule: '禁用厚重嵌套边框卡片、异极性黑白硬切区块与满屏徽章堆砌；把视觉焦点留给单行微交互与预览图',
     recommendedPrimitives: ['[data-ff-hover-preview]', '[data-ff-tabs]', '[data-ff-state-svg]'],
     cssTokens: {
       '--ff-editorial-gap': 'clamp(18px, 2vw, 28px)',
@@ -138,7 +138,7 @@ export function resolveEditorialRecipe(
   formFactor?: string,
 ): EditorialRecipe {
   const ff = (formFactor ?? '').toLowerCase();
-  if (ff === 'miniprogram' || ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'hybrid-mobile') {
+  if (ff === 'desktop' || ff === 'miniprogram' || ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'hybrid-mobile') {
     return RECIPE_MAP.get('precision-instrument-deck')!;
   }
   const text = `${requirement}\n${designNotes ?? ''}`.toLowerCase();

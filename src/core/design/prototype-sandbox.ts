@@ -4,10 +4,13 @@ import { buildInlineMotionKitBundleJs, buildMotionKitCss } from '../profiles/mot
 import { buildInlineUiKitBundleJs, buildUiKitCss, buildUiKitJs } from '../profiles/ui-kit-template.js';
 import { inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from '../profiles/terminal-standards.js';
 import { buildTerminalTypographyCssVars } from '../profiles/terminal-typography.js';
+import { buildEmbeddedDisplayFontCss, detectRequestedDisplayFont } from '../profiles/kits/display-fonts.js';
 import { relativeLuminance } from './aesthetic-director.js';
 import { MAX_DESIGN_TEXT_BYTES } from './catalog.js';
 import { liftInlineStylesToClasses } from './static-integrity.js';
 import { readDesignPrototypeHtml, readDesignTokensCss } from './storage.js';
+import { REGION_INSPECTOR_SCRIPT } from './surgical-patch.js';
+import { inlineLocalDesignAssets } from './visual-asset-generator.js';
 import { buildMobilePrototypeFidelityContract } from './mobile-prototype-promotion.js';
 
 export const BASELINE_PROTOTYPE_TOKEN_FALLBACK_CSS = `:root { --ff-space-section: clamp(56px, 7vw, 88px); --ff-space-card: 24px; --ff-radius: 14px; --ff-radius-inner: 8px; --ff-duration-fast: 140ms; --ff-duration-base: 220ms; --ff-duration-slow: 420ms; --ff-ease: cubic-bezier(0.22, 1, 0.36, 1); --ff-press-scale: 0.97; }`;
@@ -29,12 +32,12 @@ function normalizeDeclarativeCanvasAttrs(html: string): string {
 
 export function stripSandboxedPrototypeInjections(rawHtml: string): string {
   return rawHtml
-    .replace(/<style\b[^>]*\bid=["']ff-(?:design-tokens-fallback|brand-token-aliases|design-tokens-inline|motion-kit-css|ui-kit-css|mobile-layout-guards|device-frame-dedup)["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
-    .replace(/<script\b[^>]*\bid=["']ff-(?:sandbox-storage-shim|motion-kit-runtime|ui-kit-runtime)["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
+    .replace(/<style\b[^>]*\bid=["']ff-(?:design-tokens-fallback|brand-token-aliases|design-tokens-inline|display-font-css|motion-kit-css|ui-kit-css|mobile-layout-guards|device-frame-dedup)["'][^>]*>[\s\S]*?<\/style>\s*/gi, '')
+    .replace(/<script\b[^>]*\bid=["']ff-(?:sandbox-storage-shim|motion-kit-runtime|ui-kit-runtime|region-inspector)["'][^>]*>[\s\S]*?<\/script>\s*/gi, '')
     .replace(/<!--\s*external stylesheet link omitted under sandbox CSP\s*-->\s*/gi, '');
 }
 
-export function surgicallyHealAgentPrototype(rawHtml: string, opts?: { isMobile?: boolean }): { html: string; healedRules: string[] } {
+export function surgicallyHealAgentPrototype(rawHtml: string, opts?: { isMobile?: boolean; designCreativity?: number }): { html: string; healedRules: string[] } {
   let html = rawHtml;
   const healedRules: string[] = [];
   const heal = (rule: string, next: string) => {
@@ -50,7 +53,15 @@ export function surgicallyHealAgentPrototype(rawHtml: string, opts?: { isMobile?
     /\b(?:width|height|top|left|right|bottom|margin|padding|filter)\s+\d/i.test(list)
       ? `transition: ${list.split(',').map((p) => p.replace(/\b(?:width|height|top|left|right|bottom|margin|padding|filter)(?=\s+\d)/gi, 'transform')).join(',')}`
       : full));
-  heal('SLOP_OVERSIZED_BILLBOARD_FONT', html.replace(/font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]\d|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi, opts?.isMobile ? 'font-size: var(--ff-text-h1, 20px)' : 'font-size: clamp(2rem, 3.6vw, 3.25rem)'));
+  const allowAvantGardeDisplay = !opts?.isMobile && (opts?.designCreativity ?? 50) >= 66;
+  const decorativeWatermarkRe = /::(?:before|after)|\.(?:footer-wordmark|watermark|statement-word|bg-word)\b/i;
+  const billboardRe = allowAvantGardeDisplay
+    ? /font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[7-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:11[2-9]|1[2-9]\d|[2-9]\d\d|\d{4,})(?:\.\d+)?\s*px\b|(?:1\d|[2-9]\d|\d{3,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi
+    : /font-size\s*:\s*([^;}\n]*(?<![.\d])(?:(?:[5-9]|\d{2,})(?:\.\d+)?\s*rem\b|(?:[7-9]\d|\d{3,})(?:\.\d+)?\s*px\b|(?:[7-9]\d|\d{2,})(?:\.\d+)?\s*vw\b)[^;}\n]*)/gi;
+  const billboardFallback = opts?.isMobile ? 'font-size: var(--ff-text-h1, 20px)' : allowAvantGardeDisplay ? 'font-size: clamp(2.8rem, 5.8vw, 5.5rem)' : 'font-size: clamp(2rem, 3.6vw, 3.25rem)';
+  heal('SLOP_OVERSIZED_BILLBOARD_FONT', html.replace(/([^{}]+)\{([^{}]*)\}/g, (full, sel: string, body: string) =>
+    decorativeWatermarkRe.test(sel) ? full : `${sel}{${body.replace(billboardRe, billboardFallback)}}`
+  ));
   heal('SLOP_PROMPT_META_LEAKAGE', html
     .replace(/不是三张空泛概念卡[，,。；;\s]*/g, '')
     .replace(/骨架屏、异常重试和空态(?:全部可直接体验)?/g, '全状态实时反馈')
@@ -143,7 +154,7 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
   return aliases.length ? `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>` : '';
 }
 
-export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean; hostedInDeviceFrame?: boolean }): string {
+export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: string, options?: { includeStorageShim?: boolean; hostedInDeviceFrame?: boolean; inspectorMode?: boolean; designCreativity?: number }): string {
   const preClean = normalizeDeclarativeCanvasAttrs(stripSandboxedPrototypeInjections(rawHtml));
   const tokensCss = (readDesignTokensCss(workspacePath) ?? '').replace(/<\/style/gi, '<\\/style');
   let stackTarget = 'web', stackFw = '';
@@ -155,18 +166,21 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
   const htmlTerminalMatch = preClean.match(/data-ff-terminal=["'](web|miniprogram|mobile-cross|hybrid-mobile|native-ios|native-android|desktop|api)["']/i)?.[1] as TerminalFormFactor | undefined;
   const resolvedFormFactor: TerminalFormFactor = htmlTerminalMatch ?? inferTerminalFormFactor({ targetType: stackTarget, frontendFramework: stackFw });
   const isMobileProto = isMobileLikeTerminal(resolvedFormFactor);
-  let baseHtml = surgicallyHealAgentPrototype(preClean, { isMobile: isMobileProto }).html;
+  let baseHtml = surgicallyHealAgentPrototype(preClean, { isMobile: isMobileProto, designCreativity: options?.designCreativity }).html;
   if (isMobileProto && /\b100vh\b/i.test(baseHtml)) {
     baseHtml = baseHtml.replace(/(<style\b[^>]*>[\s\S]*?<\/style>)/gi, (blk) => blk.replace(/\b100vh\b/gi, '100dvh'));
   }
   const mobileFrameCss = isMobileProto && !/max-width\s*:\s*(?:375|390|393|400|412|420|430)px/i.test(baseHtml)
     ? '\n<style id="ff-mobile-proto-frame">html,body{background:#090a0d;}body{max-width:393px;min-height:100dvh;margin:0 auto;overflow-x:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.35);}</style>'
     : '';
-  const usesMotionKit = /\bdata-ff-(?:webgl|globe|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline)\b|ForgeFlowMotion/.test(baseHtml);
+  const usesMotionKit = /\bdata-ff-(?:webgl|globe|material|3d-stage|3d-card|3d-layer|spotlight|tilt|beam|magnetic|ticker|reveal|marquee|marquee-reverse|tabs|shimmer|text-reveal|blur-in|glow-border|stagger-group|kinetic-text|glare-card|scroll-story|story-step|story-panel|scroll-progress|scroll-reveal|scroll-explode|parallax|grid-bg|aurora-bg|scroll-scale|scroll-media|curtain|text-scrub|svg-draw|odometer|pill-tabs|spring-sheet|dock|dock-item)\b|\bff-(?:bento|bento-card|bento-row-2|ambient-stage|hero-split|3d-stage|3d-stage-seamless|3d-ambient-bg|3d-card-accent|3d-hud|bg-canvas|divider-glow|grain-overlay|blueprint-grid|crosshair|micro-label|content-layer|scroll-story|story-sticky|story-step|glass|surface-hairline|pressable|tabular|img-outline|odo|pill-indicator)\b|ForgeFlowMotion/.test(baseHtml);
   const usesUiKit = /<select\b|\bdata-(?:ff-(?:icon|accordion|modal-open|drawer-open|close|cmdk|copy)|icon)\b|\bff-(?:btn|card|badge|input|select|select-compact|search-field|toolbar|toolbar-group|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast|cmdk|stack|row|between|grid-2|grid-3|container|nav-frosted|icon-box|status-dot|window)\b|\bicon-btn\b|ForgeFlowUI/i.test(baseHtml);
 
+  const requestedDisplayFont = detectRequestedDisplayFont(baseHtml, tokensCss);
+  const displayFontCss = requestedDisplayFont ? buildEmbeddedDisplayFontCss(requestedDisplayFont) : '';
   const kitCss = [
     tokensCss ? `<style id="ff-design-tokens-inline">\n${tokensCss}\n</style>` : '',
+    displayFontCss ? `\n<style id="ff-display-font-css">\n${displayFontCss}\n</style>` : '',
     buildBrandTokenAliasCss(tokensCss, baseHtml),
     mobileFrameCss,
     usesUiKit ? `\n<style id="ff-ui-kit-css">\n${buildUiKitCss().replace(/<\/style/gi, '<\\/style')}\n</style>` : '',
@@ -212,6 +226,7 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
   const runtimeScripts = [
     ...(usesUiKit ? [`<script id="ff-ui-kit-runtime">\n${buildInlineUiKitBundleJs().replace(/<\/script/gi, '<\\/script')}\n</script>`] : []),
     ...(usesMotionKit ? [`<script id="ff-motion-kit-runtime">\n${buildInlineMotionKitBundleJs().replace(/<\/script/gi, '<\\/script')}\n</script>`] : []),
+    ...(options?.inspectorMode ? [REGION_INSPECTOR_SCRIPT] : []),
   ];
   if (runtimeScripts.length) {
     const blk = runtimeScripts.join('\n');
@@ -225,6 +240,12 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
     } else {
       outputHtml = `${outputHtml}\n${blk}`;
     }
+  }
+  if (options?.inspectorMode && !outputHtml.includes('id="ff-region-inspector"')) {
+    outputHtml = `${outputHtml}\n${REGION_INSPECTOR_SCRIPT}`;
+  }
+  if (workspacePath && /design-assets\//i.test(outputHtml)) {
+    outputHtml = inlineLocalDesignAssets(workspacePath, outputHtml);
   }
   return outputHtml;
 }
@@ -276,11 +297,12 @@ export function extractApprovedPrototypeContract(rawHtml: string, opts?: { termi
   if (ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'miniprogram') {
     return buildMobilePrototypeFidelityContract(rawHtml, ff);
   }
-  const hasWebglCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?webgl\b/i.test(rawHtml);
+  const hasWebglCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?(?:webgl|scene)\b/i.test(rawHtml);
   const hasGlobeCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?globe\b/i.test(rawHtml);
   const hasAnyCanvas = /<canvas\b/i.test(rawHtml);
   const canvasCount = (rawHtml.match(/<canvas\b/gi) ?? []).length;
   const webglPreset = rawHtml.match(/\bdata-(?:ff-)?webgl=["']([a-z0-9-]+)["']/i)?.[1]?.toLowerCase() ?? null;
+  const hasDeclarativeScene = /<canvas\b[^>]*\bdata-ff-scene\b/i.test(rawHtml);
   const hasCss3d = /\bdata-ff-3d-stage\b|\bpreserve-3d\b/i.test(rawHtml);
   const mode = hasWebglCanvas || hasGlobeCanvas
     ? 'DECLARATIVE_WEBGL_OR_GLOBE'
@@ -297,7 +319,7 @@ export function extractApprovedPrototypeContract(rawHtml: string, opts?: { termi
     mode === 'PURE_CSS_3D_ZERO_CANVAS'
       ? '- 3D STAGE LOCK: Prototype uses pure CSS 3D (0 `<canvas>`). Do NOT introduce `webgl-stage.js` / `globe-3d.js` `<canvas>` overlays, do NOT add `isolation: isolate` onto `preserve-3d` stages, and preserve exact CSS 3D DOM/classes + `data-ff-3d-stage`/`data-ff-3d-card`.'
       : mode === 'DECLARATIVE_WEBGL_OR_GLOBE'
-        ? `- 3D STAGE LOCK: Keep exact ${canvasCount} declarative \`<canvas>\` element(s)${webglPreset ? ` with \`data-ff-webgl="${webglPreset}"\`` : ''}. NEVER drop, replace, or alter the shader preset.`
+        ? `- 3D STAGE LOCK: Keep exact ${canvasCount} declarative \`<canvas>\` element(s)${webglPreset ? ` with \`data-ff-webgl="${webglPreset}"\`` : ''}${hasDeclarativeScene ? ' preserving its `data-ff-scene` JSON graph' : ''}. NEVER drop, replace, or alter the shader preset.`
         : mode === 'CUSTOM_CANVAS_3D'
           ? `- 3D STAGE LOCK: Preserve exact ${canvasCount} custom \`<canvas>\` stage element(s) without adding extra WebGL overlays.`
           : '- 3D STAGE LOCK: Prototype has zero `<canvas>` 3D stages. Do NOT inject unrequested WebGL canvases.',

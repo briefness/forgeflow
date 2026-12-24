@@ -51,7 +51,7 @@ void main() {
   vec3 col = acesToneMap(mix(darkCol, lightCol, uLightMode)) + ditherGrain(gl_FragCoord.xy);
   float edgeVig = smoothstep(1.78, 0.24, length(p * vec2(0.62, 0.84)));
   float rawAlpha = clamp((beam1 * 0.76 + beam2 * 0.58 + horizonGlow * 0.54 + mote) * edgeVig, 0.0, 0.90);
-  gl_FragColor = vec4(col, clamp(rawAlpha * modeAlphaScale(), 0.0, 0.92));
+  gl_FragColor = premultiplyOut(col, clamp(rawAlpha * modeAlphaScale(), 0.0, 0.92));
 }\`;
   }
 
@@ -97,7 +97,7 @@ void main() {
 
   vec3 col = acesToneMap(mix(darkCol, lightCol, uLightMode)) + ditherGrain(gl_FragCoord.xy);
   float alpha = clamp((0.20 + lum * 0.72) * depthFade * edgeVig * modeAlphaScale(), 0.0, 0.95);
-  gl_FragColor = vec4(col, alpha);
+  gl_FragColor = premultiplyOut(col, alpha);
 }\`;
   }
 
@@ -131,7 +131,7 @@ void main() {
   vec3 lightSilk = mix(uBg, mix(uBg, brand, 0.22), 0.32 + 0.45 * (1.0 - diff1)) + mix(brand, vec3(1.0), 0.65) * spec * 0.58 + brand * sheen * 0.26;
   vec3 col = acesToneMap(mix(darkSilk, lightSilk, uLightMode)) + ditherGrain(gl_FragCoord.xy);
   float vig = smoothstep(1.52, 0.18, length(p * vec2(0.78, 0.90)));
-  gl_FragColor = vec4(col, clamp((0.36 + 0.58 * vig) * modeAlphaScale(), 0.0, 0.95));
+  gl_FragColor = premultiplyOut(col, clamp((0.36 + 0.58 * vig) * modeAlphaScale(), 0.0, 0.95));
 }\`;
   }
 
@@ -158,9 +158,9 @@ void main() {
   }
   float vig = smoothstep(1.52, 0.14, length(p * vec2(0.74, 0.92)));
   vec3 darkOut = uBg * 0.42 + colAcc * 1.22;
-  vec3 lightOut = mix(uBg, mix(uC1, uC2, clamp(0.5 + 0.4 * p.x, 0.0, 1.0)), clamp(acc * 0.48, 0.0, 0.58));
+  vec3 lightOut = mix(uBg, mix(uC1, uC2, clamp(0.5 + 0.4 * p.x, 0.0, 1.0)), clamp(acc * 0.64, 0.0, 0.72));
   vec3 col = acesToneMap(mix(darkOut, lightOut, uLightMode)) + ditherGrain(gl_FragCoord.xy);
-  gl_FragColor = vec4(col, clamp((0.20 + acc * 0.78) * vig * modeAlphaScale(), 0.0, 0.94));
+  gl_FragColor = premultiplyOut(col, clamp((0.20 + acc * 0.78) * vig * modeAlphaScale(), 0.0, 0.94));
 }\`;
   }
 
@@ -205,7 +205,7 @@ void main() {
   vec3 lightOut = mix(uBg, nebula, clamp(core * 0.20 + ring * 0.38 + starAlpha * 0.65, 0.0, 0.82));
   vec3 col = acesToneMap(mix(darkOut, lightOut, uLightMode)) + ditherGrain(gl_FragCoord.xy);
   float vig = smoothstep(1.50, 0.16, length(p * vec2(0.78, 0.92)));
-  gl_FragColor = vec4(col, clamp((core * 0.48 + ring + starAlpha) * vig * modeAlphaScale(), 0.0, 0.95));
+  gl_FragColor = premultiplyOut(col, clamp((core * 0.48 + ring + starAlpha) * vig * modeAlphaScale(), 0.0, 0.95));
 }\`;
   }
 
@@ -235,5 +235,5 @@ void main() {
   vec3 lightCol = mix(uBg, mix(uBg, blend, 0.52), 0.90) + vec3(1.0) * sheen * 0.18;
   vec3 col = acesToneMap(mix(darkCol, lightCol, uLightMode)) + ditherGrain(gl_FragCoord.xy);
   float edge = smoothstep(0.76, 0.18, length(vUv - 0.5));
-  gl_FragColor = vec4(col, clamp((edge * 0.92) * modeAlphaScale(), 0.0, 0.92));
+  gl_FragColor = premultiplyOut(col, clamp((edge * 0.92) * modeAlphaScale(), 0.0, 0.92));
 }\`;`;

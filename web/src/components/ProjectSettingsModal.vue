@@ -8,6 +8,7 @@ import type { DeployTargetMeta, MobileTestTargetMeta } from '../lib/api.js';
 import { attachAccessibleFormValidation, attachDialogLightDismissFallback, readDesignImageFiles } from '../lib/form-a11y.js';
 import { t } from '../i18n/index.js';
 import { translateDeployTarget, translateMobileTarget, translateRunnerName } from '../i18n/meta-translations.js';
+import DesignCreativityControl from './DesignCreativityControl.vue';
 import DynamicStackPicker from './DynamicStackPicker.vue';
 
 const props = defineProps<{
@@ -34,6 +35,7 @@ const f = reactive({
   sandboxMode: 'host' as SandboxMode,
   sandboxImage: '',
   designMode: 'auto' as DesignMode,
+  designCreativity: 50,
   referenceKind: 'exact-mockup' as DesignReferenceKind,
   designNotes: '',
   designImages: [] as DesignUploadImageInput[],
@@ -82,6 +84,7 @@ function syncFromProject(p: ProjectRecord | null) {
     sandboxMode: p.sandboxMode,
     sandboxImage: p.sandboxImage ?? '',
     designMode: p.designMode ?? 'auto',
+    designCreativity: p.designCreativity ?? 50,
     designNotes: '',
     designImages: [],
     clearExistingDesignImages: false,
@@ -159,6 +162,7 @@ function handleSubmit() {
     sandboxImage: f.sandboxImage.trim() || null,
     customCommands: Object.keys(customCommands).length > 0 ? customCommands : null,
     designMode: f.designMode,
+    designCreativity: f.designCreativity,
     designImport: hasDesignUpdate ? {
       designMode: f.designMode,
       referenceKind: f.referenceKind,
@@ -238,6 +242,7 @@ function handleSubmit() {
             <option value="imported">{{ t('使用导入的设计稿基线', 'Use Imported Baseline') }}</option>
           </select>
         </div>
+        <DesignCreativityControl v-model="f.designCreativity" compact id-prefix="edit-creativity" />
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <div>
             <label for="edit-design-files" class="block text-[11px] text-[var(--text-muted)] mb-1">{{ t('追加 / 替换设计稿参考图（PNG / JPG / WebP，≤ 4MB）', 'Add / Replace Reference Images (PNG/JPG/WebP, ≤4MB)') }}</label>

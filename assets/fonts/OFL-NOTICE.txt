@@ -1,0 +1,27 @@
+SIL Open Font License 1.1 (OFL-1.1) — Bundled Display Fonts Notice
+
+The following Latin subset WOFF2 font files are bundled locally inside ForgeFlow
+for offline, zero-external-CDN typography rendering in generated design prototypes:
+
+1. instrument-serif-latin.woff2
+   - Font: Instrument Serif (Regular 400, Latin subset)
+   - Source: Fontsource / Google Fonts (SIL OFL 1.1)
+   - Copyright: The Instrument Serif Project Authors (Rodrigo Fuenzalida, Jordan Egstad)
+
+2. space-grotesk-latin.woff2
+   - Font: Space Grotesk (Medium 500, Latin subset)
+   - Source: Fontsource / Google Fonts (SIL OFL 1.1)
+   - Copyright: The Space Grotesk Project Authors (Florian Karsten)
+
+3. syne-latin.woff2
+   - Font: Syne (Bold 700, Latin subset)
+   - Source: Fontsource / Google Fonts (SIL OFL 1.1)
+   - Copyright: The Syne Project Authors (Bonjour Monde)
+
+4. jetbrains-mono-latin.woff2
+   - Font: JetBrains Mono (Medium 500, Latin subset)
+   - Source: Fontsource / Google Fonts (SIL OFL 1.1)
+   - Copyright: The JetBrains Mono Project Authors (JetBrains s.r.o.)
+
+All four fonts are licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://openfontlicense.org/open-font-license-official-text/

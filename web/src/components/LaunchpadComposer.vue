@@ -6,6 +6,7 @@ import type { CreateProjectInput } from '../../../src/core/types.js';
 import { readDesignImageFiles } from '../lib/form-a11y.js';
 import { t } from '../i18n/index.js';
 import { translateRunnerName } from '../i18n/meta-translations.js';
+import DesignCreativityControl from './DesignCreativityControl.vue';
 
 const props = defineProps<{
   canWrite: boolean;
@@ -63,6 +64,8 @@ const starters = computed<{ label: string; terminal: TerminalChoice; name: strin
 
 const prompt = ref('');
 const terminal = ref<TerminalChoice>('web');
+const designCreativity = ref(50);
+const creativityPopoverOpen = ref(false);
 const pickedName = ref('');
 const images = ref<DesignUploadImageInput[]>([]);
 const uploadError = ref<string | null>(null);
@@ -123,6 +126,7 @@ function submitPrompt() {
     name: deriveProjectName(raw),
     requirement: hasHint ? raw : `${choice.prefixHint}${raw}`,
     requestedProfileId: choice.profileId,
+    designCreativity: designCreativity.value,
     runnerId: activeRunner.value?.id ?? 'builtin-sandbox',
     sandboxMode: props.dockerAvailable ? 'docker' : 'host',
     requirePrdGate: false,
@@ -171,6 +175,14 @@ function submitPrompt() {
               <button v-for="opt in terminalOptions" :key="opt.id" type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium ff-press" :class="terminal === opt.id ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="terminal = opt.id">{{ opt.label }}</button>
             </div>
             <input ref="fileInputRef" type="file" accept="image/*" multiple class="hidden" @change="handleImagePick" />
+            <div v-if="terminal !== 'api'" class="relative">
+              <button type="button" :title="t('调节设计创意度（默认 50 为均衡旗舰，调高释放更强创意与 3D 叙事）', 'Adjust design creativity (50 default balanced, higher for bolder art direction)')" :aria-expanded="creativityPopoverOpen" class="h-7 px-2 rounded-lg text-[11px] font-medium ff-btn-ghost inline-flex items-center gap-1 tabular-nums" :class="designCreativity !== 50 ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12' : ''" @click="creativityPopoverOpen = !creativityPopoverOpen">
+                <span>{{ t(`创意度 ${designCreativity}`, `Creativity ${designCreativity}`) }}</span>
+              </button>
+              <div v-if="creativityPopoverOpen" class="absolute left-0 bottom-full mb-2 w-72 rounded-2xl surface-card shadow-2xl p-3 z-40">
+                <DesignCreativityControl v-model="designCreativity" compact id-prefix="launchpad-creativity" />
+              </div>
+            </div>
             <button v-if="canWrite" type="button" :title="t('上传参考截图 / 设计稿（最多 4 张）', 'Upload reference screenshots (up to 4)')" :aria-label="t('上传参考图', 'Upload reference image')" class="h-7 px-2 rounded-lg text-[11px] font-medium ff-btn-ghost inline-flex items-center gap-1" @click="fileInputRef?.click()">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></svg>
               <span class="hidden sm:inline">{{ t('参考图', 'Images') }}</span>

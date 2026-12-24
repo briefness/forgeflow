@@ -89,6 +89,11 @@ export function registerProjectAndRunRoutes(api: Hono<AppEnv>, deps: ServerRoute
   });
 
   api.get('/runs/:runId/preview/status', (c) => json(c, { preview: previewManager.getStatus(c.req.param('runId')) }));
+  api.get('/runs/:runId/preview/errors', (c) => json(c, { errors: previewManager.getRuntimeErrors(c.req.param('runId')) }));
+  api.post('/runs/:runId/preview/errors/clear', (c) => {
+    needWrite(c, '权限不足：viewer 角色不可清空预览报错记录');
+    return json(c, { cleared: previewManager.clearRuntimeErrors(c.req.param('runId')) });
+  });
   api.post('/runs/:runId/preview/start', async (c) => {
     needWrite(c, '权限不足：viewer 角色不可启动临时预览环境');
     return json(c, { preview: await orchestrator.startPreviewForRun(c.req.param('runId')) });

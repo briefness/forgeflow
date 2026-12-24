@@ -8,7 +8,15 @@ export type SurfaceArchetypeId = 'hairline-flat' | 'optical-soft-shadow' | 'arch
 export type TypographyVoiceId = 'editorial-serif-display' | 'geometric-precision-sans' | 'tabular-instrument-mono' | 'expressive-studio-contrast';
 export type PurposefulMotionLevel = 'none' | 'micro-functional' | 'editorial-choreographed' | 'tactile-spring' | 'bespoke-2d-canvas' | 'spatial-3d';
 export type Spatial3dModality = 'none' | 'css-3d-depth' | 'ambient-backdrop' | 'card-accent' | 'focal-showcase';
-export type WebglHarmonyPresetId = 'beams' | 'liquid' | 'prism' | 'rings' | 'ribbon' | 'mesh' | 'aurora' | 'silk' | 'vortex' | 'cosmos' | 'globe' | 'caustics' | 'iridescent' | 'contour' | 'halftone';
+export type CreativityExplorationBand = 'precision' | 'balanced' | 'art-director' | 'unbounded';
+export function resolveCreativityBand(creativity: number): CreativityExplorationBand {
+  const c = Number.isFinite(Number(creativity)) ? Math.max(0, Math.min(100, Math.round(Number(creativity)))) : 50;
+  if (c <= 35) return 'precision';
+  if (c <= 65) return 'balanced';
+  if (c <= 84) return 'art-director';
+  return 'unbounded';
+}
+export type WebglHarmonyPresetId = 'beams' | 'liquid' | 'prism' | 'rings' | 'ribbon' | 'mesh' | 'aurora' | 'silk' | 'vortex' | 'cosmos' | 'globe' | 'caustics' | 'iridescent' | 'contour' | 'halftone' | 'particles' | 'polyhedron' | 'constellation-globe' | 'orbital-sculpture' | 'terrain-lattice' | 'kinetic-swarm';
 
 export interface ExplicitUserAestheticConstraints {
   polarity: 'dark' | 'light' | null; explicitHex: string | null; explicit3dRequested: boolean;
@@ -36,7 +44,7 @@ const HERO_DESC: Record<HeroCompositionId, string> = {
   'editorial-asymmetric-spread': 'Asymmetric Editorial Magazine Spread — 1.25fr narrative + 0.75fr framed visual/spec ledger with 1px hairlines',
   'direct-interactive-workbench': 'Zero-Hero-Fluff Direct Workbench — live searchable/filterable domain workspace directly above the fold',
   'swiss-indexed-grid': 'Swiss Architectural Indexed Grid — bold masthead + numbered markers (`01 / 02 / 03`) + 12-col `.ff-blueprint-grid`',
-  'mobile-native-card-stream': 'Mobile-First Native Stream (`max-width: 393px`) — clean top header, scrollable pills, thumb-friendly cards, viewport-anchored bottom TabBar (`position: fixed; left: 0; right: 0; bottom: 0` with `main` bottom padding, OR full-height flex-column shell `display: flex; flex-direction: column; min-height: 100dvh` + `main { flex: 1 0 auto }` + `tabbar { position: sticky; bottom: 0; margin-top: auto }` so the TabBar stays flush at viewport bottom even on short/empty tabs).',
+  'mobile-native-card-stream': 'Mobile Native Stream (`<=393px`) — clean header, pills, cards, fixed bottom TabBar (or flex-col `min-height:100dvh` + `main{flex:1}` + `margin-top:auto`)',
 };
 const SURFACE_DESC: Record<SurfaceArchetypeId, string> = {
   'hairline-flat': 'Edge-to-Edge 1px Hairline Partitions — crisp 1px dividers, zero nested card-in-card boxes',
@@ -139,17 +147,17 @@ export function readWorkspaceAestheticFingerprint(workspacePath: string): RichAe
 }
 
 const THREE_D_RULES: [RegExp, WebglHarmonyPresetId[], Exclude<Spatial3dModality, 'none' | 'css-3d-depth'>, string][] = [
-  [/地球|globe|全球|跨境|物流|航线|边缘节点|cdn|global\s*network/i, ['globe', 'beams', 'mesh'], 'card-accent', 'Global network narrative -> WebGL Cobe 3D globe'],
-  [/私行|黑金|奢华|香氛|珠宝|时尚|高奢|财富|wealth|luxury|gold|champagne|atelier/i, ['silk', 'beams', 'prism', 'mesh'], 'ambient-backdrop', 'Luxury refinement -> Simplex liquid satin or volumetric beams'],
-  [/硬件|手表|耳机|穿戴|汽车|新能源|机器人|相机|声学|仪表|apple|braun|teenage|hardware|device|ev|robotics/i, ['rings', 'prism', 'liquid'], 'focal-showcase', 'Precision hardware -> machined 3D titanium gyroscope rings'],
-  [/安全|隐私|金库|托管|零知识|zk|vault|custody|security|cipher|crypto\s*wallet|钱包/i, ['prism', 'beams', 'rings', 'liquid'], 'card-accent', 'Security & custody -> beveled refractive crystal lens'],
-  [/虚拟币|交易所|流动性|合约|代币|defi|web3|crypto|blockchain|dex|swap/i, ['beams', 'liquid', 'prism', 'globe', 'ribbon'], 'ambient-backdrop', 'Digital asset flagship -> volumetric beams / liquid chrome / Cobe globe'],
-  [/ai|智能体|开发者|云|引擎|编译器|基础设施|数据流|工作流|devtools|cloud|infra|telemetry/i, ['beams', 'ribbon', 'cosmos', 'liquid'], 'ambient-backdrop', 'Developer & AI infra -> Linear/Vercel volumetric light beams'],
-  [/支付|金融科技|结算|财资|企业服务|stripe|fintech|payment|treasury/i, ['mesh', 'beams', 'globe', 'silk'], 'ambient-backdrop', 'Fintech atmosphere -> Stripe-grade 3D Simplex wave mesh'],
-  [/航天|宇宙|科研|算力|空间计算|分布式|space|compute|quantum|research/i, ['cosmos', 'beams', 'rings', 'prism'], 'ambient-backdrop', 'Scientific / compute depth -> 3D bokeh constellation'],
-  [/音乐|音频|冥想|健康|氛围|艺术|展厅|music|audio|wellness|studio/i, ['aurora', 'iridescent', 'liquid', 'silk', 'beams'], 'ambient-backdrop', 'Sensory storytelling -> Simplex silk curtains or iridescent thin-film sheen'],
+  [/地球|globe|全球|跨境|物流|航线|边缘节点|cdn|global\s*network/i, ['globe', 'constellation-globe', 'particles', 'mesh'], 'card-accent', 'Global network narrative -> WebGL Cobe 3D globe or constellation-globe'],
+  [/私行|黑金|奢华|香氛|珠宝|时尚|高奢|财富|wealth|luxury|gold|champagne|atelier/i, ['silk', 'orbital-sculpture', 'polyhedron', 'prism', 'mesh'], 'ambient-backdrop', 'Luxury refinement -> Simplex liquid satin or orbital sculpture'],
+  [/硬件|手表|耳机|穿戴|汽车|新能源|机器人|相机|声学|仪表|apple|braun|teenage|hardware|device|ev|robotics/i, ['rings', 'prism', 'orbital-sculpture', 'polyhedron', 'liquid'], 'focal-showcase', 'Precision hardware -> machined titanium rings or orbital sculpture'],
+  [/安全|隐私|金库|托管|零知识|zk|vault|custody|security|cipher|crypto\s*wallet|钱包/i, ['prism', 'orbital-sculpture', 'polyhedron', 'rings', 'liquid'], 'card-accent', 'Security & custody -> beveled refractive crystal lens / orbital sculpture'],
+  [/虚拟币|交易所|流动性|合约|代币|defi|web3|crypto|blockchain|dex|swap/i, ['particles', 'kinetic-swarm', 'constellation-globe', 'polyhedron', 'liquid', 'prism'], 'focal-showcase', 'Digital asset flagship -> kinetic swarm / constellation globe / polyhedron'],
+  [/ai|智能体|开发者|云|引擎|编译器|基础设施|数据流|工作流|devtools|cloud|infra|telemetry/i, ['beams', 'terrain-lattice', 'particles', 'ribbon', 'polyhedron', 'cosmos'], 'ambient-backdrop', 'Developer & AI infra -> volumetric beams / terrain lattice / particle network'],
+  [/支付|金融科技|结算|财资|企业服务|stripe|fintech|payment|treasury/i, ['mesh', 'constellation-globe', 'particles', 'globe', 'silk'], 'ambient-backdrop', 'Fintech atmosphere -> Stripe-grade 3D wave mesh or constellation globe'],
+  [/航天|宇宙|科研|算力|空间计算|分布式|space|compute|quantum|research/i, ['cosmos', 'kinetic-swarm', 'particles', 'polyhedron', 'rings'], 'focal-showcase', 'Scientific / compute depth -> 3D bokeh constellation / kinetic swarm'],
+  [/音乐|音频|冥想|健康|氛围|艺术|展厅|music|audio|wellness|studio/i, ['aurora', 'kinetic-swarm', 'iridescent', 'polyhedron', 'liquid', 'silk'], 'ambient-backdrop', 'Sensory storytelling -> iridescent thin-film sheen or kinetic swarm'],
   [/水疗|酒店|泳池|海洋|温泉|茶饮|spa|hotel|hospitality|water|ocean/i, ['caustics', 'silk', 'aurora'], 'ambient-backdrop', 'Architectural water & hospitality -> pure-math optical caustics'],
-  [/户外|徒步|地理|气象|能源|勘探|outdoor|geo|weather|climate|contour/i, ['contour', 'ribbon', 'beams'], 'ambient-backdrop', 'Geo / outdoor / engineering -> Swiss topographic contour isolines'],
+  [/户外|徒步|地理|气象|能源|勘探|outdoor|geo|weather|climate|contour/i, ['contour', 'terrain-lattice', 'ribbon', 'particles'], 'ambient-backdrop', 'Geo / outdoor / engineering -> topographic contour / 3D terrain lattice'],
   [/出版|印刷|杂志|刊物|新粗野|zine|print|editorial|brutalist|poster/i, ['halftone', 'contour', 'mesh'], 'ambient-backdrop', 'Print editorial & zine -> dynamic halftone dot-matrix wave'],
 ];
 
@@ -158,15 +166,18 @@ export function selectHarmonious3dPreset(input: {
   typographyVoice: TypographyVoiceId; usedShaders?: ReadonlySet<string>; seed?: number;
 }): Harmonious3dSelection {
   const text = `${input.domainContext}\n${input.designNotes ?? ''}`.toLowerCase();
-  const explicitSculpt = /雕塑|晶体|球体|地球仪|3d\s*展厅|互动\s*3d|webgl\s*3d|liquid|prism|globe|sculpture|interactive\s*3d/i.test(text);
+  const explicitBackdrop3d = /(?:大背景|全屏背景|背景.*3d|3d.*背景|ambient\s*3d|full.?bleed\s*3d|background\s*3d)/i.test(text);
+  const explicitSculpt = !explicitBackdrop3d && /雕塑|晶体|球体|地球仪|3d\s*展厅|互动\s*3d|webgl\s*3d|liquid|prism|globe|sculpture|interactive\s*3d/i.test(text);
   const hit = THREE_D_RULES.find(([re]) => re.test(text));
   const shortlist: WebglHarmonyPresetId[] = hit ? hit[1] : input.polarity === 'light' ? ['mesh', 'beams', 'prism', 'rings', 'liquid'] : ['beams', 'liquid', 'prism', 'ribbon', 'silk'];
   const rationale = hit ? hit[3] : input.polarity === 'light' ? 'Daylight porcelain studio -> frosted Simplex mesh' : 'Modern dark studio -> volumetric light beams or liquid chrome';
   const preset = shortlist.find((p) => !input.usedShaders?.has(p)) ?? shortlist[(input.seed ?? 0) % shortlist.length]!;
   const isAmbient = preset === 'beams' || preset === 'mesh' || preset === 'aurora' || preset === 'silk' || preset === 'caustics' || preset === 'iridescent' || preset === 'contour' || preset === 'halftone';
-  const modality: Harmonious3dSelection['modality'] = explicitSculpt ? 'focal-showcase' : isAmbient ? 'ambient-backdrop' : preset === 'globe' ? 'card-accent' : (hit?.[2] ?? 'ambient-backdrop');
+  const modality: Harmonious3dSelection['modality'] = explicitBackdrop3d ? 'ambient-backdrop' : explicitSculpt ? 'focal-showcase' : isAmbient ? 'ambient-backdrop' : preset === 'globe' ? 'card-accent' : (hit?.[2] ?? 'ambient-backdrop');
   const placementGuide = modality === 'ambient-backdrop'
-    ? `Place in \`.ff-3d-ambient-bg\` behind Hero/CTA via \`<canvas data-ff-webgl="${preset}" data-ff-mode="ambient" data-ff-intensity="0.72">\`.`
+    ? explicitBackdrop3d
+      ? `Place FULL-BLEED behind Hero via \`.ff-3d-ambient-bg\` (\`position: absolute; inset: 0;\`) + \`<canvas data-ff-webgl="${preset}" data-ff-mode="ambient" data-ff-intensity="0.88">\`.`
+      : `Place in \`.ff-3d-ambient-bg\` behind Hero/CTA via \`<canvas data-ff-webgl="${preset}" data-ff-mode="ambient" data-ff-intensity="0.72">\`.`
     : modality === 'card-accent'
       ? `Tuck in ONE matching Bento card via \`.ff-3d-card-accent\` + \`${preset === 'globe' ? '<canvas data-ff-globe data-ff-mode="accent">' : `<canvas data-ff-webgl="${preset}" data-ff-mode="accent">`}\`.`
       : `Integrate via \`.ff-3d-stage-seamless\` using \`${preset === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${preset}">`}\` + \`data-ff-stage-trigger\`. ZERO \`[data-ff-beam]\`.`;
@@ -178,6 +189,8 @@ const stableHash = (s: string) => { let h = 2166136261; for (let i = 0; i < s.le
 export function synthesizeDynamicAestheticDirection(input: {
   projectName: string; requirement: string; designNotes?: string | null; workspacePath: string;
   isMobileTerminal: boolean; terminalFormFactor?: TerminalFormFactor; motionBudgetTier: 'showcase-3d' | 'functional-product' | 'precision-minimal';
+  designCreativity?: number;
+  ideationOverride?: { polarity?: 'dark' | 'light'; heroComposition?: HeroCompositionId; surfaceArchetype?: SurfaceArchetypeId; typographyVoice?: TypographyVoiceId; webglPreset?: WebglHarmonyPresetId } | null;
   siblingWorkspacePaths?: readonly string[];
 }): SynthesizedAestheticDirection {
   const formFactor: TerminalFormFactor = input.terminalFormFactor ?? (input.isMobileTerminal ? 'mobile-cross' : 'web');
@@ -190,34 +203,50 @@ export function synthesizeDynamicAestheticDirection(input: {
   ].filter((x): x is RichAestheticFingerprint => Boolean(x));
 
   const preferredPolarity: 'dark' | 'light' = constraints.polarity
+    ?? input.ideationOverride?.polarity
     ?? (constraints.isAestheticPivot && avoidFps[0] && avoidFps[0].polarity !== 'unknown' ? (avoidFps[0].polarity === 'dark' ? 'light' : 'dark')
       : /虚拟币|数字资产|链上|交易所|代币|行情|合约|币圈|夜间|暗房|电台|游戏|电竞|加密|web3|crypto|defi|nft|blockchain|oled|音乐节|影音/i.test(lower) ? 'dark'
         : /医疗|医院|诊所|宠物|教育|母婴|咖啡|茶|烘焙|书店|建筑|家居|旅行|酒店|新闻|博客|文档|苹果|apple/i.test(lower) ? 'light'
           : avoidFps.length >= 2 && avoidFps[0]!.polarity !== 'unknown' && avoidFps[0]!.polarity === avoidFps[1]!.polarity ? (avoidFps[0]!.polarity === 'dark' ? 'light' : 'dark')
             : seed % 2 === 0 ? 'light' : 'dark');
 
+  const usedShaders = new Set(avoidFps.map((f) => f.shaderPreset).filter((s): s is string => Boolean(s)));
+  const creativity = Number.isFinite(Number(input.designCreativity)) ? Math.max(0, Math.min(100, Math.round(Number(input.designCreativity)))) : 50;
+  const creativityTier = creativity <= 30 ? 'precision' : creativity <= 65 ? 'balanced' : 'avant-garde';
+  const creativityBand = resolveCreativityBand(creativity);
+  const minHueSpread = creativityTier === 'avant-garde' ? 60 : 40;
   const usedHeroes = new Set(avoidFps.slice(0, 3).map((f) => f.heroComposition).filter(Boolean));
   const usedSurfaces = new Set(avoidFps.slice(0, 2).map((f) => f.surfaceArchetype).filter(Boolean));
   const usedHues = avoidFps.slice(0, 4).map((f) => f.primaryHueDeg).filter((h): h is number => h !== null);
 
+  const isDesktop = formFactor === 'desktop';
+  const isMiniProgram = formFactor === 'miniprogram';
+  const explicitDesktopCad3d = isDesktop && /cad|3d\s*建模|3d\s*编辑器|3d\s*渲染器|mesh\s*viewer/i.test(lower);
+  const explicitMobile3dViewer = input.isMobileTerminal && !isMiniProgram && /3d\s*查看器|3d\s*模型预览|\bar\b|webgl\s*viewer/i.test(lower);
+
   const heroPool: HeroCompositionId[] = input.isMobileTerminal ? ['mobile-native-card-stream']
-    : input.motionBudgetTier === 'precision-minimal' ? ['direct-interactive-workbench', 'linear-product-window', 'swiss-indexed-grid']
-      : ['apple-centered-stage', 'editorial-asymmetric-spread', 'linear-product-window', 'swiss-indexed-grid', 'direct-interactive-workbench'];
+    : isDesktop ? ['direct-interactive-workbench', 'linear-product-window']
+      : input.motionBudgetTier === 'precision-minimal' ? ['direct-interactive-workbench', 'linear-product-window', 'swiss-indexed-grid']
+        : ['apple-centered-stage', 'editorial-asymmetric-spread', 'linear-product-window', 'swiss-indexed-grid', 'direct-interactive-workbench'];
   let heroComposition = heroPool[seed % heroPool.length]!;
-  if (!input.isMobileTerminal) {
+  if (!input.isMobileTerminal && !isDesktop) {
     if (constraints.explicitStyleReference === 'Apple.com Studio Craft') heroComposition = 'apple-centered-stage';
     else if (constraints.explicitStyleReference === 'Linear / Vercel Monochrome Precision') heroComposition = 'linear-product-window';
     else if (constraints.explicitStyleReference === 'Aesop / Monocle Editorial Monograph') heroComposition = 'editorial-asymmetric-spread';
+    else if (input.ideationOverride?.heroComposition) heroComposition = input.ideationOverride.heroComposition;
     else if (usedHeroes.has(heroComposition)) heroComposition = heroPool.find((h) => !usedHeroes.has(h)) ?? heroComposition;
+  } else if (isDesktop && input.ideationOverride?.heroComposition && heroPool.includes(input.ideationOverride.heroComposition)) {
+    heroComposition = input.ideationOverride.heroComposition;
   }
 
   const surfPool: SurfaceArchetypeId[] = ['hairline-flat', 'optical-soft-shadow', 'archival-framed', 'tactile-elevated'];
-  let surfaceArchetype: SurfaceArchetypeId = input.isMobileTerminal ? 'tactile-elevated' : surfPool[(seed >> 2) % surfPool.length]!;
-  if (!input.isMobileTerminal && usedSurfaces.has(surfaceArchetype)) surfaceArchetype = surfPool.find((s) => !usedSurfaces.has(s)) ?? surfaceArchetype;
+  let surfaceArchetype: SurfaceArchetypeId = input.isMobileTerminal ? 'tactile-elevated' : (input.ideationOverride?.surfaceArchetype ?? surfPool[(seed >> 2) % surfPool.length]!);
+  if (!input.isMobileTerminal && !input.ideationOverride?.surfaceArchetype && usedSurfaces.has(surfaceArchetype)) surfaceArchetype = surfPool.find((s) => !usedSurfaces.has(s)) ?? surfaceArchetype;
 
-  let typographyVoice: TypographyVoiceId = /杂志|画册|书店|咖啡|茶|酒店|香氛|建筑|画廊|家居|文学|摄影|出版|editorial|aesop|monocle/i.test(lower) ? 'editorial-serif-display'
-    : /财务|对账|交易|运维|监控|erp|终端|分析|量化|api|ledger|terminal/i.test(lower) ? 'tabular-instrument-mono'
-      : /创意|工作室|音乐|潮牌|活动|展厅|艺术|作品集|festival|studio|portfolio/i.test(lower) ? 'expressive-studio-contrast' : 'geometric-precision-sans';
+  let typographyVoice: TypographyVoiceId = input.ideationOverride?.typographyVoice
+    ?? (/杂志|画册|书店|咖啡|茶|酒店|香氛|建筑|画廊|家居|文学|摄影|出版|editorial|aesop|monocle/i.test(lower) ? 'editorial-serif-display'
+      : /财务|对账|交易|运维|监控|erp|终端|分析|量化|api|ledger|terminal/i.test(lower) ? 'tabular-instrument-mono'
+        : /创意|工作室|音乐|潮牌|活动|展厅|艺术|作品集|festival|studio|portfolio/i.test(lower) ? 'expressive-studio-contrast' : 'geometric-precision-sans');
   if (formFactor !== 'web' && formFactor !== 'api' && (typographyVoice === 'editorial-serif-display' || typographyVoice === 'expressive-studio-contrast')) {
     typographyVoice = /财务|对账|交易|运维|监控|erp|终端|分析|量化|api|ledger|terminal/i.test(lower) ? 'tabular-instrument-mono' : 'geometric-precision-sans';
   }
@@ -228,15 +257,25 @@ export function synthesizeDynamicAestheticDirection(input: {
 
   if (constraints.explicitNoAnimation) {
     motionLevel = 'none'; motionJustificationRule = 'User requested ZERO animation — instant state changes only.';
-  } else if (constraints.explicit3dRequested || /虚拟币|web3|crypto|defi|nft|blockchain/i.test(lower)) {
-    const p3d = selectHarmonious3dPreset({ domainContext: combined, designNotes: input.designNotes, polarity: preferredPolarity, typographyVoice, seed });
+  } else if (isMiniProgram) {
+    motionLevel = 'micro-functional';
+    spatial3dModality = 'none';
+    motionJustificationRule = 'Mini-program ultra-light budget — ONLY <=200ms CSS transform/opacity feedback, skeleton loading, and native bottom-sheet transitions. ZERO WebGL, ZERO scroll parallax, ZERO hover-only effects.';
+  } else if (isDesktop && !explicitDesktopCad3d) {
+    motionLevel = 'micro-functional';
+    spatial3dModality = 'none';
+    motionJustificationRule = 'Native desktop zero-latency feel (Linear/Raycast) — ONLY <=150ms crisp state transitions, instant tab/view switches, ⌘K command palette. ZERO marketing entrance animations, ZERO scroll parallax, ZERO WebGL 3D.';
+  } else if (input.isMobileTerminal && !explicitMobile3dViewer) {
+    motionLevel = 'tactile-spring';
+    spatial3dModality = 'none';
+    motionJustificationRule = 'Mobile native feel — `scale(0.96)` spring press, `[data-ff-tabs]` pill glide, `[data-ff-spring-sheet]` bottom-sheet drawers, Haptics in native S4 source. ZERO heavy WebGL, ZERO web scroll parallax.';
+  } else if (constraints.explicit3dRequested || explicitDesktopCad3d || explicitMobile3dViewer || (formFactor === 'web' && (/虚拟币|web3|crypto|defi|nft|blockchain/i.test(lower) || (creativityTier === 'avant-garde' && input.motionBudgetTier !== 'precision-minimal')))) {
+    const p3d = selectHarmonious3dPreset({ domainContext: combined, designNotes: input.designNotes, polarity: preferredPolarity, typographyVoice, usedShaders, seed });
     motionLevel = 'spatial-3d'; spatial3dModality = p3d.modality;
     spatial3dRationale = `${p3d.rationale} -> ${p3d.placementGuide}`;
-    motionJustificationRule = `3D MUST elevate rather than clutter: ${p3d.placementGuide} BAN stacking 3D + \`[data-ff-beam]\`.`;
-  } else if (input.motionBudgetTier === 'precision-minimal') {
-    motionLevel = 'micro-functional'; motionJustificationRule = 'High-density operational tool — ONLY 80–150ms feedback, `animateFlipLayout`, `tabular-nums`. ZERO 3D.';
-  } else if (input.isMobileTerminal) {
-    motionLevel = 'tactile-spring'; motionJustificationRule = 'Mobile native feel — `scale(0.96)` spring press, `[data-ff-tabs]` pill glide, bottom-sheet drawers. ZERO WebGL.';
+    motionJustificationRule = `3D MUST elevate rather than clutter: ${p3d.placementGuide} Tune \`data-ff-material="glass|titanium|ceramic|wireframe"\`, \`data-ff-speed\`, \`data-ff-density\` freely. BAN stacking 3D + \`[data-ff-beam]\`.`;
+  } else if (creativityTier === 'precision' || input.motionBudgetTier === 'precision-minimal') {
+    motionLevel = 'micro-functional'; motionJustificationRule = 'High-density precision tool — ONLY 80–150ms feedback, `[data-ff-odometer]`, `[data-ff-pill-tabs]`, `animateFlipLayout`, `tabular-nums`. ZERO WebGL 3D.';
   } else if (/音乐|音频|播客|声波|支付|结算|数据故事|天气|路线|地图|波形|量化|audio|music|payment|telemetry/i.test(lower)) {
     motionLevel = 'bespoke-2d-canvas'; spatial3dModality = /支付|卡片|银行卡|会员卡|钱包|card|pass|payment/i.test(lower) ? 'css-3d-depth' : 'none';
     spatial3dRationale = spatial3dModality === 'css-3d-depth' ? 'Zero-WebGL tactile 3D layered card (`[data-ff-3d-card]`) for physical card only.' : 'Bespoke domain 2D canvas/SVG carries narrative; zero WebGL.';
@@ -256,7 +295,8 @@ export function synthesizeDynamicAestheticDirection(input: {
   const promptBlock = [
     'DYNAMIC 6D ART DIRECTION (Taste & Harmony FIRST):',
     constraints.isAestheticPivot ? '   - **AESTHETIC PIVOT**: Flip polarity cleanly, shift primary hue >=45°, switch hero & motion.' : '',
-    `   - **Unified Polarity & 90-8-2 Tokens**: Polarity=\`${preferredPolarity}\`${constraints.polarity ? ' (locked)' : ''}${constraints.explicitHex ? ` + locked \`${constraints.explicitHex}\`` : ''}. Canonical \`--ff-color-bg/surface/text/text-muted/primary/on-primary/accent/border\` in \`:root\` (WCAG AA >= 4.5:1).${avoidHueRangesLabel ? ` Avoid recent hues [${avoidHueRangesLabel}] (>=40° away).` : ''}`,
+    `   - **Unified Polarity & 4-Tier Surface Ramp**: Polarity=\`${preferredPolarity}\`${constraints.polarity ? ' (locked)' : ''}${constraints.explicitHex ? ` + \`${constraints.explicitHex}\`` : ''}. Canonical \`--ff-color-*\` + 4-tier same-polarity surfaces (\`--ff-surface-1/2/elevated\`, \`--ff-rim-light\`; contrast>=4.5, muted>=3.0); NO unrequested dark/light slab splits.${avoidHueRangesLabel ? ` Avoid [${avoidHueRangesLabel}] (>=${minHueSpread}°).` : ''}`,
+    `   - **Creativity (\`${creativity}/100 · ${creativityTier}/${creativityBand}\`)**: ${formFactor !== 'web' ? 'Channel creativity into original OKLCH palette harmony, crisp native tactile craft, and domain-specific interactive 2D/SVG centerpiece — keep platform-native skeleton & zero web parallax/heavy WebGL.' : creativityBand === 'unbounded' ? 'UNBOUNDED (free spatial layout + `data-ff-scene` true-3D/`polyhedron`/`orbital-sculpture`/`kinetic-swarm`; LOCK polarity & contrast).' : creativityTier === 'avant-garde' ? 'Bold in-domain metaphor; asymmetric rhythm, `polyhedron`/`particles`/`[data-ff-scroll-explode]`.' : creativityTier === 'precision' ? 'Monochrome, tabular clarity, fast feedback.' : '90-8-2 restraint, 1 centerpiece, living UI.'}`,
     `   - **Skeleton & Surface**: ${HERO_DESC[heroComposition]} | ${SURFACE_DESC[surfaceArchetype]}`,
     `   - **Typography (${formFactor})**: ${formatTerminalTypographyDirective(formFactor, TYPE_DESC[typographyVoice])}`,
     `   - **Centerpiece & 3D Modality (\`${spatial3dModality}\`)**: ${domainFocalVisualPrompt}`,

@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import {
   computeAdaptiveBlastRadiusLimits,
   computeWorkspaceStateHash,
@@ -22,9 +26,9 @@ import {
 } from '../git.js';
 import { scanDestructiveMigrations } from '../migration-guard.js';
 import type { StackProfile } from '../profiles/types.js';
-import { evaluateWorkspaceQuality } from '../quality-gate.js';
+import { evaluateWorkspaceQuality, findResidualDebugTraces } from '../quality-gate.js';
 import { redactSecrets, scanWorkspaceSecurity } from '../security.js';
-import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, TaskSlice } from '../types.js';
+import type { FastAutoFixConfig, GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, TaskSlice } from '../types.js';
 import { MAX_QA_ARBITRATION_ROUNDS, tryIndependentQaTestArbitration } from './qa-arbitration.js';
 import { inspectSelfContradictoryTestDeadlocks } from './stage-contracts.js';
 import {
@@ -35,6 +39,33 @@ import {
   type S4Progress,
   type StageOutcome,
 } from './types.js';
+
+export async function restoreFrozenSpecIfTampered(ws: string): Promise<boolean> {
+  if (!fs.existsSync(path.join(ws, '.git'))) return false;
+  try {
+    const { stdout } = await execFileAsync('git', ['diff', '--name-only', 'HEAD', '--', '.pipeline/02-spec.md'], { cwd: ws });
+    if (!stdout.trim()) return false;
+    await restoreFilesFromHeadAsync(ws, ['.pipeline/02-spec.md']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isFastAutoFixEligible(layer: GateLayer, errorOutput: string): boolean {
+  if (/GOD_FILE_MONOLITH/i.test(errorOutput)) return false;
+  if (layer === 'L1_STATIC') return true;
+  if (layer === 'L1_SECURITY') {
+    return /MISSING_SECURITY_HEADER|CSP|X-Content-Type-Options|X-Frame-Options|Referrer-Policy|NO_INLINE_EVENT|NO_TS_SUPPRESSION|RESIDUAL_DEBUG_TRACE/i.test(errorOutput);
+  }
+  return false;
+}
+
+export function isSilentLogicAssertionFailure(layer: string, output: string): boolean {
+  if (layer !== 'L2_TEST') return false;
+  if (/SyntaxError|Cannot find module|ERR_MODULE_NOT_FOUND|TypeError:.*is not a function|\bTS\d{4}\b/i.test(output)) return false;
+  return /AssertionError|ERR_ASSERTION|strictEqual|deepStrictEqual|\bExpected\b|期望 HTTP|toBe\(|toEqual\(/i.test(output);
+}
 
 export function trimGateExcerpt(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -239,6 +270,10 @@ export async function runBuildAndSelfHealStage(
       allArtifacts.push(...buildRes.filesWritten);
       const tamperMsg = await checkTestLockOrPause(host, ws, run, lockManifest, lockedTestFiles);
       if (tamperMsg) return { summary: tamperMsg, artifacts: allArtifacts, pausedForGate: true };
+      if (await restoreFrozenSpecIfTampered(ws)) {
+        host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stderr', '🔒 检测到 S4 尝试篡改已冻结的规格契约 (.pipeline/02-spec.md)，已自动还原为冻结基线\n', ws);
+        host.recordAudit(run, 's4_frozen_spec_restored', 'S4_BUILD_HEAL', 'guardrail', '已自动还原被 S4 修改的冻结规格契约 .pipeline/02-spec.md', { sliceId: slice.id });
+      }
       await host.flushRunLogWrites(run.id);
       await commitAllAsync(ws, `feat(s4): initial implementation for ${slice.id}`);
       host.invalidateWorkspaceView(ws);
@@ -252,6 +287,7 @@ export async function runBuildAndSelfHealStage(
     const persisted = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId === slice.id);
     guard.hydrateFromPersistedAttempts(persisted, { clearTerminalBlockForHumanOverride: overrides > 0 });
     let attempt = persisted.length, seeded = false, currentFailure: GateFailureInfo | null = null;
+    let l2PivotCount = 0;
     let emptyPatchRetries = 0, emptyPatchNudge = false;
 
     while (true) {
@@ -324,23 +360,65 @@ export async function runBuildAndSelfHealStage(
       }
 
       const strategy = selectRepairStrategy(((attempt - 1) % baseCap) + 1);
-      const effectiveInstruction = emptyPatchNudge
+      let deadEndMemo = '';
+      if (attempt >= 3 && strategy.strategy === 'architectural_escalation' && l2PivotCount < 2 && !signal.aborted) {
+        const prePivotDiff = await getWorkingDiffAsync(ws);
+        if (prePivotDiff.trim()) {
+          await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
+          l2PivotCount++;
+          host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `↺ [L2 死路重置 #${l2PivotCount}] 连续修补未收敛，已回滚脏补丁至本切片绿灯基准并注入《死路备忘录》，强制换路重写…\n`, ws);
+          host.recordAudit(curRun, 's4_l2_dead_end_pivot', 'S4_BUILD_HEAL', 'orchestrator', `切片 ${slice.id} 触发 L2 死路重置 (#${l2PivotCount})：已回滚脏补丁并注入死路备忘录强制换路`, { sliceId: slice.id, attempt, pivotCount: l2PivotCount });
+        }
+        deadEndMemo = guard.buildDeadEndMemo();
+      }
+      const whiteBoxDirective =
+        attempt >= 2 && isSilentLogicAssertionFailure(fail.layer, fail.output)
+          ? '\n\nWHITE-BOX DIAGNOSTIC PROTOCOL (silent logic mismatch): Do NOT guess blindly. First inspect/instrument the failing path with temporary structured "[DEBUG_TRACE]" console logs, run the failing test to observe real runtime inputs/outputs, fix the root cause, and REMOVE ALL "[DEBUG_TRACE]" logs before finishing.'
+          : '';
+      const effectiveInstruction = (emptyPatchNudge
         ? `${strategy.instruction}\n\nIMPORTANT: Your previous turn produced ZERO file edits (empty patch). You MUST call your file-editing tool right now to apply a concrete root-cause fix on disk.`
-        : strategy.instruction;
+        : strategy.instruction) + (deadEndMemo ? `\n\n${deadEndMemo}` : '') + whiteBoxDirective;
       emptyPatchNudge = false;
       host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `↻ 门禁 [${fail.layer}] 未通过，启动第 ${attempt}/${maxSliceAttempts} 轮自动根因修复（策略：${strategy.strategy}）\n`, ws);
       host.recordAudit(curRun, 'repair_started', 'S4_BUILD_HEAL', 'repair-engineer', `[${fail.layer} · fp=${fp} · ${strategy.strategy}] 启动第 ${attempt}/${maxSliceAttempts} 轮根因自愈（全局累计 ${totalSoFar + 1}/${maxRunRepairs}）`, { sliceId: slice.id, errorFingerprint: fp, strategy: strategy.strategy, error: fail.output.slice(0, 600) });
 
+      const fastCfg = typeof host.db?.getAppSetting === 'function'
+        ? host.db.getAppSetting<FastAutoFixConfig>('fast_autofix_config')
+        : null;
+      const useFastAutoFix = Boolean(
+        fastCfg?.enabled &&
+        fastCfg.runnerId &&
+        attempt <= 2 &&
+        isFastAutoFixEligible(fail.layer, fail.output)
+      );
+      if (useFastAutoFix && fastCfg?.runnerId) {
+        host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `⚡ [AutoFix 快修工] 静态/轻门禁已路由至高速通道 (${fastCfg.runnerId}${fastCfg.model ? ` · ${fastCfg.model}` : ''}) 秒级修复…\n`, ws);
+        host.recordAudit(curRun, 'fast_autofix_routed', 'S4_BUILD_HEAL', 'orchestrator', `静态/轻门禁 (${fail.layer}) 已路由至 Fast AutoFix 高速通道: ${fastCfg.runnerId}${fastCfg.model ? ` / ${fastCfg.model}` : ''}`, { sliceId: slice.id, attempt, runnerId: fastCfg.runnerId, model: fastCfg.model });
+      }
       const repairRes = await host.invokeRunner(curProject, curRun, {
         role: 'repair-engineer', stageId: 'S4_BUILD_HEAL', projectName: curProject.name, slug: curProject.slug, requirement: curProject.requirement, profile, workspacePath: ws, humanFeedback, slice, signal,
+        ...(useFastAutoFix && fastCfg?.runnerId ? { runnerOverrideId: fastCfg.runnerId, modelOverride: fastCfg.model ?? undefined } : {}),
         repairContext: { attemptNo: attempt, gateLayer: fail.layer, errorFingerprint: fp, errorOutput: fail.output, lockedTestFiles, strategyInstruction: effectiveInstruction, previousAttemptsDigest: guard.formatEpisodicMemory(), maxFilesBudget: lgLimits.maxFilesPerRepair, maxLinesBudget: lgLimits.maxLinesPerRepair, gateCommand: fail.command },
       });
       const postLock = verifyTestLock(ws, lockManifest);
+      if (await restoreFrozenSpecIfTampered(ws)) {
+        host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stderr', '🔒 检测到 S4 修复轮次尝试篡改冻结规格契约 (.pipeline/02-spec.md)，已自动还原为冻结基线\n', ws);
+        host.recordAudit(curRun, 's4_frozen_spec_restored', 'S4_BUILD_HEAL', 'guardrail', '已自动还原被修复轮次修改的冻结规格契约 .pipeline/02-spec.md', { sliceId: slice.id, attempt });
+      }
       await host.flushRunLogWrites(run.id);
       const diff = redactSecrets(await getWorkingDiffAsync(ws));
       if (!postLock.valid) await restoreFilesFromHeadAsync(ws, lockedTestFiles);
 
-      const recheck: GateFailureInfo | null = postLock.valid ? await runVerificationGates(host, curProject, curRun, profile, signal, verOpts) : { layer: fail.layer, output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}` };
+      let recheck: GateFailureInfo | null = postLock.valid ? await runVerificationGates(host, curProject, curRun, profile, signal, verOpts) : { layer: fail.layer, output: `测试锁被破坏（已自动还原）: ${postLock.tamperedFiles.join(', ')}` };
+      if (recheck === null) {
+        const leftoverTraces = findResidualDebugTraces(ws);
+        if (leftoverTraces.length > 0) {
+          recheck = {
+            layer: 'L1_STATIC',
+            output: `[RESIDUAL_DEBUG_TRACE] 检测到未清理的临时排查日志 [DEBUG_TRACE]：${leftoverTraces.slice(0, 6).map((t) => `${t.file}:${t.line}`).join(', ')}。请清理全部临时日志后再提交绿灯快照。`,
+          };
+        }
+      }
       const rawEv = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: fail.output.includes('GOD_FILE_MONOLITH') });
       const blast = measureDiffBlastRadius(diff);
       const existingUnitsChanged = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;

@@ -161,6 +161,12 @@ const BACKEND_STACK_EN: Readonly<Record<string, StackEntryEn>> = {
     tagline: 'Minimal memory footprint, native goroutine concurrency, and single-binary delivery',
     moduleLayout: '`cmd/server/main.go`, `internal/domain/`, `internal/service/`, `internal/repository/`, `internal/handler/`, `internal/middleware/`',
   },
+  'java-springboot': {
+    shortName: 'Spring Boot',
+    name: 'Java 21 + Spring Boot 3 (Clean Modular)',
+    tagline: 'Financial-grade transactions, mature auditing, and enterprise distributed middleware ecosystem',
+    moduleLayout: '`src/main/java/.../domain/`, `.../application/`, `.../infrastructure/`, `.../interfaces/`',
+  },
 };
 
 const DATABASE_STACK_EN: Readonly<Record<string, StackEntryEn>> = {
@@ -178,6 +184,11 @@ const DATABASE_STACK_EN: Readonly<Record<string, StackEntryEn>> = {
     shortName: 'PostgreSQL',
     name: 'PostgreSQL (Production RDBMS)',
     tagline: 'Concurrent multi-node storage with composite indexes & JSONB',
+  },
+  mysql: {
+    shortName: 'MySQL 8',
+    name: 'MySQL 8 (InnoDB · Mainstream RDBMS)',
+    tagline: 'Mature ecosystem with managed RDS and replication ready out of the box',
   },
 };
 
@@ -600,16 +611,23 @@ const ADVISORY_EN: Readonly<Record<string, { title: string; detail: string; reco
     detail: 'Real financial flows require server-side double-entry ledgers, idempotency & DB transactions. Safe to ignore for UI demos.',
     recommendedLabel: 'Upgrade to Go + PostgreSQL',
   },
+  OUT_OF_WHITELIST_STACK: {
+    title: 'Specialized stack detected outside the verified whitelist',
+    detail: 'Pause to confirm the target architecture with a human before assembling unverified toolchain dependencies.',
+  },
 };
 
 const RATIONALE_EN: ReadonlyArray<[RegExp, string]> = [
+  [/非托管钱包\/端侧私钥/, 'Non-custodial wallet / local private keys detected — upgrading to Flutter/Native UI + Native Security + Rust FFI zeroization core'],
+  [/AI \/ RAG \/ 数据管道/, 'AI / RAG / data pipeline detected — prioritizing FastAPI + Pydantic v2 + PostgreSQL (pgvector-ready)'],
+  [/重音视频剪辑\/FFmpeg/, 'Heavy media editing / FFmpeg detected — selecting Electron for rendering consistency and native Node ecosystem'],
   [/撮合\/超低延迟/, 'Ultra-low-latency / matching engine detected — prioritizing zero-GC Rust (Axum) + PostgreSQL + zero-trust ledger'],
   [/金融\/交易\/支付/, 'Finance / trading / payment domain detected — prioritizing strongly typed concurrent backend + PostgreSQL + double-entry ledger'],
   [/高并发\/网关\/多租户/, 'High-concurrency / gateway / multi-tenant cues detected — prioritizing Go/Hono + PostgreSQL + CQRS separation'],
   [/隐私\/医疗\/RBAC/, 'Privacy / medical / RBAC cues detected — prioritizing strict schema boundaries & defense-in-depth encryption'],
   [/纯前端展示意图/, 'Static showcase intent detected — selecting zero-backend-surface edge architecture'],
   [/默认选用 Tauri v2/, 'Security & performance first for desktop — defaulting to Tauri v2 (Rust) over Electron'],
-  [/文档\/博客内容站/, 'Docs / blog site detected — defaulting to Astro Islands zero-JS delivery'],
+  [/文档\/博客(?:\/强 SEO )?(?:内容)?站/, 'Docs / blog / SEO site detected — defaulting to Astro Islands zero-JS delivery'],
 ];
 
 export function translateArchitecturePattern(pattern: { id: string; name: string; shortName: string; tagline: string; coreInvariants: string }) {

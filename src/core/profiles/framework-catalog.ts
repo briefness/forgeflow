@@ -26,9 +26,9 @@ export type FrontendFrameworkId =
 
 export type BackendFrameworkId =
   | 'auto' | 'static-mock' | 'node-native' | 'hono-ts' | 'fastify-ts' | 'express-ts' | 'nestjs-ts'
-  | 'python-fastapi' | 'rust-axum' | 'go-gin';
+  | 'python-fastapi' | 'rust-axum' | 'go-gin' | 'java-springboot';
 
-export type DatabaseChoiceId = 'auto' | 'none-mock' | 'sqlite' | 'postgresql';
+export type DatabaseChoiceId = 'auto' | 'none-mock' | 'sqlite' | 'postgresql' | 'mysql';
 
 export type UiLibraryId =
   | 'auto' | 'forgeflow-ui' | 'shadcn-ui' | 'shadcn-vue' | 'magic-aceternity' | 'element-plus' | 'naive-ui' | 'ant-design' | 'daisyui' | 'none';
@@ -120,6 +120,26 @@ export interface StackAdvisory {
   recommendedLabel?: string;
 }
 
+export type MobileSecurityTier = 'standard' | 'centralized-finance' | 'non-custodial-rust-core';
+
+export interface RequirementProfile {
+  carrier: string;
+  workload: 'crud' | 'media-graphics' | 'ai-data' | 'high-concurrency';
+  securityLevel: 'standard' | 'business-saas' | 'centralized-finance' | 'non-custodial-keys';
+  dataShape: 'relational' | 'document-json' | 'fulltext-search' | 'vector-ai' | 'offline-local';
+  hardwareCapability: 'online-only' | 'local-first' | 'native-hardware-tee';
+  existingConstraints: string[];
+}
+
+export interface MobileSecurityBlueprint {
+  tier: MobileSecurityTier;
+  labelZh: string;
+  labelEn: string;
+  needsRustCore: boolean;
+  summaryZh: string;
+  summaryEn: string;
+}
+
 export interface ResolvedFrameworkPlan {
   frontend: FrameworkOptionMeta<Exclude<FrontendFrameworkId, 'auto'>>;
   backend: FrameworkOptionMeta<Exclude<BackendFrameworkId, 'auto'>>;
@@ -128,6 +148,9 @@ export interface ResolvedFrameworkPlan {
   cssLibrary: CssLibraryOptionMeta;
   architecture: ArchitecturePatternMeta;
   hardwareCrypto: HardwareCryptoPolicy;
+  requirementProfile: RequirementProfile;
+  mobileSecurity: MobileSecurityBlueprint | null;
+  outOfWhitelistTopics: string[];
   terminalFormFactor: TerminalFormFactor;
   terminalProfile: TerminalProfileSpec;
   usesBuiltinUiKit: boolean;
@@ -259,6 +282,10 @@ export const BACKEND_FRAMEWORKS = mkFw<Exclude<BackendFrameworkId, 'auto'>>([
     '`cmd/server/main.go`、`internal/domain/`、`internal/service/`、`internal/repository/`、`internal/handler/`、`internal/middleware/`',
     '依赖倒置：在 `domain/` 定义 Repository Interface，在 `repository/` 实现持久化，所有 I/O 传递 `context.Context`',
     'S', 'S', '强静态类型免疫原型污染，单二进制极简依赖显著降低供应链风险', 'Goroutine 轻量高并发与低内存占用，毫秒级稳定 P99 吞吐'],
+  ['java-springboot', 'Java 21 + Spring Boot 3 (Clean Modular)', 'Spring Boot', '金融级强事务、完善审计与分布式企业中间件生态', '重合规金融交易、银行清算、复杂分布式事务与企业中台', /\bspring\s*boot\b|\bjava\b|spring\s*cloud/i,
+    '`src/main/java/.../domain/`、`.../application/`、`.../infrastructure/`、`.../interfaces/`',
+    '使用 Record DTO + Jakarta Validation 强校验入口，核心写路径标注 `@Transactional` 并配合乐观锁 `@Version`',
+    'S', 'A', '成熟的企业级安全/审计/RBAC/金融合规生态（Spring Security）', '虚拟线程高吞吐稳态优异；冷启动与内存占用高于 Go/Rust'],
 ]);
 
 export const DATABASE_CHOICES: readonly DatabaseOptionMeta[] = [
@@ -282,6 +309,13 @@ export const DATABASE_CHOICES: readonly DatabaseOptionMeta[] = [
     securityTier: 'S', performanceTier: 'S',
     securityNote: '原生 RLS 行级安全、细粒度 RBAC、`DECIMAL` 账本精度与强 ACID 隔离',
     performanceNote: 'MVCC 多版本高并发写入、复合/部分索引与读写分离扩展能力顶级',
+  },
+  {
+    id: 'mysql', name: 'MySQL 8 (InnoDB · 国内主流关系库)', shortName: 'MySQL 8',
+    tagline: '生态极成熟、主从复制与云 RDS 开箱即用',
+    securityTier: 'A', performanceTier: 'S',
+    securityNote: 'InnoDB 强事务与参数化查询安全可靠，需显式启用严格 SQL 模式',
+    performanceNote: '高并发读写与国内云托管运维成熟，复杂分析与向量扩展弱于 PostgreSQL',
   },
 ];
 
@@ -442,6 +476,54 @@ export function normalizeStackPreferences(raw?: StackPreferences | null): StackP
   };
 }
 
+const NON_CUSTODIAL_WALLET_RE = /非托管|自托管|助记词|端侧私钥|本地私钥|硬件钱包|冷钱包|mnemonic|seed\s*phrase|non[- ]?custodial|self[- ]?custod|bip-?39|bip-?44|secp256k1|ed25519/i;
+const AI_RAG_DATA_RE = /\brag\b|向量检索|知识库问答|大模型应用|数据清洗|数据管道|机器学习|ai\s*agent|langchain|embedding|pgvector|data\s*pipeline/i;
+const HEAVY_MEDIA_DESKTOP_RE = /音视频剪辑|视频剪辑|音频工作站|ffmpeg|录屏|非线性编辑|video\s*editor|audio\s*editor|\bdaw\b/i;
+const TOB_ADMIN_RE = /中后台|后台管理|管理后台|\berp\b|\bcrm\b|\boas?\b|审批系统|复杂表格|工单系统|运营后台|admin\s*dashboard|back[- ]?office/i;
+const STRONG_SEO_RE = /\bseo\b|搜索引擎优化/i;
+const OUT_OF_WHITELIST_RE = /\b(unity3d|unity\s*engine|unreal\s*engine|ue5|godot|qt\s*c\+\+|pyqt|kernel\s*driver|linux\s*kernel\s*module|rtos|fpga|verilog|vhdl|cuda\s*kernel|blockchain\s*consensus\s*node)\b|内核驱动|嵌入式\s*rtos|游戏引擎\s*(?:unity|unreal)/gi;
+
+export function extractRequirementProfile(params: {
+  requirement: string;
+  targetType: TargetType;
+  preferences?: StackPreferences | null;
+}): RequirementProfile {
+  const { requirement, targetType, preferences } = params;
+  const lower = requirement.toLowerCase();
+  const isNonCustodial = NON_CUSTODIAL_WALLET_RE.test(lower);
+  const isFinancial = /交易平台|交易所|撮合|支付|清算|结算|账本|钱包|金融|银行|基金|理财|风控|trading|exchange|ledger|payment|wallet|fintech|settlement|billing/i.test(lower);
+  const isPrivacy = /医疗|病历|患者|政务|隐私|合规|加密|审计|多角色|权限|\brbac\b|hipaa|gdpr|medical|compliance/i.test(lower);
+  const isHighConc = /高并发|大流量|秒杀|网关|多租户|分布式|实时推送|high[\s-]?concurrency|multi[\s-]?tenant|gateway|distributed/i.test(lower);
+  const isMedia = HEAVY_MEDIA_DESKTOP_RE.test(lower) || /大屏|设计工具|画布|3d\s*建模|canvas\s*editor|webgl/i.test(lower);
+  const isAiData = AI_RAG_DATA_RE.test(lower);
+  const isOffline = /离线|弱网|local[\s-]?first|offline[\s-]?first|断网可用/i.test(lower);
+  const isHardware = isNonCustodial || /蓝牙|ble\b|usb\b|nfc\b|tee\b|keychain|keystore|secure\s*enclave|生物识别|face\s*id|指纹/i.test(lower);
+  const carrier = targetType === 'web'
+    ? (STRONG_SEO_RE.test(lower) ? 'web-seo-ssr' : 'web-spa')
+    : targetType === 'desktop' ? 'desktop'
+      : targetType === 'api' ? 'api-service'
+        : (/小程序|\btaro\b|uni-?app|mini[\s-]?program/i.test(lower) ? 'miniprogram' : 'mobile-app');
+  const existingConstraints: string[] = [];
+  if (preferences?.frontendFramework && preferences.frontendFramework !== 'auto') existingConstraints.push(`fe:${preferences.frontendFramework}`);
+  if (preferences?.backendFramework && preferences.backendFramework !== 'auto') existingConstraints.push(`be:${preferences.backendFramework}`);
+  if (preferences?.database && preferences.database !== 'auto') existingConstraints.push(`db:${preferences.database}`);
+  if (preferences?.uiLibrary && preferences.uiLibrary !== 'auto') existingConstraints.push(`ui:${preferences.uiLibrary}`);
+  if (/复用现有|既有代码库|存量项目|brownfield|existing\s*repo/i.test(lower)) existingConstraints.push('existing-repo');
+
+  return {
+    carrier,
+    workload: isHighConc ? 'high-concurrency' : isAiData ? 'ai-data' : isMedia ? 'media-graphics' : 'crud',
+    securityLevel: isNonCustodial ? 'non-custodial-keys' : isFinancial ? 'centralized-finance' : isPrivacy ? 'business-saas' : 'standard',
+    dataShape: /向量检索|pgvector|embedding|\brag\b/i.test(lower) ? 'vector-ai'
+      : /全文检索|elasticsearch|opensearch|full[- ]?text/i.test(lower) ? 'fulltext-search'
+      : isOffline ? 'offline-local'
+      : /非结构化|文档存储|json\s*文档|mongodb/i.test(lower) ? 'document-json'
+      : 'relational',
+    hardwareCapability: isHardware ? 'native-hardware-tee' : isOffline ? 'local-first' : 'online-only',
+    existingConstraints,
+  };
+}
+
 export function resolveFrameworkPlan(params: {
   requirement: string;
   targetType: TargetType;
@@ -449,20 +531,25 @@ export function resolveFrameworkPlan(params: {
 }): ResolvedFrameworkPlan {
   const { requirement, targetType, preferences } = params;
   const lower = requirement.toLowerCase();
+  const requirementProfile = extractRequirementProfile(params);
 
   const isStaticIntent = BACKEND_FRAMEWORKS.find((b) => b.id === 'static-mock')?.keywords?.test(lower) ?? false;
   const isMatchingOrUltraLowLatency = /撮合引擎|超低延迟|微秒|高频撮合|matching\s*engine|ultra[\s-]?low[\s-]?latency/i.test(lower);
   const isFinancialOrTrading = /交易平台|交易所|撮合|支付|清算|结算|账本|钱包|金融|银行|基金|理财|风控|trading|exchange|ledger|payment|wallet|fintech|settlement|billing/i.test(lower);
+  const isNonCustodialWallet = NON_CUSTODIAL_WALLET_RE.test(lower);
+  const isAiRagData = AI_RAG_DATA_RE.test(lower);
+  const isHeavyMediaDesktop = HEAVY_MEDIA_DESKTOP_RE.test(lower);
+  const isTobAdmin = TOB_ADMIN_RE.test(lower);
   const isHighConcurrency = /高并发|大流量|秒杀|网关|多租户|分布式|实时推送|high[\s-]?concurrency|multi[\s-]?tenant|gateway|distributed/i.test(lower);
   const isPrivacySensitive = /医疗|病历|患者|政务|隐私|合规|加密|审计|多角色|权限|\brbac\b|hipaa|gdpr|medical|compliance/i.test(lower);
-  const isDocsOrBlog = /文档站|技术博客|个人博客|知识库站点|docs\s*site|static\s*blog/i.test(lower);
+  const isDocsOrBlog = /文档站|技术博客|个人博客|知识库站点|docs\s*site|static\s*blog/i.test(lower) || STRONG_SEO_RE.test(lower);
   const preferGoCore = targetType === 'api' || /交易平台|交易所|撮合|高并发|清算|网关|trading|exchange|high[\s-]?concurrency|gateway/i.test(lower);
 
   const feExplicit = preferences?.frontendFramework && preferences.frontendFramework !== 'auto' ? preferences.frontendFramework : null;
   const feId: Exclude<FrontendFrameworkId, 'auto'> = feExplicit ?? (
     targetType === 'api' ? 'none'
       : targetType === 'desktop'
-        ? (/\belectron\b/i.test(lower) ? 'electron-desktop' : 'tauri-desktop')
+        ? ((/\belectron\b/i.test(lower) || isHeavyMediaDesktop) ? 'electron-desktop' : 'tauri-desktop')
         : targetType === 'mobile'
           ? (/uni-?app|uniapp/i.test(lower) ? 'uniapp-miniprogram'
             : /小程序|\btaro\b|\bwxml\b|\bwxss\b|mini[\s-]?program/i.test(lower) ? 'taro-miniprogram'
@@ -470,6 +557,7 @@ export function resolveFrameworkPlan(params: {
             : /\bflutter\b|\bdart\b/i.test(lower) ? 'flutter-mobile'
             : /原生\s*ios|\bswiftui\b|\buikit\b|ios\s*原生|iphone\s*原生/i.test(lower) ? 'ios-swiftui'
             : /原生\s*android|安卓原生|jetpack\s*compose|android\s*原生|\bkotlin\s+app\b/i.test(lower) ? 'android-compose'
+            : (isNonCustodialWallet || isFinancialOrTrading) ? 'flutter-mobile'
             : 'expo-rn')
           : (FRONTEND_FRAMEWORKS.find((f) => !MOBILE_OR_NONE_FE.has(f.id) && f.keywords?.test(lower))?.id
             ?? (isDocsOrBlog ? 'astro-islands' : 'vanilla-esm'))
@@ -481,24 +569,26 @@ export function resolveFrameworkPlan(params: {
     isMatchingOrUltraLowLatency ? 'rust-axum'
       : (isFinancialOrTrading || isHighConcurrency)
         ? (preferGoCore ? 'go-gin' : 'hono-ts')
-        : isPrivacySensitive ? 'hono-ts'
-          : 'node-native'
+        : isAiRagData && !isStaticIntent ? 'python-fastapi'
+          : isPrivacySensitive ? 'hono-ts'
+            : 'node-native'
   );
 
   const dbExplicit = preferences?.database && preferences.database !== 'auto' ? preferences.database : null;
   const dbId: Exclude<DatabaseChoiceId, 'auto'> = dbExplicit ?? (
     beId === 'static-mock' ? 'none-mock'
-      : /postgres|postgresql|\bpg\b|supabase/i.test(lower) ? 'postgresql'
-        : (isFinancialOrTrading || isHighConcurrency) && !isStaticIntent ? 'postgresql'
-          : 'sqlite'
+      : /\bmysql\b|mariadb/i.test(lower) ? 'mysql'
+        : /postgres|postgresql|\bpg\b|supabase|pgvector|向量检索/i.test(lower) ? 'postgresql'
+          : (isFinancialOrTrading || isHighConcurrency || isAiRagData) && !isStaticIntent ? 'postgresql'
+            : 'sqlite'
   );
 
   const uiExplicit = preferences?.uiLibrary && preferences.uiLibrary !== 'auto' ? preferences.uiLibrary : null;
   const uiId: Exclude<UiLibraryId, 'auto'> = uiExplicit ?? (
     MOBILE_OR_NONE_FE.has(feId) ? 'none'
       : UI_LIBRARIES.find((u) => u.keywords?.test(lower))?.id
-        ?? (feId === 'vue3-vite' ? 'shadcn-vue'
-          : feId === 'react-vite' || feId === 'nextjs-app' ? 'shadcn-ui'
+        ?? (feId === 'vue3-vite' ? (isTobAdmin ? 'naive-ui' : 'shadcn-vue')
+          : feId === 'react-vite' || feId === 'nextjs-app' ? (isTobAdmin ? 'ant-design' : 'shadcn-ui')
           : /官网|品牌|展示|landing|showcase|crypto|web3|ai\s*产品/i.test(lower) ? 'magic-aceternity'
           : 'forgeflow-ui')
   );
@@ -530,8 +620,47 @@ export function resolveFrameworkPlan(params: {
   const isStaticMockOnly = backend.id === 'static-mock';
   const inferred = { frontend: !feExplicit, backend: !beExplicit, database: !dbExplicit, uiLibrary: !uiExplicit, cssLibrary: !cssExplicit };
 
+  const mobileSecurity: MobileSecurityBlueprint | null = targetType === 'mobile'
+    ? (isNonCustodialWallet
+      ? {
+        tier: 'non-custodial-rust-core',
+        labelZh: '非托管私钥级（UI + 原生安全底座 + Rust 密码学核心）',
+        labelEn: 'Non-Custodial Rust Core (UI + Native Security + Rust FFI)',
+        needsRustCore: true,
+        summaryZh: '端侧持有私钥/助记词：强制引入无 GC 可确定性内存零化的 Rust 密码学核心（BIP44/Secp256k1/Ed25519 经 FFI 直连双端），Keychain/Keystore 与反调试由原生层负责。',
+        summaryEn: 'Device holds private keys/mnemonics: use Rust crypto core via FFI for deterministic zeroization + native Keychain/Keystore & anti-debugging.',
+      }
+      : isFinancialOrTrading
+        ? {
+          tier: 'centralized-finance',
+          labelZh: '中心化金融级（Flutter/原生 + 原生安全壳，无需硬上 Rust）',
+          labelEn: 'Centralized Finance (Flutter/Native + Native Security Shell)',
+          needsRustCore: false,
+          summaryZh: '账本与风控全在后端：重点做好防调试/SSL Pinning/防截屏/硬件绑定等原生安全壳，无需低 ROI 硬上端侧 Rust。',
+          summaryEn: 'Server holds ledger & risk controls: enforce SSL pinning, anti-debug & hardware binding without unnecessary client-side Rust.',
+        }
+        : {
+          tier: 'standard',
+          labelZh: '常规业务移动端',
+          labelEn: 'Standard Mobile',
+          needsRustCore: false,
+          summaryZh: '标准跨端架构，按需启用安全存储与离线容错。',
+          summaryEn: 'Standard cross-platform mobile architecture with secure storage and offline resilience.',
+        })
+    : null;
+
+  const outOfWhitelistTopics = [...new Set([...requirement.matchAll(OUT_OF_WHITELIST_RE)].map((m) => m[0].trim()).filter(Boolean))];
+
   const advisories: StackAdvisory[] = [];
-  if (frontend.id === 'electron-desktop') {
+  if (outOfWhitelistTopics.length > 0) {
+    advisories.push({
+      code: 'OUT_OF_WHITELIST_STACK',
+      severity: 'warning',
+      title: `检测到超出白名单底座的专用领域栈 (${outOfWhitelistTopics.join(', ')})`,
+      detail: '为防止 AI 擅自拼装未经验证的冷门依赖链导致编译失控，请人工确认目标技术方案或改用受控白名单底座。',
+    });
+  }
+  if (frontend.id === 'electron-desktop' && !isHeavyMediaDesktop) {
     advisories.push({
       code: 'ELECTRON_HEAVY_FOOTPRINT',
       severity: 'warning',
@@ -604,14 +733,17 @@ export function resolveFrameworkPlan(params: {
   );
 
   const selectionRationale =
-    isMatchingOrUltraLowLatency ? '识别到撮合/超低延迟信号，自动优先零 GC 内存安全 Rust (Axum) + PostgreSQL + 金融双录账本架构'
-      : isFinancialOrTrading && !isStaticMockOnly ? '识别到金融/交易/支付信号，自动优先强类型并发后端 + PostgreSQL + 金融双录账本架构'
-        : isHighConcurrency && !isStaticMockOnly ? '识别到高并发/网关/多租户信号，自动优先 Go/Hono + PostgreSQL + CQRS 读写分离架构'
-          : isPrivacySensitive && !isStaticMockOnly ? '识别到隐私/医疗/RBAC 信号，自动优先强校验边界与隐私纵深防御架构'
-            : beId === 'static-mock' ? '识别到纯前端展示意图，采用零服务端攻击面静态边缘架构'
-              : targetType === 'desktop' && !/\belectron\b/i.test(lower) ? '桌面端安全与性能优先，默认选用 Tauri v2 (Rust) 替代 Electron'
-                : isDocsOrBlog ? '文档/博客内容站默认选用 Astro Islands 零客户端 JS 架构'
-                  : '常规业务默认选用零依赖稳态架构（最小供应链攻击面 + 秒级启动）';
+    isNonCustodialWallet && targetType === 'mobile' ? '识别到非托管钱包/端侧私钥信号，升级为 Flutter/原生 UI + 原生安全底座 + Rust FFI 密码学零化核心'
+      : isMatchingOrUltraLowLatency ? '识别到撮合/超低延迟信号，自动优先零 GC 内存安全 Rust (Axum) + PostgreSQL + 金融双录账本架构'
+        : isFinancialOrTrading && !isStaticMockOnly ? '识别到金融/交易/支付信号，自动优先强类型并发后端 + PostgreSQL + 金融双录账本架构'
+          : isHighConcurrency && !isStaticMockOnly ? '识别到高并发/网关/多租户信号，自动优先 Go/Hono + PostgreSQL + CQRS 读写分离架构'
+            : isAiRagData && !isStaticMockOnly ? '识别到 AI / RAG / 数据管道信号，自动优先 FastAPI + Pydantic v2 + PostgreSQL（pgvector 友好）'
+              : isPrivacySensitive && !isStaticMockOnly ? '识别到隐私/医疗/RBAC 信号，自动优先强校验边界与隐私纵深防御架构'
+                : beId === 'static-mock' ? '识别到纯前端展示意图，采用零服务端攻击面静态边缘架构'
+                  : targetType === 'desktop' && isHeavyMediaDesktop ? '识别到重音视频剪辑/FFmpeg 需求，自动选用 Electron 保障渲染一致性与原生 Node 生态'
+                    : targetType === 'desktop' && !/\belectron\b/i.test(lower) ? '桌面端安全与性能优先，默认选用 Tauri v2 (Rust) 替代 Electron'
+                      : isDocsOrBlog ? '文档/博客/强 SEO 站点默认选用 Astro Islands 零客户端 JS 架构'
+                        : '常规业务默认选用零依赖稳态架构（最小供应链攻击面 + 秒级启动）';
 
   const terminalFormFactor = inferTerminalFormFactor({ requirement, targetType, frontendFramework: frontend.id });
   const terminalProfile = getTerminalProfileSpec(terminalFormFactor);
@@ -634,12 +766,22 @@ export function resolveFrameworkPlan(params: {
     ? [`- **Hardware Cryptography**: **${hardwareCrypto.labelZh}** (\`${hardwareCrypto.tier}\` · ${hardwareCrypto.capabilities.join(', ')}) — ${hardwareCrypto.rationaleZh}`]
     : [];
 
+  const profileLine = `- 6D Requirement Profile: carrier=${requirementProfile.carrier}, workload=${requirementProfile.workload}, sec=${requirementProfile.securityLevel}, data=${requirementProfile.dataShape}, hw=${requirementProfile.hardwareCapability}`;
+  const mobileSecPromptLine = mobileSecurity && mobileSecurity.tier !== 'standard'
+    ? [`- Mobile Security Tier: ${mobileSecurity.tier} (needsRustCore=${mobileSecurity.needsRustCore}) — ${mobileSecurity.summaryEn}`]
+    : [];
+  const mobileSecCharterLine = mobileSecurity && mobileSecurity.tier !== 'standard'
+    ? [`- **Mobile Security Layer**: **${mobileSecurity.labelZh}** (\`${mobileSecurity.tier}\`) — ${mobileSecurity.summaryZh}`]
+    : [];
+
   const promptBlock = [
     `Dynamic Framework, Terminal Form-Factor, CSS/UI Library & Modular Architecture Plan:`,
+    profileLine,
     `- Architecture Pattern: ${architecture.name} [Security ${architecture.securityTier} / Performance ${architecture.performanceTier}]`,
     `- Architecture Invariants: ${architecture.coreInvariants}`,
     `- Security & Performance Score: Security ${securityScore}/100 · Performance ${performanceScore}/100`,
     `- Selection Rationale: ${selectionRationale}`,
+    ...mobileSecPromptLine,
     ...hwPromptLine,
     `- Target Terminal: ${terminalProfile.label} (${terminalProfile.shortBadge})`,
     `- Frontend: ${frontend.name} (${tag(inferred.frontend)}, Sec ${frontend.securityTier}/Perf ${frontend.performanceTier})`,
@@ -662,6 +804,7 @@ export function resolveFrameworkPlan(params: {
     `### Selected Stack Blueprint (Security & Performance First Contract)`,
     `- **Architecture Pattern**: ${architecture.name} (Sec ${architecture.securityTier} / Perf ${architecture.performanceTier}) — ${architecture.coreInvariants}`,
     `- **Security / Performance Rating**: Security **${securityScore}/100** · Performance **${performanceScore}/100** (${selectionRationale})`,
+    ...mobileSecCharterLine,
     ...hwCharterLine,
     `- **Target Terminal**: ${terminalProfile.label}`,
     `- **Frontend**: ${frontend.name} (Sec ${frontend.securityTier}/Perf ${frontend.performanceTier}) — ${frontend.moduleLayout}`,
@@ -676,6 +819,7 @@ export function resolveFrameworkPlan(params: {
 
   return {
     frontend, backend, database, uiLibrary, cssLibrary, architecture, hardwareCrypto,
+    requirementProfile, mobileSecurity, outOfWhitelistTopics,
     terminalFormFactor, terminalProfile, usesBuiltinUiKit, isStaticMockOnly,
     securityScore, performanceScore, selectionRationale, advisories,
     inferred, promptBlock, charterBlock,

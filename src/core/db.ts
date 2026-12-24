@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS projects (
   requested_profile_id TEXT NOT NULL, resolved_profile_id TEXT, stack_preferences_json TEXT,
   workspace_path TEXT NOT NULL, runner_id TEXT NOT NULL, sandbox_mode TEXT NOT NULL DEFAULT 'host',
   sandbox_image TEXT, custom_commands_json TEXT, design_mode TEXT NOT NULL DEFAULT 'auto',
+  design_creativity INTEGER NOT NULL DEFAULT 50,
   webhook_url TEXT, repo_url TEXT, git_delivery_mode TEXT NOT NULL DEFAULT 'direct-push',
   canary_enabled INTEGER NOT NULL DEFAULT 0, freeze_windows TEXT,
   mobile_test_target TEXT NOT NULL DEFAULT 'auto', mobile_device_endpoint TEXT,
@@ -120,6 +121,15 @@ CREATE TABLE IF NOT EXISTS runner_configs (
   runner_id TEXT PRIMARY KEY, api_key_enc TEXT, base_url TEXT, model TEXT,
   enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS app_kv_settings (
+  key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS design_inspirations (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, source_url TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'general', tags_json TEXT NOT NULL DEFAULT '[]',
+  dna_json TEXT NOT NULL, cross_domain_note TEXT NOT NULL DEFAULT '',
+  screenshot_base64 TEXT, created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, iteration_no DESC);
 CREATE INDEX IF NOT EXISTS idx_stage_runs_run ON stage_runs(run_id);
 CREATE INDEX IF NOT EXISTS idx_events_run ON audit_events(run_id, created_at);
@@ -135,6 +145,7 @@ const MIGRATIONS: [string, string, string][] = [
   ['projects', 'sandbox_image', 'TEXT'],
   ['projects', 'custom_commands_json', 'TEXT'],
   ['projects', 'design_mode', "TEXT NOT NULL DEFAULT 'auto'"],
+  ['projects', 'design_creativity', 'INTEGER NOT NULL DEFAULT 50'],
   ['projects', 'webhook_url', 'TEXT'],
   ['projects', 'repo_url', 'TEXT'],
   ['projects', 'git_delivery_mode', "TEXT NOT NULL DEFAULT 'direct-push'"],
@@ -173,8 +184,10 @@ const MIGRATIONS: [string, string, string][] = [
 
 export class ForgeFlowDB {
   private readonly db: DatabaseSync;
+  private readonly dbPath: string;
 
   constructor(dbPath: string) {
+    this.dbPath = dbPath;
     if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864;');
@@ -314,7 +327,8 @@ export class ForgeFlowDB {
       stack_preferences_json: p.stackPreferences ? JSON.stringify(p.stackPreferences) : null,
       workspace_path: p.workspacePath, runner_id: p.runnerId, sandbox_mode: p.sandboxMode,
       sandbox_image: p.sandboxImage, custom_commands_json: p.customCommands ? JSON.stringify(p.customCommands) : null,
-      design_mode: p.designMode, webhook_url: p.webhookUrl, repo_url: p.repoUrl,
+      design_mode: p.designMode, design_creativity: Math.max(0, Math.min(100, Math.round(p.designCreativity ?? 50))),
+      webhook_url: p.webhookUrl, repo_url: p.repoUrl,
       git_delivery_mode: p.gitDeliveryMode, canary_enabled: boolInt(p.canaryEnabled),
       freeze_windows: p.freezeWindows, mobile_test_target: p.mobileTestTarget,
       mobile_device_endpoint: p.mobileDeviceEndpoint, mobile_strict_real_device: boolInt(p.mobileStrictRealDevice),
@@ -351,7 +365,9 @@ export class ForgeFlowDB {
       ['stackPreferences', 'stack_preferences_json', (v) => (v ? JSON.stringify(normalizeStackPreferences(v as ProjectRecord['stackPreferences'])) : null)],
       ['runnerId', 'runner_id'], ['sandboxMode', 'sandbox_mode'], ['sandboxImage', 'sandbox_image'],
       ['customCommands', 'custom_commands_json', (v) => (v ? JSON.stringify(v) : null)],
-      ['designMode', 'design_mode'], ['webhookUrl', 'webhook_url'], ['repoUrl', 'repo_url'],
+      ['designMode', 'design_mode'],
+      ['designCreativity', 'design_creativity', (v) => Math.max(0, Math.min(100, Math.round(Number(v ?? 50))))],
+      ['webhookUrl', 'webhook_url'], ['repoUrl', 'repo_url'],
       ['gitDeliveryMode', 'git_delivery_mode'], ['canaryEnabled', 'canary_enabled', (v) => boolInt(Boolean(v))],
       ['freezeWindows', 'freeze_windows'], ['mobileTestTarget', 'mobile_test_target'],
       ['mobileDeviceEndpoint', 'mobile_device_endpoint'], ['mobileStrictRealDevice', 'mobile_strict_real_device', (v) => boolInt(Boolean(v))],
@@ -524,6 +540,64 @@ export class ForgeFlowDB {
     );
     return this.getRunnerConfig(input.runnerId)!;
   }
+
+  getAppSetting<T>(key: string): T | null {
+    const r = this.db.prepare('SELECT value_json FROM app_kv_settings WHERE key = ?').get(key) as Row | undefined;
+    return r?.value_json ? parseJson<T | null>(r.value_json, null) : null;
+  }
+
+  setAppSetting(key: string, value: unknown): void {
+    this.db.prepare(
+      `INSERT INTO app_kv_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+    ).run(key, JSON.stringify(value), new Date().toISOString());
+  }
+
+  listDesignInspirations(): Array<{
+    id: string; name: string; sourceUrl: string; category: string; tags: string[];
+    dna: Record<string, unknown>; crossDomainNote: string; screenshotBase64: string | null; createdAt: string;
+  }> {
+    return (this.db.prepare('SELECT * FROM design_inspirations ORDER BY created_at DESC LIMIT 60').all() as Row[]).map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      sourceUrl: String(r.source_url),
+      category: String(r.category ?? 'general'),
+      tags: parseJson<string[]>(r.tags_json, []),
+      dna: parseJson<Record<string, unknown>>(r.dna_json, {}),
+      crossDomainNote: String(r.cross_domain_note ?? ''),
+      screenshotBase64: optStr(r.screenshot_base64),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  insertDesignInspiration(input: {
+    id: string; name: string; sourceUrl: string; category?: string; tags?: string[];
+    dna: Record<string, unknown>; crossDomainNote?: string; screenshotBase64?: string | null;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO design_inspirations (id, name, source_url, category, tags_json, dna_json, cross_domain_note, screenshot_base64, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      input.id,
+      input.name.trim().slice(0, 100),
+      input.sourceUrl.trim().slice(0, 500),
+      (input.category ?? 'general').trim().slice(0, 40),
+      JSON.stringify((input.tags ?? []).slice(0, 8)),
+      JSON.stringify(input.dna ?? {}),
+      (input.crossDomainNote ?? '').trim().slice(0, 300),
+      input.screenshotBase64 ?? null,
+      new Date().toISOString()
+    );
+  }
+
+  deleteDesignInspiration(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM design_inspirations WHERE id = ?').run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  getDataDir(): string {
+    return this.dbPath === ':memory:' ? '' : path.dirname(this.dbPath);
+  }
 }
 
 function mapRunnerConfigRow(r: Row): RunnerRuntimeConfig {
@@ -549,7 +623,9 @@ const mapProjectRow = (r: Row): ProjectRecord => ({
   workspacePath: String(r.workspace_path), runnerId: String(r.runner_id),
   sandboxMode: String(r.sandbox_mode || 'host') as SandboxMode, sandboxImage: optStr(r.sandbox_image),
   customCommands: parseJson<ProjectCustomCommands | null>(r.custom_commands_json, null),
-  designMode: normalizeDesignMode(optStr(r.design_mode)), webhookUrl: optStr(r.webhook_url),
+  designMode: normalizeDesignMode(optStr(r.design_mode)),
+  designCreativity: Number.isFinite(Number(r.design_creativity)) ? Math.max(0, Math.min(100, Math.round(Number(r.design_creativity)))) : 50,
+  webhookUrl: optStr(r.webhook_url),
   repoUrl: optStr(r.repo_url), gitDeliveryMode: r.git_delivery_mode === 'pull-request' ? 'pull-request' : 'direct-push',
   canaryEnabled: Number(r.canary_enabled ?? 0) === 1, freezeWindows: optStr(r.freeze_windows),
   mobileTestTarget: String(r.mobile_test_target || 'auto') as MobileTestTarget,

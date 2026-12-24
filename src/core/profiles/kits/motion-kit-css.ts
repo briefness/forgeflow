@@ -5,7 +5,15 @@ export function buildMotionKitCss(): string {
  * Strictly animates transform and opacity only — wrapped in @layer ff-kit so author styles always win.
  */
 @layer ff-kit {
-:root { --ff-spot-color: rgba(94, 234, 212, 0.16); --ff-spot-border: rgba(94, 234, 212, 0.44); --ff-beam-color: var(--ff-color-primary, #2dd4bf); }
+:root {
+  --ff-spot-color: rgba(94, 234, 212, 0.16);
+  --ff-spot-border: rgba(94, 234, 212, 0.44);
+  --ff-beam-color: var(--ff-color-primary, #2dd4bf);
+  --ff-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ff-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ff-duration-enter: 280ms;
+  --ff-duration-exit: 150ms;
+}
 
 html.ff-motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible),
 html.motion-ready [data-ff-reveal]:not(.is-revealed):not(.in):not(.is-visible) { opacity: 0; transform: translate3d(0, 16px, 0); }

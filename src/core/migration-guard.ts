@@ -166,6 +166,14 @@ function isSafeAtomicIndexRebuild(stmts: string[], dropIdx: number, rawIndex: st
   return false;
 }
 
+function hasAddNotNullWithoutDefault(cleanedSql: string): boolean {
+  for (const s of splitSqlStatements(cleanedSql)) {
+    if (!/^ALTER\s+TABLE\s+\S+\s+ADD\s+(?:COLUMN\s+)?/i.test(s)) continue;
+    if (/\bNOT\s+NULL\b/i.test(s) && !/\bDEFAULT\b/i.test(s)) return true;
+  }
+  return false;
+}
+
 function hasUnboundedUpdate(content: string): boolean {
   const cleaned = stripSqlComments(content);
   for (const stmt of cleaned.split(';')) {
@@ -245,6 +253,9 @@ export function scanDestructiveMigrations(
       }
       if (hasUnboundedUpdate(cleaned)) {
         add('UNBOUNDED_UPDATE', '检测到无 WHERE 条件的全表 UPDATE 语句，可能导致存量业务数据被批量覆盖篡改');
+      }
+      if (hasAddNotNullWithoutDefault(cleaned)) {
+        add('ADD_NOT_NULL_WITHOUT_DEFAULT', '检测到向存量表直接添加无 DEFAULT 的 NOT NULL 字段，可能导致锁表或存量行迁移失败（请先加可空列并回填，或指定默认值，或经 GATE_DESTRUCTIVE_SQL 人工授权）');
       }
     } else {
       for (const rule of DESTRUCTIVE_RULES) {

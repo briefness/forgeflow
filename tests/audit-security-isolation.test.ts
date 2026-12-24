@@ -781,6 +781,7 @@ describe('Repository Audit Security, Isolation & Concurrency Hardening Suite', (
           sandboxMode: 'host',
           sandboxImage: null,
           designMode: 'auto',
+          designCreativity: 50,
           workspacePath: ws,
           repoUrl: null,
           gitDeliveryMode: 'direct-push',

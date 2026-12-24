@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { RunnerConfigSummary, RunnerInfo } from '../../../src/core/runners/types.js';
+import type { FastAutoFixConfig } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
 import { attachDialogLightDismissFallback } from '../lib/form-a11y.js';
 import { t } from '../i18n/index.js';
@@ -58,9 +59,11 @@ const PRESETS_BY_RUNNER: Readonly<Record<string, readonly ProviderPreset[]>> = {
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const configs = ref<RunnerConfigSummary[]>([]);
+const runnersList = ref<RunnerInfo[]>([]);
 const ollamaModels = ref<string[]>([]);
 const loading = ref(false);
 const savingId = ref<string | null>(null);
+const savingFastAutoFix = ref(false);
 const testingId = ref<string | null>(null);
 const probingOllama = ref(false);
 const errorMsg = ref<string | null>(null);
@@ -68,12 +71,42 @@ const infoMsg = ref<string | null>(null);
 const testResults = reactive<Record<string, { ok: boolean; summary: string }>>({});
 const drafts = reactive<Record<string, { apiKey: string; baseUrl: string; model: string; enabled: boolean }>>({});
 const selectedPresets = reactive<Record<string, ProviderPreset | undefined>>({});
+const fastAutoFix = reactive<FastAutoFixConfig>({ enabled: false, runnerId: null, model: '' });
+const savedFastAutoFixEnabled = ref(false);
 
-function syncDrafts(list: RunnerConfigSummary[], detected?: string[]) {
+function syncDrafts(list: RunnerConfigSummary[], detected?: string[], allRunners?: RunnerInfo[], faf?: FastAutoFixConfig) {
   configs.value = list;
+  if (allRunners) runnersList.value = allRunners;
   if (detected) ollamaModels.value = detected;
+  if (faf) {
+    fastAutoFix.enabled = Boolean(faf.enabled);
+    savedFastAutoFixEnabled.value = Boolean(faf.enabled);
+    fastAutoFix.runnerId = faf.runnerId ?? null;
+    fastAutoFix.model = faf.model ?? '';
+  }
   for (const cfg of list) {
     drafts[cfg.runnerId] = { apiKey: '', baseUrl: cfg.baseUrl ?? cfg.defaultBaseUrl, model: cfg.model || cfg.defaultModel, enabled: cfg.enabled };
+  }
+}
+
+async function handleSaveFastAutoFix() {
+  savingFastAutoFix.value = true;
+  errorMsg.value = infoMsg.value = null;
+  try {
+    const res = await api.saveFastAutoFix({
+      enabled: fastAutoFix.enabled,
+      runnerId: fastAutoFix.runnerId || null,
+      model: fastAutoFix.model?.trim() || null,
+    });
+    syncDrafts(res.configs, res.detectedOllamaModels, res.runners, res.fastAutoFix);
+    emit('updated', res.runners);
+    infoMsg.value = fastAutoFix.enabled && fastAutoFix.runnerId
+      ? t(`已启用 AutoFix 高速快修通道：${fastAutoFix.runnerId}${fastAutoFix.model ? ` · ${fastAutoFix.model}` : ''}`, `Fast AutoFix enabled: ${fastAutoFix.runnerId}${fastAutoFix.model ? ` · ${fastAutoFix.model}` : ''}`)
+      : t('已保存 AutoFix 快修通道设置（当前关闭，所有修复走主模型）', 'Saved Fast AutoFix settings (disabled — all repairs use main runner)');
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : t('保存 Fast AutoFix 失败', 'Failed to save Fast AutoFix');
+  } finally {
+    savingFastAutoFix.value = false;
   }
 }
 
@@ -82,7 +115,7 @@ async function loadSettings() {
   errorMsg.value = null;
   try {
     const res = await api.getRunnerSettings();
-    syncDrafts(res.configs, res.detectedOllamaModels);
+    syncDrafts(res.configs, res.detectedOllamaModels, res.runners, res.fastAutoFix);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : t('读取模型配置失败', 'Failed to load model settings');
   } finally {
@@ -209,6 +242,35 @@ watch(() => props.open, (isOpen) => {
       <div v-if="errorMsg" class="rounded-xl p-3 bg-rose-500/15 text-xs text-rose-700 dark:text-rose-300">{{ errorMsg }}</div>
       <div v-if="infoMsg" class="rounded-xl p-3 bg-emerald-500/15 text-xs text-emerald-700 dark:text-emerald-300">{{ infoMsg }}</div>
       <div v-if="loading" class="text-xs text-[var(--text-muted)] py-6 text-center">{{ t('加载模型配置中...', 'Loading model settings...') }}</div>
+
+      <div v-if="!loading" class="surface-subtle rounded-2xl px-4 py-3 space-y-2.5" :class="fastAutoFix.enabled ? 'ring-1 ring-amber-500/25' : ''">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-sm font-semibold">{{ t('⚡ AutoFix 高速快修通道（分级模型路由）', '⚡ Fast AutoFix Channel (Tiered Routing)') }}</div>
+            <p class="text-[11px] text-[var(--text-muted)] mt-0.5">{{ t('S4 静态编译/类型/安全头/残留日志等轻报错自动路由至高速模型秒级修复，复杂逻辑仍走主模型。', 'Routes deterministic S4 L1_STATIC/header/debug-trace fixes to a fast model; complex logic stays on the main runner.') }}</p>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer shrink-0">
+            <input v-model="fastAutoFix.enabled" type="checkbox" class="h-3.5 w-3.5" />
+            <span class="font-medium">{{ t('启用快修路由', 'Enable') }}</span>
+          </label>
+        </div>
+        <div v-if="fastAutoFix.enabled || savedFastAutoFixEnabled" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end pt-1 ff-hairline-t">
+          <div>
+            <label for="fast-autofix-runner" class="block text-[11px] font-medium mb-1 text-[var(--text-muted)]">{{ t('快修引擎', 'Fast Runner') }}</label>
+            <select id="fast-autofix-runner" v-model="fastAutoFix.runnerId" class="ff-input text-xs">
+              <option :value="null">{{ t('未指定（跟随主引擎）', 'Unset (use main)') }}</option>
+              <option v-for="r in runnersList" :key="r.id" :value="r.id">{{ translateRunnerName(r) }}{{ r.available ? '' : t('（未就绪）', ' (offline)') }}</option>
+            </select>
+          </div>
+          <div>
+            <label for="fast-autofix-model" class="block text-[11px] font-medium mb-1 text-[var(--text-muted)]">{{ t('指定模型 ID（可选）', 'Model ID (optional)') }}</label>
+            <input id="fast-autofix-model" v-model="fastAutoFix.model" type="text" :placeholder="t('留空用默认，如 deepseek-chat / gpt-4.1-mini', 'e.g. deepseek-chat / gpt-4.1-mini')" class="ff-input text-xs font-mono" />
+          </div>
+          <div class="flex justify-end">
+            <button type="button" :disabled="savingFastAutoFix" class="h-8 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50" @click="handleSaveFastAutoFix">{{ savingFastAutoFix ? t('保存中...', 'Saving...') : t('保存快修通道', 'Save Fast Route') }}</button>
+          </div>
+        </div>
+      </div>
 
       <div v-for="cfg in configs" :key="cfg.runnerId" class="surface-subtle rounded-2xl p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">

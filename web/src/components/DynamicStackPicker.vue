@@ -82,6 +82,10 @@ function applyRecommendedPatch(patch?: Partial<StackPreferences>) {
     <summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2">
       <span class="font-semibold">{{ t('安全与性能优先 · 动态技术栈与架构选型器', 'Security & Performance First · Stack & Architecture Selector') }}</span>
       <span class="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span
+          v-if="translatedAdvisories.length > 0"
+          class="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-200 font-semibold"
+        >{{ t(`⚠ ${translatedAdvisories.length} 项提示`, `⚠ ${translatedAdvisories.length} alert(s)`) }}</span>
         <span class="px-2 py-0.5 rounded-md font-semibold tabular-nums" :class="scoreBadgeClass(resolvedPlan.securityScore)">{{ t(`安全 ${resolvedPlan.securityScore}`, `Sec ${resolvedPlan.securityScore}`) }}</span>
         <span class="px-2 py-0.5 rounded-md font-semibold tabular-nums" :class="scoreBadgeClass(resolvedPlan.performanceScore)">{{ t(`性能 ${resolvedPlan.performanceScore}`, `Perf ${resolvedPlan.performanceScore}`) }}</span>
         <span class="px-2 py-0.5 rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 font-medium">{{ translatedArch.shortName }}</span>
@@ -135,7 +139,9 @@ function applyRecommendedPatch(patch?: Partial<StackPreferences>) {
           <span class="font-semibold text-[var(--text-primary)]">{{ t('架构蓝图与安全性能评级（单文件 ≤ 300 行 · 零循环依赖）', 'Architecture Blueprint & Ratings (≤ 300 lines/file · acyclic)') }}</span>
           <button v-if="isCustomized" type="button" class="text-[11px] text-blue-600 dark:text-blue-400 hover:underline ff-press" @click="emit('update:modelValue', null)">{{ t('恢复自动推断', 'Reset to Auto') }}</button>
         </div>
+        <p><strong class="text-[var(--text-primary)]">{{ t('6 维需求画像：', '6D Profile: ') }}</strong><code class="text-[10px]">{{ resolvedPlan.requirementProfile.carrier }} · {{ resolvedPlan.requirementProfile.workload }} · {{ resolvedPlan.requirementProfile.securityLevel }} · {{ resolvedPlan.requirementProfile.dataShape }} · {{ resolvedPlan.requirementProfile.hardwareCapability }}</code></p>
         <p><strong class="text-[var(--text-primary)]">{{ t('架构模式：', 'Architecture: ') }}</strong>{{ translatedArch.name }} — {{ translatedArch.coreInvariants }}</p>
+        <p v-if="resolvedPlan.mobileSecurity && resolvedPlan.mobileSecurity.tier !== 'standard'"><strong class="text-[var(--text-primary)]">{{ t('移动端安全分层：', 'Mobile Security Layer: ') }}</strong>{{ t(resolvedPlan.mobileSecurity.labelZh, resolvedPlan.mobileSecurity.labelEn) }} — {{ t(resolvedPlan.mobileSecurity.summaryZh, resolvedPlan.mobileSecurity.summaryEn) }}</p>
         <p v-if="resolvedPlan.hardwareCrypto.tier !== 'standard'"><strong class="text-[var(--text-primary)]">{{ t('硬件加密（按需启用）：', 'Hardware Crypto (Scenario-Gated): ') }}</strong>{{ t(resolvedPlan.hardwareCrypto.labelZh, resolvedPlan.hardwareCrypto.labelEn) }} ({{ resolvedPlan.hardwareCrypto.capabilities.join(', ') }}) — {{ t(resolvedPlan.hardwareCrypto.rationaleZh, resolvedPlan.hardwareCrypto.rationaleEn) }}</p>
         <p><strong class="text-[var(--text-primary)]">{{ t('选型依据：', 'Rationale: ') }}</strong>{{ translatedRationale }}</p>
         <p><strong class="text-[var(--text-primary)]">{{ t('CSS 样式体系：', 'CSS Stack: ') }}</strong>{{ translateStackOption(resolvedPlan.cssLibrary, 'css').name }} — {{ translateStackOption(resolvedPlan.cssLibrary, 'css').tagline }}</p>

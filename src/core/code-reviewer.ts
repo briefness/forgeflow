@@ -48,10 +48,14 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
     findings.push(changed && !changed.has(rel) ? { ...f, severity: 'medium', detail: `[存量未改动文件 · 不阻断] ${f.detail}` } : f);
   };
 
+  let allBackendCode = '';
   for (const abs of walkCodeFiles(workspacePath)) {
     const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
     if (skippedProto.has(rel)) continue;
     const c = fs.readFileSync(abs, 'utf8'), touched = !changed || changed.has(rel);
+    if (!rel.startsWith('public/') && !rel.startsWith('web/') && !rel.startsWith('frontend/')) {
+      allBackendCode += `\n${c}`;
+    }
 
     if (/\b(?:prepare|exec|query)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(c) && /\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b/i.test(c)) {
       push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 SQL 模板字符串拼接风险', detail: 'db.prepare/exec/query 中存在 `${...}` 动态拼接，必须改用参数占位符 `?`。' });
@@ -119,6 +123,22 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
     if ((c.match(/\bdb\.prepare\s*\(\s*['"`]\s*(?:INSERT|UPDATE|DELETE)\b/gi)?.length ?? 0) >= 2 && !/\b(?:runInTransaction|SAVEPOINT|BEGIN\s+(?:IMMEDIATE|TRANSACTION)|\.transaction\s*\()/i.test(c)) {
       findings.push({ severity: 'medium', category: 'idempotency', file: rel, title: '多表/多步写操作缺少显式 ACID 事务包裹', detail: '同一模块存在多条写语句但未使用事务包裹。' });
     }
+    if (/(?:sendJson|res\.json|res\.send|res\.end|c\.json)\s*\([^)\n]{0,180}\b(?:err|error|e)\.stack\b/.test(c)) {
+      findings.push({ severity: 'high', category: 'security', file: rel, title: 'HTTP 响应直接透传内部异常堆栈 (err.stack)', detail: '禁止将内部错误堆栈或数据库原生报错透传给前端，请记录至服务端结构化日志并返回脱敏业务错误码。' });
+    }
+    for (const sm of c.matchAll(/\b(?:prepare|query|execute)\s*\(\s*['"`]\s*SELECT\s+(?!COUNT\s*\(|SUM\s*\(|AVG\s*\(|MIN\s*\(|MAX\s*\()[^'"`\n;]{1,140}\bFROM\s+[a-zA-Z0-9_"`]+(?:\s+ORDER\s+BY\s+[^'"`\n;]{1,80})?\s*;?\s*['"`]/gi)) {
+      const sql = sm[0];
+      if (!/\bWHERE\b/i.test(sql) && !/\bLIMIT\b/i.test(sql)) {
+        findings.push({ severity: 'medium', category: 'logic', file: rel, title: '列表 SQL 查询缺少 LIMIT 分页上限', detail: '检测到无 WHERE 且无 LIMIT 的全表 SELECT 查询，请强制分页并限制单页最大条数以防大表 OOM。' });
+        break;
+      }
+    }
+    if (/\b(?:redis|redisClient|cacheClient)\s*\.\s*set\s*\(\s*[^,\n()]+\s*,\s*[^,\n()]+\s*\)/.test(c)) {
+      findings.push({ severity: 'high', category: 'logic', file: rel, title: 'Redis set() 未配置过期时间 (EX/PX/TTL)', detail: '引入 Redis 写入缓存必须显式设置合理 TTL（如 EX/PX 参数或 setEx），防止内存无限膨胀打爆实例。' });
+    }
+    if (/\bsynchronize\s*:\s*true\b|\.sync\s*\(\s*\{[^}\n]{0,80}\b(?:force|alter)\s*:\s*true\b|prisma\s+db\s+push\s+--force-reset\b/i.test(c)) {
+      findings.push({ severity: 'high', category: 'security', file: rel, title: '生产代码开启了高危 ORM 自动同步改表 (synchronize: true / sync force)', detail: '严禁在生产环境开启 ORM 自动改表，请关闭 synchronize 并改用版本化 SQL Migration 脚本配合破坏性审查。' });
+    }
     if (/\bsetInterval\s*\(\s*(?:[A-Za-z_$][\w$.]*|(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{[^{}]*\}|[^,()]+)|function\s*\([^()]*\)\s*\{[^{}]*\})\s*,\s*(?:[1-4]\d|[1-9])\s*\)/.test(c)) {
       findings.push({ severity: 'medium', category: 'logic', file: rel, title: '检测到使用高频 setInterval (<50ms) 驱动帧循环', detail: '动画必须改用 requestAnimationFrame 并配合 IntersectionObserver 离屏暂停。' });
     }
@@ -145,6 +165,10 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
       if (depr.length) findings.push({ severity: 'medium', category: 'security', file: 'package.json', title: `检测到已弃用或高体积历史第三方依赖 (${depr.join(', ')})`, detail: '请替换为现代轻量安全替代方案或原生标准库。' });
       const wild = Object.entries(all).filter(([, v]) => v.trim() === '*' || v.trim() === 'latest').map(([k]) => k);
       if (wild.length) findings.push({ severity: 'high', category: 'security', file: 'package.json', title: `第三方依赖使用了不安全的通配符版本 (${wild.join(', ')})`, detail: '禁止使用 * 或 latest 浮动版本，请锁定明确的 SemVer 版本范围。' });
+      const mqDeps = ['amqplib', 'kafkajs', 'bullmq', '@aws-sdk/client-sqs'].filter((d) => Object.hasOwn(pkg.dependencies ?? {}, d));
+      if (mqDeps.length > 0 && !/\b(?:dlq|dead[-_]?letter|deadLetter|x-dead-letter|backoff|attempts|maxRetries)\b/i.test(allBackendCode)) {
+        findings.push({ severity: 'high', category: 'idempotency', file: 'package.json', title: `引入消息队列 (${mqDeps.join(', ')}) 但缺少重试退避或死信队列 (DLQ) 处理`, detail: 'MQ 消费端必须具备天然幂等、重试退避 (backoff/attempts) 与死信队列 (DLQ) 兜底，严禁半吊子接入。' });
+      }
     } catch { /* ignore */ }
   }
   return findings;
@@ -221,6 +245,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
       schema, `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prd || '(none)'}`, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n')
     : ['You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',
       'P0 MANDATE: Performance and Security are #1 — audit SQL/cmd injection, DOM XSS, IDOR, SSRF, O(N^2)/N+1 queries, ACID transactions, bounded LRU+TTL+Singleflight caching, timeouts/circuit breakers, modular >550L limits, and observability.',
+      'BACKEND 5-REDLINE VETO: (1) Missing Day-1 basics (IDOR/auth bypass, external calls without timeout, N+1 queries, unbounded list queries, err.stack leaks, non-transactional/non-idempotent core writes); (2) Over-engineering (Kafka/MQ/ES/sharding without scale trigger); (3) Half-baked middleware (Redis without TTL, MQ without idempotency/DLQ); (4) Unobservable code (swallowed errors, missing request_id/structured error logs); (5) Non-evolvable single-node in-memory state (in-memory sessions/primary records blocking horizontal scaling).',
       sandboxRule, approvalRule,
       schema, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n');
 }

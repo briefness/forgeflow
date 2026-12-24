@@ -15,7 +15,7 @@ import { LivePreviewManager } from '../core/preview-manager.js';
 import { RunnerRegistry } from '../core/runners/registry.js';
 import { isPathInsideRoot } from '../core/security.js';
 import { resolveControlPlaneStorageConfig } from '../core/storage-port.js';
-import type { PipelineStreamEvent, ProjectRecord } from '../core/types.js';
+import type { FastAutoFixConfig, PipelineStreamEvent, ProjectRecord } from '../core/types.js';
 import { ProductionWatchdog } from '../core/watchdog.js';
 import { closePlaywrightBrowserPool } from '../core/web-browser-verifier.js';
 import {
@@ -152,7 +152,15 @@ export function createForgeFlowServer(options?: {
     needAdmin: (c, msg) => { if (!canManageUsers(c.get('actor').role)) throw new HttpError(403, msg); },
     needProject: (id): ProjectRecord => { const p = db.getProject(id); if (!p) throw new HttpError(404, 'Project not found'); return p; },
     slugForRun: (runId) => { const run = db.getRun(runId); return (run ? db.getProject(run.projectId)?.slug : null) || runId.slice(0, 8); },
-    runnersPayload: () => ({ configs: runners.listConfigurableSummaries(), runners: runners.listInfo(), detectedOllamaModels: runners.getDetectedOllamaModels() }),
+    runnersPayload: () => {
+      const saved = db.getAppSetting<Partial<FastAutoFixConfig>>('fast_autofix_config');
+      const fastAutoFix: FastAutoFixConfig = {
+        enabled: Boolean(saved?.enabled),
+        runnerId: typeof saved?.runnerId === 'string' && saved.runnerId.trim() ? saved.runnerId.trim() : null,
+        model: typeof saved?.model === 'string' && saved.model.trim() ? saved.model.trim().slice(0, 120) : null,
+      };
+      return { configs: runners.listConfigurableSummaries(), runners: runners.listInfo(), detectedOllamaModels: runners.getDetectedOllamaModels(), fastAutoFix };
+    },
   };
 
   app.use('/api/*', async (c, next) => {

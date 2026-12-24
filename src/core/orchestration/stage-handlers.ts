@@ -53,6 +53,13 @@ import { runRuntimeVerification, type RuntimeVerificationReport } from '../runti
 import { loadProjectEnv, redactSecrets, scanWorkspaceSecurity } from '../security.js';
 import { checkStackToolchainPreflight } from '../sandbox.js';
 import { saveVisualBaselines } from '../shadow-replay.js';
+import { isMobileLikeTerminal } from '../profiles/terminal-standards.js';
+import { collectRecentDesignFingerprints } from '../design-brief.js';
+import { loadIdeationSession, runVerbalizedIdeationPrepass, type IdeationCandidate } from '../design/ideation-sampler.js';
+import { extractRegionPatchContext, parseSurgicalPatchDirective } from '../design/surgical-patch.js';
+import { formatInspirationAnchorForPrompt, formatTasteProfileForPrompt, loadTasteProfile, pickCrossDomainInspiration } from '../design/taste-and-inspiration.js';
+import { buildBespokeVariantPrompt, generateDesignConceptVariants, selectDesignVariant } from '../design/variant-explorer.js';
+import { generateLocalDesignAssets, shouldGenerateBespokeImages } from '../design/visual-asset-generator.js';
 import type { GateLayer, ProjectRecord, RepairAttemptRecord, RunRecord, StageId } from '../types.js';
 import { captureAndCritiqueDesignPrototype, extractDesignVisualDnaWithVlm } from '../visual-qa.js';
 import { runVerificationGates, trimGateExcerpt } from './stage-s4-heal.js';
@@ -67,7 +74,7 @@ import {
   stripFailingReadonlyKitAssertions,
 } from './stage-contracts.js';
 import { discoverWorkspaceTestFiles } from './task-slices.js';
-import { TERMINAL_STOP_VERDICTS, type OrchestratorHost, type StageOutcome } from './types.js';
+import { readJsonFileSafe, TERMINAL_STOP_VERDICTS, type OrchestratorHost, type StageOutcome } from './types.js';
 
 export async function runS1PrdStack(
   host: OrchestratorHost,
@@ -156,7 +163,13 @@ export async function runS2ArchDesign(
   const wantsCreative = isGenerative && !isBrownfield && !hasPriorProto && !(existingDesign?.customPrototypeImported && !asksVisual) && profile.targetType !== 'api' && project.designMode !== 'preserve-existing' && project.designMode !== 'imported' && existingDesign?.mode !== 'imported';
 
   const preFiles = wantsCreative ? [] : ensureDesignArtifactsForS2({ workspacePath: ws, projectName: project.name, requirement: project.requirement, requestedMode: project.designMode, isBrownfield, targetType: profile.targetType, humanFeedback }).filesWritten;
-  const baseCtx = { stageId, projectName: project.name, slug: project.slug, requirement: project.requirement, profile, workspacePath: ws, humanFeedback, signal };
+  let activeCreativity = project.designCreativity ?? 50;
+  const creMatch = humanFeedback?.match(/\[AESTHETIC_CREATIVITY:(\d{1,3})\]/);
+  if (creMatch?.[1]) {
+    activeCreativity = Math.max(0, Math.min(100, Math.round(Number(creMatch[1]))));
+    if (activeCreativity !== project.designCreativity) host.db.updateProjectSettings(project.id, { designCreativity: activeCreativity });
+  }
+  const baseCtx = { stageId, projectName: project.name, slug: project.slug, requirement: project.requirement, profile, workspacePath: ws, designCreativity: activeCreativity, humanFeedback, signal };
 
   // Run creative-director BEFORE solution-architect so .pipeline/02-spec.md aligns 1:1 with the finalized prototype DOM & 3D mode.
   const creativeFiles: string[] = [];
@@ -179,6 +192,19 @@ export async function runS2ArchDesign(
     }
 
     const protoAbs = path.join(ws, DESIGN_PROTOTYPE_REL);
+    const s2FormFactor = resolveFrameworkPlan({ requirement: project.requirement, targetType: profile.targetType, preferences: project.stackPreferences ?? null }).terminalFormFactor;
+    const isMobileS2 = isMobileLikeTerminal(s2FormFactor);
+    const surgicalPatch = parseSurgicalPatchDirective(humanFeedback);
+    const wantsExploreVariants = Boolean(humanFeedback && /\[EXPLORE_VARIANTS\]/i.test(humanFeedback));
+    const selectVariantMatch = humanFeedback?.match(/\[SELECT_VARIANT:(v[1-9]\d?)\]/i)?.[1] ?? null;
+
+    const hasDbKv = Boolean(host.db && typeof host.db.getAppSetting === 'function');
+    const tasteProfile = hasDbKv ? loadTasteProfile(host.db, typeof host.db.getDataDir === 'function' ? host.db.getDataDir() : undefined) : null;
+    const tastePromptBlock = formatTasteProfileForPrompt(tasteProfile);
+    const savedInspirations = host.db && typeof host.db.listDesignInspirations === 'function' ? host.db.listDesignInspirations() : [];
+    const chosenInspiration = pickCrossDomainInspiration(savedInspirations, project.requirement, activeCreativity);
+    const inspirationAnchorBlock = formatInspirationAnchorForPrompt(chosenInspiration);
+
     let bestHtml: string | null = null, bestScore = -1, ranUnverified = false;
     const snapBest = (score: number) => {
       if (!fs.existsSync(protoAbs)) return;
@@ -186,23 +212,200 @@ export async function runS2ArchDesign(
       if (cand.trim().length >= 900 && !inspectPrototypeStaticIntegrity(cand).hasFatalSyntaxOrTagError && score >= bestScore) { bestHtml = cand; bestScore = score; }
     };
 
-    creativeFiles.push(...(await host.invokeRunner(project, run, { ...baseCtx, role: 'creative-director' })).filesWritten);
-    snapBest(0);
+    let activeIdeationCandidate: IdeationCandidate | null = null;
+    let generatedAssetPaths: string[] = [];
 
-    const s2FormFactor = resolveFrameworkPlan({ requirement: project.requirement, targetType: profile.targetType, preferences: project.stackPreferences ?? null }).terminalFormFactor;
+    if (surgicalPatch && fs.existsSync(protoAbs)) {
+      const curHtml = fs.readFileSync(protoAbs, 'utf8');
+      const regionCtx = extractRegionPatchContext(curHtml, surgicalPatch.selector, surgicalPatch.instruction);
+      snapBest(0);
+      host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `🎯 执行局部区域精准微调（${surgicalPatch.selector}），锁定其余已确认区块…\n`, ws);
+      host.recordAudit(run, 'design_surgical_patch_started', stageId, 'creative-director', `针对区域 ${surgicalPatch.selector} 执行局部微调：${surgicalPatch.instruction.slice(0, 120)}`, { selector: surgicalPatch.selector });
+      creativeFiles.push(...(await host.invokeRunner(project, run, {
+        ...baseCtx,
+        role: 'creative-director',
+        tastePromptBlock,
+        visualCritique: regionCtx.promptDirective,
+      })).filesWritten);
+      ranUnverified = true;
+    } else {
+      if (selectVariantMatch) {
+        const picked = selectDesignVariant(ws, selectVariantMatch);
+        if (picked) {
+          activeIdeationCandidate = picked.candidate;
+          host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `✓ 已选定概念方案 ${picked.label}（${picked.title}），正在扩写并精修全站原型…\n`, ws);
+          host.recordAudit(run, 'design_variant_selected', stageId, 'human-reviewer', `已选定概念方向「${picked.title}」（p=${picked.typicalityProb.toFixed(2)}）进入全站精修`, { variantId: picked.id, title: picked.title });
+        } else {
+          const prevSession = loadIdeationSession(ws);
+          activeIdeationCandidate = prevSession?.candidates.find((c) => c.id === selectVariantMatch) ?? null;
+        }
+      }
+
+      if (!activeIdeationCandidate) {
+        const wantCount = (activeCreativity >= 70 || wantsExploreVariants) ? 3 : 1;
+        const recentFingerprints = collectRecentDesignFingerprints(ws);
+        const runnersMaybe = host.runners as {
+          getTextCompleter?: (id: string) => ((sys: string, user: string, sig?: AbortSignal, opts?: { json?: boolean; cwd?: string }) => Promise<string>) | null;
+          getApiRunner?: (id: string) => { info: { available: boolean }; completeJson: (sys: string, user: string, sig?: AbortSignal) => Promise<string> } | null;
+        };
+        const textCompleter = typeof runnersMaybe.getTextCompleter === 'function' ? runnersMaybe.getTextCompleter(project.runnerId) : null;
+        const apiRunner = !textCompleter && typeof runnersMaybe.getApiRunner === 'function' ? runnersMaybe.getApiRunner(project.runnerId) : null;
+        const completeJsonFn = textCompleter
+          ? (sys: string, user: string, sig?: AbortSignal) => textCompleter(sys, user, sig, { json: true, cwd: ws })
+          : apiRunner?.info.available
+            ? (sys: string, user: string, sig?: AbortSignal) => apiRunner.completeJson(sys, user, sig)
+            : null;
+        const useLiveLlmIdeation = Boolean(completeJsonFn && process.env.VITEST !== 'true');
+        const ideationT0 = Date.now();
+        const ideationOut = await runVerbalizedIdeationPrepass({
+          projectName: project.name,
+          requirement: project.requirement,
+          workspacePath: ws,
+          formFactor: s2FormFactor,
+          isMobile: isMobileS2,
+          creativity: activeCreativity,
+          recentFingerprints,
+          tastePromptBlock,
+          inspirationAnchorBlock,
+          count: wantCount,
+          callJsonLlm: useLiveLlmIdeation
+            ? (prompt) => completeJsonFn!(
+                'You are an award-winning Creative Director performing Verbalized Sampling (arXiv:2510.01171). Output ONLY valid JSON with 5 genuinely distinct, domain-credible high-craft visual concepts (never off-domain gimmicks or template labels).',
+                prompt,
+                signal
+              )
+            : undefined,
+        });
+        const ideationElapsedMs = Date.now() - ideationT0;
+        const runnerInfo = typeof host.runners.listInfo === 'function' ? host.runners.listInfo().find((r) => r.id === project.runnerId) : undefined;
+        const isSlowReasoningEndpoint =
+          ideationElapsedMs >= 45_000 ||
+          /volces\.com/i.test(runnerInfo?.activeBaseUrl ?? '') ||
+          /(?:ark-code|deepseek-r1|qwq|\bo1\b|\bo3\b)/i.test(runnerInfo?.activeModel ?? '');
+        activeIdeationCandidate = ideationOut.primaryCandidate;
+        creativeFiles.push('.pipeline/design-ideation.json');
+        host.recordAudit(run, 'design_ideation_sampled', stageId, 'ideation-sampler', `已完成 Verbalized Sampling 构思采样（${ideationOut.session.source} · 创意度 ${activeCreativity}/100 · 主方向：${activeIdeationCandidate.title} p=${activeIdeationCandidate.typicalityProb.toFixed(2)}）`, {
+          source: ideationOut.session.source,
+          creativity: activeCreativity,
+          count: ideationOut.selectedCandidates.length,
+          primaryTitle: activeIdeationCandidate.title,
+          typicalityProb: activeIdeationCandidate.typicalityProb,
+        });
+
+        if (ideationOut.selectedCandidates.length >= 2) {
+          const useBespokeVariants = Boolean(textCompleter && process.env.VITEST !== 'true' && activeCreativity >= 70 && !isSlowReasoningEndpoint);
+          if (isSlowReasoningEndpoint && activeCreativity >= 70) {
+            host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `ⓘ 当前模型推理较慢（构思耗时 ${Math.round(ideationElapsedMs / 1000)}s），已自动切换为快速概念选优以节省等待时间…\n`, ws);
+          } else {
+            host.appendLiveLog(
+              run,
+              stageId,
+              'verifier:s2',
+              'stdout',
+              useBespokeVariants
+                ? `🎨 正在并行生成 ${ideationOut.selectedCandidates.length} 套差异化设计方案并执行浏览器实测选优…\n`
+                : `🎨 正在基于 ${ideationOut.selectedCandidates.length} 个正交构思方向生成概念板并挑选初始方向…\n`,
+              ws
+            );
+          }
+          const manifest = await generateDesignConceptVariants({
+            workspacePath: ws,
+            projectName: project.name,
+            requirement: project.requirement,
+            formFactor: s2FormFactor,
+            creativity: activeCreativity,
+            candidates: ideationOut.selectedCandidates,
+            autoSelectBest: true,
+            signal,
+            perVariantTimeoutMs: 75_000,
+            generateVariantHtml: useBespokeVariants
+              ? async (cand, _idx, varSignal) => {
+                  try {
+                    return await textCompleter!(
+                      'You are a Principal Design Engineer. Output ONLY raw self-contained <!doctype html>...</html> (160-240 lines). Zero markdown fences, zero external CDN, zero innerHTML.',
+                      buildBespokeVariantPrompt(cand, project.name, project.requirement, s2FormFactor, activeCreativity),
+                      varSignal ?? signal,
+                      { json: false, cwd: ws }
+                    );
+                  } catch {
+                    return null;
+                  }
+                }
+              : undefined,
+          });
+          const winner = manifest.variants.find((v) => v.selected);
+          if (winner) {
+            activeIdeationCandidate = winner.candidate;
+            const winnerLog = winner.source === 'concept-fallback'
+              ? `🏆 已选定初始视觉方向：${winner.label}「${winner.title}」（配色与对比度 ${winner.tasteScore} · 方向差异度 ${winner.noveltyScore} · 概念初选，成稿后将做完整实测体检）\n`
+              : `🏆 方案实测优胜：${winner.label}「${winner.title}」（综合 ${winner.compositeScore} · 视觉规范 ${winner.tasteScore} · 结构差异 ${winner.noveltyScore}）\n`;
+            host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', winnerLog, ws);
+          }
+          creativeFiles.push('.pipeline/design-variants/manifest.json');
+          host.recordAudit(run, 'design_variants_generated', stageId, 'variant-explorer', `已生成 ${manifest.variants.length} 套差异化概念原型并完成 Taste×Novelty 赛马选优（优胜：${winner?.title ?? activeIdeationCandidate.title}）`, {
+            variantIds: manifest.variants.map((v) => v.id),
+            titles: manifest.variants.map((v) => v.title),
+            activeVariantId: manifest.activeVariantId,
+          });
+        }
+      }
+
+      if (hasDbKv && shouldGenerateBespokeImages(project.requirement, s2FormFactor)) {
+        const assetRes = await generateLocalDesignAssets({
+          db: host.db,
+          workspacePath: ws,
+          projectName: project.name,
+          requirement: project.requirement,
+          candidate: activeIdeationCandidate,
+          maxImages: 1,
+        });
+        if (assetRes.generated.length > 0) {
+          generatedAssetPaths = assetRes.generated;
+          creativeFiles.push(...assetRes.generated);
+          host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `🖼 已生成并本地落盘 ${assetRes.generated.length} 张色调对齐主视觉资产（离线零外链）\n`, ws);
+          host.recordAudit(run, 'design_assets_generated', stageId, 'visual-asset-generator', `已生成 ${assetRes.generated.length} 张与 OKLCH 色板对齐的本地视觉资产`, { assets: assetRes.generated });
+        }
+      }
+
+      const creativeCtx = {
+        ...baseCtx,
+        role: 'creative-director' as const,
+        ideationCandidate: activeIdeationCandidate,
+        tastePromptBlock,
+        inspirationAnchorBlock,
+        generatedAssetPaths,
+      };
+      creativeFiles.push(...(await host.invokeRunner(project, run, creativeCtx)).filesWritten);
+      if (fs.existsSync(path.join(ws, '.pipeline/design-brief.json')) && !creativeFiles.includes('.pipeline/design-brief.json')) {
+        creativeFiles.push('.pipeline/design-brief.json');
+      }
+      snapBest(0);
+    }
+
+    const polishCtx = {
+      ...baseCtx,
+      role: 'creative-director' as const,
+      ideationCandidate: activeIdeationCandidate,
+      tastePromptBlock,
+      inspirationAnchorBlock,
+      generatedAssetPaths,
+    };
     for (let pass = 1; pass <= 2; pass++) {
       host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `${pass === 1 ? '▶ 任务目标：S2 设计原型无头浏览器实测与交互体检\n' : ''}🖥 正在启动${s2FormFactor === 'miniprogram' ? '小程序虚拟真机' : s2FormFactor === 'web' || s2FormFactor === 'desktop' ? '无头浏览器' : '移动端虚拟真机'}渲染设计原型（第 ${pass} 轮）…\n`, ws);
-      const critique = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor });
+      const critique = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor, designCreativity: activeCreativity });
       if (!critique) break;
       ranUnverified = false;
       snapBest(critique.aestheticScore);
       const detCount = critique.deterministicViolations?.length ?? 0;
       const shouldPolish = critique.needsPolish && Boolean(critique.actionableFeedback) && !signal.aborted && (pass === 1 || detCount > 0);
-      host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `✓ 第 ${pass} 轮原型实测评分 ${critique.aestheticScore}/100${shouldPolish ? ' — 发现可打磨视觉细节，触发精准微调…' : ' — 布局、对比度与交互全部达标'}\n`, ws);
+      const critiqueLog = critique.scoringMode === 'vlm'
+        ? `✓ 第 ${pass} 轮视觉评审 ${critique.aestheticScore}/100${shouldPolish ? ' — 发现可打磨视觉细节，正在精准微调…' : ' — 视觉、布局与交互全部达标'}\n`
+        : `✓ 第 ${pass} 轮原型基础体检 ${critique.aestheticScore}/100（布局 / 对比度 / 交互项实测）${shouldPolish ? ' — 发现待修细节，正在自动微调…' : ' — 基础工程项全部通过'}\n`;
+      host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', critiqueLog, ws);
       host.recordAudit(run, 'design_prototype_visual_critique', stageId, 'creative-director-vlm', `S2 原型无头渲染与交互实测（第 ${pass} 轮）评分 ${critique.aestheticScore}/100${shouldPolish ? '（触发自动修复打磨）' : '（布局与交互达标）'}：${critique.critiqueSummary}`, { round: pass, aestheticScore: critique.aestheticScore, needsPolish: critique.needsPolish, deterministicViolations: detCount, verifiedInteractions: critique.verifiedInteractions ?? 0 });
       if (!shouldPolish) break;
       const patchHint = '\nIMPORTANT: Output ONLY minimal standalone Aider SEARCH/REPLACE patch blocks on `.pipeline/design-prototype.html` (and `.pipeline/design-tokens.css` only if needed) to fix these specific issues instead of re-emitting the entire HTML file.';
-      creativeFiles.push(...(await host.invokeRunner(project, run, { ...baseCtx, role: 'creative-director', visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}${patchHint}` })).filesWritten);
+      creativeFiles.push(...(await host.invokeRunner(project, run, { ...polishCtx, visualCritique: `${critique.critiqueSummary}\n${critique.actionableFeedback}${patchHint}` })).filesWritten);
       ranUnverified = true;
     }
 
@@ -215,7 +418,7 @@ export async function runS2ArchDesign(
           host.recordAudit(run, 'design_prototype_rollback', stageId, 'design-system', `最终打磨轮次产出了截断或语法异常的 HTML，已自动回滚至先前通过校验的最佳版本（评分 ${bestScore}/100）`, { reason: finalIntegrity.violations.slice(0, 3) });
         }
       } else if (ranUnverified && !signal.aborted) {
-        const fc = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor });
+        const fc = await captureAndCritiqueDesignPrototype(ws, project.requirement, { terminalFormFactor: s2FormFactor, designCreativity: activeCreativity });
         if (fc && fc.aestheticScore < bestScore && (fc.deterministicViolations?.length ?? 0) > 0) {
           fs.writeFileSync(protoAbs, bestHtml, 'utf8');
           host.appendLiveLog(run, stageId, 'verifier:s2', 'stdout', `↺ 打磨轮次出现退化（${fc.aestheticScore} < ${bestScore}），已自动保留先前最佳设计稿\n`, ws);
@@ -258,6 +461,37 @@ export async function runS2ArchDesign(
     hasPrototype: Boolean(designOut.spec.prototypeFile), healedSlopPrototype: Boolean(designOut.healedSlopPrototype), referenceCount: designOut.spec.references.length,
   });
   return { summary: `${res.summary}；${designOut.spec.summary}`, artifacts: [...new Set([...preFiles, ...creativeFiles, ...designOut.filesWritten, ...res.filesWritten])] };
+}
+
+export function checkVacuousTestAssertions(workspacePath: string, testFiles: readonly string[]): string[] {
+  const issues: string[] = [];
+  for (const rel of testFiles) {
+    if (!/\.(?:test|spec)\.(?:m?js|cjs|ts|tsx)$/i.test(rel)) continue;
+    const abs = path.join(workspacePath, rel);
+    if (!fs.existsSync(abs)) continue;
+    let src = '';
+    try { src = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    const cleaned = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+    const hasRealAssert = /\b(?:assert\s*[.(]|expect\s*\(|should\.|strictEqual|deepStrictEqual|deepEqual|notEqual|throws|rejects|matches)\b/.test(cleaned);
+    if (!hasRealAssert) {
+      issues.push(`[VACUOUS_TEST_ERROR] ${rel}: 验收测试缺少有效断言（assert.* / expect(...)），属于空断言水测试`);
+      continue;
+    }
+    const assertCalls = [...cleaned.matchAll(/\b(?:assert\.(?:ok|strictEqual|equal)\s*\(\s*true\s*(?:,\s*[^)]*)?\)|expect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)|expect\s*\(\s*1\s*\)\s*\.toBe\s*\(\s*1\s*\))/g)];
+    const allAssertCount = (cleaned.match(/\b(?:assert\s*\.\s*\w+\s*\(|assert\s*\(|expect\s*\()/g) ?? []).length;
+    if (assertCalls.length > 0 && assertCalls.length >= allAssertCount) {
+      issues.push(`[VACUOUS_TEST_ERROR] ${rel}: 验收测试全部为永真断言（如 assert.ok(true) / expect(true).toBe(true)），必须改写为绑定需求 AC 的真实失败红灯断言`);
+    }
+  }
+  return issues;
+}
+
+function hasNoBusinessImplementationYet(workspacePath: string): boolean {
+  const candidates = ['src/server.mjs', 'src/server.js', 'src/server.ts', 'src/index.ts', 'src/index.mjs', 'src/app.ts', 'src/main.ts', 'public/app.js'];
+  return !candidates.some((rel) => {
+    const abs = path.join(workspacePath, rel);
+    return fs.existsSync(abs) && fs.statSync(abs).size >= 240;
+  });
 }
 
 export async function runS3TasksAndTests(
@@ -356,6 +590,7 @@ export async function runS3TasksAndTests(
     errs.push(...inspectReadonlyKitTestDeadlocks(ws, existingForSec));
     errs.push(...inspectSelfContradictoryTestDeadlocks(ws, existingForSec));
     errs.push(...inspectPreLockTestContracts(ws, existingForSec));
+    errs.push(...checkVacuousTestAssertions(ws, existingForSec));
     return errs;
   };
 
@@ -400,6 +635,33 @@ export async function runS3TasksAndTests(
       host.recordAudit(run, 'test_lock_pruned_missing_refs', stageId, 'qa-engineer', `已自动清理 03-tasks.json 中不存在的测试引用（${stillMissing.join(', ')}），并锁定磁盘实际存在的 ${lockedFiles.length} 个验收文件`, { pruned: stillMissing, lockedFiles });
     } else {
       host.assertRequiredFiles(ws, stillMissing, { runnerId: project.runnerId, rawOutput: res.rawOutput });
+    }
+  }
+
+  // S3 TDD Red-Light effectiveness probe: on greenfield iteration 1, verify newly authored tests don't vacuously pass with zero production code
+  const s3Baseline = loadBrownfieldBaseline(ws);
+  const s3TestCmd = profile.commands.test;
+  const hasJsTests = lockedFiles.some((f) => /\.(?:test|spec)\.(?:m?js|cjs|ts)$/i.test(f));
+  if (
+    !s3Baseline?.isBrownfield &&
+    run.iterationNo === 1 &&
+    isNonBuiltin &&
+    !signal.aborted &&
+    preLockErrors.length === 0 &&
+    Boolean(s3TestCmd) &&
+    hasJsTests &&
+    hasNoBusinessImplementationYet(ws)
+  ) {
+    const probe = await host.runProfileCommand(project, run, stageId, 'red-light-probe', s3TestCmd!, signal);
+    if (probe.ok) {
+      host.appendLiveLog(run, stageId, 'system:pipeline', 'stderr', '⚠ S3 红灯基准检测异常：尚未编写 S4 业务代码但验收测试已全绿，疑似空断言/永真测试，触发 1 轮重写…\n', ws);
+      host.recordAudit(run, 's3_tdd_redlight_heal', stageId, 'qa-engineer', 'S3 锁定前红灯探针检测到测试在零业务实现下已全绿，自动触发 1 轮重写为真实契约红灯断言', { testFiles: lockedFiles });
+      res.filesWritten.push(...(await host.invokeRunner(project, run, {
+        ...baseCtx,
+        humanFeedback: 'TDD RED-LIGHT GATE FAILED: Your newly generated acceptance tests PASSED before any S4 production business code exists. Replace vacuous/mocked-out assertions with real failing RED contract assertions tied to `.pipeline/01-prd.md` AC items.',
+      })).filesWritten);
+      lockedFiles = resolveLockCandidates().filter((rel) => fs.existsSync(path.join(ws, rel)));
+      preLockErrors = collectPreLockErrors(lockedFiles);
     }
   }
 
@@ -784,6 +1046,44 @@ export async function runS5StageVerify(
   return { summary: `${res.summary} (质量 ${scorecard?.overallScore ?? 0}/100 · 审查 ${codeReview?.approved ? '通过' : '拦截'} · 四维验证 ${verification?.overallScore ?? 0}/100)`, artifacts: [...res.filesWritten, qualRel, revRel, verifyRel] };
 }
 
+export function appendReleaseChangelog(
+  ws: string,
+  params: {
+    projectName: string;
+    iterationNo: number;
+    releaseTag: string;
+    changeRequest?: string | null;
+    prevTag?: string | null;
+    qualityScore?: number | null;
+    acCoveragePercent?: number | null;
+    verificationScore?: number | null;
+  }
+): string {
+  const filePath = path.join(ws, 'CHANGELOG.md');
+  const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  if (existing.includes(`\`${params.releaseTag}\``)) return filePath;
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const summary = params.changeRequest?.trim() || 'Initial production-verified release';
+  const metrics: string[] = [];
+  if (typeof params.qualityScore === 'number') metrics.push(`质量评分 ${params.qualityScore}/100`);
+  if (typeof params.acCoveragePercent === 'number') metrics.push(`AC 覆盖 ${params.acCoveragePercent}%`);
+  if (typeof params.verificationScore === 'number') metrics.push(`运行时验证 ${params.verificationScore}/100`);
+  const entry = [
+    `## v1.${params.iterationNo}.0 (\`${params.releaseTag}\`) — ${dateStr}`,
+    '',
+    `- **变更摘要**: ${summary.replace(/\r?\n/g, ' ').slice(0, 240)}`,
+    ...(metrics.length ? [`- **质量证据**: ${metrics.join(' · ')}`] : []),
+    ...(params.prevTag ? [`- **秒级回滚命令**: \`git checkout ${params.prevTag}\``] : []),
+    '',
+  ].join('\n');
+  const header = `# Changelog — ${params.projectName}\n\n`;
+  const body = existing.startsWith('# Changelog')
+    ? existing.replace(/^# Changelog[^\n]*\n+/, '')
+    : existing.trimStart();
+  fs.writeFileSync(filePath, `${header}${entry}\n${body}`, 'utf8');
+  return filePath;
+}
+
 export async function runS6DeployVerify(
   host: OrchestratorHost,
   project: ProjectRecord,
@@ -823,6 +1123,18 @@ export async function runS6DeployVerify(
 
   const res = await host.invokeRunner(liveProject, run, { role: 'release-verifier', stageId, projectName: liveProject.name, slug: liveProject.slug, requirement: liveProject.requirement, profile, workspacePath: ws, humanFeedback, signal });
   const tagName = `release/v${run.iterationNo}-${run.id.slice(0, 6)}`;
+  const qRep = readJsonFileSafe<QualityScorecard>(ws, '.pipeline/quality-report.json');
+  const vRep = readJsonFileSafe<RuntimeVerificationReport>(ws, '.pipeline/verification-report.json');
+  appendReleaseChangelog(ws, {
+    projectName: liveProject.name,
+    iterationNo: run.iterationNo,
+    releaseTag: tagName,
+    changeRequest: run.changeRequest,
+    prevTag: prevTags[0] ?? null,
+    qualityScore: qRep?.overallScore ?? null,
+    acCoveragePercent: qRep?.acCoveragePercent ?? null,
+    verificationScore: vRep?.overallScore ?? null,
+  });
   await host.flushRunLogWrites(run.id);
   await commitAllAsync(ws, `release(pipeline): v${run.iterationNo} production verified`);
   await createReleaseTagAsync(ws, tagName);

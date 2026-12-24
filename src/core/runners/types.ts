@@ -21,7 +21,14 @@ export interface AgentTaskContext {
   iterationNo: number;
   profile: StackProfile;
   stackPreferences?: StackPreferences | null;
+  designCreativity?: number;
+  ideationCandidate?: import('../design/ideation-sampler.js').IdeationCandidate | null;
+  tastePromptBlock?: string | null;
+  inspirationAnchorBlock?: string | null;
+  generatedAssetPaths?: string[];
   workspacePath: string;
+  runnerOverrideId?: string | null;
+  modelOverride?: string | null;
   humanFeedback?: string | null;
   visualCritique?: string | null;
   slice?: TaskSlice;

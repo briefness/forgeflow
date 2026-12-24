@@ -6,8 +6,37 @@ import { performance } from 'node:perf_hooks';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
 import { buildProductionLockAuditJs, loadPrototypeDomLock, WAIT_FOR_ASYNC_UI_SETTLE_JS } from './qa/prototype-dom-lock.js';
+import { isExplicitDemoWorkspace, isStaticNoBackendWorkspace } from './quality-gate.js';
 import type { VerificationCheckItem } from './runtime-verifier.js';
 import { buildSafeSubprocessEnv } from './security.js';
+
+export function detectApiRequestStorm(
+  events: ReadonlyArray<{ method: string; path: string; ts: number }>,
+  windowMs = 2000,
+  threshold = 8
+): string[] {
+  const byKey = new Map<string, number[]>();
+  for (const ev of events) {
+    if (!ev.path.startsWith('/api/') || ev.path === '/api/health' || ev.path === '/api/events') continue;
+    const key = `${ev.method.toUpperCase()} ${ev.path}`;
+    let list = byKey.get(key);
+    if (!list) { list = []; byKey.set(key, list); }
+    list.push(ev.ts);
+  }
+  const storms: string[] = [];
+  for (const [key, times] of byKey.entries()) {
+    times.sort((a, b) => a - b);
+    let left = 0;
+    for (let right = 0; right < times.length; right++) {
+      while (times[right]! - times[left]! > windowMs) left++;
+      if (right - left + 1 >= threshold) {
+        storms.push(`${key} (${right - left + 1}x/${windowMs}ms)`);
+        break;
+      }
+    }
+  }
+  return storms;
+}
 
 export interface BrowserToolchainStatus {
   available: boolean;
@@ -481,7 +510,9 @@ export async function runRealWebBrowserChecks(
       const pageExceptions: string[] = [];
       const failedSubresources: string[] = [];
       const uncompressedLargeAssets: string[] = [];
+      const apiRequestEvents: { method: string; path: string; ts: number }[] = [];
       let offlinePhase = false;
+      let stormTrackingPaused = false;
 
       await page.addInitScript(`(() => {
         const v = (window.__ffVitals = { lcpMs: 0, cls: 0, tbtMs: 0, longTaskCount: 0 });
@@ -509,8 +540,36 @@ export async function runRealWebBrowserChecks(
         } catch {}
       })();`);
 
+      const isStaticOrDemo = isStaticNoBackendWorkspace(workspacePath) || isExplicitDemoWorkspace(workspacePath);
+      const hasBackendDbArtifact = (() => {
+        if (fs.existsSync(path.join(workspacePath, '.pipeline/stack.json'))) return true;
+        for (const d of ['migrations', 'backend/migrations']) {
+          const abs = path.join(workspacePath, d);
+          if (fs.existsSync(abs)) {
+            try { if (fs.readdirSync(abs).some((f) => f.endsWith('.sql'))) return true; } catch { /* ignore */ }
+          }
+        }
+        return false;
+      })();
+      let formMutationCount = 0;
+      const isFullstackRealApp = !options?.isBrownfield && !isStaticOrDemo && hasBackendDbArtifact;
+
       page.on('console', (msg) => { if (!offlinePhase && msg.type() === 'error' && msg.args().length > 0) consoleErrors.push(msg.text()); });
       page.on('pageerror', (err) => { if (!offlinePhase) pageExceptions.push(err.message || String(err)); });
+      page.on('request', (req) => {
+        if (offlinePhase || stormTrackingPaused) return;
+        const url = req.url();
+        if (!url.startsWith(baseUrl)) return;
+        try {
+          const pathname = new URL(url).pathname;
+          if (pathname.startsWith('/api/') && pathname !== '/api/health' && pathname !== '/api/events') {
+            apiRequestEvents.push({ method: req.method(), path: pathname, ts: Date.now() });
+            if (req.method() === 'POST' || req.method() === 'PUT' || req.method() === 'PATCH') {
+              formMutationCount++;
+            }
+          }
+        } catch { /* ignore malformed URL */ }
+      });
       page.on('response', (res) => {
         if (offlinePhase) return;
         const url = res.url(), status = res.status(), type = res.request().resourceType();
@@ -570,7 +629,15 @@ export async function runRealWebBrowserChecks(
       });
 
       const marker = 'RealChromeCDP-Verified-Item';
-      let interactive = { mode: 'form' as 'form' | 'interactive-spa', submitted: false, renderedInDom: false };
+      let interactive: {
+        mode: 'form' | 'interactive-spa';
+        submitted: boolean;
+        renderedInDom: boolean;
+        submittedValue?: string;
+        inputType?: string;
+        appearedInBody?: boolean;
+        isSearchLike?: boolean;
+      } = { mode: 'form', submitted: false, renderedInDom: false };
       try {
         interactive = await page.evaluate(`(async (m) => {
           const vis = (el) => {
@@ -587,6 +654,9 @@ export async function runRealWebBrowserChecks(
             return { mode: 'interactive-spa', submitted: ok, renderedInDom: ok };
           }
           const t = (input.getAttribute('type') || 'text').toLowerCase();
+          const btnTxt = (btn.textContent || '').trim();
+          const inpHint = ((input.getAttribute('placeholder') || '') + ' ' + (input.getAttribute('aria-label') || '')).trim();
+          const isSearchLike = t === 'search' || /^(?:搜|搜索|查找|筛选|查询|search|find|filter)$/i.test(btnTxt) || /搜|search|filter/i.test(inpHint);
           const val = t === 'email' ? 'verify-cdp@example.com' : t === 'number' ? '128' : t === 'url' ? 'https://example.com' : m;
           const live = () => Array.from(document.querySelectorAll('[role="status"],[role="alert"],[aria-live],.toast')).map((n) => n.textContent?.trim() || '').join('|');
           const live0 = live(), len0 = (document.querySelector('main') || document.body)?.innerText?.length || 0;
@@ -595,13 +665,14 @@ export async function runRealWebBrowserChecks(
           const end = Date.now() + 5000;
           while (Date.now() < end) {
             const body = document.body.innerText || '', liveNow = live(), lenNow = (document.querySelector('main') || document.body)?.innerText?.length || 0;
-            if (body.includes(val) || (liveNow && liveNow !== live0) || (t === 'search' && lenNow !== len0)) {
-              return { mode: 'form', submitted: true, renderedInDom: true };
+            const appearedInBody = body.includes(val);
+            if (appearedInBody || (liveNow && liveNow !== live0) || (isSearchLike && lenNow !== len0)) {
+              return { mode: 'form', submitted: true, renderedInDom: true, submittedValue: val, inputType: t, appearedInBody, isSearchLike };
             }
             await new Promise((r) => setTimeout(r, 60));
           }
-          return { mode: 'form', submitted: true, renderedInDom: false };
-        })(${JSON.stringify(marker)})`) as { mode: 'form' | 'interactive-spa'; submitted: boolean; renderedInDom: boolean };
+          return { mode: 'form', submitted: true, renderedInDom: false, submittedValue: val, inputType: t, appearedInBody: false, isSearchLike };
+        })(${JSON.stringify(marker)})`) as typeof interactive;
       } catch { /* non-SPA form reload */ }
 
       const pipeDir = path.join(workspacePath, '.pipeline');
@@ -622,6 +693,151 @@ export async function runRealWebBrowserChecks(
             ? '真实 Chrome CDP 填表提交并验证 DOM 渲染成功，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图'
             : '真实 Chrome CDP 交互式单页/展示控件响应校验通过，零 console.error / 未捕获异常，390px 移动视口零横向溢出，已归档桌面+移动双端 PNG 截图'
           : `真浏览器验收异常：mode=${interactive.mode}, submitted=${interactive.submitted}, rendered=${interactive.renderedInDom}, consoleErrors=${consoleErrors.length}(${consoleErrors.join('; ')}), exceptions=${pageExceptions.length}(${pageExceptions.join('; ')}), mobileOverflow=${mobileOverflow}`,
+      });
+
+      if (
+        (isFullstackRealApp || (!options?.isBrownfield && !isStaticOrDemo && formMutationCount > 0)) &&
+        interactive.mode === 'form' &&
+        interactive.submitted &&
+        interactive.renderedInDom &&
+        interactive.appearedInBody &&
+        interactive.submittedValue &&
+        !interactive.isSearchLike
+      ) {
+        const tReload = performance.now();
+        let persistedAfterReload = false;
+        try {
+          await page.setViewportSize({ width: 1280, height: 800 });
+          await page.reload({ waitUntil: 'load', timeout: 15_000 });
+          await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
+          const bodyAfter = await page.evaluate('document.body.innerText || ""') as string;
+          persistedAfterReload = bodyAfter.includes(interactive.submittedValue);
+        } catch { persistedAfterReload = false; }
+        checks.push({
+          dimension: 'ui_contract', id: 'WEB_RELOAD_STATE_PERSISTENCE', title: '表单提交后刷新页面持久化验证（反前端内存假数组）',
+          passed: persistedAfterReload, durationMs: Number((performance.now() - tReload).toFixed(2)),
+          detail: persistedAfterReload
+            ? `刷新页面后已提交数据「${interactive.submittedValue}」仍完整展示，确认已真实持久化至后端存储`
+            : `提交的数据「${interactive.submittedValue}」在刷新页面后消失，疑似前端内存假数组未持久化至后端数据库`,
+        });
+      }
+
+      const tStorm = performance.now();
+      const storms = detectApiRequestStorm(apiRequestEvents);
+      checks.push({
+        dimension: 'performance_baseline', id: 'WEB_API_REQUEST_STORM_GUARD', title: '前端死循环重渲染 / 重复 API 请求风暴动态监控',
+        passed: storms.length === 0, durationMs: Number((performance.now() - tStorm).toFixed(2)),
+        detail: storms.length === 0
+          ? `共监控 ${apiRequestEvents.length} 次 /api/* 请求，无重复请求风暴（阈值 ≥8 次/2s）`
+          : `检测到重复 API 请求风暴（疑似 useEffect 死循环或缺失防抖）：${storms.slice(0, 4).join(', ')}`,
+      });
+
+      const tBoundary = performance.now();
+      const boundaryErrors: string[] = [];
+      const boundarySteps: string[] = [];
+      const excBeforeBoundary = pageExceptions.length;
+      const boundary5xx: string[] = [];
+      const doubleSubmitCreated: string[] = [];
+      const inFlightDoubleSubmit = new Set<object>();
+      let maxConcurrentDoubleSubmit = 0;
+      stormTrackingPaused = true;
+      const onBoundaryReq = (req: { method: () => string; url: () => string; postData: () => string | null }) => {
+        if (isFullstackRealApp && !offlinePhase && req.url().startsWith(baseUrl) && req.url().includes('/api/') && req.method() === 'POST') {
+          if ((req.postData() ?? '').includes('DoubleClick-Guard-Check')) {
+            inFlightDoubleSubmit.add(req);
+            if (inFlightDoubleSubmit.size > maxConcurrentDoubleSubmit) maxConcurrentDoubleSubmit = inFlightDoubleSubmit.size;
+          }
+        }
+      };
+      const onBoundaryResp = (res: { url: () => string; status: () => number; request: () => { method: () => string; postData: () => string | null } }) => {
+        const req = res.request();
+        inFlightDoubleSubmit.delete(req);
+        if (!offlinePhase && res.url().startsWith(baseUrl) && res.status() >= 500) {
+          boundary5xx.push(`${res.status()} ${res.url().slice(baseUrl.length) || '/'}`);
+        }
+        if (isFullstackRealApp && !offlinePhase && res.url().startsWith(baseUrl) && res.url().includes('/api/')) {
+          if (req.method() === 'POST' && res.status() === 201) {
+            const pd = req.postData() ?? '';
+            if (pd.includes('DoubleClick-Guard-Check')) doubleSubmitCreated.push(`${res.status()} ${res.url().slice(baseUrl.length)}`);
+          }
+        }
+      };
+      page.on('request', onBoundaryReq);
+      page.on('response', onBoundaryResp);
+      try {
+        await page.setViewportSize({ width: 1280, height: 800 });
+        const probeRes = await page.evaluate(`(async (checkDoubleSubmit) => {
+          const steps = [];
+          const vis = (el) => { if (!el || el.hidden || el.closest('[hidden]')) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; };
+          const form = Array.from(document.querySelectorAll('form')).find(vis);
+          if (form) {
+            const reqInp = form.querySelector('input[required]:not([type="hidden"]):not([type="checkbox"])');
+            const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])');
+            if (reqInp && submitBtn) {
+              const prev = reqInp.value; reqInp.value = ''; reqInp.dispatchEvent(new Event('input', { bubbles: true }));
+              submitBtn.click(); await new Promise((r) => setTimeout(r, 90));
+              reqInp.value = prev; reqInp.dispatchEvent(new Event('input', { bubbles: true }));
+              steps.push('empty-submit');
+            }
+          }
+          const txtInp = Array.from(document.querySelectorAll('input[type="text"], input[type="search"], textarea')).find(vis);
+          let longOverflow = false;
+          if (txtInp) {
+            const prev = txtInp.value;
+            txtInp.value = 'A'.repeat(2000);
+            txtInp.dispatchEvent(new Event('input', { bubbles: true }));
+            txtInp.dispatchEvent(new Event('change', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 70));
+            longOverflow = document.documentElement.scrollWidth > window.innerWidth + 12;
+            txtInp.value = prev;
+            txtInp.dispatchEvent(new Event('input', { bubbles: true }));
+            txtInp.dispatchEvent(new Event('change', { bubbles: true }));
+            steps.push('2000-char-input');
+          }
+          const safeBtn = Array.from(document.querySelectorAll('[role="tab"], main button:not([disabled])')).find((b) => vis(b) && !/删除|移除|清空|注销|重置|退出|delete|remove|clear|reset|logout/i.test(b.textContent || ''));
+          if (safeBtn) {
+            safeBtn.click(); await new Promise((r) => setTimeout(r, 35)); safeBtn.click();
+            await new Promise((r) => setTimeout(r, 90));
+            steps.push('rapid-double-click');
+          }
+          if (checkDoubleSubmit && form) {
+            const dsInp = Array.from(form.querySelectorAll('input[type="text"], input:not([type]), textarea')).find(vis);
+            const dsBtn = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type="button"])')).find((b) => vis(b) && !b.disabled);
+            const dsType = dsInp ? (dsInp.getAttribute('type') || 'text').toLowerCase() : '';
+            if (dsInp && dsBtn && dsType !== 'search') {
+              dsInp.value = 'DoubleClick-Guard-Check';
+              dsInp.dispatchEvent(new Event('input', { bubbles: true }));
+              dsInp.dispatchEvent(new Event('change', { bubbles: true }));
+              dsBtn.click();
+              await new Promise((r) => setTimeout(r, 15));
+              if (!dsBtn.disabled) dsBtn.click();
+              await new Promise((r) => setTimeout(r, 250));
+              steps.push('double-submit-guard');
+            }
+          }
+          return { steps, longOverflow };
+        })(${JSON.stringify(isFullstackRealApp)})`) as { steps: string[]; longOverflow: boolean };
+        boundarySteps.push(...(probeRes.steps || []));
+        if (probeRes.longOverflow) boundaryErrors.push('注入 2000 字超长输入后桌面视口发生横向溢出');
+        if (doubleSubmitCreated.length >= 2) boundaryErrors.push('表单提交按钮快速连点 2 次均返回 201 重复创建（缺少按钮禁用防抖锁或服务端幂等防重）');
+        else if (maxConcurrentDoubleSubmit >= 2) boundaryErrors.push('表单提交按钮快速连点触发 2 个并发在途 POST 请求（提交期间未禁用按钮）');
+      } catch (err) {
+        boundaryErrors.push(`黑盒边界探针执行异常: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        page.off('request', onBoundaryReq);
+        page.off('response', onBoundaryResp);
+        stormTrackingPaused = false;
+      }
+      const newBoundaryExc = pageExceptions.slice(excBeforeBoundary);
+      if (newBoundaryExc.length) boundaryErrors.push(`边界操作触发未捕获异常 (${newBoundaryExc[0]})`);
+      if (boundary5xx.length) boundaryErrors.push(`边界操作触发服务端 5xx (${boundary5xx[0]})`);
+      const boundaryOk = boundaryErrors.length === 0;
+      checks.push({
+        dimension: 'ui_contract', id: 'WEB_BLACKBOX_BOUNDARY_QA', title: '独立黑盒边界巡检（空输入/超长文本/快速连点防崩）',
+        passed: boundaryOk, durationMs: Number((performance.now() - tBoundary).toFixed(2)),
+        detail: boundaryOk
+          ? `黑盒边界巡检通过（已实测：${boundarySteps.join(' / ') || '基础视图'}），零未捕获异常、零 5xx、零横向溢出`
+          : `黑盒边界巡检拦截缺陷（复现项：${boundarySteps.join(' / ') || 'view'}）：${boundaryErrors.join('；')}`,
       });
 
       const tWeak = performance.now();
@@ -680,6 +896,7 @@ export async function runRealWebBrowserChecks(
         }
         return { hasForm: true, statusText: notice(), buttonReenabled: !btn.disabled };
       })()`) as { hasForm: boolean; statusText: string; buttonReenabled: boolean };
+      await page.screenshot({ path: path.join(pipeDir, 'failure-error-state.png'), fullPage: false }).catch(() => {});
       await context.setOffline(false);
       offlinePhase = false;
 

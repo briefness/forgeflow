@@ -19,6 +19,9 @@ uniform float uScroll;
 uniform float uLightMode;
 uniform float uMode;
 uniform float uIntensity;
+uniform float uSpeed;
+uniform float uDensity;
+uniform float uMaterial;
 uniform vec3 uC1;
 uniform vec3 uC2;
 uniform vec3 uBg;
@@ -131,8 +134,13 @@ float modeAlphaScale() {
   // uMode: 0.0 = focal, 1.0 = ambient backdrop, 2.0 = embedded card accent
   float amb = step(0.5, uMode) * step(uMode, 1.5);
   float acc = step(1.5, uMode);
-  float base = 1.0 - amb * mix(0.32, 0.44, uLightMode) - acc * 0.12;
-  return clamp(base * uIntensity, 0.08, 1.35);
+  float base = 1.0 - amb * mix(0.18, 0.24, uLightMode) - acc * 0.06;
+  return clamp(base * uIntensity, 0.14, 1.45);
+}
+
+vec4 premultiplyOut(vec3 rgb, float a) {
+  float ca = clamp(a, 0.0, 1.0);
+  return vec4(clamp(rgb, 0.0, 1.0) * ca, ca);
 }
 \`;`;
 
@@ -224,7 +232,7 @@ void main() {
 
   if (hit) {
     vec3 col = shadeLiquid(pos, rd, uTime);
-    gl_FragColor = vec4(col, clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(col, clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
     return;
   }
   if (minCone < 1.65) {
@@ -232,10 +240,10 @@ void main() {
     vec3 edgeCol = shadeLiquid(closestPos, rd, uTime);
     vec3 outCol = mix(bgCol, edgeCol, cov);
     float outAlpha = mix(bgAlpha, 0.99, cov);
-    gl_FragColor = vec4(outCol, clamp(outAlpha * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(outCol, clamp(outAlpha * modeAlphaScale(), 0.0, 1.0));
     return;
   }
-  gl_FragColor = vec4(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
+  gl_FragColor = premultiplyOut(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
 }\`;
   }
 
@@ -330,16 +338,16 @@ void main() {
   float bgAlpha = aura * mix(0.18, 0.12, uLightMode);
 
   if (matId > 0.5) {
-    gl_FragColor = vec4(shadePrism(pos, rd, matId, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(shadePrism(pos, rd, matId, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
     return;
   }
   if (minCone < 1.65) {
     float cov = 1.0 - smoothstep(0.0, 1.65, minCone);
     vec3 edgeCol = shadePrism(closestPos, rd, closestMat, uTime);
-    gl_FragColor = vec4(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
     return;
   }
-  gl_FragColor = vec4(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
+  gl_FragColor = premultiplyOut(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
 }\`;
   }
 
@@ -430,16 +438,16 @@ void main() {
   float bgAlpha = aura * mix(0.15, 0.10, uLightMode);
 
   if (matId > 0.5) {
-    gl_FragColor = vec4(shadeRings(pos, rd, matId, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(shadeRings(pos, rd, matId, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
     return;
   }
   if (minCone < 1.65) {
     float cov = 1.0 - smoothstep(0.0, 1.65, minCone);
     vec3 edgeCol = shadeRings(closestPos, rd, closestMat, uTime);
-    gl_FragColor = vec4(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
     return;
   }
-  gl_FragColor = vec4(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
+  gl_FragColor = premultiplyOut(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
 }\`;
   }
 
@@ -506,15 +514,15 @@ void main() {
   float bgAlpha = aura * mix(0.16, 0.11, uLightMode);
 
   if (hit) {
-    gl_FragColor = vec4(shadeVortex(pos, rd, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(shadeVortex(pos, rd, uTime), clamp(0.99 * modeAlphaScale(), 0.0, 1.0));
     return;
   }
   if (minCone < 1.65) {
     float cov = 1.0 - smoothstep(0.0, 1.65, minCone);
     vec3 edgeCol = shadeVortex(closestPos, rd, uTime);
-    gl_FragColor = vec4(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
+    gl_FragColor = premultiplyOut(mix(bgCol, edgeCol, cov), clamp(mix(bgAlpha, 0.99, cov) * modeAlphaScale(), 0.0, 1.0));
     return;
   }
-  gl_FragColor = vec4(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
+  gl_FragColor = premultiplyOut(bgCol, clamp(bgAlpha * modeAlphaScale(), 0.0, 1.0));
 }\`;
   }`;

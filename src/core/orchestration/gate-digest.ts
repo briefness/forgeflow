@@ -9,9 +9,134 @@ import type { QualityScorecard } from '../quality-gate.js';
 import { parsePrdUxExpansionSections } from '../runners/cli-runner.js';
 import type { RuntimeVerificationReport } from '../runtime-verifier.js';
 import { redactSecrets } from '../security.js';
-import type { GateReviewDigest, RunDetail } from '../types.js';
+import type { GateEscalationOption, GateRecord, GateReviewDigest, RunDetail } from '../types.js';
 import { loadNormalizedTaskSlicesOptional } from './task-slices.js';
 import { readJsonFileSafe } from './types.js';
+
+export function buildSmartEscalationOptions(
+  gate: Pick<GateRecord, 'gateKey' | 'stageId' | 'title' | 'description'> | null | undefined
+): GateEscalationOption[] {
+  if (!gate) return [];
+  const text = `${gate.title} ${gate.description}`;
+  if (gate.gateKey === 'GATE_CIRCUIT_BREAKER' || gate.gateKey === 'GATE_LOOP_GUARD') {
+    const isLockedConflict = /锁定测试|锁定验收剧本|ACCEPTANCE_SCENARIO_SCHEMA_ERROR|locked test/i.test(text);
+    if (isLockedConflict) {
+      return [
+        {
+          id: 'rewind-s3-locked',
+          label: '回退 S3 修正锁定测试/剧本',
+          labelEn: 'Roll back to S3 & fix locked tests',
+          description: 'S4/S5 无权改动锁定测试，回退 S3 修复断言或剧本格式后重新加锁自动续跑',
+          descriptionEn: 'Rewind to S3 to repair locked test/scenario assertions, re-lock SHA-256, and resume.',
+          action: 'changes_requested',
+          note: '[REWIND_S3] 修复锁定验收测试或剧本中的格式/断言冲突，重新加锁后自动续跑',
+          recommended: true,
+        },
+        {
+          id: 'pivot-arch',
+          label: '重置当前思路，换架构重新实现',
+          labelEn: 'Reset & pivot implementation',
+          description: '丢弃失败补丁路径，对照规格采用更简洁稳定的方案重新实现',
+          descriptionEn: 'Discard failed patches and re-implement cleanly against .pipeline/02-spec.md.',
+          action: 'changes_requested',
+          note: '[ARCHITECTURAL_PIVOT] 放弃当前修补路径，严格对照 .pipeline/02-spec.md 采用极简稳定方案重新实现',
+        },
+        {
+          id: 'abort-keep',
+          label: '终止流水线并保留当前快照',
+          labelEn: 'Abort & keep snapshot',
+          description: '立即停止自动化并保留工作区供人工排查',
+          descriptionEn: 'Stop automation immediately and preserve the workspace snapshot.',
+          action: 'reject',
+          note: '人工终止当前流水线并保留工作区快照',
+        },
+      ];
+    }
+    return [
+      {
+        id: 'pivot-arch',
+        label: '重置脏补丁，强制换路重新实现',
+        labelEn: 'Reset dirty patches & pivot',
+        description: '回退此前未收敛的修补思路，对照规格换用更简架构重新实现并跑通门禁',
+        descriptionEn: 'Discard non-converging patches and re-implement a simpler contract-aligned approach.',
+        action: 'changes_requested',
+        note: '[ARCHITECTURAL_PIVOT] 回退此前失败的修补思路，对照 .pipeline/02-spec.md 换用更简架构重新实现并跑通全部门禁',
+        recommended: true,
+      },
+      {
+        id: 'rewind-s3-check',
+        label: '回退 S3 核对并修订锁定测试',
+        labelEn: 'Rewind to S3 to review tests',
+        description: '排查锁定验收测试是否与规格/契约存在隐性冲突，修订后重进 S4',
+        descriptionEn: 'Verify locked tests against the spec and revise mismatched assertions before S4.',
+        action: 'changes_requested',
+        note: '[REWIND_S3] 检查并修订锁定验收测试断言与契约对齐后重新进入 S4',
+      },
+      {
+        id: 'override-continue',
+        label: '跳过本次阻断尝试继续推进',
+        labelEn: 'Override & continue repair',
+        description: '放宽本次防死循环限制，允许继续尝试修复当前切片',
+        descriptionEn: 'Relax the loop guard once and continue automatic repair.',
+        action: 'approve',
+        note: '人工确认放行当前卡点并继续推进',
+      },
+    ];
+  }
+  if (gate.gateKey === 'GATE_BUDGET_EXCEEDED') {
+    return [
+      {
+        id: 'budget-approve',
+        label: '确认放行，继续完成剩余阶段',
+        labelEn: 'Approve & finish remaining stages',
+        description: '放行本次成本预算卡点，继续完成当前迭代直至交付',
+        descriptionEn: 'Raise the gate block and proceed through the remaining pipeline stages.',
+        action: 'approve',
+        note: '管理员已确认放行成本预算卡点，继续完成剩余阶段',
+        recommended: true,
+      },
+      {
+        id: 'budget-stop',
+        label: '停止消费，保留当前最新绿灯快照',
+        labelEn: 'Stop & keep latest green snapshot',
+        description: '终止后续模型调用，安全保留已完成的文件与提交',
+        descriptionEn: 'Stop further model spend and keep the latest committed green snapshot.',
+        action: 'reject',
+        note: '按预算上限停止流水线并保留最近绿灯快照',
+      },
+    ];
+  }
+  if (gate.gateKey === 'GATE_DESTRUCTIVE_SQL') {
+    return [
+      {
+        id: 'sql-rewrite',
+        label: '打回改写为向后兼容增量迁移',
+        labelEn: 'Rewrite as safe additive migration',
+        description: '避免 DROP TABLE/COLUMN 等破坏性 DDL，改为兼容的增量迁移脚本',
+        descriptionEn: 'Replace destructive DDL with a backward-compatible additive migration.',
+        action: 'changes_requested',
+        note: '禁止 DROP TABLE / DROP COLUMN / TRUNCATE 等破坏性 DDL，请改写为向后兼容的安全增量迁移',
+        recommended: true,
+      },
+      {
+        id: 'sql-allow',
+        label: '确认属预期清理，授权放行执行',
+        labelEn: 'Authorize expected cleanup DDL',
+        description: '人工已核实无存量数据风险，明确授权执行该迁移',
+        descriptionEn: 'Explicitly authorize executing this migration after confirming zero data loss risk.',
+        action: 'approve',
+        note: '管理员已复核并明确授权执行该破坏性 SQL 迁移',
+      },
+    ];
+  }
+  return [];
+}
+
+export interface GateDigestContext {
+  pendingGate?: Pick<GateRecord, 'gateKey' | 'stageId' | 'title' | 'description'> | null;
+  screenshots?: string[];
+  workspaceFiles?: string[];
+}
 
 export function buildGateReviewDigest(
   ws: string,
@@ -20,7 +145,8 @@ export function buildGateReviewDigest(
   ver: RuntimeVerificationReport | null,
   qual: QualityScorecard | null,
   rev: CodeReviewReport | null,
-  repairCount: number
+  repairCount: number,
+  context?: GateDigestContext
 ): GateReviewDigest | null {
   if (!fs.existsSync(ws)) return null;
   const readRaw = (rel: string) => {
@@ -37,12 +163,57 @@ export function buildGateReviewDigest(
   const tasks = loadNormalizedTaskSlicesOptional(ws);
   const lock = readJsonFileSafe<TestLockManifest>(ws, '.pipeline/test-lock.json');
   const scens = readJsonFileSafe<{ scenarios?: { title?: string; id?: string }[] }>(ws, ACCEPTANCE_SCENARIOS_FILE)?.scenarios ?? [];
+
+  let deliveryPack: NonNullable<GateReviewDigest['releaseSummary']>['deliveryPack'] = undefined;
+  if (ver || qual || rev) {
+    const coveredSet = new Set(qual?.coveredAcIds ?? []);
+    const acItems = (qual?.specAcIds ?? []).map((id) => ({ id, covered: coveredSet.has(id) }));
+    const dimensions = ver ? [
+      { id: 'uiContract', label: 'UI 契约', score: ver.dimensions.uiContract.score, passed: ver.dimensions.uiContract.passed },
+      { id: 'securityDast', label: '安全 DAST', score: ver.dimensions.securityDast.score, passed: ver.dimensions.securityDast.passed },
+      { id: 'networkResilience', label: '弱网韧性', score: ver.dimensions.networkResilience.score, passed: ver.dimensions.networkResilience.passed },
+      { id: 'performanceBaseline', label: '性能基线', score: ver.dimensions.performanceBaseline.score, passed: ver.dimensions.performanceBaseline.passed },
+    ] : [];
+    const filteredFiles = (context?.workspaceFiles ?? []).filter((f) => !f.startsWith('.pipeline/') && !f.startsWith('node_modules/') && !f.startsWith('.git/'));
+    let screenshots = (context?.screenshots ?? []).filter((n) => /\.(?:png|webp)$/i.test(n));
+    if (!screenshots.length) {
+      const pipeDir = path.join(ws, '.pipeline');
+      if (fs.existsSync(pipeDir)) {
+        try {
+          screenshots = fs.readdirSync(pipeDir).filter((n) => /^(?:web-desktop-screenshot|web-mobile-screenshot|mobile-device-screenshot|failure-[a-zA-Z0-9_-]+|scenario-[a-zA-Z0-9_-]+)\.(?:png|webp)$/i.test(n)).sort();
+        } catch { /* ignore */ }
+      }
+    }
+    const riskNotes: string[] = [];
+    for (const w of qual?.warnings ?? []) {
+      if (riskNotes.length >= 5) break;
+      riskNotes.push(`[${w.rule}] ${w.file}: ${w.detail}`);
+    }
+    for (const f of rev?.findings ?? []) {
+      if (riskNotes.length >= 5) break;
+      riskNotes.push(`[${f.severity.toUpperCase()}] ${f.file}: ${f.title}`);
+    }
+    for (const c of ver?.checks ?? []) {
+      if (riskNotes.length >= 5) break;
+      if (!c.passed) riskNotes.push(`[FAIL] ${c.id}: ${c.title}`);
+    }
+    deliveryPack = {
+      acItems,
+      dimensions,
+      changedFilesCount: filteredFiles.length,
+      changedFilesSample: filteredFiles.slice(0, 12),
+      screenshots,
+      riskNotes,
+    };
+  }
+
   return {
     prdExcerpt: clip(fullPrd, 620),
     archExcerpt: clip(readRaw('.pipeline/02-spec.md'), 680),
     isBriefRequirement: uxPlan.isBriefRequirement,
     uxCompletions: uxPlan.uxCompletions,
     restrainedNonGoals: uxPlan.restrainedNonGoals,
+    autoAssumptions: uxPlan.autoAssumptions,
     taskSlices: tasks.map((t) => ({
       id: t.id,
       title: t.title,
@@ -53,6 +224,7 @@ export function buildGateReviewDigest(
     lockedTestFiles: Object.keys(lock?.files ?? {}),
     acceptanceScenarioTitles: scens.map((s) => String(s.title ?? s.id ?? '').trim()).filter(Boolean),
     destructiveSqlFindings: scanDestructiveMigrations(ws).findings,
+    escalationOptions: buildSmartEscalationOptions(context?.pendingGate),
     releaseSummary: (ver || qual || rev) ? {
       verificationScore: ver?.overallScore ?? null,
       verificationPassed: ver?.passed ?? null,
@@ -62,6 +234,7 @@ export function buildGateReviewDigest(
       codeReviewSummary: rev?.summary ?? null,
       warningFindingsCount: rev?.findings.length ?? 0,
       repairCount,
+      deliveryPack,
     } : null,
   };
 }

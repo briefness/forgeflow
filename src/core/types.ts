@@ -226,14 +226,14 @@ export const DEPLOY_TARGETS: readonly {
   },
   {
     id: 'webhook-cd',
-    label: '云端 CD Webhook（Vercel / Fly.io / GitHub Actions / ArgoCD）',
+    label: '云端 CD Webhook（阿里云云效 / 腾讯云 CODING / Vercel / GitHub Actions）',
     description: '向外部 CD 平台发送带 HMAC 签名与 DEPLOY_TOKEN 鉴权的发布请求，自动回填线上 URL 供哨兵持续巡检',
     needsEndpoint: true,
     endpointPlaceholder: 'https://api.deploy.example.com/v1/deployments',
   },
   {
     id: 'ssh-docker',
-    label: '远程 Linux 云服务器（SSH + Docker Compose + 自动 HTTPS）',
+    label: '阿里云 ECS / 腾讯云 CVM / Linux 服务器（SSH + Docker + 自动 HTTPS）',
     description: '通过非交互 SSH 连接目标主机，自动拉取最新 Release Tag 并执行 docker compose up -d --build（有 Caddyfile 时自动签发 HTTPS）',
     needsEndpoint: true,
     endpointPlaceholder: 'deploy@203.0.113.10:/srv/apps/my-app',
@@ -272,6 +272,7 @@ export interface ProjectRecord {
   sandboxImage: string | null;
   customCommands: ProjectCustomCommands | null;
   designMode: DesignMode;
+  designCreativity: number;
   webhookUrl: string | null;
   repoUrl: string | null;
   gitDeliveryMode: GitDeliveryMode;
@@ -442,6 +443,7 @@ export interface CreateProjectInput {
   sandboxImage?: string | null;
   customCommands?: ProjectCustomCommands | null;
   designMode?: DesignMode;
+  designCreativity?: number;
   designImport?: DesignUploadInput | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
@@ -470,12 +472,30 @@ export interface CreateProjectInput {
 
 export type UpdateProjectInput = Partial<Omit<CreateProjectInput, 'requestedProfileId' | 'createdBy'>>;
 
+export interface FastAutoFixConfig {
+  enabled: boolean;
+  runnerId: string | null;
+  model: string | null;
+}
+
+export interface GateEscalationOption {
+  id: string;
+  label: string;
+  labelEn: string;
+  description: string;
+  descriptionEn: string;
+  action: GateAction;
+  note: string;
+  recommended?: boolean;
+}
+
 export interface GateReviewDigest {
   prdExcerpt: string | null;
   archExcerpt: string | null;
   isBriefRequirement?: boolean;
   uxCompletions?: string[];
   restrainedNonGoals?: string[];
+  autoAssumptions?: string[];
   taskSlices: {
     id: string;
     title: string;
@@ -486,6 +506,7 @@ export interface GateReviewDigest {
   lockedTestFiles: string[];
   acceptanceScenarioTitles: string[];
   destructiveSqlFindings: { file: string; rule: string; detail: string }[];
+  escalationOptions?: GateEscalationOption[];
   releaseSummary: {
     verificationScore: number | null;
     verificationPassed: boolean | null;
@@ -495,6 +516,14 @@ export interface GateReviewDigest {
     codeReviewSummary: string | null;
     warningFindingsCount: number;
     repairCount: number;
+    deliveryPack?: {
+      acItems: { id: string; covered: boolean }[];
+      dimensions: { id: string; label: string; score: number; passed: boolean }[];
+      changedFilesCount: number;
+      changedFilesSample: string[];
+      screenshots: string[];
+      riskNotes: string[];
+    };
   } | null;
 }
 
@@ -533,6 +562,7 @@ export interface RunDetail {
   designSpec: DesignSpec | null;
   hasDesignPrototype: boolean;
   designRefs: DesignReferenceAsset[];
+  designVariants?: import('./design/variant-explorer.js').DesignVariantsManifest | null;
   gateDigest?: GateReviewDigest | null;
 }
 

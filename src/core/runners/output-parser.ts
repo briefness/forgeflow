@@ -179,7 +179,7 @@ function fallbackSalvage(cleaned: string, withoutThinking: string): StructuredFi
     }
   }
   const mdFiles: { path: string; content: string }[] = [];
-  for (const m of withoutThinking.matchAll(/(?:^|\n)(?:#{1,4}\s*|\*\*|File:\s*|文件[:：]\s*)`?((?:\.pipeline\/|[a-zA-Z0-9_-]+\/)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+|DESIGN\.md|package\.json)`?\*\*?[ \t]*\r?\n+```[\w-]*\r?\n([\s\S]*?)\r?\n```/g)) {
+  for (const m of withoutThinking.matchAll(/(?:^|\n)(?:#{1,4}\s*(?:\d+[.)、]\s*)?|\*\*|File:\s*|文件[:：]\s*)[`"']*?((?:\.pipeline\/|[a-zA-Z0-9_-]+\/)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+|DESIGN\.md|package\.json)[`"']*\*{0,2}[ \t]*\r?\n+```[\w-]*\r?\n([\s\S]*?)\r?\n```/g)) {
     const fp = (m[1] ?? '').trim();
     const body = m[2] ?? '';
     if (fp && body.trim()) {
@@ -196,7 +196,17 @@ function fallbackSalvage(cleaned: string, withoutThinking: string): StructuredFi
     };
   }
   const patches = parseSearchReplaceBlocks(withoutThinking);
-  return patches.length ? { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches } : null;
+  if (patches.length) return { summary: 'Applied SEARCH/REPLACE diff blocks', files: [], patches };
+  const htmlFence = withoutThinking.match(/```html\s*\r?\n([\s\S]*?<!doctype\s+html[\s\S]*?<\/html\s*>[\s\S]*?)\r?\n```/i)?.[1]
+    ?? withoutThinking.match(/(<!doctype\s+html[\s\S]*?<\/html\s*>)/i)?.[1];
+  if (htmlFence && htmlFence.trim().length >= 500 && /<html\b/i.test(htmlFence) && /<\/html\s*>/i.test(htmlFence)) {
+    return {
+      summary: 'Recovered standalone HTML document as .pipeline/design-prototype.html',
+      files: [{ path: '.pipeline/design-prototype.html', content: `${htmlFence.trim()}\n` }],
+      patches: [],
+    };
+  }
+  return null;
 }
 
 export function parseStructuredJson(raw: string): StructuredFileResponse {
@@ -244,11 +254,17 @@ export function parseStructuredJson(raw: string): StructuredFileResponse {
 
   const safeFiles: { path: string; content: string }[] = [];
   for (const f of rawFiles) classifyDeliverable(f.path.trim(), f.content, safeFiles, patchMap);
+  const patches = [...patchMap.entries()].map(([p, edits]) => ({ path: p, edits }));
+  if (!safeFiles.length && !patches.length) {
+    const recovered = fallbackSalvage(cleaned, withoutThinking);
+    if (recovered) return recovered;
+    throw new Error(`模型输出虽包含 JSON 片段但未包含任何有效 files/patches 文件块（前 160 字：${cleaned.slice(0, 160)}）`);
+  }
   return {
     summary: String(parsed.summary ?? ''),
     rootCause: parsed.rootCause ? String(parsed.rootCause) : undefined,
     files: safeFiles,
-    patches: [...patchMap.entries()].map(([p, edits]) => ({ path: p, edits })),
+    patches,
   };
 }
 

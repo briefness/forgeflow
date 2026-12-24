@@ -86,9 +86,10 @@ export function createJob(db, name, payload = {}) {
   return { id, name: cleanName, status: 'queued', payload, createdAt };
 }
 
-export function listJobs(db) {
-  return getCache(db).getOrLoad('jobs:list', () =>
-    db.prepare('SELECT id, name, status, payload_json, created_at FROM jobs ORDER BY created_at DESC').all()
+export function listJobs(db, options = {}) {
+  const limit = Math.min(200, Math.max(1, Number(options.limit ?? 200)));
+  return getCache(db).getOrLoad(\`jobs:list:\${limit}\`, () =>
+    db.prepare('SELECT id, name, status, payload_json, created_at FROM jobs ORDER BY created_at DESC LIMIT ?').all(limit)
       .map((r) => ({ id: r.id, name: r.name, status: r.status, payload: JSON.parse(r.payload_json || '{}'), createdAt: r.created_at }))
   );
 }

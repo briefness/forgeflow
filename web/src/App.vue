@@ -27,6 +27,7 @@ const QualityVerificationPanel = defineAsyncComponent(() => import('./components
 const ReleaseCenterModal = defineAsyncComponent(() => import('./components/ReleaseCenterModal.vue'));
 const RunnerSettingsModal = defineAsyncComponent(() => import('./components/RunnerSettingsModal.vue'));
 const SecondaryWorkspaceTabs = defineAsyncComponent(() => import('./components/SecondaryWorkspaceTabs.vue'));
+const TasteAndInspirationModal = defineAsyncComponent(() => import('./components/TasteAndInspirationModal.vue'));
 const TeamAuthModal = defineAsyncComponent(() => import('./components/TeamAuthModal.vue'));
 const VirtualDeviceEmulator = defineAsyncComponent(() => import('./components/VirtualDeviceEmulator.vue'));
 
@@ -52,6 +53,7 @@ const settingsModalOpen = ref(false);
 const releaseCenterOpen = ref(false);
 const releaseCenterTab = ref<'device' | 'cloud' | 'store' | undefined>(undefined);
 const runnerModalOpen = ref(false);
+const tasteModalOpen = ref(false);
 const teamModalOpen = ref(false);
 const designStudioOpen = ref(false);
 const designStudioTab = ref<DesignStudioTab>('prototype');
@@ -144,6 +146,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
       @select-project="selectProject"
       @delete-project="ws.handleDeleteProject"
       @open-runners="runnerModalOpen = true"
+      @open-taste-studio="tasteModalOpen = true"
       @open-team="teamModalOpen = true"
     />
 
@@ -332,7 +335,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
         <section class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
           <div class="flex-1 min-h-0 overflow-hidden flex flex-col">
             <div v-if="activeTab === 'gate' && ws.pendingGate.value && ws.canWrite.value" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-release-center="openReleaseCenter()" @open-design-studio="openDesignStudio($event ?? 'prototype')" @update-design="ws.handleUpdateDesignComposition" />
+              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :design-creativity="ws.selectedProject.value?.designCreativity ?? 50" :design-variants="ws.runDetail.value?.designVariants ?? null" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-release-center="openReleaseCenter()" @open-taste-studio="tasteModalOpen = true" @open-design-studio="openDesignStudio($event ?? 'prototype')" @update-design="ws.handleUpdateDesignComposition" />
             </div>
 
             <CodeExplorerPane v-else-if="activeTab === 'files'" :run-detail="ws.runDetail.value" :project-id="ws.selectedProject.value?.id ?? null" :selected-file-path="ws.selectedFilePath.value" :file-content="ws.fileContent.value" :file-loading="ws.fileLoading.value" :can-write="ws.canWrite.value" :preview-design-proto="previewDesignProto" :preview-markdown="previewMarkdown" :is-design-prototype-file="ws.isDesignPrototypeFile.value" :is-design-figma-svg-file="ws.isDesignFigmaSvgFile.value" :is-design-tokens-file="ws.isDesignTokensFile.value" :is-markdown-file="ws.isMarkdownFile.value" :is-mobile-terminal-preview="ws.isMobileTerminalPreview.value" :active-terminal-spec="ws.activeTerminalSpec.value" :markdown-blocks="ws.markdownBlocks.value" @select-file="ws.openWorkspaceFile" @update:preview-design-proto="previewDesignProto = $event" @update:preview-markdown="previewMarkdown = $event" @copy-figma="ws.handleCopyDesignToFigma" @open-design-studio="openDesignStudio" />
@@ -355,6 +358,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
 
     <CreateProjectModal :open="modalOpen" :profiles="ws.meta.value?.profiles ?? []" :runners="ws.meta.value?.runners ?? []" :preferred-runner-id="ws.preferredRunnerId.value" :mobile-test-targets="ws.meta.value?.mobileTestTargets ?? []" :deploy-targets="ws.meta.value?.deployTargets ?? []" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" :submitting="ws.submitting.value" @close="modalOpen = false" @open-runner-settings="runnerModalOpen = true" @submit="(p) => ws.handleCreateProject(p, () => { modalOpen = false; })" />
     <RunnerSettingsModal :open="runnerModalOpen" @close="runnerModalOpen = false" @updated="ws.handleRunnersUpdated" />
+    <TasteAndInspirationModal :open="tasteModalOpen" :can-write="ws.canWrite.value" @close="tasteModalOpen = false" />
     <ProjectSettingsModal :open="settingsModalOpen" :project="ws.selectedProject.value" :runners="ws.meta.value?.runners ?? []" :mobile-test-targets="ws.meta.value?.mobileTestTargets ?? []" :deploy-targets="ws.meta.value?.deployTargets ?? []" :docker-available="Boolean(ws.meta.value?.dockerAvailable)" :saving="ws.settingsSaving.value" @close="settingsModalOpen = false" @save="(p) => ws.handleSaveProjectSettings(p, () => { settingsModalOpen = false; })" />
     <ReleaseCenterModal :open="releaseCenterOpen" :project="ws.selectedProject.value" :can-write="ws.canWrite.value" :initial-tab="releaseCenterTab" @close="releaseCenterOpen = false" @updated="ws.bootApp" />
     <DesignStudioModal :open="designStudioOpen" :project="ws.selectedProject.value" :can-write="ws.canWrite.value" :has-built-run="ws.isAppCodeBuiltForPreview.value" :initial-tab="designStudioTab" @close="designStudioOpen = false" @saved="ws.handleDesignStudioSaved" />

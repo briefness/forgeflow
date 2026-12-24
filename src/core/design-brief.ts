@@ -5,8 +5,17 @@ import { DESIGN_INSPIRATION_BENCHMARKS, selectEditorialPalette, type EditorialCo
 import { deriveMotionBudgetGuide } from './design-system.js';
 import { getTerminalProfileSpec, inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from './profiles/terminal-standards.js';
 import { getTerminalTypographySpec } from './profiles/terminal-typography.js';
+import { deriveCreativityPaletteDirective, clampCreativity } from './design/color-harmony.js';
+import { formatIdeationContractForPrompt, type IdeationCandidate } from './design/ideation-sampler.js';
+import { selectDisplayFontForVoice } from './profiles/kits/display-fonts.js';
 import { relativeLuminance, selectHarmonious3dPreset, synthesizeDynamicAestheticDirection, type SynthesizedAestheticDirection } from './design/aesthetic-director.js';
 import { resolveEditorialRecipe, type EditorialRecipe } from './design/editorial-recipes.js';
+import {
+  resolveAestheticTraitSelection,
+  writeFrozenDesignBrief,
+  type AestheticTraitSelection,
+  type FrozenDesignBrief,
+} from './design/trait-pool.js';
 import { formatUxFlowContractBlock, resolveUxFlowBlueprints, type UxFlowPattern } from './design/ux-flow-patterns.js';
 
 export type ChoreographySignature = 'apple-keynote' | 'editorial-monograph' | 'linear-precision-craft' | 'tactile-spring-native' | 'bespoke-canvas-story' | 'spatial-webgl-sculpt';
@@ -19,6 +28,11 @@ export interface DesignFingerprint {
 
 export interface BespokeDesignBriefInput {
   projectName: string; requirement: string; workspacePath: string; designNotes?: string | null;
+  designCreativity?: number;
+  ideationCandidate?: IdeationCandidate | null;
+  tastePromptBlock?: string | null;
+  inspirationAnchorBlock?: string | null;
+  generatedAssetPaths?: string[];
   terminalFormFactor?: TerminalFormFactor; usesBuiltinUiKit: boolean; uiLibraryName: string;
   cssLibraryName: string; cssLibraryShortName: string; referenceUrlBlock?: string | null; visualCritique?: string | null;
 }
@@ -27,6 +41,7 @@ export interface CompiledDesignBrief {
   promptBlock: string; inspirationSeed: EditorialColorStory; recentFingerprints: DesignFingerprint[];
   recommendedShader: string; choreographySignature: ChoreographySignature;
   dynamicDirection: SynthesizedAestheticDirection; editorialRecipe: EditorialRecipe;
+  traitSelection: AestheticTraitSelection; frozenBrief: FrozenDesignBrief;
   uxFlows: readonly UxFlowPattern[]; dials: { variance: number; motion: number; density: number };
 }
 
@@ -112,17 +127,93 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
   const terminalSpec = getTerminalProfileSpec(formFactor), isMobile = isMobileLikeTerminal(formFactor);
   const typeSpec = getTerminalTypographySpec(formFactor);
   const parentDir = input.workspacePath ? path.dirname(input.workspacePath) : '';
+  const creativity = clampCreativity(input.designCreativity);
   const dynamicDirection = synthesizeDynamicAestheticDirection({
     projectName: input.projectName, requirement: input.requirement, designNotes: input.designNotes,
     workspacePath: input.workspacePath, isMobileTerminal: isMobile, terminalFormFactor: formFactor, motionBudgetTier: budget.tier,
+    designCreativity: creativity,
+    ideationOverride: input.ideationCandidate ? {
+      polarity: input.ideationCandidate.polarity,
+      heroComposition: input.ideationCandidate.heroComposition,
+      surfaceArchetype: input.ideationCandidate.surfaceArchetype,
+      typographyVoice: input.ideationCandidate.typographyVoice,
+      webglPreset: input.ideationCandidate.signatureArtifact.webglPreset,
+    } : null,
     siblingWorkspacePaths: recentFingerprints.map((f) => (parentDir ? path.join(parentDir, f.workspaceName) : '')).filter(Boolean),
   });
+  const paletteDirective = deriveCreativityPaletteDirective(creativity, dynamicDirection.preferredPolarity);
+  const displayFontId = input.ideationCandidate?.displayFontId ?? selectDisplayFontForVoice(dynamicDirection.typographyVoice, creativity, isMobile);
+  const ideationLine = input.ideationCandidate ? `   - ${formatIdeationContractForPrompt(input.ideationCandidate, creativity)}` : `   - **Offline Display Font**: \`data-ff-display-font="${displayFontId}"\` on \`<html>\`.`;
+  const tasteLine = input.tastePromptBlock ? `   - **${input.tastePromptBlock}**` : '';
+  const inspLine = input.inspirationAnchorBlock ? `   - **${input.inspirationAnchorBlock}**` : '';
+  const assetsLine = input.generatedAssetPaths?.length ? `   - **Local Studio Assets**: Embed ${input.generatedAssetPaths.map((p) => `\`${p}\``).join(', ')} via \`<img src="${input.generatedAssetPaths[0]}" ...>\` (inlined offline by sandbox).` : '';
 
+  const editorialRecipe = resolveEditorialRecipe(input.requirement, input.designNotes, formFactor);
+  const traitSelection = resolveAestheticTraitSelection({
+    requirement: input.requirement,
+    designNotes: input.designNotes,
+    formFactor,
+    creativity,
+    surfaceArchetype: dynamicDirection.surfaceArchetype,
+    heroComposition: dynamicDirection.heroComposition,
+  });
+  const platformAdapter = traitSelection.platformAdapter;
   const choreographySignature = selectChoreography(domain, input.designNotes, bp.family.id, isMobile, budget.tier, recentFingerprints);
   const choreoSpec = CHOREOGRAPHY[choreographySignature];
   const h3d = selectHarmonious3dPreset({ domainContext: domain, designNotes: input.designNotes, polarity: dynamicDirection.preferredPolarity, typographyVoice: dynamicDirection.typographyVoice, usedShaders });
-  const recommendedShader = choreographySignature !== 'spatial-webgl-sculpt' || bp.recommendedWebglPreset === 'none' ? 'none' : h3d.preset;
-  const editorialRecipe = resolveEditorialRecipe(input.requirement, input.designNotes, formFactor);
+  const explicitBackdrop3d = /(?:大背景|全屏背景|背景.*3d|3d.*背景|ambient\s*3d|full.?bleed\s*3d|background\s*3d)/i.test(domain);
+  const recommendedShader = !platformAdapter.allowWebgl3d
+    ? 'none'
+    : (choreographySignature !== 'spatial-webgl-sculpt' || bp.recommendedWebglPreset === 'none') && dynamicDirection.motionLevel !== 'spatial-3d' && !explicitBackdrop3d
+      ? 'none'
+      : (explicitBackdrop3d && !isMobile && dynamicDirection.motionLevel !== 'none')
+        ? h3d.preset
+        : (input.ideationCandidate?.signatureArtifact.renderer === 'webgl-3d' && input.ideationCandidate.signatureArtifact.webglPreset
+            ? input.ideationCandidate.signatureArtifact.webglPreset
+            : h3d.preset);
+  const paletteObj = {
+    bg: input.ideationCandidate?.bgHex ?? inspirationSeed.bg,
+    primary: input.ideationCandidate?.primaryHex ?? inspirationSeed.primary,
+    accent: input.ideationCandidate?.accentHex ?? inspirationSeed.accent,
+  };
+  const frozenBrief: FrozenDesignBrief = {
+    version: 1,
+    frozenAt: new Date().toISOString(),
+    projectName: input.projectName,
+    formFactor,
+    creativity,
+    trustTier: traitSelection.trustTier,
+    usageMode: traitSelection.usageMode,
+    polarity: dynamicDirection.preferredPolarity,
+    palette: paletteObj,
+    editorialRecipeId: editorialRecipe.id,
+    choreographySignature,
+    recommendedShader,
+    activeTraitIds: traitSelection.activeTraits.map((tr) => tr.id),
+    bannedTraitIds: traitSelection.bannedTraitIds,
+    zoneDemotion: traitSelection.zoneDemotion,
+    firstScreenRule: traitSelection.firstScreenRule,
+    motionBudget: {
+      maxHeavy3dCanvases: platformAdapter.maxHeavy3dCanvases,
+      maxInfiniteLoops: Math.min(platformAdapter.maxInfiniteLoops, traitSelection.usageMode === 'workbench' ? 1 : 3),
+      maxEntranceDisplacementPx: platformAdapter.platform === 'desktop' ? 0 : 24,
+      workbenchMicroMsMax: platformAdapter.maxTransitionMs,
+    },
+    generatedAssetPaths: input.generatedAssetPaths ?? [],
+    brandDna: {
+      polarity: dynamicDirection.preferredPolarity,
+      palette: paletteObj,
+      editorialRecipeId: editorialRecipe.id,
+      activeTraitIds: traitSelection.activeTraits.map((tr) => tr.id),
+      firstScreenRule: traitSelection.firstScreenRule,
+    },
+    platformAdapter,
+  };
+  if (input.workspacePath && fs.existsSync(input.workspacePath)) {
+    try {
+      writeFrozenDesignBrief(input.workspacePath, frozenBrief);
+    } catch { /* non-fatal on read-only workspace */ }
+  }
   const uxFlows = resolveUxFlowBlueprints(input.requirement, formFactor);
   const uxFlowBlock = formatUxFlowContractBlock(uxFlows);
   const antiRep = formatAntiRepetitionDirective(recentFingerprints);
@@ -135,10 +226,16 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
     `\n1. BESPOKE ART DIRECTION, TERMINAL (${terminalSpec.shortBadge}) & ANTI-CLICHÉ TASTE LAWS:`,
     `   - **TARGET TERMINAL**: ${terminalSpec.designFormContract}`,
     `   - **EDITORIAL LAYOUT**: \`.${editorialRecipe.cssClass}\` (${editorialRecipe.sourceBenchmarks}) — ${editorialRecipe.gridLaw.slice(0, 68)}.`,
+    `   - ${traitSelection.promptBlock}`,
     uxFlowBlock ? `   - **UX FLOWS (REQUIRED)**:\n${uxFlowBlock}` : '',
     `   - ${dynamicDirection.promptBlock}`,
+    ideationLine,
+    tasteLine,
+    inspLine,
+    assetsLine,
+    `   - **OKLCH Generative Color Physics**: ${paletteDirective}`,
     `   - **Optional Palette Seed** (non-binding, polarity=\`${dynamicDirection.preferredPolarity}\`, WCAG AA >= 4.5): ${inspirationSeed.name} (${inspirationSeed.polarity}; primary=${inspirationSeed.primary}, bg=${inspirationSeed.bg}, accent=${inspirationSeed.accent}). BAN dark-navy+sky-cyan (#38bdf8), indigo/purple (#6366f1/#8b5cf6) gradients, and blur-3xl blobs.`,
-    `   - **Mandatory Engine Delegation**: (a) 3D/WebGL ONLY via \`<canvas data-ff-webgl="...">\` or \`<canvas data-ff-globe>\` (NEVER raw \`gl.createShader\`/\`shaderSource\`); (b) 2D visuals via clean 2D \`<canvas>\` (\`DPR<=2\`) or \`<svg data-ff-svg-draw>\`; (c) Icons via \`<i data-ff-icon="..."></i>\` or crisp inline \`<svg>\` (NEVER \`innerHTML\`); (d) Reveals via \`[data-ff-curtain]\`/\`[data-ff-reveal]\`/\`[data-ff-stagger-group]\`. Benchmarks: ${DESIGN_INSPIRATION_BENCHMARKS.map((b) => b.source).join(' · ')}.`,
+    `   - **Mandatory Engine Delegation**: (a) 3D via \`<canvas data-ff-webgl="...">\`, \`<canvas data-ff-scene='{"base":"orbital-sculpture",...}'>\`, or \`<canvas data-ff-globe>\` (NO raw \`createShader\`/\`shaderSource\`); (b) 2D via \`<canvas>\` (\`DPR<=2\`) or \`<svg data-ff-svg-draw>\`; (c) Icons via \`<i data-ff-icon="...">\`/inline \`<svg>\`; (d) Reveals via \`[data-ff-curtain]\`/\`[data-ff-reveal]\`. Refs: ${DESIGN_INSPIRATION_BENCHMARKS.map((b) => b.source).join(' · ')}.`,
     antiRep ? `   - ${antiRep}` : '',
     `\n2. CHOREOGRAPHY SIGNATURE — ${choreoSpec.label} (Variance=${bp.dials.variance}/10 | Motion=${bp.dials.motion}/10 | Density=${bp.dials.density}/10 -> ${spacing}):`,
     `   - **Directive**: ${choreoSpec.directive}`,
@@ -146,23 +243,27 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
       ? dynamicDirection.spatial3dModality === 'css-3d-depth'
         ? '   - **ANTI-CLICHÉ 3D GUARD (CSS Depth Only)**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Optionally use `[data-ff-3d-stage]` on `.ff-window` or `[data-ff-3d-card]`.'
         : '   - **ANTI-CLICHÉ 3D GUARD**: ZERO `<canvas data-ff-webgl>`/`<canvas data-ff-globe>`. Use Apple/Editorial/Linear choreography + domain SVG/2D craft.'
-      : `   - **Purposeful 3D (\`${h3d.modality}\`, max 1 WebGL/page, NEVER getContext()/[data-ff-beam]!)**: \`${recommendedShader === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${recommendedShader}">`}\` (options: ${h3d.shortlist.join('|')}). ${h3d.placementGuide}`,
-    '   - **Motion & Spatial Primitives**: [data-ff-3d-stage], [data-ff-3d-card], .ff-3d-ambient-bg, .ff-3d-card-accent, .ff-3d-stage-seamless, [data-ff-scroll-scale], [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], [data-ff-dock], [data-ff-scroll-story], [data-ff-kinetic-text], [data-ff-blur-in], [data-ff-line-mask], [data-ff-hover-preview], [data-ff-card-stack], [data-ff-chapter-stage], [data-ff-state-svg], [data-ff-tabs], [data-ff-stagger-group], [data-ff-ticker], [data-ff-scroll-progress], animateFlipLayout(), SPRING_PRESETS.apple, .ff-window, .ff-bento, .ff-blueprint-grid, .ff-pressable.',
+      : `   - **Purposeful 3D (\`${h3d.modality}\`, max 1 WebGL/page, NEVER getContext()/[data-ff-beam]!)**: \`${recommendedShader === 'globe' ? '<canvas data-ff-globe>' : `<canvas data-ff-webgl="${recommendedShader}" data-ff-material="glass|titanium|ceramic|wireframe" data-ff-speed="1" data-ff-density="1">`}\` (options: ${h3d.shortlist.join('|')}). ${h3d.placementGuide}`,
+    '   - **Motion & Spatial Primitives**: [data-ff-3d-stage], [data-ff-3d-card], .ff-3d-ambient-bg, .ff-3d-card-accent, .ff-3d-stage-seamless, [data-ff-scroll-scale], [data-ff-scroll-explode], [data-ff-scroll-reveal], [data-ff-text-scrub], [data-ff-curtain], [data-ff-svg-draw], [data-ff-odometer], [data-ff-pill-tabs], [data-ff-spring-sheet], [data-ff-dock], [data-ff-scroll-story], [data-ff-kinetic-text], [data-ff-blur-in], [data-ff-line-mask], [data-ff-hover-preview], [data-ff-card-stack], [data-ff-chapter-stage], [data-ff-state-svg], [data-ff-tabs], [data-ff-stagger-group], [data-ff-ticker], [data-ff-scroll-progress], animateFlipLayout(), SPRING_PRESETS.apple, .ff-window, .ff-bento, .ff-blueprint-grid, .ff-pressable.',
     input.usesBuiltinUiKit
       ? `   - UI & 78-Icon Kit (${input.uiLibraryName} + ${input.cssLibraryShortName}): .ff-btn/.ff-btn-primary/.ff-btn-outline/.ff-btn-ghost, .ff-card, .ff-badge, .ff-input, .ff-table-wrap+.ff-table, .ff-kpi, .ff-kbd, .ff-icon-box, .ff-stack/.ff-row/.ff-between/.ff-grid-2/.ff-grid-3; icons \`<i data-ff-icon="shield-check"></i>\`; [data-ff-cmdk], [data-ff-copy], [data-ff-accordion], [data-ff-modal-open]/[data-ff-drawer-open]/[data-ff-close], ForgeFlowUI.toast()/.el(). Patterns: ${bp.matchedInteractionPatterns.map((p) => p.name).join(' | ')}.`
       : `   - UI & CSS Mode (${input.uiLibraryName} + ${input.cssLibraryName}): Built-in UI kit opted out — follow ${input.cssLibraryShortName} with crisp inline SVGs, without referencing /ui-kit.css. Patterns: ${bp.matchedInteractionPatterns.map((p) => p.name).join(' | ')}.`,
     isMobile
       ? `\n3. NON-NEGOTIABLE MOBILE / ${formFactor === 'miniprogram' ? 'MINI-PROGRAM' : 'APP'} SHELL LAWS (390×844 TOUCH CDP AUTO-GATED):`
-      : '\n3. NON-NEGOTIABLE LAYER, ANTI-CLIPPING & P0 LAWS (Desktop 1280px + Mobile 390px CDP auto-gated):',
-    '   - NON-MASKING & ZERO-BOILERPLATE: Canvases NEVER overlap H1/text/buttons; NEVER `mask-image` on `<body>`/`<main>`/`<section>`; NEVER `i[data-ff-icon]::after` fallback boxes; update `<span class="btn-label">.textContent` on loading buttons.',
-    '   - ZERO FLOATING-BADGE OCCLUSION & CLIPPING: No negative-offset `position: absolute` badges over text/KPIs. Use `[data-ff-3d-stage]` (not `.ff-3d-stage`) on HTML containers. Keep `<div data-ff-scroll-progress aria-hidden="true"></div>` `<= 2px` tall under `<body>`.',
+      : formFactor === 'desktop'
+        ? '\n3. NON-NEGOTIABLE NATIVE DESKTOP CLIENT SHELL LAWS (1024×680 – WIDESCREEN, LINEAR / RAYCAST CALIBER):'
+        : '\n3. NON-NEGOTIABLE LAYER, ANTI-CLIPPING & P0 LAWS (Desktop 1280px + Mobile 390px CDP auto-gated):',
+    '   - NON-MASKING & ZERO-BOILERPLATE: Canvases never overlap H1/text/buttons; no `mask-image` on `<body>`/`<main>`/`<section>`; no `i[data-ff-icon]::after` boxes; update `<span class="btn-label">.textContent` on loading buttons.',
+    '   - ANTI-CLIPPING: No negative-offset absolute badges over text/KPIs. Use `[data-ff-3d-stage]` on HTML containers. Keep `<div data-ff-scroll-progress aria-hidden="true"></div>` `<= 2px` tall.',
     isMobile
-      ? `   - MOBILE APP / ${formFactor === 'miniprogram' ? 'WECHAT MINI-PROGRAM' : 'NATIVE APP'} SHELL MANDATE: Wrap the entire app inside a centered \`max-width: 393px; min-height: 100dvh; margin: 0 auto;\` phone shell (12–16px page gutter, 12–16px card padding/radius) with status bar${formFactor === 'miniprogram' ? ', a top-right 87×32px WeChat capsule pill (\`••• | ◉\`) and \`padding-right: 104px\` safe clearance on the nav bar' : ', Safe Area / Dynamic Island clearance'}, consume semantic typography tokens (\`--ff-font-sans\`, \`--ff-font-numeric\`, \`--ff-text-h1/h2/body/input/caption\`), keep H1 within \`${typeSpec.auditBounds.h1MinPx}–${typeSpec.auditBounds.h1MaxPx}px\`, H2 \`<= ${typeSpec.auditBounds.h2MaxPx}px\`, body \`${typeSpec.auditBounds.bodyMinPx}–${typeSpec.auditBounds.bodyMaxPx}px\`, and \`<input>\` \`>= ${typeSpec.auditBounds.inputMinPx}px\`${typeSpec.auditBounds.inputMinPx >= 16 ? ' (prevents iOS WebKit auto-zoom)' : ''}, 1–2 column Bento cards, sticky bottom TabBar (3–5 interactive tabs switching real screens + Home Indicator safe area), bottom-sheet detail drawers, and \`>= 44px\` touch targets. Guest-browsable first screen (NEVER force login wall unless enterprise internal/admin tool), privacy checkbox defaults UNCHECKED, include Account Deletion entry if account registration exists, use \`100dvh\` (NEVER bare \`100vh\`), set \`-webkit-tap-highlight-color: transparent\` globally and \`user-select: none\` on buttons/tabs/status bar. ZERO external Google Fonts / \`@import\` font URLs. NEVER render a desktop 1280px top navbar, sidebar rail, or wide marketing Hero!`
-      : `   - GEOMETRY & NATIVE CONTROL THEME PARITY: Consume semantic typography tokens (\`--ff-font-sans\`, \`--ff-font-numeric\`, \`--ff-text-h1/h2/body/input/caption\`), keep H1 within \`${typeSpec.auditBounds.h1MinPx}–${typeSpec.auditBounds.h1MaxPx}px\` (\`text-wrap: balance\`, CJK \`letter-spacing >= -0.02em\`), H2 \`<= ${typeSpec.auditBounds.h2MaxPx}px\`, Body \`${typeSpec.auditBounds.bodyMinPx}–${typeSpec.auditBounds.bodyMaxPx}px\`, hero above 800px fold, card padding \`>= 20px\`, section gap \`>= 48px\`, \`min-width: 0\` on flex/grid text, \`white-space: nowrap\` on KPIs, ZERO external Google Fonts / \`@import\` font URLs. ALWAYS declare matching \`color-scheme: dark|light\` and \`accent-color: var(--ff-color-primary)\` on \`:root\`, and style \`<select>\` / \`<option>\` / \`<input>\` with surface/text tokens (using \`.ff-select\` / \`.ff-input\`) so dropdown popups, date pickers, checkboxes, and scrollbars match the page polarity. NEVER render a top debug state-switcher bar (\`.devbar\`).`,
+      ? `   - MOBILE SHELL: Centered \`max-width: 393px; min-height: 100dvh; margin: 0 auto;\` (12–16px gutter/card padding)${formFactor === 'miniprogram' ? ', reserve 87×32px WeChat capsule (\`padding-right: 104px\` nav clearance), 3-step short task path, ZERO WebGL/3D, ZERO hover-only effects' : ', Safe Area clearance (no fake OS status bar/Island/home bar), Haptics in native S4 source (`expo-haptics` / `.sensoryFeedback` / `HapticFeedback.lightImpact()`), ZERO web scroll parallax'}. Use \`--ff-font-sans/numeric\` & \`--ff-text-*\` tokens: H1 \`${typeSpec.auditBounds.h1MinPx}–${typeSpec.auditBounds.h1MaxPx}px\`, H2 \`<= ${typeSpec.auditBounds.h2MaxPx}px\`, body \`${typeSpec.auditBounds.bodyMinPx}–${typeSpec.auditBounds.bodyMaxPx}px\`, input \`>= ${typeSpec.auditBounds.inputMinPx}px\`${typeSpec.auditBounds.inputMinPx >= 16 ? ' (no iOS zoom)' : ''}. 1–2 col Bento, flush-bottom TabBar (\`position: fixed; bottom: 0\` or flex column \`margin-top: auto\`, never floating mid-screen), \`[data-ff-spring-sheet]\` drawers, \`>= 44px\` touch targets. Guest-browsable first screen, privacy checkbox unchecked, account deletion if auth exists, \`100dvh\` (never \`100vh\`), \`-webkit-tap-highlight-color: transparent\`, \`user-select: none\` on controls. Zero external fonts; never desktop navbar/sidebar/Hero.`
+      : formFactor === 'desktop'
+        ? `   - DESKTOP SHELL (NATIVE PRECISION, ZERO WRAPPED-WEB FEEL): Immersive titlebar + collapsible sidebar + multi-pane 1px hairline workspace scaling smoothly from \`1024×680\` to widescreen without horizontal overflow. Dense precision typography: H1 \`20–36px\`, body \`13.5px\`, \`tabular-nums\`. Keyboard-first UX: include \`[data-ff-cmdk]\` (\`⌘K\` Command Palette), \`.ff-kbd\` shortcut badges, and right-click/popover context menu. \`<= 150ms\` instant CSS micro-interactions ONLY — ZERO marketing Hero bloat, ZERO scroll parallax (\`[data-ff-scroll-scale/story/curtain]\`), ZERO entrance displacement animations. ALWAYS declare matching \`color-scheme: dark|light\` and \`accent-color: var(--ff-color-primary)\` on \`:root\`.`
+        : `   - GEOMETRY & NATIVE CONTROL THEME PARITY: Consume semantic typography tokens (\`--ff-font-sans\`, \`--ff-font-numeric\`, \`--ff-text-h1/h2/body/input/caption\`), keep H1 within \`${formFactor === 'web' && creativity >= 66 ? '28–96px' : `${typeSpec.auditBounds.h1MinPx}–${typeSpec.auditBounds.h1MaxPx}px`}\` (\`text-wrap: balance\`, CJK \`letter-spacing >= -0.02em\`), H2 \`<= ${typeSpec.auditBounds.h2MaxPx}px\`, Body \`${typeSpec.auditBounds.bodyMinPx}–${typeSpec.auditBounds.bodyMaxPx}px\`, hero above 800px fold, card padding \`>= 20px\`, section gap \`>= 48px\`, \`min-width: 0\` on flex/grid text, \`white-space: nowrap\` on KPIs, ZERO external Google Fonts / \`@import\` font URLs.${formFactor === 'web' && creativity >= 66 ? ' AVANT-GARDE STRUCTURE: Break the 9-section SaaS checklist into 3–5 dramatic acts (full-bleed stage + centerpiece + asymmetric rhythm); apply `var(--ff-font-display)` on oversized English landmark words/numerals paired with CJK H1.' : ''} ALWAYS declare matching \`color-scheme: dark|light\` and \`accent-color: var(--ff-color-primary)\` on \`:root\`, and style \`<select>\` / \`<option>\` / \`<input>\` with surface/text tokens (using \`.ff-select\` / \`.ff-input\`). NEVER render a top debug state-switcher bar (\`.devbar\`).`,
     '   - 120fps & CSP Security (P0): GPU `transform`/`opacity` ONLY (`DPR <= 2`, IntersectionObserver pause). NEVER `<meta http-equiv="Content-Security-Policy">`; ZERO `onclick=`, ZERO `innerHTML`, explicit `catch (err)`.',
     '\n4. OUTPUT THREE FILES: `DESIGN.md` (concise `<= 120` lines), `.pipeline/design-tokens.css` (complete `:root` tokens), and `.pipeline/design-prototype.html` (crisp, self-contained operable HTML+CSS+JS demo, target `~450–850` lines with zero redundant boilerplate or external CDN links so it completes in a single pass without truncation).',
     input.visualCritique ? `\n5. VLM Art-Director Screenshot Critique on Your Previous Draft (MUST fix & elevate):\n${input.visualCritique}` : '',
   ].filter(Boolean);
 
-  return { promptBlock: lines.join('\n'), inspirationSeed, recentFingerprints, recommendedShader, choreographySignature, dynamicDirection, editorialRecipe, uxFlows, dials: bp.dials };
+  return { promptBlock: lines.join('\n'), inspirationSeed, recentFingerprints, recommendedShader, choreographySignature, dynamicDirection, editorialRecipe, traitSelection, frozenBrief, uxFlows, dials: bp.dials };
 }

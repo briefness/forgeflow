@@ -1,5 +1,5 @@
 import type {
-  CreateProjectInput, DeployTarget, GateAction, GateRecord, IncidentRecord, IncidentSeverity,
+  CreateProjectInput, DeployTarget, FastAutoFixConfig, GateAction, GateRecord, IncidentRecord, IncidentSeverity,
   LiveLogEntry, MobileTestTarget, PipelineStreamEvent, ProjectRecord, RunDetail, RunRecord,
   StageId, UpdateProjectInput, WatchdogProjectStatus,
 } from '../../../src/core/types.js';
@@ -66,7 +66,7 @@ export interface AuthStatePayload {
   user: AuthenticatedActor | null;
 }
 
-type RunnerSettingsResp = { configs: RunnerConfigSummary[]; runners: RunnerInfo[]; detectedOllamaModels: string[] };
+type RunnerSettingsResp = { configs: RunnerConfigSummary[]; runners: RunnerInfo[]; detectedOllamaModels: string[]; fastAutoFix?: FastAutoFixConfig };
 type DesignKind = 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md';
 type ProjectDesignResp<S = DesignSpec | null> = {
   designMode: DesignMode; designSpec: S; hasDesignPrototype: boolean; hasFigmaSvg: boolean;
@@ -136,6 +136,7 @@ export const api = {
   getMeta: () => request<MetaPayload>('/api/meta'),
   getRunnerSettings: () => request<RunnerSettingsResp>('/api/settings/runners'),
   saveRunnerSetting: (p: { runnerId: string; apiKey?: string | null; clearApiKey?: boolean; baseUrl?: string | null; model?: string | null; enabled?: boolean }) => put<RunnerSettingsResp>('/api/settings/runners', p),
+  saveFastAutoFix: (p: FastAutoFixConfig) => put<{ fastAutoFix: FastAutoFixConfig } & RunnerSettingsResp>('/api/settings/fast-autofix', p),
   resetRunnerSetting: (id: string) => del<RunnerSettingsResp>(`/api/settings/runners/${enc(id)}`),
   probeOllama: (baseUrl?: string | null) => post<{ probe: { reachable: boolean; baseUrl: string; models: string[]; error?: string } } & RunnerSettingsResp>('/api/settings/runners/ollama-probe', { baseUrl }),
   testRunnerConnection: (p: { runnerId: string; apiKey?: string | null; baseUrl?: string | null; model?: string | null }) =>
@@ -172,6 +173,7 @@ export const api = {
 
   startPreview: (runId: string) => post<{ preview: LivePreviewInfo }>(`/api/runs/${enc(runId)}/preview/start`),
   stopPreview: (runId: string) => post<{ stopped: boolean }>(`/api/runs/${enc(runId)}/preview/stop`),
+  clearPreviewErrors: (runId: string) => post<{ cleared: boolean }>(`/api/runs/${enc(runId)}/preview/errors/clear`),
 
   addLesson: (projectId: string, p: { category?: LessonCategory; title: string; rule: string }) => post<{ lesson: LessonRecord; lessons: LessonRecord[] }>(`/api/projects/${enc(projectId)}/lessons`, p),
   deleteLesson: (projectId: string, lessonId: string) => del<{ deleted: boolean; lessons: LessonRecord[] }>(`/api/projects/${enc(projectId)}/lessons/${enc(lessonId)}`),
@@ -202,8 +204,20 @@ export const api = {
   figmaPluginDownloadUrl: () => '/api/figma-plugin/download',
   projectDesignRefUrl: (projectId: string, filename: string) => `/api/projects/${enc(projectId)}/design-refs/${enc(filename)}`,
 
-  designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean, deviceFrame?: boolean) =>
-    withQs(`/api/runs/${enc(runId)}/design-prototype`, { direction: directionId, v: rev, download, deviceFrame }),
+  designPrototypeUrl: (runId: string, directionId?: string | null, rev?: string | number | null, download?: boolean, deviceFrame?: boolean, opts?: { inspect?: boolean; variant?: string | null }) =>
+    withQs(`/api/runs/${enc(runId)}/design-prototype`, { direction: directionId, v: rev, download, deviceFrame, inspect: opts?.inspect, variant: opts?.variant }),
+  designVariantThumbUrl: (runId: string, variantId: string, rev?: string | number | null) =>
+    withQs(`/api/runs/${enc(runId)}/design-variants/${enc(variantId)}/png`, { v: rev }),
+  getTasteProfile: () => request<{ profile: { updatedAt: string; likes: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; dislikes: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; customMarkdown: string } }>('/api/design-studio/taste'),
+  saveTasteProfile: (p: { likes?: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; dislikes?: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; customMarkdown?: string }) =>
+    put<{ profile: { updatedAt: string; likes: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; dislikes: Array<{ id: string; text: string; category: string; source: string; createdAt: string }>; customMarkdown: string } }>('/api/design-studio/taste', p),
+  listInspirations: () => request<{ inspirations: Array<{ id: string; name: string; sourceUrl: string; category: string; tags: string[]; dna: Record<string, unknown>; crossDomainNote: string; createdAt: string }> }>('/api/design-studio/inspirations'),
+  extractInspiration: (p: { url: string; name?: string; category?: string; crossDomainNote?: string }) =>
+    post<{ id: string; inspirations: Array<{ id: string; name: string; sourceUrl: string; category: string; tags: string[]; dna: Record<string, unknown>; crossDomainNote: string; createdAt: string }> }>('/api/design-studio/inspirations/extract', p, 30_000),
+  deleteInspiration: (id: string) => del<{ deleted: boolean; inspirations: Array<{ id: string; name: string; sourceUrl: string; category: string; tags: string[]; dna: Record<string, unknown>; crossDomainNote: string; createdAt: string }> }>(`/api/design-studio/inspirations/${enc(id)}`),
+  getImageGenSettings: () => request<{ settings: { enabled: boolean; provider: 'openai' | 'gemini' | 'openai-compatible'; baseUrl: string; model: string; hasApiKey: boolean; maskedKeyHint: string | null; updatedAt: string | null } }>('/api/design-studio/image-gen'),
+  saveImageGenSettings: (p: { enabled?: boolean; provider?: 'openai' | 'gemini' | 'openai-compatible'; baseUrl?: string; model?: string; apiKey?: string | null; clearApiKey?: boolean }) =>
+    put<{ settings: { enabled: boolean; provider: 'openai' | 'gemini' | 'openai-compatible'; baseUrl: string; model: string; hasApiKey: boolean; maskedKeyHint: string | null; updatedAt: string | null } }>('/api/design-studio/image-gen', p),
   designFigmaSvgUrl: (runId: string, opts?: { directionId?: string | null; rev?: string | number | null; download?: boolean }) =>
     withQs(`/api/runs/${enc(runId)}/design-figma.svg`, { direction: opts?.directionId, v: opts?.rev, download: opts?.download }),
   designFigmaTokensUrl: (runId: string, download = true) => withQs(`/api/runs/${enc(runId)}/design-tokens.figma.json`, { download }),

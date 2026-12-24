@@ -59,6 +59,7 @@ function makeProject(ws: string, overrides?: Partial<ProjectRecord>): ProjectRec
     sandboxImage: null,
     customCommands: null,
     designMode: 'auto',
+    designCreativity: 50,
     webhookUrl: null,
     repoUrl: null,
     gitDeliveryMode: 'direct-push',

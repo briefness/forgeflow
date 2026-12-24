@@ -5,7 +5,30 @@ export function buildUiKitCss(): string {
  * Token-themed & accessible, wrapped in @layer ff-kit so author styles always win the cascade.
  */
 @layer ff-kit {
-:root { --ff-z-bg: -1; --ff-z-base: 1; --ff-z-sticky: 35; --ff-z-nav: 50; --ff-z-dropdown: 70; --ff-z-overlay: 140; --ff-z-toast: 160; accent-color: var(--ff-color-primary, #38bdf8); }
+:root {
+  --ff-z-bg: -1; --ff-z-base: 1; --ff-z-sticky: 35; --ff-z-nav: 50; --ff-z-dropdown: 70; --ff-z-overlay: 140; --ff-z-toast: 160;
+  --ff-radius-outer: var(--ff-radius, 14px);
+  --ff-radius-inner: max(4px, calc(var(--ff-radius-outer, 14px) - 6px));
+  --ff-surface-1: color-mix(in srgb, var(--ff-color-surface, #111318) 96%, var(--ff-color-bg, #090a0d));
+  --ff-surface-2: color-mix(in srgb, var(--ff-color-surface, #111318) 90%, var(--ff-color-text, #f8fafc) 4%);
+  --ff-surface-elevated: color-mix(in srgb, var(--ff-color-surface, #111318) 86%, var(--ff-color-text, #f8fafc) 8%);
+  --ff-rim-light: inset 0 1px 0 color-mix(in srgb, var(--ff-color-text, #f8fafc) 9%, transparent);
+  --ff-shadow-ambient: 0 1px 2px color-mix(in srgb, #000000 18%, transparent), 0 8px 24px -10px color-mix(in srgb, #000000 28%, transparent);
+  --ff-shadow-elevated: 0 2px 6px color-mix(in srgb, #000000 20%, transparent), 0 20px 44px -16px color-mix(in srgb, #000000 38%, transparent);
+  accent-color: var(--ff-color-primary, #38bdf8);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --ff-rim-light: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+    --ff-shadow-ambient: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 22px -12px rgba(15, 23, 42, 0.12);
+    --ff-shadow-elevated: 0 2px 6px rgba(15, 23, 42, 0.06), 0 18px 38px -16px rgba(15, 23, 42, 0.16);
+  }
+}
+h1, h2, h3 { text-wrap: balance; }
+.ff-tabular, [data-ff-odometer], [data-ff-ticker] { font-variant-numeric: tabular-nums; }
+.ff-surface-1 { background: var(--ff-surface-1); border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16)); box-shadow: var(--ff-rim-light); }
+.ff-surface-2 { background: var(--ff-surface-2); border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.18)); box-shadow: var(--ff-rim-light), var(--ff-shadow-ambient); }
+.ff-surface-elevated { background: var(--ff-surface-elevated); border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.22)); box-shadow: var(--ff-rim-light), var(--ff-shadow-elevated); }
 input, select, textarea { color-scheme: inherit; accent-color: var(--ff-color-primary, #38bdf8); }
 select option, select optgroup { background-color: var(--ff-color-surface, #111318); color: var(--ff-color-text, #f8fafc); }
 
@@ -31,10 +54,10 @@ select option, select optgroup { background-color: var(--ff-color-surface, #1113
 .ff-btn-icon { width: 36px; min-height: 36px; padding: 0; }
 
 .ff-card {
-  background: var(--ff-color-surface, #0f1115);
+  background: var(--ff-surface-1, var(--ff-color-surface, #0f1115));
   border: 1px solid var(--ff-color-border, rgba(148, 163, 184, 0.16));
-  border-radius: var(--ff-radius, 12px); padding: var(--ff-space-card, 24px);
-  box-shadow: var(--ff-shadow-card, 0 14px 36px -20px rgba(0, 0, 0, 0.55));
+  border-radius: var(--ff-radius-outer, 14px); padding: var(--ff-space-card, 24px);
+  box-shadow: var(--ff-rim-light), var(--ff-shadow-card, var(--ff-shadow-ambient));
 }
 
 .ff-badge {

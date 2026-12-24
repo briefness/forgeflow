@@ -78,10 +78,63 @@ export function buildCodropsMotionCss(): string {
   [data-ff-state-svg][data-state="success"] [data-state-part="success"],
   [data-ff-state-svg][data-state="error"] [data-state-part="error"] { opacity: 1; transform: scale(1); stroke-dashoffset: 0; }
 
+  /* 6. Native Compositor Scroll-Driven Reveal & 3D Explode Stage (progressive @supports) */
+  @keyframes ff-scroll-reveal-kf {
+    from { opacity: 0.25; transform: translate3d(0, 22px, 0) scale(0.985); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+  @keyframes ff-scroll-explode-kf {
+    from { transform: perspective(1100px) rotateX(12deg) scale(0.94); opacity: 0.86; }
+    to { transform: perspective(1100px) rotateX(0deg) scale(1); opacity: 1; }
+  }
+  @supports (animation-timeline: view()) {
+    [data-ff-scroll-reveal] {
+      animation: ff-scroll-reveal-kf linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 30%;
+    }
+    [data-ff-scroll-explode] {
+      transform-origin: center top;
+      animation: ff-scroll-explode-kf linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 45%;
+    }
+  }
+
+  /* 7. Mechanical Odometer Digit Roller ([data-ff-odometer]) */
+  .ff-odo { display: inline-flex; align-items: baseline; font-variant-numeric: tabular-nums; line-height: 1; }
+  .ff-odo-col { display: inline-block; overflow: hidden; height: 1.05em; vertical-align: bottom; }
+  .ff-odo-strip {
+    display: flex; flex-direction: column; will-change: transform;
+    transform: translate3d(0, calc(var(--ff-odo-d, 0) * -1.05em), 0);
+    transition: transform 520ms var(--ff-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+  .ff-odo-strip > span { display: block; height: 1.05em; line-height: 1.05em; }
+
+  /* 8. Spring Segmented Pill Tabs ([data-ff-pill-tabs]) */
+  [data-ff-pill-tabs] { position: relative; display: inline-flex; align-items: center; isolation: isolate; }
+  [data-ff-pill-tabs] .ff-pill-indicator {
+    position: absolute; top: 3px; bottom: 3px; left: 0; border-radius: 999px; z-index: 0; pointer-events: none;
+    background: var(--ff-color-surface, #ffffff);
+    box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.16);
+    transform-origin: left center;
+    transform: translate3d(var(--ff-pill-x, 0px), 0, 0) scaleX(var(--ff-pill-sx, 1));
+    transition: transform 280ms var(--ff-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)), opacity 180ms ease;
+  }
+  [data-ff-pill-tabs] > [role="tab"], [data-ff-pill-tabs] > button { position: relative; z-index: 1; }
+
+  /* 9. Tactile Spring Bottom Sheet ([data-ff-spring-sheet]) */
+  [data-ff-spring-sheet] {
+    transition: transform var(--ff-duration-enter, 280ms) var(--ff-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)), opacity var(--ff-duration-exit, 150ms) var(--ff-ease-exit, cubic-bezier(0.4, 0, 1, 1));
+    will-change: transform, opacity;
+  }
+  [data-ff-spring-sheet].is-dragging { transition: none; }
+
   @media (prefers-reduced-motion: reduce) {
     html.ff-motion-ready [data-ff-line-mask]:not(.is-revealed) .ff-lm-inner,
     .ff-lm-inner, [data-ff-stack-card], [data-ff-chapter], [data-ff-stage-item],
-    [data-ff-state-svg] svg, [data-ff-state-svg] [data-state-part], .ff-hover-preview-card {
+    [data-ff-state-svg] svg, [data-ff-state-svg] [data-state-part], .ff-hover-preview-card,
+    [data-ff-scroll-reveal], [data-ff-scroll-explode], .ff-odo-strip, .ff-pill-indicator, [data-ff-spring-sheet] {
       opacity: 1 !important; transform: none !important; transition: none !important; animation: none !important; will-change: auto !important;
     }
     .ff-hover-preview-card:not(.is-visible) { opacity: 0 !important; }
@@ -278,12 +331,109 @@ export function mountStateSvgMachines(root = document) {
   }
 }
 
+export function mountOdometerTickers(root = document) {
+  const nodes = Array.from(root.querySelectorAll('[data-ff-odometer]'));
+  for (const el of nodes) {
+    if (el.dataset.ffOdoBound === '1') continue;
+    el.dataset.ffOdoBound = '1';
+    const raw = (el.getAttribute('data-ff-odometer') || el.textContent || '').trim();
+    if (!raw || prefersReducedMotion()) { el.textContent = raw; continue; }
+    el.classList.add('ff-odo');
+    el.setAttribute('aria-label', raw);
+    el.textContent = '';
+    for (const ch of raw) {
+      if (ch >= '0' && ch <= '9') {
+        const col = document.createElement('span');
+        col.className = 'ff-odo-col';
+        col.setAttribute('aria-hidden', 'true');
+        const strip = document.createElement('span');
+        strip.className = 'ff-odo-strip';
+        strip.style.setProperty('--ff-odo-d', '0');
+        for (let d = 0; d <= 9; d++) {
+          const s = document.createElement('span');
+          s.textContent = String(d);
+          strip.appendChild(s);
+        }
+        col.appendChild(strip);
+        el.appendChild(col);
+        requestAnimationFrame(() => strip.style.setProperty('--ff-odo-d', ch));
+      } else {
+        const lit = document.createElement('span');
+        lit.setAttribute('aria-hidden', 'true');
+        lit.textContent = ch;
+        el.appendChild(lit);
+      }
+    }
+  }
+}
+
+export function mountPillTabs(root = document) {
+  const groups = Array.from(root.querySelectorAll('[data-ff-pill-tabs]'));
+  for (const grp of groups) {
+    if (grp.dataset.ffPillBound === '1') continue;
+    grp.dataset.ffPillBound = '1';
+    const tabs = Array.from(grp.querySelectorAll('[role="tab"], button'));
+    if (tabs.length < 2) continue;
+    const ind = grp.querySelector('.ff-pill-indicator') || document.createElement('span');
+    ind.className = 'ff-pill-indicator';
+    ind.setAttribute('aria-hidden', 'true');
+    if (!ind.parentElement) grp.insertBefore(ind, grp.firstChild);
+    ind.style.width = '1px';
+    const sync = (target) => {
+      if (!target) return;
+      const gr = grp.getBoundingClientRect();
+      const tr = target.getBoundingClientRect();
+      ind.style.setProperty('--ff-pill-x', (tr.left - gr.left).toFixed(1) + 'px');
+      ind.style.setProperty('--ff-pill-sx', String(Math.max(1, tr.width).toFixed(1)));
+    };
+    const active = tabs.find((t) => t.getAttribute('aria-selected') === 'true' || t.getAttribute('aria-pressed') === 'true' || t.classList.contains('active')) || tabs[0];
+    requestAnimationFrame(() => sync(active));
+    for (const tab of tabs) tab.addEventListener('click', () => requestAnimationFrame(() => sync(tab)), { passive: true });
+    window.addEventListener('resize', () => {
+      const cur = tabs.find((t) => t.getAttribute('aria-selected') === 'true' || t.getAttribute('aria-pressed') === 'true' || t.classList.contains('active')) || tabs[0];
+      sync(cur);
+    }, { passive: true });
+  }
+}
+
+export function mountSpringSheets(root = document) {
+  const sheets = Array.from(root.querySelectorAll('[data-ff-spring-sheet]'));
+  for (const sheet of sheets) {
+    if (sheet.dataset.ffSheetBound === '1') continue;
+    sheet.dataset.ffSheetBound = '1';
+    let startY = 0, dy = 0, dragging = false;
+    sheet.addEventListener('touchstart', (e) => {
+      if (sheet.scrollTop > 2) return;
+      startY = e.touches[0]?.clientY ?? 0; dy = 0; dragging = true;
+      sheet.classList.add('is-dragging');
+    }, { passive: true });
+    sheet.addEventListener('touchmove', (e) => {
+      if (!dragging) return;
+      dy = Math.max(0, (e.touches[0]?.clientY ?? startY) - startY);
+      if (dy > 0) sheet.style.transform = 'translate3d(0,' + dy.toFixed(0) + 'px,0)';
+    }, { passive: true });
+    sheet.addEventListener('touchend', () => {
+      if (!dragging) return;
+      dragging = false;
+      sheet.classList.remove('is-dragging');
+      sheet.style.transform = '';
+      if (dy > 96) {
+        const closeBtn = sheet.querySelector('[data-ff-close], [aria-label*="关闭"], [aria-label*="Close"]');
+        if (closeBtn && typeof closeBtn.click === 'function') closeBtn.click();
+      }
+    }, { passive: true });
+  }
+}
+
 export function mountCodropsPrimitives(root = document) {
   mountLineMaskReveals(root);
   mountHoverPreview(root);
   mountCardStack(root);
   mountChapterStage(root);
   mountStateSvgMachines(root);
+  mountOdometerTickers(root);
+  mountPillTabs(root);
+  mountSpringSheets(root);
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -294,6 +444,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     mountCardStack,
     mountChapterStage,
     mountStateSvgMachines,
+    mountOdometerTickers,
+    mountPillTabs,
+    mountSpringSheets,
     mountCodropsPrimitives,
   });
   const bootCodrops = () => { try { mountCodropsPrimitives(document); } catch (_err) { /* fail-safe */ } };

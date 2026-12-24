@@ -269,4 +269,36 @@ describe('Pipeline Log UX Optimization', () => {
       detail: '自检未通过，Agent 正在读取报错并自动修复…',
     });
   });
+
+  it('routes friendly notices, design milestones, and self-healing warnings into structured UI lanes instead of raw terminal blocks', () => {
+    const raw = [
+      'ⓘ 当前模型推理较慢（构思耗时 70s），已自动切换为快速概念选优以节省等待时间…',
+      '🏆 已选定初始视觉方向：方案 B「红外共识粒子流」（配色与对比度 74 · 方向差异度 72 · 概念初选，成稿后将做完整实测体检）',
+      '🎯 执行局部区域精准微调（#hero），锁定其余已确认区块…',
+      '🖼 已生成并本地落盘 1 张色调对齐主视觉资产（离线零外链）',
+      '✓ 已选定概念方案 方案 B（红外共识粒子流），正在扩写并精修全站原型…',
+      '⚠ 模型本轮将全部输出额度耗尽于思考过程（思考 2827 字，未输出正文），已自动收紧思考预算并重新生成…',
+    ].join('\n');
+
+    const parsed = parseActivityLog(raw);
+    expect(parsed.hasStructured).toBe(true);
+    expect(parsed.terminalLines).toEqual([]);
+    expect(parsed.notices).toHaveLength(1);
+    expect(parsed.notices[0]).toContain('当前模型推理较慢');
+    expect(parsed.milestones).toHaveLength(4);
+    expect(parsed.warnings).toHaveLength(1);
+    expect(parsed.warnings[0]).toContain('全部输出额度耗尽于思考过程');
+    expect(parsed.warnings[0]).not.toMatch(/^⚠/);
+    expect(summarizeParsedActivity(parsed, false)).toContain('已选定概念方案');
+
+    const warningOnly = parseActivityLog('⚠ 模型本轮将全部输出额度耗尽于思考过程（思考 2827 字，未输出正文），已自动收紧思考预算并重新生成…');
+    expect(warningOnly.hasStructured).toBe(true);
+    expect(warningOnly.terminalLines).toEqual([]);
+    expect(summarizeParsedActivity(warningOnly, false)).toContain('全部输出额度耗尽于思考过程');
+
+    const selfCheck = parseActivityLog('$ npm test\n⚠ 命令校验未通过：exit 1');
+    expect(selfCheck.warnings).toEqual([]);
+    expect(selfCheck.checks).toHaveLength(1);
+    expect(selfCheck.checks[0]).toMatchObject({ passed: false, category: '自检命令' });
+  });
 });

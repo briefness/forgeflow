@@ -224,6 +224,18 @@ export function inspectStageContractQuality(params: {
         issues.push('已选定金融零信任账本架构 (financial-zero-trust-ledger)，规格文档必须明确复式账本/幂等键 (Idempotency-Key)/ACID 事务与审计留痕设计。');
       }
     }
+    if (!isBrownfield) {
+      const hasUiLayer =
+        fs.existsSync(path.join(ws, 'DESIGN.md')) ||
+        fs.existsSync(path.join(ws, '.pipeline/design-prototype.html')) ||
+        /\bui\b|前端|页面|组件|交互|frontend|page|screen|view|form|表单|列表/i.test(spec);
+      if (targetType !== 'api' && hasUiLayer && !/空状态|空态|加载态|报错态|断网|异常态|empty\s*state|loading\s*state|error\s*state|offline/i.test(spec)) {
+        issues.push('规格文档 (.pipeline/02-spec.md) 缺少全状态交互流定义（空态 / 加载态 / 报错态 / 断网态），请补充四态行为契约防止前端遗漏异常反馈。');
+      }
+      if (!/不变量|invariant|约束|constraint|状态机|唯一|unique|>= 0|> 0|precision|精度|校验规则|\bacid\b|double-entry|idempotency|幂等/i.test(spec)) {
+        issues.push('规格文档 (.pipeline/02-spec.md) 缺少核心业务不变量或数据约束说明（如非负校验、唯一性约束、合法状态流转）。');
+      }
+    }
   }
 
   return issues;

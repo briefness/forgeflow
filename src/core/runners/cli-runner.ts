@@ -12,6 +12,7 @@ import { extractApprovedPrototypeContract } from '../design/prototype-sandbox.js
 import { deriveMotionBudgetGuide, loadDesignSpec } from '../design-system.js';
 import { buildProjectAgentsCharter } from '../profiles/engineering-charter.js';
 import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
+import { assessRequirementForks } from '../profiles/requirement-forks.js';
 import { buildRepoMap } from '../repo-map.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 import { describeObjective } from './api-runner.js';
@@ -129,6 +130,38 @@ export class CliAgentRunner implements AgentRunner {
       usage: { inputTokens, outputTokens, estimatedCostUsd: Number(((inputTokens * 3 + outputTokens * 15) / 1_000_000).toFixed(4)) },
     };
   }
+
+  async completeText(prompt: string, signal?: AbortSignal, options?: { timeoutMs?: number; cwd?: string }): Promise<string> {
+    const readiness = this.opts.checkReadiness?.();
+    if (readiness && !readiness.available) throw new Error(`[${this.opts.name}] ${readiness.detail}`);
+    if (!readiness && !this.opts.available) throw new Error(`[${this.opts.name}] 不可用：${this.opts.detail ?? 'CLI 未安装'}`);
+
+    const args = this.opts.buildArgs(prompt);
+    const env = buildSafeSubprocessEnv(readiness?.extraEnv);
+    const timeoutMs = options?.timeoutMs ?? 60_000;
+    const cwd = options?.cwd ?? process.cwd();
+    return await new Promise<string>((resolve, reject) => {
+      const child = spawn(this.opts.binary, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 3_000).unref(); }, timeoutMs);
+      const onAbort = () => child.kill('SIGTERM');
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const collect = (buf: Buffer) => { out = (out + redactSecrets(buf.toString('utf8'))).slice(-64_000); };
+      child.stdout.on('data', collect);
+      child.stderr.on('data', collect);
+      child.on('error', (err) => { clearTimeout(timer); reject(new Error(`[${this.opts.name}] 启动失败: ${err.message}`)); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) return reject(new Error('RUN_CANCELLED'));
+        if (timedOut) return reject(new Error(`[${this.opts.name}] 构思请求超时 (${Math.round(timeoutMs / 1000)}s)`));
+        const errMsg = detectCliFailureFromOutput(this.opts.name, code, out);
+        if (errMsg) return reject(new Error(errMsg));
+        resolve(out.trim());
+      });
+    });
+  }
 }
 
 function compactPrototypeNonStructuralLiterals(html: string): string {
@@ -177,7 +210,7 @@ function clipDesignPrototypePreservingBody(html: string, maxChars: number): stri
 export function buildWorkspaceContextSnapshot(
   workspacePath: string,
   maxChars = 160_000,
-  opts?: { stageId?: StageId; role?: AgentRole; targetFiles?: string[] }
+  opts?: { stageId?: StageId; role?: AgentRole; targetFiles?: string[]; excludeFiles?: ReadonlySet<string> }
 ): string {
   const isCode = opts?.stageId === 'S4_BUILD_HEAL' || opts?.stageId === 'S5_STAGE_VERIFY' || opts?.role === 'fullstack-coder' || opts?.role === 'repair-engineer' || opts?.role === 'code-reviewer';
   const allFiles: string[] = [];
@@ -189,7 +222,7 @@ export function buildWorkspaceContextSnapshot(
       if (ent.isDirectory()) walk(path.join(dir, ent.name), r);
       else if (ent.isFile()) {
         if ((ent.name.startsWith('.env') && ent.name !== '.env.example') || /\.(pem|key|p12|pfx)$/i.test(ent.name)) continue;
-        if (CONTEXT_SKIPPED_PIPELINE_FILES.has(r) || r.startsWith('.pipeline/design-shots/') || r.startsWith('.pipeline/snapshots/')) continue;
+        if (CONTEXT_SKIPPED_PIPELINE_FILES.has(r) || opts?.excludeFiles?.has(r) || r.startsWith('.pipeline/design-shots/') || r.startsWith('.pipeline/design-variants/') || r.startsWith('.pipeline/snapshots/')) continue;
         if (/\.(png|jpe?g|webp|gif|ico|woff2?|ttf|sqlite|db|lock|map)$/i.test(r)) continue;
         allFiles.push(r);
       }
@@ -263,6 +296,11 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
       requirement: ctx.requirement,
       designNotes: spec?.designNotes ?? ctx.humanFeedback,
       workspacePath: ctx.workspacePath,
+      designCreativity: ctx.designCreativity,
+      ideationCandidate: ctx.ideationCandidate ?? null,
+      tastePromptBlock: ctx.tastePromptBlock ?? null,
+      inspirationAnchorBlock: ctx.inspirationAnchorBlock ?? null,
+      generatedAssetPaths: ctx.generatedAssetPaths,
       terminalFormFactor: stackPlan.terminalFormFactor,
       usesBuiltinUiKit: stackPlan.usesBuiltinUiKit,
       uiLibraryName: stackPlan.uiLibrary.name,
@@ -292,7 +330,7 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
         `ROLE: Product Analyst (${ctx.role}).`,
         `Dynamic Stack: ${stackPlan.frontend.shortName} + ${stackPlan.cssLibrary.shortName} + ${stackPlan.uiLibrary.shortName} + ${stackPlan.backend.shortName} + ${stackPlan.database.shortName}`,
         stackPlan.promptBlock,
-        'Produce `.pipeline/01-prd.md` (with `## 体验自动补全 (UX Experience Completions)` and `## 首期克制边界 (Restrained Non-Goals)`), `.pipeline/stack.json`, and `DESIGN.md` draft.',
+        'Produce `.pipeline/01-prd.md` (MUST include numbered `AC-1..N` acceptance criteria instead of plain 1/2/3 lists, plus `## 体验自动补全 (UX Experience Completions)`, `## 首期克制边界 (Restrained Non-Goals)`, and `## 默认假设表 (Auto-Assumptions)`), `.pipeline/stack.json`, and `DESIGN.md` draft.',
         `Suggested UX Completions:\n- ${ux.uxCompletions.join('\n- ')}`,
         `Restrained Non-Goals:\n- ${ux.restrainedNonGoals.join('\n- ')}`,
       ].join('\n');
@@ -300,7 +338,7 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
       return [
         `ROLE: Solution Architect (${ctx.role}).`,
         stackPlan.promptBlock,
-        'Produce `.pipeline/02-spec.md`, `.pipeline/schema.sql`, `DESIGN.md`, and `.pipeline/design-tokens.css`.',
+        'Produce `.pipeline/02-spec.md` (include business invariants, 4-state UI flows for empty/loading/error/offline, and Given/When/Then `AC-1..N`), `.pipeline/schema.sql`, `DESIGN.md`, and `.pipeline/design-tokens.css`.',
         protoContract,
         'IMMUTABLE PLATFORM KITS (BLACK-BOX BOUNDARY): `public/ui-kit.js`, `public/ui-kit.css`, `public/motion-kit.js`, `public/motion-kit.css`, `public/webgl-stage.js`, and `public/globe-3d.js` are pre-built READ-ONLY platform runtimes that S4 CANNOT modify. Treat them as black-box capabilities — NEVER prescribe internal source-code edits or white-box regex requirements inside those read-only kit files in `.pipeline/02-spec.md`.',
         isStaticMock ? 'Static/Mock Showcase Priority: keep data layer purely client-side (`public/adapters/mock-*-repository.js`), zero DB/backend boilerplate.' : 'Enforce parameterized SQL, WAL mode, strict CSP, and clean domain/repository layering.',
@@ -381,13 +419,14 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
       ].filter(Boolean).join('\n\n');
     }
     const prd = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 2400);
-    const feedback = readOptional(ctx.workspacePath, '.pipeline/human-feedback.md', 1000);
+    const rawFeedback = ctx.humanFeedback?.trim() || readOptional(ctx.workspacePath, '.pipeline/human-feedback.md', 1000);
+    const feedback = rawFeedback ? rawFeedback.slice(-1000) : '';
     return [
       `PROJECT: ${ctx.projectName} (${ctx.slug}) | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
       `REQUIREMENT: ${ctx.requirement}`,
       roleDirective,
       prd ? `PRD EXCERPT:\n${prd}` : '',
-      feedback ? `HUMAN FEEDBACK:\n${feedback}` : '',
+      feedback ? `CURRENT HUMAN FEEDBACK (follow latest only, ignore superseded drafts):\n${feedback}` : '',
     ].filter(Boolean).join('\n\n').slice(0, 16_000);
   }
 
@@ -490,7 +529,8 @@ export function deriveUxExpansionForRequirement(requirement: string, targetType:
 
 export function parsePrdUxExpansionSections(prdMarkdown: string | null | undefined, fallbackRequirement: string, targetType: TargetType) {
   const fallback = deriveUxExpansionForRequirement(fallbackRequirement, targetType);
-  if (!prdMarkdown?.trim()) return fallback;
+  const defaultAssumptions = assessRequirementForks({ requirement: fallbackRequirement, targetType }).defaultAssumptionsZh;
+  if (!prdMarkdown?.trim()) return { ...fallback, autoAssumptions: defaultAssumptions };
   const extract = (re: RegExp) => {
     const out: string[] = [];
     let on = false;
@@ -506,9 +546,11 @@ export function parsePrdUxExpansionSections(prdMarkdown: string | null | undefin
   };
   const completions = extract(/体验自动补全|UX\s*Experience\s*Completions|体验补全/i);
   const nonGoals = extract(/首期克制边界|Restrained\s*Non-Goals|默认不做|克制边界/i);
+  const autoAssumptions = extract(/默认假设|Auto-Assumptions|默认拍板/i);
   return {
     isBriefRequirement: fallback.isBriefRequirement,
     uxCompletions: completions.length > 0 ? completions : fallback.uxCompletions,
     restrainedNonGoals: nonGoals.length > 0 ? nonGoals : fallback.restrainedNonGoals,
+    autoAssumptions: autoAssumptions.length > 0 ? autoAssumptions : defaultAssumptions,
   };
 }

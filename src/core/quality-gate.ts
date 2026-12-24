@@ -31,7 +31,7 @@ const CODE_BLOCKERS: [string, RegExp, string][] = [
   ['NO_PLACEHOLDER_TODO', /\/\/\s*(?:TODO|FIXME|XXX|HACK)\b|throw\s+new\s+Error\s*\(\s*['"`]not implemented/i, '检测到未完成占位符（TODO / FIXME / not implemented），禁止交付半成品代码'],
   ['NO_SKIPPED_TESTS', /\b(?:test|it|describe)\.(?:skip|only)\s*\(/, '检测到跳过的测试用例（.skip / .only），禁止规避验收门禁'],
   ['NO_SWALLOWED_ERRORS', /catch\s*(?:\([^)]*\))?\s*\{\s*\}/, '检测到空 catch {} 静默吞错，必须显式处理或向上抛出错误'],
-  ['NO_TS_SUPPRESSION', /@ts-(?:ignore|nocheck)\b/, '检测到 @ts-ignore / @ts-nocheck 类型检查屏蔽指令'],
+  ['NO_TS_SUPPRESSION', /@ts-(?:ignore|nocheck|expect-error)\b|eslint-disable(?:-next-line|-line)?\b/, '检测到 @ts-ignore / @ts-nocheck / @ts-expect-error / eslint-disable 静态检查屏蔽指令，禁止掩盖类型或 lint 缺陷'],
 ];
 
 function findOversizedFunctions(content: string, maxLines = 130): { name: string; lines: number }[] {
@@ -79,7 +79,7 @@ const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', 
 const TEST_FILE_RE = /^(?:tests?|test|__tests__)\/|(?:\.|_)(?:test|spec)\.[a-z]+$|Tests?\.swift$|Test\.kt$|_test\.(?:go|py|dart)$|^test_.*\.py$|^\.maestro\/.*\.ya?ml$/i;
 const TEST_MARKER_RE = /\b(?:test|it)\s*\(|#\[\s*(?:tokio::)?test\s*\]|\bfunc\s+Test|\bdef\s+test_|@Test\b|assertVisible\s*:/;
 
-function isStaticNoBackendWorkspace(ws: string): boolean {
+export function isStaticNoBackendWorkspace(ws: string): boolean {
   const stackPath = path.join(ws, '.pipeline/stack.json');
   if (fs.existsSync(stackPath)) {
     try {
@@ -97,6 +97,238 @@ function isStaticNoBackendWorkspace(ws: string): boolean {
   return /不要后端|无后端|无需后端|纯web|纯页面|纯前端|数据可以mock|mock数据|静态页|static\s*only|no\s*backend|ui\s*only/i.test(
     `${readExcerpt('.pipeline/01-prd.md')}\n${readExcerpt('.pipeline/02-spec.md')}`
   );
+}
+
+export function isExplicitDemoWorkspace(ws: string): boolean {
+  const readExcerpt = (rel: string) => {
+    const p = path.join(ws, rel);
+    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').slice(0, 4000) : '';
+  };
+  return /\b(?:pure\s+demo|mock\s+demo|ui\s+demo)\b|纯演示|做个\s*demo|只要\s*demo|仅演示/i.test(
+    `${readExcerpt('.pipeline/01-prd.md')}\n${readExcerpt('.pipeline/02-spec.md')}`
+  );
+}
+
+const FRONTEND_UI_PATH_RE = /^(?:public|web\/src|frontend\/src|src\/(?:components|pages|views))\//i;
+const FRONTEND_CODE_EXTS = new Set(['.js', '.mjs', '.ts', '.tsx', '.jsx', '.vue']);
+const BLOATED_DEPS = new Set(['moment', 'lodash', 'jquery', 'underscore']);
+const DB_LAYER_PATH_RE = /(?:^|\/)(?:db|database|sqlite|postgres|migrations?|repositories?)(?:\/|\.[a-z]+$)/i;
+
+export function detectFakeFrontendSubmit(
+  workspacePath: string,
+  allFiles: string[],
+  isStaticOrDemo: boolean
+): QualityIssue[] {
+  if (isStaticOrDemo) return [];
+  const issues: QualityIssue[] = [];
+  for (const abs of allFiles) {
+    const ext = path.extname(abs).toLowerCase();
+    if (!FRONTEND_CODE_EXTS.has(ext)) continue;
+    const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+    if (!FRONTEND_UI_PATH_RE.test(rel)) continue;
+    if (/^(?:tests?|scripts|\.pipeline)\/|\.(?:test|spec)\./i.test(rel)) continue;
+    if (READONLY_PLATFORM_KIT_FILES.has(rel) || isPlatformGeneratedDesignFile(rel, workspacePath)) continue;
+    let content = '';
+    try { content = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    const hasSubmitHandler = /addEventListener\s*\(\s*['"]submit['"]|onSubmit\b|@submit\b/.test(content);
+    const hasTimeout = /\bsetTimeout\s*\(/.test(content);
+    const hasNetworkCall = /\b(?:fetch|axios|XMLHttpRequest|sendBeacon|invoke)\s*\(|\/api\/|\btrpc\b|\bgraphql\b/i.test(content);
+    if (hasSubmitHandler && hasTimeout && !hasNetworkCall) {
+      issues.push({
+        severity: 'blocker',
+        category: 'product_readiness',
+        file: rel,
+        rule: 'FAKE_FRONTEND_SUBMIT',
+        detail: '检测到前端表单提交逻辑使用 setTimeout 模拟成功且无真实网络请求（fetch / /api/），非纯演示项目必须接入真实数据流',
+      });
+    }
+  }
+  return issues;
+}
+
+const HEAVY_MIDDLEWARE_DEPS = ['kafkajs', 'amqplib', '@elastic/elasticsearch', '@opensearch-project/opensearch', 'zookeeper'] as const;
+const HEAVY_MIDDLEWARE_TRIGGER_RE = /\b(?:kafka|rabbitmq|amqp|mq|message\s*queue|elasticsearch|opensearch|full[- ]?text\s*search|high\s*concurrency|seckill|flash\s*sale|async\s*worker|transcod|event[- ]?driven|outbox)\b|消息队列|削峰|秒杀|大促|全文检索|搜索引擎|高并发|异步任务|转码|事件解耦/i;
+
+export function detectOverEngineeredMiddleware(workspacePath: string, isBrownfield: boolean): QualityIssue[] {
+  const readExcerpt = (rel: string) => {
+    const p = path.join(workspacePath, rel);
+    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').slice(0, 6000) : '';
+  };
+  const prd = readExcerpt('.pipeline/01-prd.md');
+  const spec = readExcerpt('.pipeline/02-spec.md');
+  if (!prd && !spec) return [];
+  if (HEAVY_MIDDLEWARE_TRIGGER_RE.test(`${prd}\n${spec}`)) return [];
+
+  const issues: QualityIssue[] = [];
+  for (const pkgRel of ['package.json', 'backend/package.json']) {
+    const pkgAbs = path.join(workspacePath, pkgRel);
+    if (!fs.existsSync(pkgAbs)) continue;
+    let parsed: { dependencies?: Record<string, unknown> } = {};
+    try { parsed = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { dependencies?: Record<string, unknown> }; } catch { continue; }
+    const deps = parsed.dependencies;
+    if (!deps || typeof deps !== 'object') continue;
+    for (const dep of HEAVY_MIDDLEWARE_DEPS) {
+      if (Object.hasOwn(deps, dep)) {
+        issues.push({
+          severity: isBrownfield ? 'warning' : 'blocker',
+          category: 'code_quality',
+          file: pkgRel,
+          rule: 'OVER_ENGINEERED_MIDDLEWARE',
+          detail: `检测到过度设计依赖 "${dep}"：PRD/Spec 未包含异步削峰、消息队列或全文检索触发条件，请移除重型中间件保持极简可演进架构`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+const EXCLUSIVE_UI_LIB_PACKAGES = [
+  'antd', '@arco-design/web-react', '@douyinfe/semi-ui', '@mui/material', '@chakra-ui/react',
+  'element-plus', 'naive-ui', 'ant-design-vue', 'vuetify', 'vant', '@nutui/nutui',
+] as const;
+
+export function detectMixedUiLibraries(workspacePath: string, isBrownfield: boolean): QualityIssue[] {
+  const issues: QualityIssue[] = [];
+  for (const pkgRel of ['package.json', 'web/package.json', 'frontend/package.json']) {
+    const pkgAbs = path.join(workspacePath, pkgRel);
+    if (!fs.existsSync(pkgAbs)) continue;
+    let parsed: { dependencies?: Record<string, unknown> } = {};
+    try { parsed = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { dependencies?: Record<string, unknown> }; } catch { continue; }
+    const deps = parsed.dependencies;
+    if (!deps || typeof deps !== 'object') continue;
+    const found = EXCLUSIVE_UI_LIB_PACKAGES.filter((p) => Object.hasOwn(deps, p));
+    if (found.length >= 2) {
+      issues.push({
+        severity: isBrownfield ? 'warning' : 'blocker',
+        category: 'code_quality',
+        file: pkgRel,
+        rule: 'MIXED_UI_LIBRARIES',
+        detail: `检测到混用多套互斥 UI 组件库 (${found.join(', ')})，单项目严禁混用两套 UI 库以防样式冲突与包体积膨胀`,
+      });
+    }
+  }
+  return issues;
+}
+
+export function detectBloatedDependencies(workspacePath: string, isBrownfield: boolean): QualityIssue[] {
+  const issues: QualityIssue[] = [];
+  for (const pkgRel of ['package.json', 'web/package.json', 'frontend/package.json']) {
+    const pkgAbs = path.join(workspacePath, pkgRel);
+    if (!fs.existsSync(pkgAbs)) continue;
+    let parsed: { dependencies?: Record<string, unknown> } = {};
+    try { parsed = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { dependencies?: Record<string, unknown> }; } catch { continue; }
+    const deps = parsed.dependencies;
+    if (!deps || typeof deps !== 'object') continue;
+    for (const dep of Object.keys(deps)) {
+      if (BLOATED_DEPS.has(dep)) {
+        issues.push({
+          severity: isBrownfield ? 'warning' : 'blocker',
+          category: 'code_quality',
+          file: pkgRel,
+          rule: 'BLOATED_LEGACY_DEPENDENCY',
+          detail: `检测到臃肿过时依赖 "${dep}"，请改用原生现代 API（如 Intl.DateTimeFormat / Date / 原生 Array & Object 方法）`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+function resolveRelativeImport(workspacePath: string, fromAbs: string, spec: string): string | null {
+  if (!spec.startsWith('.')) return null;
+  const base = path.resolve(path.dirname(fromAbs), spec);
+  const root = path.resolve(workspacePath);
+  if (!base.startsWith(root + path.sep)) return null;
+  const candidates = [base];
+  if (/\.(?:js|mjs|cjs)$/i.test(base)) {
+    const stem = base.replace(/\.(?:js|mjs|cjs)$/i, '');
+    candidates.push(`${stem}.ts`, `${stem}.tsx`);
+  }
+  for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue']) {
+    candidates.push(`${base}${ext}`, path.join(base, `index${ext}`));
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+      return path.relative(workspacePath, c).replace(/\\/g, '/');
+    }
+  }
+  return null;
+}
+
+export function detectCircularAndLayerViolations(
+  workspacePath: string,
+  allFiles: string[],
+  isBrownfield: boolean
+): QualityIssue[] {
+  const issues: QualityIssue[] = [];
+  const adj = new Map<string, string[]>();
+  const severity: QualityIssue['severity'] = isBrownfield ? 'warning' : 'blocker';
+  const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+  for (const abs of allFiles) {
+    const ext = path.extname(abs).toLowerCase();
+    if (!CODE_EXTS.has(ext)) continue;
+    const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+    if (/^(?:tests?|scripts|\.pipeline)\/|\.(?:test|spec)\./i.test(rel)) continue;
+    if (READONLY_PLATFORM_KIT_FILES.has(rel) || isPlatformGeneratedDesignFile(rel, workspacePath)) continue;
+    let content = '';
+    try { content = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    const deps: string[] = [];
+    for (const m of content.matchAll(importRe)) {
+      const spec = (m[1] ?? m[2] ?? '').trim();
+      if (!spec.startsWith('.')) continue;
+      const resolved = resolveRelativeImport(workspacePath, abs, spec);
+      if (!resolved) continue;
+      if (!deps.includes(resolved)) deps.push(resolved);
+      if (FRONTEND_UI_PATH_RE.test(rel) && DB_LAYER_PATH_RE.test(resolved)) {
+        issues.push({
+          severity,
+          category: 'code_quality',
+          file: rel,
+          rule: 'LAYER_BOUNDARY_VIOLATION',
+          detail: `前端 UI 层 (${rel}) 禁止直接引用数据库/仓储层 (${resolved})，请通过 HTTP API / Service 层隔离`,
+        });
+      }
+    }
+    adj.set(rel, deps);
+  }
+
+  const state = new Map<string, 1 | 2>();
+  const stack: string[] = [];
+  const seenCycles = new Set<string>();
+  const dfs = (node: string) => {
+    if (seenCycles.size >= 5) return;
+    state.set(node, 1);
+    stack.push(node);
+    for (const nxt of adj.get(node) ?? []) {
+      if (!adj.has(nxt)) continue;
+      const st = state.get(nxt);
+      if (st === 1) {
+        const idx = stack.indexOf(nxt);
+        const cycle = stack.slice(idx);
+        const canonical = [...cycle].sort().join('|');
+        if (!seenCycles.has(canonical)) {
+          seenCycles.add(canonical);
+          const chain = [...cycle, nxt].join(' -> ');
+          issues.push({
+            severity,
+            category: 'code_quality',
+            file: node,
+            rule: 'CIRCULAR_DEPENDENCY',
+            detail: `检测到模块循环依赖（${chain}），请提取共享契约/工具模块解耦`,
+          });
+        }
+      } else if (!st) {
+        dfs(nxt);
+      }
+    }
+    stack.pop();
+    state.set(node, 2);
+  };
+  for (const node of [...adj.keys()].sort()) {
+    if (!state.get(node)) dfs(node);
+  }
+  return issues;
 }
 
 function checkAcTraceability(ws: string, allFiles: string[], isBrownfield: boolean) {
@@ -178,7 +410,46 @@ function checkProductReadiness(ws: string, targetType: TargetType, allFiles: str
   } else if (targetType === 'api' && !relSet.has('.env.example')) {
     issues.push({ severity: 'warning', category: 'product_readiness', file: '.env.example', rule: 'MISSING_ENV_EXAMPLE', detail: '建议提供 .env.example 模板明确服务所需环境变量' });
   }
+  if (!isStatic && (targetType === 'web' || targetType === 'api')) {
+    const beFiles = allFiles.filter((f) => /^(?:src|backend\/src)\/.*\.(?:mjs|js|cjs|ts|tsx|go|rs|py)$/.test(path.relative(ws, f).replace(/\\/g, '/')));
+    if (beFiles.length) {
+      const beCombined = beFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+      if (!/\b(?:SIGTERM|SIGINT|graceful|shutdown|NotifyContext|ctrl_c)\b/i.test(beCombined)) {
+        issues.push({
+          severity: 'warning',
+          category: 'product_readiness',
+          file: path.relative(ws, beFiles[0]!).replace(/\\/g, '/'),
+          rule: 'MISSING_GRACEFUL_SHUTDOWN',
+          detail: '后端服务未检测到 SIGTERM/SIGINT 优雅停机处理，滚动发版或重启时可能中断在途请求',
+        });
+      }
+    }
+  }
   return issues;
+}
+
+export function findResidualDebugTraces(workspacePath: string, changedFilesOnly?: readonly string[] | null): Array<{ file: string; line: number }> {
+  const hits: Array<{ file: string; line: number }> = [];
+  const filter = changedFilesOnly != null ? new Set(changedFilesOnly.map((f) => f.replace(/\\/g, '/'))) : null;
+  for (const abs of collectFiles(workspacePath)) {
+    const ext = path.extname(abs).toLowerCase();
+    if (!CODE_EXTS.has(ext)) continue;
+    const rel = path.relative(workspacePath, abs).replace(/\\/g, '/');
+    if (filter && !filter.has(rel)) continue;
+    if (/^(?:tests?|scripts|\.pipeline)\/|\.(?:test|spec)\./i.test(rel)) continue;
+    if (READONLY_PLATFORM_KIT_FILES.has(rel) || isPlatformGeneratedDesignFile(rel, workspacePath)) continue;
+    let src = '';
+    try { src = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    if (!src.includes('[DEBUG_TRACE]')) continue;
+    const lines = src.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]!.includes('[DEBUG_TRACE]')) {
+        hits.push({ file: rel, line: i + 1 });
+        if (hits.length >= 20) return hits;
+      }
+    }
+  }
+  return hits;
 }
 
 export function evaluateWorkspaceQuality(workspacePath: string, targetType: TargetType, options?: QualityGateOptions): QualityScorecard {
@@ -243,8 +514,42 @@ export function evaluateWorkspaceQuality(workspacePath: string, targetType: Targ
           (legacy ? warnings : blockers).push({ severity: legacy ? 'warning' : 'blocker', category: 'code_quality', file: rel, rule: legacy ? `LEGACY_${rule}` : rule, detail: legacy ? `[存量历史债 · 未修改不阻断] ${detail}` : detail });
         }
       }
-      if (!legacy && /:\s*any\b/.test(content)) warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'AVOID_EXPLICIT_ANY', detail: '存在显式 any 类型标注，建议收紧为明确接口类型' });
+      if (!legacy && !isTestOrScript && /\.(?:ts|tsx|vue)$/i.test(ext)) {
+        const anyCount = (content.match(/(?::\s*any\b|\bas\s+any\b)/g) ?? []).length;
+        if (anyCount >= 3) {
+          blockers.push({ severity: 'blocker', category: 'code_quality', file: rel, rule: 'EXCESSIVE_EXPLICIT_ANY', detail: `检测到 ${anyCount} 处显式 any / as any（单文件阈值 3 处），请收敛为明确接口类型` });
+        } else if (anyCount > 0) {
+          warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'AVOID_EXPLICIT_ANY', detail: '存在显式 any 类型标注，建议收紧为明确接口类型' });
+        }
+      }
+      if (!legacy && !isTestOrScript && FRONTEND_UI_PATH_RE.test(rel) && /\bconsole\.log\s*\(/.test(content)) {
+        warnings.push({ severity: 'warning', category: 'code_quality', file: rel, rule: 'RESIDUAL_FRONTEND_CONSOLE_LOG', detail: '前端生产代码中残留 console.log 调试输出，建议清理或改用受控日志' });
+      }
     }
+  }
+
+  const isStaticOrDemo = isStaticNoBackendWorkspace(workspacePath) || isExplicitDemoWorkspace(workspacePath);
+  for (const iss of [
+    ...detectFakeFrontendSubmit(workspacePath, allFiles, isStaticOrDemo),
+    ...detectBloatedDependencies(workspacePath, isBrownfield),
+    ...detectMixedUiLibraries(workspacePath, isBrownfield),
+    ...detectOverEngineeredMiddleware(workspacePath, isBrownfield),
+    ...detectCircularAndLayerViolations(workspacePath, allFiles, isBrownfield),
+  ]) {
+    const legacy = changedSet !== null && !changedSet.has(iss.file);
+    if (iss.severity === 'blocker' && !isBrownfield && !legacy) blockers.push(iss);
+    else warnings.push({ ...iss, severity: 'warning', detail: legacy || isBrownfield ? `[存量仓库提示] ${iss.detail}` : iss.detail });
+  }
+
+  const debugTraces = findResidualDebugTraces(workspacePath, options?.changedFilesOnly ?? null);
+  for (const dt of debugTraces) {
+    blockers.push({
+      severity: 'blocker',
+      category: 'code_quality',
+      file: dt.file,
+      rule: 'RESIDUAL_DEBUG_TRACE',
+      detail: `第 ${dt.line} 行残留临时白盒排查日志 [DEBUG_TRACE]，提交绿灯快照前必须清理干净`,
+    });
   }
 
   const ac = checkAcTraceability(workspacePath, allFiles, isBrownfield);

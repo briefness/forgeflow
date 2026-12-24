@@ -62,8 +62,19 @@ export function detectBandAidPatchSmells(gitDiff: string): string[] {
     if (!line.startsWith('+') || line.startsWith('+++') || cur.endsWith('.md') || cur.startsWith('.pipeline/')) continue;
     const added = line.slice(1);
     const label = cur || 'patch';
-    if (/@ts-ignore\b|@ts-nocheck\b|eslint-disable(?:-next-line|-line)?\b/.test(added))
-      smells.add(`${label}: 新增静态检查屏蔽注释 (@ts-ignore / eslint-disable) 掩盖错误而非修复类型/契约`);
+    if (/@ts-ignore\b|@ts-nocheck\b|@ts-expect-error\b|eslint-disable(?:-next-line|-line)?\b/.test(added))
+      smells.add(`${label}: 新增静态检查屏蔽注释 (@ts-ignore / @ts-expect-error / eslint-disable) 掩盖错误而非修复类型/契约`);
+    if (
+      !/\.(?:test|spec)\.[a-z]+$|^tests?\//i.test(cur) &&
+      /\.(?:ts|tsx|vue)$/i.test(cur) &&
+      /\bas\s+any\b/.test(added)
+    )
+      smells.add(`${label}: 新增 "as any" 强制类型逃逸规避类型门禁，请修复真实类型定义`);
+    if (
+      /(?:\.(?:test|spec)\.[a-z]+$|^tests?\/)/i.test(cur) &&
+      /^\s*(?:test|it|describe)\.(?:skip|only)\s*\(/.test(added)
+    )
+      smells.add(`${label}: 新增 .skip/.only 跳过或屏蔽测试断言，禁止作弊绕过验收门禁`);
     if (/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)/.test(added))
       smells.add(`${label}: 新增空 catch 吞掉异常以掩盖故障症状`);
     if (/^[ \t]*(?:<<<<<<<|=======|>>>>>>>)(?:[ \t]+(?:SEARCH|REPLACE|HEAD))?[ \t]*$/.test(added))
@@ -578,6 +589,18 @@ export class RepairLoopGuard {
         const outcome = h.verdict === 'revert_regression' ? `REVERTED because patch regressed ${h.gateLayer}` : h.verdict === 'revert_band_aid' ? 'REVERTED band-aid anti-pattern' : 'still failed';
         return `- Attempt #${h.attemptNo} [${h.gateLayer}, fp=${h.errorFingerprint}, verdict=${h.verdict}]: tried "${h.rootCause}" -> ${outcome} (${h.errorExcerpt.slice(0, 260)})`;
       }),
+    ].join('\n');
+  }
+
+  buildDeadEndMemo(): string {
+    if (!this.history.length) return '';
+    const recent = this.history.slice(-5);
+    return [
+      '[L2 DEAD-END MEMO — FALSIFIED APPROACHES, DO NOT REPEAT]',
+      ...recent.map((h) =>
+        `- #${h.attemptNo} [${h.gateLayer} · fp=${h.errorFingerprint}]: tried "${h.rootCause}" -> failed (${h.errorExcerpt.slice(0, 180)})`
+      ),
+      'The working tree has been reset to the clean slice baseline. Discard the falsified patch paths above and implement a clean, minimal, contract-aligned alternative from .pipeline/02-spec.md.',
     ].join('\n');
   }
 }

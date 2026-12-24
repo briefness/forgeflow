@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import { hasExistingCodebase, loadBrownfieldBaseline } from '../brownfield.js';
+import { readDesignVariantArtifact } from '../design/variant-explorer.js';
 import { executeDeployAdapter } from '../deploy-adapter.js';
 import {
   capturePrototypeToFigmaScene,
@@ -330,15 +331,25 @@ export function readProjectDesignReferenceOp(host: OrchestratorHost, projectId: 
   return ref;
 }
 
-export function readDesignPrototypeHtmlForRunOp(host: OrchestratorHost, runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean }): string {
+export function readDesignPrototypeHtmlForRunOp(
+  host: OrchestratorHost,
+  runId: string,
+  directionId?: string | null,
+  topology?: string | null,
+  options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean; inspectorMode?: boolean; variantId?: string | null }
+): string {
   const { project } = host.requireRunAndProject(runId);
-  const html = (directionId || topology)
-    ? renderPrototypeHtmlForDirection({ workspacePath: project.workspacePath, projectName: project.name, requirement: project.requirement, directionId, topology })
-    : readDesignPrototypeHtml(project.workspacePath);
+  const variantHtml = options?.variantId ? readDesignVariantArtifact(project.workspacePath, options.variantId, 'html')?.toString('utf8') ?? null : null;
+  const html = variantHtml
+    ? variantHtml
+    : (directionId || topology)
+      ? renderPrototypeHtmlForDirection({ workspacePath: project.workspacePath, projectName: project.name, requirement: project.requirement, directionId, topology })
+      : readDesignPrototypeHtml(project.workspacePath);
   if (!html) throw new Error('Design prototype not found');
   return prepareSandboxedPrototypeHtml(project.workspacePath, html, {
     includeStorageShim: !options?.rawDownload,
     hostedInDeviceFrame: !options?.rawDownload && Boolean(options?.hostedInDeviceFrame),
+    inspectorMode: !options?.rawDownload && Boolean(options?.inspectorMode),
   });
 }
 

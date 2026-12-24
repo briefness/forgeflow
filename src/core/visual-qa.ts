@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS } from './qa/dom-geometry-checks.js';
+import { OVERLAP_AND_CLIP_AUDIT_JS, SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS, buildSectionPolarityAndCanvasAuditJs } from './qa/dom-geometry-checks.js';
 import { allowsMandatoryLoginGate } from './qa/mobile-store-compliance.js';
 import { auditPrototypeToProductionParity, comparePrototypeToProductionPixels } from './qa/pixel-parity.js';
 import {
@@ -12,6 +12,8 @@ import {
   savePrototypeDomLock,
   type PrototypeDomLock,
 } from './qa/prototype-dom-lock.js';
+import { auditRenderedPixelColorHarmony } from './design/color-harmony.js';
+import { captureInteractiveStateAudit } from './qa/interactive-state-qa.js';
 import {
   DESIGN_PROTOTYPE_REL, DESIGN_TOKENS_CSS_REL, inspectPrototypeStaticIntegrity,
   listDesignReferences, loadDesignSpec, prepareSandboxedPrototypeHtml, readDesignReferenceBuffer,
@@ -35,6 +37,7 @@ export interface VisualQaReport {
 export interface PrototypeVisualCritiqueResult {
   screenshotCaptured: boolean; aestheticScore: number; needsPolish: boolean; critiqueSummary: string;
   actionableFeedback: string; deterministicViolations?: string[]; verifiedInteractions?: number;
+  scoringMode?: 'vlm' | 'deterministic';
 }
 export interface InteractivePrototypeAuditResult {
   passed: boolean; screenshotCaptured: boolean; staticViolations: string[];
@@ -277,8 +280,9 @@ export async function extractDesignVisualDnaWithVlm(workspacePath: string): Prom
   return null;
 }
 
-function buildProtoDomAuditScript(formFactor: TerminalFormFactor): string {
-  const bounds = getTerminalTypographySpec(formFactor).auditBounds;
+function buildProtoDomAuditScript(formFactor: TerminalFormFactor, designCreativity = 50): string {
+  const baseBounds = getTerminalTypographySpec(formFactor).auditBounds;
+  const bounds = formFactor === 'web' && designCreativity >= 66 ? { ...baseBounds, h1MaxPx: 104 } : baseBounds;
   return `(async () => {
   const bounds = ${JSON.stringify(bounds)};
   const formFactor = ${JSON.stringify(formFactor)};
@@ -452,28 +456,27 @@ function buildProtoDomAuditScript(formFactor: TerminalFormFactor): string {
 
 export async function auditInteractiveDesignPrototype(
   workspacePath: string,
-  options?: { skipBrowser?: boolean; terminalFormFactor?: TerminalFormFactor; requirement?: string }
+  options?: { skipBrowser?: boolean; terminalFormFactor?: TerminalFormFactor; requirement?: string; designCreativity?: number }
 ): Promise<InteractivePrototypeAuditResult> {
   const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
   if (!fs.existsSync(protoAbs)) {
     return { passed: false, screenshotCaptured: false, staticViolations: ['未找到 .pipeline/design-prototype.html 设计稿文件'], layoutViolations: [], interactionViolations: [], verifiedInteractions: 0 };
   }
+  const formFactor = options?.terminalFormFactor ?? inferTerminalFormFactor({
+    requirement: options?.requirement || (fs.existsSync(path.join(workspacePath, '.pipeline/01-prd.md')) ? fs.readFileSync(path.join(workspacePath, '.pipeline/01-prd.md'), 'utf8').slice(0, 1200) : ''),
+  });
+  const isMobile = isMobileLikeTerminal(formFactor);
   const rawHtml = fs.readFileSync(protoAbs, 'utf8');
   const tokensAbs = path.join(workspacePath, DESIGN_TOKENS_CSS_REL);
-  const staticViolations = [...inspectPrototypeStaticIntegrity(rawHtml, fs.existsSync(tokensAbs) ? fs.readFileSync(tokensAbs, 'utf8') : null).violations];
+  const staticViolations = [...inspectPrototypeStaticIntegrity(rawHtml, fs.existsSync(tokensAbs) ? fs.readFileSync(tokensAbs, 'utf8') : null, { designCreativity: options?.designCreativity, isMobile, formFactor }).violations];
   const browser = options?.skipBrowser ? null : detectBrowserToolchain();
   if (!browser?.available || !browser.executablePath) {
     return { passed: staticViolations.length === 0, screenshotCaptured: false, staticViolations, layoutViolations: [], interactionViolations: [], verifiedInteractions: 0 };
   }
 
-  const enrichedHtml = prepareSandboxedPrototypeHtml(workspacePath, rawHtml, { includeStorageShim: true });
+  const enrichedHtml = prepareSandboxedPrototypeHtml(workspacePath, rawHtml, { includeStorageShim: true, designCreativity: options?.designCreativity });
   const outPng = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
   fs.mkdirSync(path.dirname(outPng), { recursive: true });
-
-  const formFactor = options?.terminalFormFactor ?? inferTerminalFormFactor({
-    requirement: options?.requirement || (fs.existsSync(path.join(workspacePath, '.pipeline/01-prd.md')) ? fs.readFileSync(path.join(workspacePath, '.pipeline/01-prd.md'), 'utf8').slice(0, 1200) : ''),
-  });
-  const isMobile = isMobileLikeTerminal(formFactor);
   const primaryVp = isMobile ? { width: 390, height: 844 } : { width: 1280, height: 840 };
 
   const layoutViolations: string[] = [];
@@ -485,7 +488,7 @@ export async function auditInteractiveDesignPrototype(
     const buf = Buffer.from(enrichedHtml, 'utf8');
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff',
-      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:",
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src 'self' data:",
       'content-length': String(buf.length),
     });
     res.end(buf);
@@ -505,7 +508,7 @@ export async function auditInteractiveDesignPrototype(
       await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
       await page.waitForTimeout(100);
 
-      const res = await page.evaluate(buildProtoDomAuditScript(formFactor)) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
+      const res = await page.evaluate(buildProtoDomAuditScript(formFactor, options?.designCreativity)) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
       const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
       layoutViolations.push(...res.layoutViolations, ...geoIssues);
       interactionViolations.push(...res.interactionViolations);
@@ -579,6 +582,43 @@ export async function auditInteractiveDesignPrototype(
       await page.waitForTimeout(60);
       await page.screenshot({ path: outPng });
       screenshotCaptured = inspectPngIntegrity(outPng).valid;
+      if (screenshotCaptured) {
+        const allowInverted = /黑白交替|黑白碰撞|黑白对比|局部深色|inverted\s*band|alternating\s*dark/i.test(options?.requirement ?? '');
+        try {
+          const pv = (await page.evaluate(buildSectionPolarityAndCanvasAuditJs({ allowInvertedSections: allowInverted }))) as {
+            issues?: string[];
+          };
+          if (Array.isArray(pv?.issues)) {
+            for (const msg of pv.issues) {
+              if (!layoutViolations.includes(msg)) layoutViolations.push(msg);
+            }
+          }
+        } catch { /* non-fatal */ }
+        const pxAudit = auditRenderedPixelColorHarmony(outPng, {
+          creativity: options?.designCreativity,
+          hasReferenceImages: listDesignReferences(workspacePath).length > 0,
+        });
+        if (!pxAudit.passed && pxAudit.violation) layoutViolations.push(pxAudit.violation);
+        const scrollInfo = (await page.evaluate('({ sh: document.documentElement.scrollHeight, ih: window.innerHeight })')) as { sh: number; ih: number };
+        if (scrollInfo.sh > scrollInfo.ih * 1.35) {
+          const midY = Math.round((scrollInfo.sh - scrollInfo.ih) * 0.45);
+          await page.evaluate(`window.scrollTo(0, ${midY})`);
+          await page.waitForTimeout(180);
+          await page.screenshot({ path: path.join(workspacePath, '.pipeline', 'design-prototype-midscroll.png') });
+          if (scrollInfo.sh > scrollInfo.ih * 1.8) {
+            const lowY = Math.round((scrollInfo.sh - scrollInfo.ih) * 0.82);
+            await page.evaluate(`window.scrollTo(0, ${lowY})`);
+            await page.waitForTimeout(180);
+            await page.screenshot({ path: path.join(workspacePath, '.pipeline', 'design-prototype-lowscroll.png') });
+          }
+          await page.evaluate('window.scrollTo(0, 0)');
+        }
+        const stateAudit = await captureInteractiveStateAudit(page, workspacePath, { captureScreenshot: true });
+        verifiedInteractions += stateAudit.stateTransitionsVerified;
+        for (const sv of stateAudit.stateViolations) {
+          if (!layoutViolations.includes(sv)) layoutViolations.push(sv);
+        }
+      }
       try {
         const domLock = await page.evaluate(CAPTURE_PROTOTYPE_DOM_LOCK_JS) as PrototypeDomLock;
         if (domLock && Array.isArray(domLock.sectionIds)) savePrototypeDomLock(workspacePath, domLock);
@@ -596,37 +636,77 @@ export async function auditInteractiveDesignPrototype(
   };
 }
 
-export async function captureAndCritiqueDesignPrototype(workspacePath: string, requirement: string, opts?: { terminalFormFactor?: TerminalFormFactor }): Promise<PrototypeVisualCritiqueResult | null> {
+export async function captureAndCritiqueDesignPrototype(workspacePath: string, requirement: string, opts?: { terminalFormFactor?: TerminalFormFactor; designCreativity?: number }): Promise<PrototypeVisualCritiqueResult | null> {
   if (!fs.existsSync(path.join(workspacePath, DESIGN_PROTOTYPE_REL))) return null;
   const vqaDisabled = process.env.FORGEFLOW_VISUAL_QA === 'false';
   const formFactor = opts?.terminalFormFactor ?? inferTerminalFormFactor({ requirement });
   const isMobile = isMobileLikeTerminal(formFactor);
-  const det = await auditInteractiveDesignPrototype(workspacePath, { skipBrowser: vqaDisabled, requirement, terminalFormFactor: formFactor });
+  const det = await auditInteractiveDesignPrototype(workspacePath, { skipBrowser: vqaDisabled, requirement, terminalFormFactor: formFactor, designCreativity: opts?.designCreativity });
   const detViolations = [...det.staticViolations, ...det.layoutViolations, ...det.interactionViolations];
   if (vqaDisabled && !detViolations.length) return null;
 
   const outPng = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
+  const midPng = path.join(workspacePath, '.pipeline', 'design-prototype-midscroll.png');
+  const lowPng = path.join(workspacePath, '.pipeline', 'design-prototype-lowscroll.png');
+  const statePng = path.join(workspacePath, '.pipeline', 'design-prototype-state-1.png');
   const candidates = vqaDisabled ? [] : resolveVlmCandidates(workspacePath);
   let vlmResult: PrototypeVisualCritiqueResult | null = null;
 
   if (det.screenshotCaptured && candidates.length && fs.existsSync(outPng)) {
     const refShot = path.join(workspacePath, '.pipeline', 'reference-url-desktop.png');
     const images = [{ name: 'design-prototype-preview.png', base64: fs.readFileSync(outPng).toString('base64'), mimeType: 'image/png' }];
+    if (fs.existsSync(midPng)) images.push({ name: 'design-prototype-midscroll.png', base64: fs.readFileSync(midPng).toString('base64'), mimeType: 'image/png' });
+    if (fs.existsSync(lowPng)) images.push({ name: 'design-prototype-lowscroll.png', base64: fs.readFileSync(lowPng).toString('base64'), mimeType: 'image/png' });
+    if (fs.existsSync(statePng)) images.push({ name: 'design-prototype-state-1.png', base64: fs.readFileSync(statePng).toString('base64'), mimeType: 'image/png' });
     if (fs.existsSync(refShot)) images.push({ name: 'reference-url-desktop.png', base64: fs.readFileSync(refShot).toString('base64'), mimeType: 'image/png' });
+    const creativity = opts?.designCreativity ?? 50;
     const prompt = [
-      `You are a Principal Creative Art Director reviewing an S2 ${isMobile ? (formFactor === 'miniprogram' ? '390×844 WeChat Mini-Program' : '390×844 Mobile App') : 'UI'} prototype screenshot before client handoff.`,
-      isMobile ? 'Judge STRICTLY as a mobile/mini-program screen (compact mobile header, bottom TabBar, >=44px touch targets, WeChat capsule clearance if mini-program, ZERO desktop top navbar).' : '',
-      fs.existsSync(refShot) ? 'Compare Image #1 directly against Image #2 (`reference-url-desktop.png` benchmark) on polarity, accent, nav bar, Hero split, and visual craft.' : '',
-      'Evaluate taste/restraint (90-8-2 neutral palette, zero AI slop), purposeful choreography/3D integration, balanced typography, and zero layout/padding/clipping/overlap defects (explicitly flag any floating badge/overlay covering underlying text or sliced by a parent overflow:hidden border, or misaligned double card frames).',
+      `You are a Principal Creative Art Director reviewing an S2 ${isMobile ? (formFactor === 'miniprogram' ? '390×844 WeChat Mini-Program' : '390×844 Mobile App') : formFactor === 'desktop' ? 'Native Desktop Client (Electron/Tauri)' : 'UI'} prototype screenshot before client handoff (Design Creativity=${creativity}/100).`,
+      fs.existsSync(midPng) ? 'Review top (hero), mid-scroll, and lower-scroll frames together — penalize abrupt unrequested dark/light polarity breaks, muddy flat tables, or repetitive template cards.' : '',
+      fs.existsSync(statePng) ? '`design-prototype-state-1.png` captures the post-interaction state (tab/drawer/modal click) — flag broken state transitions or layout jumps.' : '',
+      isMobile
+        ? `Judge STRICTLY as a ${formFactor === 'miniprogram' ? 'mini-program (3-step short task path, ZERO PC-grade dense multi-column forms, WeChat capsule clearance >=104px, viewport-anchored bottom TabBar flush at bottom, >=44px touch targets)' : 'mobile App (compact mobile header, bottom thumb hot-zone, Bottom Sheet drawers, viewport-anchored bottom TabBar flush at bottom, >=44px touch targets, ZERO desktop top navbar)'}.`
+        : formFactor === 'desktop'
+          ? 'Judge STRICTLY as a native desktop client (Linear / Raycast caliber): expect immersive titlebar, multi-pane 1px hairline layout, dense 13–14px body text, visible keyboard shortcuts / ⌘K affordance. Heavily penalize oversized marketing Hero text, wasted whitespace, or wrapped-webpage feel.'
+          : '',
+      fs.existsSync(refShot) ? 'Compare directly against `reference-url-desktop.png` benchmark on polarity, accent, nav bar, Hero split, and visual craft.' : '',
+      'DUAL-GATE BLIND REVIEW (both gates required):',
+      '  - Gate 1 (Aesthetic Craft): zero AI template smell, clean OKLCH neutral polarity, balanced whitespace/hierarchy, memorable 20% signature detail.',
+      '  - Gate 2 (Requirement Fit — 3-Second Rule): Can a first-time user tell what this product does within 3 seconds? Is the primary action CTA immediately visible above the fold (never pushed out by 3D/hero art)? Is text over any background image clearly readable via a scrim? Are workbench tables/forms free of distracting animations?',
+      creativity >= 85
+        ? 'UNBOUNDED creativity (85-100): demand BOTH unmistakable originality AND gallery-grade surface lighting/contrast. Pass threshold: aestheticScore>=86 AND min(originality,surfaceAndLighting,typographyAndRhythm,requirementFit,firstScreenClarity)>=78.'
+        : creativity >= 66
+          ? 'High creativity requested: reward bold original visual metaphors, crisp true-3D/scroll choreography, and unified polarity contrast while penalizing generic SaaS templates, muddy colors, or weak requirement fit.'
+          : 'Evaluate taste/restraint (4-tier unified polarity surfaces, zero AI slop), purposeful choreography/3D integration, balanced typography, requirement clarity, and zero layout/padding/clipping/overlap defects.',
       `Product Requirement: ${redactSecrets(requirement).slice(0, 600)}`,
-      'Respond ONLY with JSON: { "aestheticScore": number (0-100), "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string" }.',
+      'Respond ONLY with JSON: { "aestheticScore": number (0-100), "dimensions": { "originality": number, "surfaceAndLighting": number, "typographyAndRhythm": number, "spatial3dIntegration": number, "interactivity": number, "requirementFit": number, "firstScreenClarity": number }, "needsPolish": boolean, "critiqueSummary": "string", "actionableFeedback": "string", "regionPatches": [{ "selector": "css selector", "issue": "string", "fix": "string" }] }.',
     ].filter(Boolean).join('\n');
 
     for (const c of candidates) {
       try {
-        const p = JSON.parse(stripFence(await callVlm(c, prompt, images))) as { aestheticScore?: number; needsPolish?: boolean; critiqueSummary?: string; actionableFeedback?: string };
+        const p = JSON.parse(stripFence(await callVlm(c, prompt, images))) as {
+          aestheticScore?: number; needsPolish?: boolean; critiqueSummary?: string; actionableFeedback?: string;
+          dimensions?: { originality?: number; surfaceAndLighting?: number; typographyAndRhythm?: number; spatial3dIntegration?: number; interactivity?: number; requirementFit?: number; firstScreenClarity?: number };
+          regionPatches?: Array<{ selector?: string; issue?: string; fix?: string }>;
+        };
         const score = Number.isFinite(Number(p.aestheticScore)) ? Math.max(0, Math.min(100, Math.round(Number(p.aestheticScore)))) : 85;
-        vlmResult = { screenshotCaptured: true, aestheticScore: score, needsPolish: Boolean(p.needsPolish ?? score < 82), critiqueSummary: String(p.critiqueSummary ?? '').slice(0, 400), actionableFeedback: String(p.actionableFeedback ?? '').slice(0, 1200) };
+        const dims = p.dimensions;
+        const minCore = dims
+          ? Math.min(
+              Number.isFinite(Number(dims.originality)) ? Number(dims.originality) : 85,
+              Number.isFinite(Number(dims.surfaceAndLighting)) ? Number(dims.surfaceAndLighting) : 85,
+              Number.isFinite(Number(dims.typographyAndRhythm)) ? Number(dims.typographyAndRhythm) : 85
+            )
+          : 85;
+        const reqFit = dims && Number.isFinite(Number(dims.requirementFit)) ? Number(dims.requirementFit) : 85;
+        const firstScreen = dims && Number.isFinite(Number(dims.firstScreenClarity)) ? Number(dims.firstScreenClarity) : 85;
+        const needsPolishByFit = reqFit < 78 || firstScreen < 78;
+        const needsPolishByRubric = needsPolishByFit || (creativity >= 85 ? (score < 86 || minCore < 78) : Boolean(p.needsPolish ?? score < 82));
+        const patchLines = Array.isArray(p.regionPatches)
+          ? p.regionPatches.filter((rp) => rp?.selector && rp?.fix).slice(0, 5).map((rp) => `- [${rp.selector}] ${rp.issue ? `${rp.issue}: ` : ''}${rp.fix}`)
+          : [];
+        const combinedFeedback = [String(p.actionableFeedback ?? ''), patchLines.length ? `TARGETED REGION PATCHES:\n${patchLines.join('\n')}` : ''].filter(Boolean).join('\n').slice(0, 1400);
+        vlmResult = { screenshotCaptured: true, aestheticScore: score, needsPolish: needsPolishByRubric || Boolean(p.needsPolish), critiqueSummary: String(p.critiqueSummary ?? '').slice(0, 400), actionableFeedback: combinedFeedback, scoringMode: 'vlm' };
         break;
       } catch { /* next */ }
     }
@@ -637,15 +717,34 @@ export async function captureAndCritiqueDesignPrototype(workspacePath: string, r
       screenshotCaptured: det.screenshotCaptured,
       aestheticScore: Math.min(vlmResult?.aestheticScore ?? 68, Math.max(35, 76 - detViolations.length * 10)),
       needsPolish: true,
-      critiqueSummary: `检测到 ${detViolations.length} 项基础布局/边距/文字溢出/交互失效问题：${detViolations.slice(0, 3).join('；')}`.slice(0, 400),
-      actionableFeedback: ['MANDATORY LAYOUT, GEOMETRY & MOCK INTERACTIVITY DEFECTS DETECTED IN HEADLESS CHROME (MUST FIX EVERY ITEM):', ...detViolations.map((v, i) => `${i + 1}. ${v}`), vlmResult?.actionableFeedback ? `\nAdditional Visual Polish Notes:\n${vlmResult.actionableFeedback}` : ''].filter(Boolean).join('\n').slice(0, 2000),
+      critiqueSummary: `检测到 ${detViolations.length} 项基础布局/边距/极性/3D 清晰度/交互问题：${detViolations.slice(0, 3).join('；')}`.slice(0, 400),
+      actionableFeedback: ['MANDATORY LAYOUT, GEOMETRY, POLARITY & 3D VITALITY DEFECTS DETECTED IN HEADLESS CHROME (MUST FIX EVERY ITEM):', ...detViolations.map((v, i) => `${i + 1}. ${v}`), vlmResult?.actionableFeedback ? `\nAdditional Visual Polish Notes:\n${vlmResult.actionableFeedback}` : ''].filter(Boolean).join('\n').slice(0, 2000),
       deterministicViolations: detViolations,
       verifiedInteractions: det.verifiedInteractions,
+      scoringMode: vlmResult ? 'vlm' : 'deterministic',
     };
   }
-  if (vlmResult) return { ...vlmResult, deterministicViolations: [], verifiedInteractions: det.verifiedInteractions };
+  if (vlmResult) return { ...vlmResult, deterministicViolations: [], verifiedInteractions: det.verifiedInteractions, scoringMode: 'vlm' };
   if (det.screenshotCaptured) {
-    return { screenshotCaptured: true, aestheticScore: 88, needsPolish: false, critiqueSummary: `无头 Chrome 几何布局（边距/防溢出/响应式）与 ${det.verifiedInteractions} 项真实 Mock 点击交互实测通过`, actionableFeedback: '', deterministicViolations: [], verifiedInteractions: det.verifiedInteractions };
+    const pxTop = auditRenderedPixelColorHarmony(outPng, { creativity: opts?.designCreativity });
+    const pxMid = fs.existsSync(midPng) ? auditRenderedPixelColorHarmony(midPng, { creativity: opts?.designCreativity }) : null;
+    const pxLow = fs.existsSync(lowPng) ? auditRenderedPixelColorHarmony(lowPng, { creativity: opts?.designCreativity }) : null;
+    const failedFrames = [pxTop, pxMid, pxLow].filter((r) => r && !r.passed);
+    const satAvg = [pxTop, pxMid, pxLow].filter(Boolean).reduce((s, r) => s + r!.saturatedRatio, 0) / Math.max(1, [pxTop, pxMid, pxLow].filter(Boolean).length);
+    const computedScore = Math.max(48, Math.min(82, Math.round(74 - satAvg * 35 - failedFrames.length * 10 + Math.min(6, det.verifiedInteractions * 2))));
+    const needsPolish = failedFrames.length > 0;
+    return {
+      screenshotCaptured: true,
+      aestheticScore: computedScore,
+      needsPolish,
+      critiqueSummary: needsPolish
+        ? `无多模态视觉模型下，全页三段像素审计检测到 ${failedFrames.length} 处色彩过饱和/和谐度偏差（确定性工程分 ${computedScore}/100）`
+        : `全页三段像素极性、色彩和谐度、3D 画布清晰度与 ${det.verifiedInteractions} 项交互确定性体检通过（确定性工程分 ${computedScore}/100 · 未配置多模态视觉模型，非主观美学评分）`,
+      actionableFeedback: needsPolish ? failedFrames.map((f) => f!.violation).filter(Boolean).join('\n') : '',
+      deterministicViolations: [],
+      verifiedInteractions: det.verifiedInteractions,
+      scoringMode: 'deterministic',
+    };
   }
   return null;
 }

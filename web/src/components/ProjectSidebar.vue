@@ -28,6 +28,7 @@ const emit = defineEmits<{
   selectProject: [project: ProjectRecord];
   deleteProject: [project: ProjectRecord];
   openRunners: [];
+  openTasteStudio: [];
   openTeam: [];
 }>();
 
@@ -123,6 +124,9 @@ const filteredProjects = computed(() => {
         <span class="inline-flex items-center gap-1.5"><span class="h-1.5 w-1.5 rounded-full" :class="meta?.browserToolchain?.available ? 'bg-emerald-500' : 'bg-zinc-400'"></span><span>{{ meta?.browserToolchain?.available ? t('CDP 就绪', 'CDP Ready') : t('契约模式', 'Contract') }}</span></span>
         <span>{{ t(`队列 ${meta?.queue.activeCount ?? 0}/${meta?.queue.maxConcurrency ?? 2}`, `Q ${meta?.queue.activeCount ?? 0}/${meta?.queue.maxConcurrency ?? 2}`) }} · {{ meta?.dockerAvailable ? 'Docker' : t('本机', 'Host') }}</span>
       </div>
+      <button type="button" class="w-full h-7 px-2 rounded-md ff-btn-ghost flex items-center justify-between text-[11px] font-medium" @click="emit('openTasteStudio'); emit('update:mobileOpen', false)">
+        <span class="truncate">{{ t('审美与灵感库', 'Taste & Ideas') }}</span><span class="text-[10px] opacity-65">TASTE</span>
+      </button>
       <button v-if="isAdmin" type="button" class="w-full h-7 px-2 rounded-md ff-btn-ghost flex items-center justify-between text-[11px] font-medium" @click="emit('openRunners'); emit('update:mobileOpen', false)">
         <span class="truncate">{{ t('AI 模型引擎', 'AI Models') }}</span><span class="text-[10px] opacity-65">{{ t('配置', 'Config') }}</span>
       </button>

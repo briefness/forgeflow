@@ -100,12 +100,12 @@ const DEPLOY_TARGET_EN: Readonly<Record<string, { label: string; description: st
     description: 'Runs build & staging scripts with ephemeral-port HTTP probes — zero external cloud account needed',
   },
   'webhook-cd': {
-    label: 'Cloud CD Webhook (Vercel / Fly.io / GitHub Actions / ArgoCD)',
+    label: 'Cloud CD Webhook (Aliyun Flow / Tencent CODING / Vercel / GitHub Actions)',
     description: 'Sends HMAC-signed deploy requests with DEPLOY_TOKEN and captures live URL for Watchdog monitoring',
     endpointPlaceholder: 'https://api.deploy.example.com/v1/deployments',
   },
   'ssh-docker': {
-    label: 'Remote Linux Server (SSH + Docker Compose + Auto HTTPS)',
+    label: 'Cloud Server — Aliyun ECS / Tencent CVM / Linux (SSH + Docker + Auto HTTPS)',
     description: 'Pulls latest release tag over non-interactive SSH and executes docker compose up -d --build (auto TLS via Caddyfile when present)',
     endpointPlaceholder: 'deploy@203.0.113.10:/srv/apps/my-app',
   },
@@ -167,6 +167,7 @@ const STACK_NAME_EN: Readonly<Record<string, { name: string; shortName: string; 
   'none-mock': { name: 'No DB (Client Mock / localStorage)', shortName: 'No DB (Mock)', tagline: 'Client-side demo & static site with zero persistence overhead' },
   sqlite: { name: 'SQLite (WAL Embedded)', shortName: 'SQLite WAL', tagline: 'Single-node ACID transactions with zero external dependencies' },
   postgresql: { name: 'PostgreSQL (Production RDBMS)', shortName: 'PostgreSQL', tagline: 'Concurrent multi-node storage with composite indexes & JSONB' },
+  mysql: { name: 'MySQL 8 (InnoDB · Mainstream RDBMS)', shortName: 'MySQL 8', tagline: 'Mature ecosystem with managed RDS and replication ready out of the box' },
 };
 
 const GATE_COPY_EN: Readonly<Record<string, { title: string; description: string }>> = {

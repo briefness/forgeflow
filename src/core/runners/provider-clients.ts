@@ -130,9 +130,11 @@ export async function testProviderConnection(params: {
 
 async function callSingleTurn(
   params: ProviderCallParams,
-  conversation: { role: 'user' | 'assistant'; content: string }[]
-): Promise<{ text: string; finishReason: string | null; usage: AgentUsageMetrics }> {
-  const { runnerId, provider, apiKey, baseUrl, model, system, signal, onLog, jsonMode, reasoningEffort } = params;
+  conversation: { role: 'user' | 'assistant'; content: string }[],
+  overrideReasoningEffort?: 'low' | 'medium'
+): Promise<{ text: string; finishReason: string | null; reasoningChars: number; usage: AgentUsageMetrics }> {
+  const { runnerId, provider, apiKey, baseUrl, model, system, signal, onLog, jsonMode } = params;
+  const reasoningEffort = overrideReasoningEffort ?? params.reasoningEffort;
   const isLocal = provider === 'ollama';
   const proto: LlmProtocol = provider === 'openai' && isAnthropicProtocolUrl(baseUrl) ? 'anthropic' : provider;
   const promptChars = system.length + conversation.reduce((a, m) => a + m.content.length, 0);
@@ -153,21 +155,33 @@ async function callSingleTurn(
     const post = (body: Record<string, unknown>) =>
       fetchWithRetry(`${cleanBase}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, { signal, onLog, streamMode: true, label: runnerId });
 
+    const reasoningOpt =
+      !isLocal && (/volces\.com|\/api\/plan\/v3/i.test(cleanBase) || /ark|seed|doubao/i.test(model) || isReasoner)
+        ? { reasoning_effort: reasoningEffort ?? 'low' }
+        : {};
     let res = await post({
       model, stream: true, messages: msgs,
       ...(!isLocal ? { max_tokens: maxTokens, stream_options: { include_usage: true } } : {}),
-      ...(!isLocal && (/volces\.com|\/api\/plan\/v3/i.test(cleanBase) || /ark|seed|doubao/i.test(model) || isReasoner) ? { reasoning_effort: reasoningEffort ?? 'low' } : {}),
+      ...reasoningOpt,
       ...(jsonMode && !isReasoner ? { response_format: { type: 'json_object' } } : {}),
     });
-    if ((res.status === 400 || res.status === 422) && !isLocal && maxTokens > 16384) {
-      res = await post({ model, stream: true, max_tokens: 16384, messages: msgs });
+    if (res.status === 400 || res.status === 422) {
+      res = await post({
+        model, stream: true, messages: msgs,
+        ...(!isLocal ? { max_tokens: maxTokens } : {}),
+        ...reasoningOpt,
+      });
     }
+    if ((res.status === 400 || res.status === 422) && !isLocal && maxTokens > 16384) {
+      res = await post({ model, stream: true, max_tokens: 16384, messages: msgs, ...reasoningOpt });
+    }
+    if (res.status === 400 || res.status === 422) res = await post({ model, stream: true, ...(isLocal ? {} : { max_tokens: 16384 }), messages: msgs });
     if (res.status === 400 || res.status === 422) res = await post({ model, stream: true, ...(isLocal ? {} : { max_tokens: 8192 }), messages: msgs });
     if (res.status === 400 || res.status === 422) res = await post({ model, stream: true, messages: msgs });
     if (!res.ok) throw new Error(`${isLocal ? 'Ollama/Local' : vendor} API error ${res.status}: ${redactSecrets(await res.text())}`);
 
     if ((res.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-      let text = '', finishReason: string | null = null, inTok = 0, outTok = 0, streamErr: string | null = null;
+      let text = '', finishReason: string | null = null, inTok = 0, outTok = 0, reasoningChars = 0, streamErr: string | null = null;
       const logBuf = new LiveStreamLogBuffer(onLog);
       await readSseDataLines(res, (data) => {
         if (!data || data === '[DONE]') return;
@@ -176,7 +190,10 @@ async function callSingleTurn(
           if (c.error?.message) { streamErr = `${vendor} stream error: ${redactSecrets(c.error.message)}`; return; }
           const ch = c.choices?.[0];
           if (ch?.finish_reason) finishReason = ch.finish_reason;
-          if (ch?.delta?.reasoning_content) logBuf.pushReasoning(ch.delta.reasoning_content);
+          if (ch?.delta?.reasoning_content) {
+            reasoningChars += ch.delta.reasoning_content.length;
+            logBuf.pushReasoning(ch.delta.reasoning_content);
+          }
           const piece = ch?.delta?.content ?? ch?.message?.content ?? '';
           if (piece) { text += piece; logBuf.pushContent(piece); }
           if (c.usage) { inTok = c.usage.prompt_tokens ?? inTok; outTok = c.usage.completion_tokens ?? outTok; }
@@ -184,12 +201,12 @@ async function callSingleTurn(
       }, { signal });
       logBuf.flush();
       if (streamErr) throw new Error(streamErr);
-      return { text, finishReason, usage: mkUsage(inTok, outTok, text.length, 2, 8) };
+      return { text, finishReason, reasoningChars, usage: mkUsage(inTok, outTok, text.length, 2, 8) };
     }
     const j = (await res.json()) as { error?: { message?: string }; choices?: { finish_reason?: string | null; message?: { content?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
     if (j.error?.message) throw new Error(`${vendor} API error: ${redactSecrets(j.error.message)}`);
     const text = j.choices?.[0]?.message?.content ?? '';
-    return { text, finishReason: j.choices?.[0]?.finish_reason ?? null, usage: mkUsage(j.usage?.prompt_tokens ?? 0, j.usage?.completion_tokens ?? 0, text.length, 2, 8) };
+    return { text, finishReason: j.choices?.[0]?.finish_reason ?? null, reasoningChars: 0, usage: mkUsage(j.usage?.prompt_tokens ?? 0, j.usage?.completion_tokens ?? 0, text.length, 2, 8) };
   }
 
   if (proto === 'anthropic') {
@@ -207,7 +224,7 @@ async function callSingleTurn(
     if (!res.ok) throw new Error(`${vendor} API error ${res.status}: ${redactSecrets(await res.text())}`);
 
     if ((res.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-      let text = '', finishReason: string | null = null, inTok = 0, outTok = 0;
+      let text = '', finishReason: string | null = null, inTok = 0, outTok = 0, reasoningChars = 0;
       const logBuf = new LiveStreamLogBuffer(onLog);
       await readSseDataLines(res, (data) => {
         if (!data || data === '[DONE]') return;
@@ -215,7 +232,7 @@ async function callSingleTurn(
           const ev = JSON.parse(data) as { type?: string; message?: { usage?: { input_tokens?: number } }; delta?: { text?: string; thinking?: string; stop_reason?: string | null }; usage?: { output_tokens?: number } };
           if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) inTok = ev.message.usage.input_tokens;
           else if (ev.type === 'content_block_delta') {
-            if (ev.delta?.thinking) logBuf.pushReasoning(ev.delta.thinking);
+            if (ev.delta?.thinking) { reasoningChars += ev.delta.thinking.length; logBuf.pushReasoning(ev.delta.thinking); }
             if (ev.delta?.text) { text += ev.delta.text; logBuf.pushContent(ev.delta.text); }
           } else if (ev.type === 'message_delta') {
             if (ev.delta?.stop_reason) finishReason = ev.delta.stop_reason;
@@ -224,11 +241,11 @@ async function callSingleTurn(
         } catch { /* ignore */ }
       }, { signal });
       logBuf.flush();
-      return { text, finishReason, usage: mkUsage(inTok, outTok, text.length, 3, 15) };
+      return { text, finishReason, reasoningChars, usage: mkUsage(inTok, outTok, text.length, 3, 15) };
     }
     const j = (await res.json()) as { stop_reason?: string | null; content?: { type: string; text?: string }[]; usage?: { input_tokens?: number; output_tokens?: number } };
     const text = j.content?.find((b) => b.type === 'text')?.text ?? '';
-    return { text, finishReason: j.stop_reason ?? null, usage: mkUsage(j.usage?.input_tokens ?? 0, j.usage?.output_tokens ?? 0, text.length, 3, 15) };
+    return { text, finishReason: j.stop_reason ?? null, reasoningChars: 0, usage: mkUsage(j.usage?.input_tokens ?? 0, j.usage?.output_tokens ?? 0, text.length, 3, 15) };
   }
 
   const url = `${validateLlmBaseUrl(baseUrl).replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
@@ -267,18 +284,30 @@ async function callSingleTurn(
       outTok = it.usageMetadata?.candidatesTokenCount ?? outTok;
     }
   }
-  return { text, finishReason, usage: mkUsage(inTok, outTok, text.length, 1.25, 10) };
+  return { text, finishReason, reasoningChars: 0, usage: mkUsage(inTok, outTok, text.length, 1.25, 10) };
 }
 
 export async function callLlmProvider(params: ProviderCallParams): Promise<{ text: string; usage: AgentUsageMetrics }> {
-  const conv: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: params.user }];
+  let conv: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: params.user }];
   let combined = '';
   let totalUsage: AgentUsageMetrics = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+  let recoveredEmptyReasoning = false;
+  let forceLowEffort = false;
 
   for (let turn = 0; turn <= 2; turn++) {
-    const r = await callSingleTurn(params, conv);
-    combined += r.text;
+    const r = await callSingleTurn(params, conv, forceLowEffort ? 'low' : undefined);
     totalUsage = addUsage(totalUsage, r.usage);
+    if (!r.text.trim() && r.reasoningChars > 0 && !recoveredEmptyReasoning && turn < 2) {
+      recoveredEmptyReasoning = true;
+      forceLowEffort = true;
+      params.onLog?.(`\n⚠ 模型本轮将全部输出额度耗尽于思考过程（思考 ${r.reasoningChars} 字，未输出正文），已自动收紧思考预算并重新生成…\n`, 'stdout');
+      conv = [{
+        role: 'user',
+        content: `${params.user}\n\n[CRITICAL OUTPUT BUDGET]: Your previous attempt spent all output tokens inside thinking/reasoning and emitted 0 characters of answer. Keep thinking under 5 short lines and IMMEDIATELY output the complete deliverable files using SUMMARY: ... and <<<FILE: path>>>...<<<END_FILE>>>.`,
+      }];
+      continue;
+    }
+    combined += r.text;
     const hitCeiling = ['length', 'max_tokens', 'MAX_TOKENS'].includes(r.finishReason ?? '') || hasUnclosedFencedFileBlock(combined);
     if (!hitCeiling || !r.text.trim() || turn === 2) break;
     params.onLog?.(`\n↻ 内容较长，已触发自动无缝续写 (${turn + 1}/2)…\n`, 'stdout');
@@ -287,5 +316,5 @@ export async function callLlmProvider(params: ProviderCallParams): Promise<{ tex
       { role: 'user', content: 'Your previous output reached max_tokens and was cut off mid-stream. Continue outputting IMMEDIATELY from the exact character where you stopped. Do NOT repeat earlier text and do NOT add any preamble.' }
     );
   }
-  return { text: combined || '{}', usage: totalUsage };
+  return { text: combined || (params.jsonMode ? '{}' : ''), usage: totalUsage };
 }

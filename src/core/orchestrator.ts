@@ -14,6 +14,10 @@ import {
   hasDesignPrototype, listDesignReferences, loadDesignSpec,
   type DesignSpec, type DesignUploadInput,
 } from './design-system.js';
+import { loadIdeationSession } from './design/ideation-sampler.js';
+import { extractTasteRulesFromGateFeedback, mergeTasteRulesIntoProfile } from './design/taste-and-inspiration.js';
+import { loadDesignVariantsManifest, readDesignVariantArtifact } from './design/variant-explorer.js';
+import { readDesignAssetBuffer } from './design/visual-asset-generator.js';
 import {
   cloneRepository, cloneRepositoryAsync, commitAllAsync, ensureGitRepoAsync,
   type TestLockManifest,
@@ -250,7 +254,27 @@ export class PipelineOrchestrator extends EventEmitter {
   importFigmaUrlToProject(projectId: string, params: { figmaUrl: string; accessToken: string }, actor = 'human-operator') { return importFigmaUrlToProjectOp(this.host, projectId, params, actor); }
   readProjectDesignArtifact(projectId: string, kind: 'prototype' | 'figma-svg' | 'figma-tokens' | 'tokens-css' | 'design-md', options?: { raw?: boolean; rawDownload?: boolean }) { return readProjectDesignArtifactOp(this.host, projectId, kind, options); }
   readProjectDesignReference(projectId: string, filename: string) { return readProjectDesignReferenceOp(this.host, projectId, filename); }
-  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean }): string { return readDesignPrototypeHtmlForRunOp(this.host, runId, directionId, topology, options); }
+  readDesignPrototypeHtmlForRun(runId: string, directionId?: string | null, topology?: string | null, options?: { rawDownload?: boolean; hostedInDeviceFrame?: boolean; inspectorMode?: boolean; variantId?: string | null }): string { return readDesignPrototypeHtmlForRunOp(this.host, runId, directionId, topology, options); }
+  getDesignVariantsForRun(runId: string) { const { project } = this.host.requireRunAndProject(runId); return loadDesignVariantsManifest(project.workspacePath); }
+  readDesignVariantForRun(runId: string, variantId: string, kind: 'html' | 'png') {
+    const { project } = this.host.requireRunAndProject(runId);
+    const buf = readDesignVariantArtifact(project.workspacePath, variantId, kind);
+    if (!buf) throw new Error(`Design variant not found: ${variantId}.${kind}`);
+    return { buffer: buf, contentType: kind === 'html' ? 'text/html; charset=utf-8' : 'image/png' };
+  }
+  readDesignAssetForRun(runId: string, filename: string) {
+    const { project } = this.host.requireRunAndProject(runId);
+    const asset = readDesignAssetBuffer(project.workspacePath, path.basename(filename));
+    if (!asset) throw new Error(`Design asset not found: ${filename}`);
+    return asset;
+  }
+  readProjectDesignAsset(projectId: string, filename: string) {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`Project not found: ${projectId}`);
+    const asset = readDesignAssetBuffer(project.workspacePath, path.basename(filename));
+    if (!asset) throw new Error(`Design asset not found: ${filename}`);
+    return asset;
+  }
   readDesignFigmaSvgForRun(runId: string, directionId?: string | null, topology?: string | null): string { return readDesignFigmaSvgForRunOp(this.host, runId, directionId, topology); }
   readDesignFigmaTokensForRun(runId: string): string { return readDesignFigmaTokensForRunOp(this.host, runId); }
   selectDesignDirectionForRun(runId: string, options: { directionId?: string | null; topology?: string | null; aestheticElementIds?: string[] | null; motionPresetId?: string | null }, actor = 'human-operator'): DesignSpec { return selectDesignDirectionForRunOp(this.host, runId, options, actor); }
@@ -349,6 +373,14 @@ export class PipelineOrchestrator extends EventEmitter {
     const updatedGate = this.db.resolveGate(gateId, targetStatus, cleanNote, actor)!;
     void this.previewManager?.stopPreview(run.id);
     this.recordAudit(syncedRun, 'gate_resolved', gate.stageId, actor, `人工卡点「${gate.title}」决策：${targetStatus}${cleanNote ? ` — 批注：${cleanNote}` : ''}`, { gateId, action, note: cleanNote });
+    if (gate.gateKey === 'GATE_1_SPEC' && (action === 'approve' || action === 'changes_requested')) {
+      try {
+        const session = loadIdeationSession(project.workspacePath);
+        const activeCand = session?.candidates.find((c) => c.id === session.activeSelectedId) ?? null;
+        const extracted = extractTasteRulesFromGateFeedback(cleanNote ?? '', action, action === 'approve' && activeCand ? { polarity: activeCand.polarity, displayFont: activeCand.displayFontId, heroComposition: activeCand.heroComposition } : undefined);
+        mergeTasteRulesIntoProfile(this.db, extracted, this.db.getDataDir());
+      } catch { /* non-fatal taste memory */ }
+    }
     this.appendLiveLog(syncedRun, gate.stageId, 'system:pipeline', 'stdout', `▶ 人工卡点「${gate.title}」已${action === 'approve' ? '确认放行，继续推进后续阶段' : action === 'changes_requested' ? '提交修订意见，回退重新生成' : '终止运行'}${cleanNote ? `（批注：${cleanNote}）` : ''}\n`, project.workspacePath);
     this.emitStream('gate_resolved', run.projectId, run.id, { gate: updatedGate });
 
@@ -442,18 +474,26 @@ export class PipelineOrchestrator extends EventEmitter {
     const codeReviewReport = readJsonFileSafe<CodeReviewReport>(ws, '.pipeline/code-review.json');
     const verificationReport = readJsonFileSafe<RuntimeVerificationReport>(ws, '.pipeline/verification-report.json');
 
+    const gates = this.db.listGates(runId);
+    const pendingGate = gates.find((g) => g.status === 'pending') ?? null;
+    const screenshots = this.wsStore.listScreenshots(ws);
     return {
       project, run, runs: this.db.listRunsForProject(project.id), stages,
-      gates: this.db.listGates(runId), repairs, events: this.db.listAuditEvents(runId),
+      gates, repairs, events: this.db.listAuditEvents(runId),
       gitCommits: cachedWs.gitCommits, artifacts: this.wsStore.listPipelineArtifacts(ws), workspaceFiles: cachedWs.workspaceFiles,
       secretKeys: listProjectSecretKeys(ws), qualityScorecard, codeReviewReport, verificationReport,
-      screenshots: this.wsStore.listScreenshots(ws), releaseTags: cachedWs.releaseTags,
+      screenshots, releaseTags: cachedWs.releaseTags,
       incidents: this.db.listIncidentsForProject(project.id),
       watchdogStatus: this.watchdogStatusProvider?.(project.id) ?? null,
       lessons: listProjectLessons(ws), featureFlags: listFeatureFlags(ws),
       livePreview: this.previewManager?.getStatus(runId) ?? null,
       designSpec: loadDesignSpec(ws), hasDesignPrototype: hasDesignPrototype(ws), designRefs: listDesignReferences(ws),
-      gateDigest: buildGateReviewDigest(ws, project.requirement, this.resolveProjectProfile(project).targetType, verificationReport, qualityScorecard, codeReviewReport, repairs.length),
+      designVariants: loadDesignVariantsManifest(ws),
+      gateDigest: buildGateReviewDigest(
+        ws, project.requirement, this.resolveProjectProfile(project).targetType,
+        verificationReport, qualityScorecard, codeReviewReport, repairs.length,
+        { pendingGate, screenshots, workspaceFiles: cachedWs.workspaceFiles.map((f) => f.path) },
+      ),
     };
   }
 
@@ -601,14 +641,17 @@ export class PipelineOrchestrator extends EventEmitter {
 
   private async invokeRunner(project: ProjectRecord, run: RunRecord, ctx: Omit<AgentTaskContext, 'iterationNo' | 'changeRequest' | 'onLog'>): Promise<AgentTaskResult> {
     const liveProject = this.db.getProject(project.id) ?? project;
-    const runner = this.runners.get(liveProject.runnerId);
+    const requestedId = ctx.runnerOverrideId?.trim() || liveProject.runnerId;
+    const overrideRunner = ctx.runnerOverrideId ? this.runners.get(requestedId) : null;
+    const runner = overrideRunner?.info.available ? overrideRunner : this.runners.get(liveProject.runnerId);
+    const activeRunnerId = runner.info.id;
     const res = await runner.runTask({
       ...ctx, stackPreferences: ctx.stackPreferences ?? liveProject.stackPreferences ?? null,
       iterationNo: run.iterationNo, changeRequest: run.changeRequest,
-      onLog: (chunk, stream) => this.appendLiveLog(run, ctx.stageId, `${liveProject.runnerId}:${ctx.role}`, stream, chunk, liveProject.workspacePath),
+      onLog: (chunk, stream) => this.appendLiveLog(run, ctx.stageId, `${activeRunnerId}:${ctx.role}`, stream, chunk, liveProject.workspacePath),
     });
     this.wsStore.invalidateWorkspaceView(liveProject.workspacePath);
-    if (res.rawOutput && runner.info.kind === 'builtin') this.appendLiveLog(run, ctx.stageId, `${liveProject.runnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`, liveProject.workspacePath);
+    if (res.rawOutput && runner.info.kind === 'builtin') this.appendLiveLog(run, ctx.stageId, `${activeRunnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`, liveProject.workspacePath);
     if (res.usage) this.db.addRunUsage(run.id, { inputTokens: res.usage.inputTokens, outputTokens: res.usage.outputTokens, estimatedCostUsd: res.usage.estimatedCostUsd, durationMs: 0 });
     return res;
   }

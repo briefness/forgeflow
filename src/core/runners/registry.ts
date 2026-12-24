@@ -166,6 +166,22 @@ export class RunnerRegistry {
     return runner.testConnection(override);
   }
 
+  getApiRunner(id: string): DirectApiAgentRunner | null { return this.apiRunners.get(id) ?? null; }
+
+  getTextCompleter(id: string): ((system: string, user: string, signal?: AbortSignal, opts?: { json?: boolean; cwd?: string }) => Promise<string>) | null {
+    const api = this.apiRunners.get(id);
+    if (api && api.info.available) {
+      return (system, user, signal, opts) =>
+        opts?.json ? api.completeJson(system, user, signal) : api.completeText(system, user, signal);
+    }
+    const generic = this.runners.get(id);
+    if (generic && generic instanceof CliAgentRunner && generic.info.available) {
+      return (system, user, signal, opts) =>
+        generic.completeText(`${system}\n\n${user}`, signal, { cwd: opts?.cwd });
+    }
+    return null;
+  }
+
   get(id: string): AgentRunner {
     const found = this.runners.get(id);
     if (!found) throw new Error(`Unknown runner: ${id}`);

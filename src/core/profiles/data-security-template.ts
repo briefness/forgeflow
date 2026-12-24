@@ -176,28 +176,42 @@ export function appendChainedAuditLog(db, { id = crypto.randomUUID(), itemId = n
 
 /** Verifies audit ledger cryptographic hash-chain integrity against row modification or deletion. */
 export function verifyAuditChain(db, { limit = 0 } = {}) {
-  const rows = limit > 0
-    ? db.prepare('SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM (SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC').all(limit)
-    : db.prepare('SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY seq ASC').all();
   let prevSeq = null;
   let prevHash = 'GENESIS';
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    const seq = Number(r.seq);
-    if (i === 0 && limit <= 0 && (seq !== 1 || r.prev_hash !== 'GENESIS')) {
-      return { valid: false, checked: i + 1, brokenAtSeq: seq, reason: 'GENESIS_BROKEN' };
+  let checked = 0;
+  let cursorSeq = 0;
+  const pageSize = limit > 0 ? Math.min(limit, 500) : 500;
+  const tailStmt = limit > 0
+    ? db.prepare('SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM (SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC')
+    : null;
+  const pageStmt = tailStmt
+    ? null
+    : db.prepare('SELECT seq, id, item_id, actor, action, prev_hash, entry_hash, created_at FROM audit_logs WHERE seq > ? ORDER BY seq ASC LIMIT ?');
+  const tailRows = tailStmt ? tailStmt.all(limit) : null;
+  for (;;) {
+    const rows = tailRows ?? pageStmt.all(cursorSeq, pageSize);
+    if (!rows.length) break;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const seq = Number(r.seq);
+      cursorSeq = seq;
+      checked++;
+      if (checked === 1 && limit <= 0 && (seq !== 1 || r.prev_hash !== 'GENESIS')) {
+        return { valid: false, checked, brokenAtSeq: seq, reason: 'GENESIS_BROKEN' };
+      }
+      if (prevSeq !== null && (seq !== prevSeq + 1 || r.prev_hash !== prevHash)) {
+        return { valid: false, checked, brokenAtSeq: seq, reason: seq !== prevSeq + 1 ? 'CHAIN_GAP_DETECTED' : 'PREV_HASH_MISMATCH' };
+      }
+      if (checked === 1 && seq === 1 && r.prev_hash !== 'GENESIS') {
+        return { valid: false, checked: 1, brokenAtSeq: seq, reason: 'GENESIS_BROKEN' };
+      }
+      const expected = computeAuditEntryHash({ seq, prevHash: r.prev_hash, id: r.id, itemId: r.item_id, actor: r.actor, action: r.action, createdAt: r.created_at });
+      if (r.entry_hash !== expected) return { valid: false, checked, brokenAtSeq: seq, reason: 'ENTRY_HASH_MISMATCH' };
+      prevSeq = seq; prevHash = r.entry_hash;
     }
-    if (prevSeq !== null && (seq !== prevSeq + 1 || r.prev_hash !== prevHash)) {
-      return { valid: false, checked: i + 1, brokenAtSeq: seq, reason: seq !== prevSeq + 1 ? 'CHAIN_GAP_DETECTED' : 'PREV_HASH_MISMATCH' };
-    }
-    if (i === 0 && seq === 1 && r.prev_hash !== 'GENESIS') {
-      return { valid: false, checked: 1, brokenAtSeq: seq, reason: 'GENESIS_BROKEN' };
-    }
-    const expected = computeAuditEntryHash({ seq, prevHash: r.prev_hash, id: r.id, itemId: r.item_id, actor: r.actor, action: r.action, createdAt: r.created_at });
-    if (r.entry_hash !== expected) return { valid: false, checked: i + 1, brokenAtSeq: seq, reason: 'ENTRY_HASH_MISMATCH' };
-    prevSeq = seq; prevHash = r.entry_hash;
+    if (tailRows || rows.length < pageSize) break;
   }
-  return { valid: true, checked: rows.length, brokenAtSeq: null };
+  return { valid: true, checked, brokenAtSeq: null };
 }
 
 function assertSafeJsonRawText(rawText, maxDepth) {

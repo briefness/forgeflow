@@ -10,7 +10,10 @@ import { attachAccessibleFormValidation, attachDialogLightDismissFallback, readD
 import { t } from '../i18n/index.js';
 import { translateDeployTarget, translateMobileTarget, translateProfileMeta, translateRunnerName } from '../i18n/meta-translations.js';
 import AestheticCoachBar from './AestheticCoachBar.vue';
+import DesignCreativityControl from './DesignCreativityControl.vue';
 import DynamicStackPicker from './DynamicStackPicker.vue';
+import RequirementForkCard from './RequirementForkCard.vue';
+import { assessRequirementForks, formatSelectedForkDirectives } from '../../../src/core/profiles/requirement-forks.js';
 
 const props = defineProps<{
   open: boolean;
@@ -44,6 +47,8 @@ const designNotesInputRef = ref<HTMLTextAreaElement | null>(null);
 const designDetailsOpen = ref(false);
 const userManuallyPickedRunner = ref(false);
 const designUploadError = ref<string | null>(null);
+const forkSelections = ref<Record<string, string>>({});
+const forksDismissed = ref(false);
 
 const initialForm = () => ({
   name: '',
@@ -54,6 +59,7 @@ const initialForm = () => ({
   sandboxMode: 'host' as SandboxMode,
   sandboxImage: '',
   designMode: 'auto' as DesignMode,
+  designCreativity: 50,
   referenceKind: 'exact-mockup' as DesignReferenceKind,
   designNotes: '',
   designTokensJson: '',
@@ -87,12 +93,36 @@ const selectedRunnerMeta = computed(() => props.runners.find((r) => r.id === f.r
 const selectedMobileTargetMeta = computed(() => { const found = props.mobileTestTargets.find((x) => x.id === f.mobileTestTarget); return found ? translateMobileTarget(found) : null; });
 const selectedDeployTargetMeta = computed(() => { const found = props.deployTargets.find((x) => x.id === f.deployTarget); return found ? translateDeployTarget(found) : null; });
 const showMobileSection = computed(() => f.requestedProfileId === 'mobile-expo' || f.requestedProfileId === 'auto');
-const inferredTargetType = computed<TargetType>(() => {
+const baseTargetType = computed<TargetType>(() => {
   if (f.requestedProfileId === 'mobile-expo') return 'mobile';
   if (f.requestedProfileId === 'api-service') return 'api';
   if (f.requestedProfileId === 'web-fullstack') return 'web';
   const req = f.requirement.toLowerCase();
   if (/mobile|ios|android|expo|react\s*native|flutter|swiftui|jetpack\s*compose|mini-?program|手机\s*app|移动端|小程序|taro|uni-?app/i.test(req)) return 'mobile';
+  if (/桌面|desktop|tauri|electron/i.test(req)) return 'desktop';
+  if (/纯后端|纯\s*api|无前端|headless|backend-only|api-only|microservice|微服务/i.test(req)) return 'api';
+  return 'web';
+});
+const forkAssessment = computed(() => assessRequirementForks({
+  requirement: f.requirement,
+  requestedProfileId: f.requestedProfileId,
+  targetType: baseTargetType.value,
+  stackPreferences: f.stackPreferences,
+}));
+const effectiveRequirement = computed(() => {
+  const base = f.requirement.trim();
+  const extra = !forksDismissed.value && forkAssessment.value.forks.length > 0
+    ? formatSelectedForkDirectives(forkAssessment.value, forkSelections.value)
+    : '';
+  return extra && !base.includes(extra) ? `${base}\n${extra}` : base;
+});
+const inferredTargetType = computed<TargetType>(() => {
+  if (f.requestedProfileId === 'mobile-expo') return 'mobile';
+  if (f.requestedProfileId === 'api-service') return 'api';
+  if (f.requestedProfileId === 'web-fullstack') return 'web';
+  const req = effectiveRequirement.value.toLowerCase();
+  if (/载体:\s*移动端|mobile|ios|android|expo|react\s*native|flutter|swiftui|jetpack\s*compose|mini-?program|手机\s*app|移动端|小程序|taro|uni-?app/i.test(req)) return 'mobile';
+  if (/载体:\s*桌面|桌面|desktop|tauri|electron/i.test(req)) return 'desktop';
   if (/纯后端|纯\s*api|无前端|headless|backend-only|api-only|microservice|微服务/i.test(req)) return 'api';
   return 'web';
 });
@@ -171,7 +201,7 @@ function handleSubmit() {
   const hasDesignImport = f.designImages.length > 0 || f.designNotes.trim().length > 0 || f.designTokensJson.trim().length > 0;
   emit('submit', {
     name: f.name.trim(),
-    requirement: f.requirement.trim(),
+    requirement: effectiveRequirement.value,
     requestedProfileId: f.requestedProfileId,
     stackPreferences: f.stackPreferences,
     runnerId: f.runnerId,
@@ -179,6 +209,7 @@ function handleSubmit() {
     sandboxImage: f.sandboxImage.trim() || null,
     customCommands: Object.keys(customCommands).length > 0 ? customCommands : null,
     designMode: f.designMode,
+    designCreativity: f.designCreativity,
     designImport: hasDesignImport ? {
       designMode: f.designMode,
       referenceKind: f.referenceKind,
@@ -206,10 +237,12 @@ function handleSubmit() {
     requireGate2: f.requireGate2,
     autoStart: true,
   });
-  Object.assign(f, { name: '', requirement: '', stackPreferences: null, designMode: 'auto', designNotes: '', designTokensJson: '', designImages: [], webhookUrl: '', repoUrl: '', mobileDeviceEndpoint: '', deployEndpoint: '' });
+  Object.assign(f, { name: '', requirement: '', stackPreferences: null, designMode: 'auto', designCreativity: 50, designNotes: '', designTokensJson: '', designImages: [], webhookUrl: '', repoUrl: '', mobileDeviceEndpoint: '', deployEndpoint: '' });
   designDetailsOpen.value = false;
   designUploadError.value = null;
   userManuallyPickedRunner.value = false;
+  forkSelections.value = {};
+  forksDismissed.value = false;
   form.reset();
   f.runnerId = pickSmartDefaultRunnerId();
 }
@@ -245,7 +278,9 @@ function handleSubmit() {
         <div id="project-req-error" class="ff-error-msg"><span role="img" :aria-label="t('错误', 'Error')">✕</span> {{ t('请提供至少 8 个字符的需求说明。', 'Please provide at least 8 characters describing your project.') }}</div>
       </div>
 
+      <RequirementForkCard v-model="forkSelections" :assessment="forkAssessment" :dismissed="forksDismissed" @dismiss="forksDismissed = true" />
       <AestheticCoachBar v-if="f.requestedProfileId !== 'api-service'" :requirement="f.requirement" :design-notes="f.designNotes" :image-count="f.designImages.length" @append-design-note="handleAppendDesignNote" @open-image-picker="handleOpenMoodboardPicker" />
+      <DesignCreativityControl v-if="f.requestedProfileId !== 'api-service'" v-model="f.designCreativity" id-prefix="create-creativity" />
 
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
@@ -273,7 +308,7 @@ function handleSubmit() {
         </div>
       </div>
 
-      <DynamicStackPicker v-model="f.stackPreferences" :requirement="f.requirement" :target-type="inferredTargetType" id-prefix="create-stack" />
+      <DynamicStackPicker v-model="f.stackPreferences" :requirement="effectiveRequirement" :target-type="inferredTargetType" id-prefix="create-stack" />
 
       <div v-if="selectedRunnerMeta?.kind === 'builtin'" class="rounded-xl px-3.5 py-2.5 bg-blue-500/10 ring-1 ring-blue-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
         <span class="text-[var(--text-muted)]">{{ t('当前选中的是 $0 离线流程演练引擎（使用固定示例骨架快速演示 S1–S6 机制）。如需按你的描述定制生成真实代码与创意 UI，请配置或切换 AI 模型。', 'Selected engine is the $0 offline demo sandbox. Configure an AI model to generate custom production code and UI.') }}</span>

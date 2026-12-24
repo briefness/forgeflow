@@ -45,6 +45,7 @@ export const SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS = `(() => {
 
   for (const nav of navs) {
     const st = getComputedStyle(nav), c = rgba(st.backgroundColor);
+    const navZ = Number.parseInt(st.zIndex, 10) || 0;
     const hasBlur = (st.backdropFilter && st.backdropFilter !== 'none') || (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
     if ((c ? c[3] : 0) < 0.35 && !hasBlur) {
       add('吸顶导航栏在页面滚动后背景透明无底色，导致下方正文卡片与导航文字重叠穿模');
@@ -71,9 +72,11 @@ export const SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS = `(() => {
       if (ost.position !== 'fixed' && ost.position !== 'absolute') return false;
       const oz = Number.parseInt(ost.zIndex, 10);
       if (Number.isFinite(oz) && oz < 0) return false;
+      if (!nav.contains(el) && (Number.isFinite(oz) ? oz : 0) < navZ) return false;
       const or = el.getBoundingClientRect();
       if (or.width < 32 || or.height < 14 || or.bottom <= nr.top + 4 || or.top >= nr.bottom - 4) return false;
       const bg = rgba(ost.backgroundColor);
+      if (ost.pointerEvents === 'none' && parseFloat(ost.opacity || '1') <= 0.45 && (bg ? bg[3] : 0) < 0.15) return false;
       const hasBg = (bg ? bg[3] : 0) >= 0.35 || Boolean(ost.backgroundImage && ost.backgroundImage !== 'none');
       return hasBg;
     }).slice(0, 24);
@@ -498,3 +501,113 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
   }
   return issues;
 })()`;
+
+export function buildSectionPolarityAndCanvasAuditJs(options?: { allowInvertedSections?: boolean }): string {
+  const allowInverted = Boolean(options?.allowInvertedSections);
+  return `(() => {
+  const issues = [];
+  const allowInverted = ${allowInverted ? 'true' : 'false'};
+  const rgba = (s) => {
+    if (!s) return null;
+    const m = String(s).match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?/i);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+  };
+  const lumOf = (c) => {
+    if (!c) return null;
+    const f = (v) => { const n = v / 255; return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+  };
+  const isShown = (el) => {
+    if (!el || el.hidden || el.closest('[hidden]')) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 32 && r.height >= 32;
+  };
+
+  // 1. Whole-page section polarity consistency gate
+  if (!allowInverted) {
+    const bodyBg = rgba(getComputedStyle(document.body).backgroundColor);
+    const htmlBg = rgba(getComputedStyle(document.documentElement).backgroundColor);
+    const rootLum = (bodyBg && bodyBg[3] >= 0.7 ? lumOf(bodyBg) : null) ?? (htmlBg && htmlBg[3] >= 0.7 ? lumOf(htmlBg) : null);
+    if (rootLum !== null) {
+      const vw = window.innerWidth || 1280;
+      const blocks = Array.from(document.querySelectorAll('main > section, body > section, main > div, footer'));
+      for (const el of blocks) {
+        if (!isShown(el) || el.matches('header, nav, dialog, [role="dialog"], pre, code, .modal, .drawer')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < vw * 0.75 || r.height < 220) continue;
+        const bg = rgba(getComputedStyle(el).backgroundColor);
+        if (!bg || bg[3] < 0.75) continue;
+        const secLum = lumOf(bg);
+        if (secLum === null) continue;
+        if (rootLum >= 0.45 && secLum <= 0.14) {
+          issues.push(\`[SECTION_POLARITY_BREAK] 浅色页面中检测到全宽反色深色区块 (<\${el.tagName.toLowerCase()}\${el.id ? '#' + el.id : ''}> 亮度 \${secLum.toFixed(2)} vs 页面底色 \${rootLum.toFixed(2)}，宽 \${Math.round(r.width)}px × 高 \${Math.round(r.height)}px)，造成突兀的黑白拼接割裂；请统一使用同极性 --ff-surface-1 / --ff-surface-2 / --ff-surface-elevated 表面层级\`);
+          break;
+        }
+        if (rootLum <= 0.16 && secLum >= 0.72) {
+          issues.push(\`[SECTION_POLARITY_BREAK] 深色页面中检测到刺眼的全宽反色亮白区块 (<\${el.tagName.toLowerCase()}\${el.id ? '#' + el.id : ''}> 亮度 \${secLum.toFixed(2)} vs 页面底色 \${rootLum.toFixed(2)}，宽 \${Math.round(r.width)}px × 高 \${Math.round(r.height)}px)，破坏深色视觉一致性；请统一使用同极性 --ff-surface-1 / --ff-surface-2 / --ff-surface-elevated 表面层级\`);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. 3D / WebGL canvas rendered pixel vitality gate
+  const canvases = Array.from(document.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe], canvas[data-ff-scene]'));
+  const vitality = [];
+  for (const cv of canvases) {
+    if (!isShown(cv)) continue;
+    const r = cv.getBoundingClientRect();
+    if (r.width < 64 || r.height < 64) continue;
+    const label = cv.getAttribute('data-ff-webgl') || (cv.hasAttribute('data-ff-scene') ? 'declarative-scene' : 'globe');
+    if (!cv.dataset.ffRenderer) {
+      issues.push(\`[CANVAS_3D_UNMOUNTED] 3D 画布 (\${label}) 未完成渲染器初始化挂载\`);
+      continue;
+    }
+    if (typeof cv.__ffSampleVitality === 'function') {
+      try {
+        const s = cv.__ffSampleVitality();
+        if (s && typeof s.nonTransparentRatio === 'number' && typeof s.luminanceStdDev === 'number') {
+          vitality.push({ label, renderer: s.renderer || cv.dataset.ffRenderer, ...s });
+          if (s.nonTransparentRatio < 0.04) {
+            issues.push(\`[CANVAS_3D_EMPTY] 3D 画布 (\${label}) 实测非透明像素占比仅 \${(s.nonTransparentRatio * 100).toFixed(1)}% (<4%)，疑似渲染空屏或被过度压暗\`);
+          } else if (s.luminanceStdDev < 0.022) {
+            issues.push(\`[CANVAS_3D_LOW_CONTRAST] 3D 画布 (\${label}) 画面亮度方差过低 (\${s.luminanceStdDev.toFixed(3)} < 0.022)，呈一片白雾/纯黑缺乏立体光影层次\`);
+          }
+        }
+      } catch {}
+    }
+  }
+  // 3. CSS 3D preserve-3d + backdrop-filter blur Z-plane clipping guard
+  for (const stage of Array.from(document.querySelectorAll('[style*="perspective"], main section, main div')).slice(0, 48)) {
+    if (!isShown(stage)) continue;
+    const sst = getComputedStyle(stage);
+    if (!sst.perspective || sst.perspective === 'none') continue;
+    const p3d = Array.from(stage.querySelectorAll('*')).find((el) => {
+      if (!isShown(el)) return false;
+      const es = getComputedStyle(el);
+      return es.transformStyle === 'preserve-3d' || String(es.transform || '').startsWith('matrix3d(');
+    });
+    if (!p3d) continue;
+    const pr = p3d.getBoundingClientRect();
+    if (pr.width < 80 || pr.height < 80) continue;
+    const blurSibling = Array.from(stage.children).find((ch) => {
+      if (!isShown(ch) || ch === p3d || ch.contains(p3d) || p3d.contains(ch)) return false;
+      const cs = getComputedStyle(ch);
+      const bf = String(cs.backdropFilter || cs.webkitBackdropFilter || '');
+      if (!/blur\\(/i.test(bf)) return false;
+      if (cs.position !== 'absolute' && cs.position !== 'fixed') return false;
+      const cr = ch.getBoundingClientRect();
+      const iw = Math.min(pr.right, cr.right) - Math.max(pr.left, cr.left);
+      const ih = Math.min(pr.bottom, cr.bottom) - Math.max(pr.top, cr.top);
+      return iw > 0 && ih > 0 && (iw * ih) / Math.max(1, pr.width * pr.height) >= 0.25;
+    });
+    if (blurSibling) {
+      issues.push('[CSS_3D_BACKDROP_BLUR_CLIP] 3D 舞台容器内同时存在 perspective/preserve-3d 卡片与同级 backdrop-filter: blur 背景层，Chrome 合成器在卡片旋转入负 Z 轴时会把卡片主体糊成毛玻璃白雾；请移除背景层的 backdrop-filter: blur（改用纯渐变+阴影），或将 perspective 仅隔离在卡片栈内部');
+      break;
+    }
+  }
+  return { issues, vitality };
+})()`;
+}

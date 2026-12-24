@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { canWriteProjects, extractRequestToken, type UserRole } from '../../core/auth.js';
+import type { FastAutoFixConfig } from '../../core/types.js';
 import { handleChatOpsWebhook } from '../../core/chatops.js';
 import { validateLlmBaseUrl } from '../../core/security.js';
 import { resolveControlPlaneStorageConfig } from '../../core/storage-port.js';
@@ -12,6 +13,7 @@ import {
 } from '../http-helpers.js';
 import type { AppEnv, ServerRouteDeps } from './context.js';
 
+const FAST_AUTOFIX_KEY = 'fast_autofix_config';
 const RoleSchema = z.enum(['admin', 'developer', 'viewer']).catch('developer');
 const safeTimingEq = (a: string, b: string) =>
   Boolean(b) && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -163,6 +165,34 @@ export function registerPublicAndAuthRoutes(app: Hono<AppEnv>, api: Hono<AppEnv>
       baseUrl: body.baseUrl?.trim() ? validateLlmBaseUrl(body.baseUrl) : null,
     });
     return json(c, { result });
+  });
+
+  const readFastAutoFix = (): FastAutoFixConfig => {
+    const saved = db.getAppSetting<Partial<FastAutoFixConfig>>(FAST_AUTOFIX_KEY);
+    return {
+      enabled: Boolean(saved?.enabled),
+      runnerId: typeof saved?.runnerId === 'string' && saved.runnerId.trim() ? saved.runnerId.trim() : null,
+      model: typeof saved?.model === 'string' && saved.model.trim() ? saved.model.trim().slice(0, 120) : null,
+    };
+  };
+  api.get('/settings/fast-autofix', (c) => {
+    needAdmin(c, '权限不足：仅 admin 管理员可查看 Fast AutoFix 通道配置');
+    return json(c, { fastAutoFix: readFastAutoFix() });
+  });
+  api.put('/settings/fast-autofix', async (c) => {
+    needAdmin(c, '权限不足：仅 admin 管理员可修改 Fast AutoFix 通道配置');
+    const body = await readContextJson<Partial<FastAutoFixConfig>>(c, maxBodyBytes);
+    const runnerId = typeof body.runnerId === 'string' && body.runnerId.trim() ? body.runnerId.trim() : null;
+    if (runnerId && !runners.listInfo().some((r) => r.id === runnerId)) {
+      return json(c, { error: `未知的 Runner: ${runnerId}` }, 400);
+    }
+    const next: FastAutoFixConfig = {
+      enabled: Boolean(body.enabled),
+      runnerId,
+      model: typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 120) : null,
+    };
+    db.setAppSetting(FAST_AUTOFIX_KEY, next);
+    return json(c, { ...runnersPayload(), fastAutoFix: next });
   });
 
   api.get('/auth/tokens', (c) => json(c, { tokens: auth.listApiTokens(c.get('actor').id) }));

@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AestheticElement, DesignReferenceAsset, DesignSpec, InteractionTopologyMeta, MotionProfile } from '../../../src/core/design-system.js';
+import type { DesignVariantsManifest } from '../../../src/core/design/variant-explorer.js';
 import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
-import type { GateAction, GateRecord, GateReviewDigest } from '../../../src/core/types.js';
+import type { GateAction, GateEscalationOption, GateRecord, GateReviewDigest } from '../../../src/core/types.js';
 import { getTerminalProfileSpec, isMobileLikeTerminal, type TerminalFormFactor } from '../../../src/core/profiles/terminal-standards.js';
 import { api } from '../lib/api.js';
 import { t } from '../i18n/index.js';
 import { translateGateCopy, translateTerminalBadge } from '../i18n/meta-translations.js';
 import { translateAestheticElement, translateDesignCandidate, translateMotionPreset, translateTopology } from '../i18n/catalog-translations.js';
+import DeliveryEvidenceCard from './DeliveryEvidenceCard.vue';
+import DesignCreativityControl from './DesignCreativityControl.vue';
+import VariantPickerStrip from './VariantPickerStrip.vue';
 
 const props = defineProps<{
   gate: GateRecord; busy: boolean; previewBusy?: boolean; runId?: string | null;
-  terminalFormFactor?: TerminalFormFactor; designSpec?: DesignSpec | null;
+  terminalFormFactor?: TerminalFormFactor; designSpec?: DesignSpec | null; designCreativity?: number;
+  designVariants?: DesignVariantsManifest | null;
   hasDesignPrototype?: boolean; designRefs?: DesignReferenceAsset[];
   gateDigest?: GateReviewDigest | null; livePreview?: LivePreviewInfo | null;
   availableAestheticElements?: AestheticElement[]; availableMotionPresets?: MotionProfile[];
@@ -23,19 +28,37 @@ const emit = defineEmits<{
   startPreview: [];
   openVirtualDevice: [];
   openReleaseCenter: [];
+  openTasteStudio: [];
   openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs'];
   updateDesign: [payload: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }];
 }>();
 
 const quickFeedbackChips = computed(() => [
-  [t('+ 苹果极简美学', '+ Minimalist Studio'), t('[仅重塑 UI 视觉与交互原型] 采用 Apple.com 工作室极简美学（90-8-2 纯净留白 + 随滚动缩放主舞台 [data-ff-scroll-scale] + 光圈幕布 [data-ff-curtain] + 精密线稿自绘 [data-ff-svg-draw]），去掉一切泛用 3D 球与花哨流光边框；', '[UI Prototype Only] Use Apple.com studio minimalism (90-8-2 restraint + [data-ff-scroll-scale] hero stage + [data-ff-curtain] + [data-ff-svg-draw]) without generic 3D globes or glowing borders;')],
-  [t('+ 换业务主视觉', '+ Product Hero Visual'), t('[仅重塑 UI 视觉与交互原型] 请去掉泛用 WebGL 抽象 3D，改为贴合本业务的真实可操作产品视窗（.ff-window）与定制 SVG/2D 动态可视化；', '[UI Prototype Only] Replace generic abstract WebGL 3D with a realistic interactive product window (.ff-window) and tailored SVG/2D visualization;')],
-  [t('+ 对标网址', '+ Reference URL'), t('[仅重塑 UI 视觉与交互原型] 请参考 https://linear.app 的单色克制层次、1px 发丝线与呼吸留白；', '[UI Prototype Only] Reference https://linear.app monochrome restraint, 1px hairlines, and balanced whitespace;')],
+  [t('提纯去噪', 'Distill'), t('[仅重塑 UI 视觉与交互原型] 执行提纯去噪（Distill）：移除多余装饰边框、杂乱徽章与嵌套卡片，统一同极性 4 阶物理表面（--ff-surface-1/2/elevated + 1px 顶部高光边），严禁黑白硬切区块；', '[UI Prototype Only] Distill: remove nested borders, noisy badges, and clutter; enforce unified 4-tier same-polarity optical surfaces (--ff-surface-1/2/elevated + 1px specular rim) with zero inverted slab splits;')],
+  [t('增强张力', 'Bolder'), t('[仅重塑 UI 视觉与交互原型] 增强视觉张力（Bolder）：拉开标题与正文排印字阶反差、强化空间节奏与核心交互聚焦物，同时严格保持全页同极性与高对比度；', '[UI Prototype Only] Bolder: heighten typographic scale contrast, spatial rhythm, and centerpiece presence while keeping unified polarity and crisp contrast;')],
+  [t('升级 3D 光影', '3D Polish'), t('[仅重塑 UI 视觉与交互原型] 升级声明式真 3D 场景光影（data-ff-scene / orbital-sculpture / constellation-globe / kinetic-swarm）：优化三点电影布光、材质高光对比与滚动/Tab 切换相机联动；', '[UI Prototype Only] 3D Polish: refine declarative true-3D scene (data-ff-scene / orbital-sculpture / constellation-globe / kinetic-swarm) with 3-point lighting, material contrast, and scroll/tab camera coupling;')],
+  [t('切换方向', 'Pivot'), t('[AESTHETIC_PIVOT] 切换全新视觉方向与空间结构（保持品类可信度与全页极性统一）；', '[AESTHETIC_PIVOT] Pivot to a fresh visual direction and spatial layout while preserving domain credibility and unified polarity;')],
   [t('+ 调表结构', '+ Adjust Schema'), t('[调整数据库 Schema 与接口契约]', '[Adjust DB Schema & API Contract]')],
 ] as const);
 const gateCopy = computed(() => translateGateCopy(props.gate));
 
 const note = ref(''), noteInputRef = ref<HTMLTextAreaElement | null>(null);
+const localCreativity = ref(props.designCreativity ?? 50);
+const creativityPanelOpen = ref(false);
+const inspectMode = ref(false);
+const pickedRegion = ref<{ selector: string; label: string } | null>(null);
+const previewVariantId = ref<string | null>(null);
+watch(() => props.designCreativity, (v) => { if (typeof v === 'number') localCreativity.value = v; });
+watch(() => props.designVariants?.generatedAt, () => { previewVariantId.value = null; });
+function onInspectorMessage(e: MessageEvent) {
+  const data = e.data as { type?: string; selector?: string; label?: string } | null;
+  if (!data || data.type !== 'ff-region-selected' || typeof data.selector !== 'string') return;
+  pickedRegion.value = { selector: data.selector.slice(0, 80), label: String(data.label ?? '').slice(0, 28) };
+  inspectMode.value = false;
+  noteInputRef.value?.focus();
+}
+onMounted(() => window.addEventListener('message', onInspectorMessage));
+onBeforeUnmount(() => window.removeEventListener('message', onInspectorMessage));
 const terminalSpec = computed(() => getTerminalProfileSpec(props.terminalFormFactor ?? 'web'));
 const isMobileTerminal = computed(() => isMobileLikeTerminal(props.terminalFormFactor ?? 'web'));
 const protoViewport = ref<'desktop' | 'mobile'>(isMobileTerminal.value ? 'mobile' : 'desktop');
@@ -57,7 +80,7 @@ const isHighRiskGate = computed(() => ['GATE_DESTRUCTIVE_SQL', 'GATE_CIRCUIT_BRE
 const showDesignPanel = computed(() => props.gate.gateKey === 'GATE_1_SPEC' && Boolean(props.designSpec || props.hasDesignPrototype || props.designRefs?.length));
 const canExportFigma = computed(() => Boolean(props.runId && props.designSpec && (props.designSpec.mode === 'generate' || props.designSpec.mode === 'imported')));
 const rev = computed(() => props.designSpec?.generatedAt ?? '');
-const prototypeUrl = computed(() => props.runId && props.hasDesignPrototype ? api.designPrototypeUrl(props.runId, activeDirectionId.value, rev.value) : null);
+const prototypeUrl = computed(() => props.runId && props.hasDesignPrototype ? api.designPrototypeUrl(props.runId, activeDirectionId.value, rev.value, false, false, { inspect: inspectMode.value, variant: previewVariantId.value }) : null);
 const prototypeDownloadUrl = computed(() => props.runId && props.hasDesignPrototype ? api.designPrototypeUrl(props.runId, activeDirectionId.value, rev.value, true) : null);
 const figmaSvgDownloadUrl = computed(() => props.runId && canExportFigma.value ? api.designFigmaSvgUrl(props.runId, { directionId: activeDirectionId.value, rev: rev.value, download: true }) : null);
 const isSplitDesignStudio = computed(() => Boolean(showDesignPanel.value && prototypeUrl.value));
@@ -85,6 +108,15 @@ function optInNonGoal(item: string) {
   if (!cur.includes(item)) note.value = cur ? `${cur}; ${addition}` : addition;
   noteInputRef.value?.focus();
 }
+function attachPreviewErrorsToNote() {
+  const errs = props.livePreview?.recentErrors ?? [];
+  if (!errs.length) return;
+  const header = t('[预览运行时报错定向修复]', '[Preview Runtime Error Targeted Fix]');
+  const lines = errs.slice(0, 5).map((e, i) => `${i + 1}. [${e.kind}] ${e.message}${e.source ? ` (${e.source}${e.line ? `:${e.line}` : ''})` : ''}`);
+  const block = `${header}\n${lines.join('\n')}`;
+  note.value = note.value.trim() ? `${note.value.trim()}\n\n${block}` : block;
+  noteInputRef.value?.focus();
+}
 function toggleAestheticElement(id: string) {
   const next = new Set(activeElementIdSet.value);
   if (next.has(id)) { if (next.size <= 1) return; next.delete(id); } else next.add(id);
@@ -110,11 +142,42 @@ const notePlaceholder = (k: string) =>
 
 function triggerAestheticPivot(gateId: string) {
   if (props.busy) return;
-  const base = '[AESTHETIC_PIVOT] 请彻底换一套截然不同的世界级审美方向（主动翻转明暗极性或将品牌主色色相错开 ≥45°，更换首屏版式骨架与克制合理的动效编排，保持完整业务功能与 90-8-2 极简高级感）。';
+  const base = `[AESTHETIC_PIVOT][AESTHETIC_CREATIVITY:${localCreativity.value}] 请彻底换一套截然不同的世界级审美方向（主动翻转明暗极性或将品牌主色色相错开 ≥60°，更换首屏版式骨架与克制合理的动效编排，保持完整业务功能与 90-8-2 极简高级感）。`;
   emit('resolve', gateId, 'changes_requested', note.value.trim() ? `${base} 补充要求：${note.value.trim()}` : base);
+  creativityPanelOpen.value = false;
   note.value = '';
 }
-function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, action, note.value.trim()); note.value = ''; }
+function triggerCreativityRemake(gateId: string) {
+  if (props.busy) return;
+  const base = `[AESTHETIC_CREATIVITY:${localCreativity.value}] 请按设计创意度 ${localCreativity.value}/100 重塑当前 UI 原型（保持完整业务功能、OKLCH 洁净配色与全部对比度底线）。`;
+  emit('resolve', gateId, 'changes_requested', note.value.trim() ? `${base} 补充要求：${note.value.trim()}` : base);
+  creativityPanelOpen.value = false;
+  note.value = '';
+}
+function triggerExploreVariants(gateId: string) {
+  if (props.busy) return;
+  emit('resolve', gateId, 'changes_requested', `[EXPLORE_VARIANTS][AESTHETIC_CREATIVITY:${Math.max(localCreativity.value, 70)}] 请用 Verbalized Sampling 生成 3 个正交长尾创意概念方向供看图选稿。`);
+  creativityPanelOpen.value = false;
+}
+function triggerSelectVariant(gateId: string, variantId: string) {
+  if (props.busy) return;
+  emit('resolve', gateId, 'changes_requested', `[SELECT_VARIANT:${variantId}][AESTHETIC_CREATIVITY:${localCreativity.value}] 请按选定的概念方向扩写并精修完整可交互原型。`);
+  previewVariantId.value = null;
+}
+function applyEscalationOption(opt: GateEscalationOption) {
+  if (props.busy) return;
+  note.value = opt.note;
+  trigger(props.gate.id, opt.action);
+}
+function trigger(gateId: string, action: GateAction) {
+  const rawNote = note.value.trim();
+  const payload = action === 'changes_requested' && pickedRegion.value
+    ? `[SURGICAL_PATCH:${pickedRegion.value.selector}] ${rawNote || '请仅优化该区域的视觉层次、间距与细节质感'}`
+    : rawNote;
+  emit('resolve', gateId, action, payload);
+  note.value = '';
+  pickedRegion.value = null;
+}
 </script>
 
 <template>
@@ -147,6 +210,15 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
               </li>
             </ul>
           </div>
+          <details v-if="gateDigest?.autoAssumptions?.length" class="pt-1.5 ff-hairline-t group">
+            <summary class="cursor-pointer text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] select-none flex items-center justify-between">
+              <span>{{ t(`AI 默认假设（${gateDigest.autoAssumptions.length} 条）`, `AI Auto-Assumptions (${gateDigest.autoAssumptions.length})`) }}</span>
+              <span class="text-[10px] opacity-60 group-open:rotate-180 transition-transform">▾</span>
+            </summary>
+            <ul class="mt-1.5 space-y-1 text-[11px] text-[var(--text-muted)] leading-relaxed pl-3.5">
+              <li v-for="(item, idx) in gateDigest.autoAssumptions" :key="`aa-${idx}`" class="list-disc">{{ item }}</li>
+            </ul>
+          </details>
         </div>
 
         <div class="px-5 py-3.5 space-y-2.5 text-xs">
@@ -193,8 +265,22 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
       </div>
 
       <div class="shrink-0 px-4 py-3 ff-hairline-t bg-[var(--bg-surface)] space-y-2.5">
+        <div v-if="creativityPanelOpen" class="rounded-xl p-2.5 surface-subtle space-y-2">
+          <DesignCreativityControl v-model="localCreativity" compact :disabled="busy" id-prefix="gate1-creativity" />
+          <div class="flex justify-end gap-1.5">
+            <button type="button" class="h-6 px-2 rounded-md text-[10px] ff-btn-ghost" @click="creativityPanelOpen = false">{{ t('收起', 'Close') }}</button>
+            <button type="button" :disabled="busy" class="h-6 px-2.5 rounded-md text-[10px] font-medium ff-btn-primary disabled:opacity-50" @click="triggerCreativityRemake(gate.id)">{{ t('按新创意度重塑', 'Regenerate') }}</button>
+          </div>
+        </div>
+        <div v-if="pickedRegion" class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/12 text-amber-800 dark:text-amber-200 text-[11px]">
+          <span class="truncate font-mono">🎯 {{ t('局部锁定', 'Locked') }}: {{ pickedRegion.selector }}<template v-if="pickedRegion.label"> · {{ pickedRegion.label }}</template></span>
+          <button type="button" class="text-[10px] hover:underline shrink-0" @click="pickedRegion = null">{{ t('取消', 'Clear') }}</button>
+        </div>
         <div class="flex flex-wrap items-center gap-1">
           <button v-for="chip in quickFeedbackChips" :key="chip[0]" type="button" class="h-6 px-2 rounded-md text-[10px] font-medium bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)] ff-press" @click="prefillFeedbackPrefix(chip[1])">{{ chip[0] }}</button>
+          <button type="button" :disabled="busy" class="h-6 px-2 rounded-md text-[10px] font-medium bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)] ff-press" @click="triggerExploreVariants(gate.id)">{{ t('探索 3 方案', '3 Concepts') }}</button>
+          <button type="button" class="h-6 px-2 rounded-md text-[10px] font-medium bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)] ff-press" @click="emit('openTasteStudio')">{{ t('审美档案', 'Taste') }}</button>
+          <button type="button" class="h-6 px-2 rounded-md text-[10px] font-medium tabular-nums ff-press ml-auto" :class="creativityPanelOpen || localCreativity !== 50 ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="creativityPanelOpen = !creativityPanelOpen">{{ t(`创意度 ${localCreativity}`, `Creativity ${localCreativity}`) }}</button>
         </div>
         <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅修改批注', 'Review notes') }}</label>
         <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="!busy && trigger(gate.id, 'changes_requested')" @keydown.ctrl.enter.prevent="!busy && trigger(gate.id, 'changes_requested')"></textarea>
@@ -223,12 +309,14 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
           <span class="hidden sm:inline text-[11px] font-mono text-[var(--text-muted)] truncate">{{ protoViewport === 'mobile' ? translateTerminalBadge(terminalSpec.shortBadge) : 'Desktop 1280px' }}</span>
         </div>
         <div class="flex items-center gap-1 shrink-0">
+          <button type="button" class="h-7 px-2 rounded-md text-[11px] font-medium ff-press" :class="inspectMode ? 'bg-amber-500 text-zinc-950' : 'ff-btn-ghost'" @click="inspectMode = !inspectMode">{{ inspectMode ? t('退出点选', 'Exit Pick') : t('点选微调', 'Pick Region') }}</button>
           <button v-if="canExportFigma" type="button" :disabled="figmaCopyStatus === 'copying'" class="h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost" @click="copySvgForFigma">{{ figmaCopyStatus === 'copied' ? t('✓ 已复制', '✓ Copied') : t('复制至 Figma', 'Copy to Figma') }}</button>
           <a v-if="figmaSvgDownloadUrl" :href="figmaSvgDownloadUrl" download class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">.svg</a>
           <a v-if="prototypeDownloadUrl" :href="prototypeDownloadUrl" download class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">.html</a>
           <a v-if="prototypeUrl && !isMobileTerminal" :href="prototypeUrl" target="_blank" rel="noopener noreferrer" :title="t('新窗口打开交互原型', 'Open prototype in new tab')" class="inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium ff-btn-ghost">{{ t('新窗口 ↗', 'Open ↗') }}</a>
         </div>
       </div>
+      <VariantPickerStrip v-if="runId && designVariants?.variants?.length" :run-id="runId" :manifest="designVariants" :preview-variant-id="previewVariantId" :busy="busy" @preview="previewVariantId = $event" @select="triggerSelectVariant(gate.id, $event)" />
       <div v-if="figmaCopyHint" class="shrink-0 px-4 py-1 text-[11px] ff-hairline-b bg-[var(--bg-surface)]" :class="figmaCopyStatus === 'error' ? 'text-rose-500' : 'text-emerald-600 dark:text-emerald-400'">{{ figmaCopyHint }}</div>
       <div class="flex-1 min-h-0 p-3 sm:p-5 flex items-center justify-center overflow-auto scroller">
         <div v-if="protoViewport === 'mobile'" class="w-full max-w-[390px] h-full max-h-[760px] min-h-[500px] flex flex-col rounded-[28px] overflow-hidden shadow-2xl ring-1 ring-black/15 dark:ring-white/15 bg-zinc-950 p-1.5">
@@ -257,9 +345,28 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
           <p class="m-0 text-sm text-[var(--text-muted)] leading-relaxed">{{ gateCopy.description }}</p>
         </div>
 
-        <div v-if="gate.gateKey === 'GATE_0_PRD' && gateDigest?.prdExcerpt" class="space-y-2">
-          <div class="text-xs font-medium text-[var(--text-muted)]">{{ t('PRD 需求边界', 'PRD Scope') }} (<code>.pipeline/01-prd.md</code>)</div>
-          <pre class="text-xs text-[var(--text-primary)]/85 whitespace-pre-wrap break-words leading-relaxed max-h-60 overflow-y-auto scroller rounded-xl p-4 bg-black/[0.025] dark:bg-white/[0.03] m-0">{{ gateDigest.prdExcerpt }}</pre>
+        <div v-if="gate.gateKey === 'GATE_0_PRD' && gateDigest?.prdExcerpt" class="space-y-3">
+          <div class="space-y-1.5">
+            <div class="text-xs font-medium text-[var(--text-muted)]">{{ t('PRD 需求边界', 'PRD Scope') }} (<code>.pipeline/01-prd.md</code>)</div>
+            <pre class="text-xs text-[var(--text-primary)]/85 whitespace-pre-wrap break-words leading-relaxed max-h-60 overflow-y-auto scroller rounded-xl p-4 bg-black/[0.025] dark:bg-white/[0.03] m-0">{{ gateDigest.prdExcerpt }}</pre>
+          </div>
+          <div v-if="gateDigest.autoAssumptions?.length || gateDigest.restrainedNonGoals?.length" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <div v-if="gateDigest.autoAssumptions?.length" class="rounded-xl p-3 surface-subtle space-y-1">
+              <div class="font-medium text-[var(--text-primary)]">{{ t('默认假设表（Auto-Assumptions）', 'Auto-Assumptions') }}</div>
+              <ul class="m-0 pl-4 space-y-0.5 text-[11px] text-[var(--text-muted)]">
+                <li v-for="(item, idx) in gateDigest.autoAssumptions" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div v-if="gateDigest.restrainedNonGoals?.length" class="rounded-xl p-3 surface-subtle space-y-1">
+              <div class="font-medium text-[var(--text-primary)]">{{ t('首期不做清单（Out-of-Scope）', 'Out-of-Scope (MVP)') }}</div>
+              <ul class="m-0 space-y-1 text-[11px] text-[var(--text-muted)] list-none pl-0">
+                <li v-for="(item, idx) in gateDigest.restrainedNonGoals" :key="idx" class="flex items-start justify-between gap-2">
+                  <span>{{ item }}</span>
+                  <button type="button" class="shrink-0 text-[10px] text-blue-600 dark:text-blue-400 hover:underline" @click="optInNonGoal(item)">{{ t('+ 纳入', '+ Add') }}</button>
+                </li>
+              </ul>
+            </div>
+          </div>
         </div>
 
         <div v-if="gate.gateKey === 'GATE_1B_TESTS' && gateDigest" class="space-y-3 text-xs">
@@ -269,6 +376,27 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
               <div class="min-w-0"><div class="font-medium truncate">{{ sl.id }} · {{ sl.title }}</div><div class="text-[11px] text-[var(--text-muted)]">{{ sl.acCount }} AC · <code>{{ sl.testFiles.join(', ') || '—' }}</code></div></div>
               <span class="font-mono text-[10px] text-[var(--text-muted)] shrink-0">{{ sl.scope }}</span>
             </div>
+          </div>
+        </div>
+
+        <div v-if="gateDigest?.escalationOptions?.length" class="space-y-2 text-xs">
+          <div class="font-medium">{{ t('智能升级决策（点击选项即可自动续跑）', 'Smart Escalation Decisions (1-Click Resume)') }}</div>
+          <div class="grid grid-cols-1 gap-2">
+            <button
+              v-for="opt in gateDigest.escalationOptions"
+              :key="opt.id"
+              type="button"
+              :disabled="busy"
+              class="text-left rounded-xl px-3.5 py-2.5 surface-subtle ring-1 transition hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-50 ff-press"
+              :class="opt.recommended ? 'ring-emerald-500/40' : 'ring-transparent'"
+              @click="applyEscalationOption(opt)"
+            >
+              <div class="flex items-center gap-2">
+                <span class="font-semibold">{{ t(opt.label, opt.labelEn) }}</span>
+                <span v-if="opt.recommended" class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">{{ t('推荐', 'Recommended') }}</span>
+              </div>
+              <div class="text-[11px] text-[var(--text-muted)] mt-0.5">{{ t(opt.description, opt.descriptionEn) }}</div>
+            </button>
           </div>
         </div>
 
@@ -297,6 +425,11 @@ function trigger(gateId: string, action: GateAction) { emit('resolve', gateId, a
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('代码审查', 'Code Review') }}</div><div class="text-base font-semibold mt-0.5" :class="gateDigest.releaseSummary.codeReviewApproved ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'">{{ gateDigest.releaseSummary.codeReviewApproved ? t('通过', 'Approved') : t('发现风险', 'Flagged') }}</div></div>
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('自愈修复', 'Self-Heals') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.repairCount }} {{ t('轮', 'rounds') }}</div></div>
           </div>
+          <div v-if="livePreview?.active && (livePreview.recentErrors?.length ?? 0) > 0" class="rounded-xl px-3 py-2 bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-2">
+            <span class="text-rose-700 dark:text-rose-300 font-medium">{{ t(`捕获 ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} 条预览运行报错：${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`, `Captured ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} preview runtime error(s): ${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`) }}</span>
+            <button type="button" class="h-6 px-2.5 rounded-md text-[11px] font-semibold bg-rose-600 text-white hover:bg-rose-700 shrink-0 ff-press" @click="attachPreviewErrorsToNote">{{ t('一键回传 AI 修复', 'Send Errors to AI') }}</button>
+          </div>
+          <DeliveryEvidenceCard v-if="gateDigest.releaseSummary.deliveryPack" :delivery-pack="gateDigest.releaseSummary.deliveryPack" :run-id="runId" />
         </div>
 
         <div v-if="designSpec?.mode === 'preserve-existing' && designSpec.existingStyle" class="text-xs rounded-xl p-3.5 surface-subtle space-y-1">

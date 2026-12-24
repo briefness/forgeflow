@@ -113,6 +113,12 @@ function collectLockedFileSet(ctx: AgentTaskContext): Set<string> {
         const parsed = JSON.parse(fs.readFileSync(lockAbs, 'utf8')) as { files?: Record<string, string> };
         for (const lf of Object.keys(parsed.files ?? {})) locked.add(lf);
       }
+      if (fs.existsSync(path.join(ctx.workspacePath, '.pipeline/02-spec.md'))) {
+        locked.add('.pipeline/02-spec.md');
+      }
+      if (fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-brief.json'))) {
+        locked.add('.pipeline/design-brief.json');
+      }
     } catch { /* ignore unreadable lock manifest */ }
   }
   return locked;
@@ -170,7 +176,11 @@ export function classifyToolLoopFollowUp(params: {
   return 'fallback_no_tools';
 }
 
-export function formatAutoCorrectionWarning(rawText: string, errMessage?: string): string {
+export function formatAutoCorrectionWarning(
+  rawText: string,
+  errMessage?: string,
+  opts?: { hadLockedFilter?: boolean }
+): string {
   if (
     /<\s*(?:seed:)?tool_call\b|<\s*function\b|tool_use/i.test(rawText) ||
     /empty\s*<<<FILE|空文件块/i.test(errMessage ?? '')
@@ -181,7 +191,13 @@ export function formatAutoCorrectionWarning(rawText: string, errMessage?: string
     return '⚠ 模型首轮输出被截断或触发文件完整性护栏，正在自动纠偏并补全完整文件 (1/1)...\n';
   }
   if (!errMessage) {
+    if (opts?.hadLockedFilter === false) {
+      return '⚠ 模型首轮输出未包含可写入的文件块，正在自动纠偏并明确必填交付文件重生成 (1/1)...\n';
+    }
     return '⚠ 模型首轮输出仅涉及只读/锁定文件而未修改可写源码，正在自动纠偏并限定可写范围重生成 (1/1)...\n';
+  }
+  if (!rawText.trim()) {
+    return '⚠ 模型首轮未输出任何正文内容（可能思考耗尽额度或连接提前中断），正在自动收紧预算并重新生成 (1/1)...\n';
   }
   return '⚠ 模型首轮输出未包含可解析的文件块，正在自动纠偏并重新生成有效产物 (1/1)...\n';
 }
@@ -310,6 +326,44 @@ export class DirectApiAgentRunner implements AgentRunner {
     });
   }
 
+  async completeJson(system: string, user: string, signal?: AbortSignal): Promise<string> {
+    const eff = this.resolveEffective();
+    if (!eff.enabled) throw new Error(`Runner "${this.config.id}" 已停用`);
+    if (eff.requiresApiKey && !eff.apiKey) throw new Error(`Runner "${this.config.id}" 未配置 API Key`);
+    const { text } = await callLlmProvider({
+      runnerId: this.config.id,
+      provider: this.config.provider,
+      apiKey: eff.apiKey ?? 'ollama',
+      baseUrl: eff.baseUrl,
+      model: eff.model,
+      system,
+      user,
+      signal,
+      jsonMode: true,
+      reasoningEffort: 'low',
+    });
+    return text;
+  }
+
+  async completeText(system: string, user: string, signal?: AbortSignal): Promise<string> {
+    const eff = this.resolveEffective();
+    if (!eff.enabled) throw new Error(`Runner "${this.config.id}" 已停用`);
+    if (eff.requiresApiKey && !eff.apiKey) throw new Error(`Runner "${this.config.id}" 未配置 API Key`);
+    const { text } = await callLlmProvider({
+      runnerId: this.config.id,
+      provider: this.config.provider,
+      apiKey: eff.apiKey ?? 'ollama',
+      baseUrl: eff.baseUrl,
+      model: eff.model,
+      system,
+      user,
+      signal,
+      jsonMode: false,
+      reasoningEffort: 'low',
+    });
+    return text;
+  }
+
   async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
     const eff = this.resolveEffective();
     if (!eff.enabled) throw new Error(`Runner "${this.config.id}" 已停用，请在「AI 模型配置」中启用`);
@@ -319,16 +373,18 @@ export class DirectApiAgentRunner implements AgentRunner {
     if (ctx.signal?.aborted) throw new Error('RUN_CANCELLED');
     const apiKey = eff.apiKey ?? 'ollama';
 
+    const effectiveModel = ctx.modelOverride?.trim() || eff.model;
+    const isFastAutoFix = Boolean(ctx.modelOverride?.trim() || ctx.runnerOverrideId?.trim());
     const invoke = (system: string, user: string, opts?: { jsonMode?: boolean; reasoningEffort?: 'low' | 'medium' }) =>
       callLlmProvider({
-        runnerId: this.config.id, provider: this.config.provider, apiKey, baseUrl: eff.baseUrl, model: eff.model,
+        runnerId: this.config.id, provider: this.config.provider, apiKey, baseUrl: eff.baseUrl, model: effectiveModel,
         system, user, signal: ctx.signal, onLog: ctx.onLog, ...opts,
       });
 
     if (ctx.role === 'code-reviewer') {
       const tRev = Date.now();
       const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
-      ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${eff.model}（${vendor}）\n`, 'stdout');
+      ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${effectiveModel}（${vendor}）\n`, 'stdout');
       const { text, usage } = await invoke(
         'You are an independent read-only adversarial code reviewer. Output valid JSON only.',
         buildStagePrompt(ctx, { includeWorkspaceSnapshot: false }),
@@ -341,11 +397,11 @@ export class DirectApiAgentRunner implements AgentRunner {
     const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
     const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
     const reasoningEffort: 'low' | 'medium' =
-      !eff.baseUrl.toLowerCase().includes('volces.com') && (ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL')
+      !isFastAutoFix && !eff.baseUrl.toLowerCase().includes('volces.com') && (ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL')
         ? 'medium'
         : 'low';
     const t0 = Date.now();
-    ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${eff.model}（${vendor} · 已载入工作区源码与契约 ${(userPrompt.length / 1024).toFixed(1)} KB）\n`, 'stdout');
+    ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${effectiveModel}（${vendor}${isFastAutoFix ? ' · ⚡ Fast AutoFix' : ''} · 已载入工作区源码与契约 ${(userPrompt.length / 1024).toFixed(1)} KB）\n`, 'stdout');
 
     const lockedSet = collectLockedFileSet(ctx);
     const lockedLower = new Set([...lockedSet].map((f) => normRel(f).toLowerCase()));
@@ -377,7 +433,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       ctx.onLog?.('🛠 启动多轮 Tool-Use Coding Agent 模式（已预载核心契约，按需读取源码与自检）\n', 'stdout');
       try {
         const tr = await runToolUseCodingLoop({
-          protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama', apiKey, baseUrl: eff.baseUrl, model: eff.model,
+          protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama', apiKey, baseUrl: eff.baseUrl, model: effectiveModel,
           systemPrompt: '', userPrompt: toolUserPrompt, workspacePath: ctx.workspacePath, lockedFiles: lockedSet, reasoningEffort,
           maxTurns: process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS ? undefined : (ctx.role === 'fullstack-coder' ? 22 : 14),
           checkMissingDeliverables: () => inspectMissingStageDeliverables(ctx),
@@ -458,13 +514,16 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     let parsed: StructuredFileResponse | null = null;
     let firstErr: Error | null = null;
+    let filteredByLockCount = 0;
     try {
-      const cand = filterLocked(parseStructuredJson(rawText), false);
+      const rawCand = parseStructuredJson(rawText);
+      const cand = filterLocked(rawCand, false);
+      filteredByLockCount = (rawCand.files.length + rawCand.patches.length) - (cand.files.length + cand.patches.length);
       for (const f of cand.files) {
         const err = validateFileWriteIntegrity(ctx.workspacePath, f.path, f.content);
         if (err) throw new Error(err);
       }
-      if (cand.files.length || cand.patches.length) parsed = filterLocked(parseStructuredJson(rawText), true);
+      if (cand.files.length || cand.patches.length) parsed = filterLocked(rawCand, true);
     } catch (e) {
       firstErr = e instanceof Error ? e : new Error(String(e));
     }
@@ -496,19 +555,23 @@ export class DirectApiAgentRunner implements AgentRunner {
     if (!parsed) {
       const earlyLockedDiag = buildLockedNoOpResult(rawText);
       if (earlyLockedDiag) return earlyLockedDiag;
-      ctx.onLog?.(formatAutoCorrectionWarning(rawText, firstErr?.message), 'stderr');
+      ctx.onLog?.(formatAutoCorrectionWarning(rawText, firstErr?.message, { hadLockedFilter: filteredByLockCount > 0 }), 'stderr');
+      const requiredMissing = missingAfterToolLoop.length > 0 ? missingAfterToolLoop : inspectMissingStageDeliverables(ctx);
       const corr = [
         missingAfterToolLoop.length > 0 ? buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }) : userPrompt, '',
         `[SYSTEM AUTO-CORRECTION]: Previous output could not be applied (${firstErr?.message.slice(0, 180) ?? 'no editable files/patches'}).`,
-        missingAfterToolLoop.length > 0 ? `Required missing file(s): ${missingAfterToolLoop.join(', ')}.` : '',
+        requiredMissing.length > 0 ? `Required missing deliverable file(s): ${requiredMissing.join(', ')}.` : '',
         `NO tool runtime exists and empty <<<FILE>>> blocks are invalid.${lockedSet.size ? ` Do NOT output locked files (${[...lockedSet].join(', ')}).` : ''}`,
         'Output complete runnable files right now using SUMMARY: ... and <<<FILE: path>>>...<<<END_FILE>>>.',
       ].filter(Boolean).join('\n');
       const retry = await invoke(SYSTEM_PROMPT, corr, { reasoningEffort });
       rawText = retry.text;
       usage = addUsage(usage, retry.usage);
+      let retryFilteredByLock = 0;
       try {
-        parsed = filterLocked(parseStructuredJson(rawText), true);
+        const rawRetry = parseStructuredJson(rawText);
+        parsed = filterLocked(rawRetry, true);
+        retryFilteredByLock = (rawRetry.files.length + rawRetry.patches.length) - (parsed.files.length + parsed.patches.length);
       } catch (e) {
         const retryLockedDiag = buildLockedNoOpResult(rawText);
         if (retryLockedDiag) return retryLockedDiag;
@@ -529,7 +592,10 @@ export class DirectApiAgentRunner implements AgentRunner {
             usage,
           };
         }
-        throw new Error(`模型纠偏后仍未产出可写源码文件（可能仅尝试修改了锁定的验收测试文件：${[...lockedSet].join(', ')}）`);
+        if (lockedSet.size > 0 && retryFilteredByLock > 0) {
+          throw new Error(`模型纠偏后仍未产出可写源码文件（仅尝试修改了锁定的验收测试文件：${[...lockedSet].join(', ')}）`);
+        }
+        throw new Error(`模型纠偏后仍未产出可解析的文件块（未检测到合法 <<<FILE: path>>> 块，输出前 140 字：${redactSecrets(rawText).replace(/\s+/g, ' ').slice(0, 140)}）`);
       }
     }
 

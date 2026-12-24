@@ -303,6 +303,19 @@ export async function runRuntimeVerification(
         const ok = (await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) })).headers.get('x-content-type-options')?.toLowerCase() === 'nosniff';
         return { passed: ok, detail: ok ? '已启用 X-Content-Type-Options: nosniff 防 MIME 嗅探保护' : '缺少 X-Content-Type-Options: nosniff 响应头' };
       });
+      if (!plan.isStaticMockOnly && !app!.isCustomCommand && !options?.isBrownfield) {
+        await check('network_resilience', 'OBS_REQUEST_ID_TRACE', '全链路 TraceID (X-Request-Id) 响应头核验', async () => {
+          const r = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
+          const rid = (r.headers.get('x-request-id') || r.headers.get('x-trace-id') || r.headers.get('x-correlation-id') || '').trim();
+          const ok = rid.length >= 4;
+          return {
+            passed: ok,
+            detail: ok
+              ? `健康探针已携带全链路追踪头 X-Request-Id (${rid.slice(0, 32)})`
+              : '后端健康探针响应缺少 X-Request-Id / X-Trace-Id 追踪头，无法串联全链路日志排查故障',
+          };
+        });
+      }
       await check('security_dast', 'DAST_PATH_TRAVERSAL', '目录穿越与敏感文件读取拦截', async () => {
         const [p1, p2] = await Promise.all([rawGet(app!.port, '/%2e%2e/%2e%2e/package.json'), rawGet(app!.port, '/.env.local')]);
         const ok = !(p2.status === 200 && p2.body.includes('=')) && p1.status < 500 && p2.status < 500 && p1.status !== 200;

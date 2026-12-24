@@ -12,6 +12,7 @@ import { api } from '../lib/api.js';
 import { attachDialogLightDismissFallback } from '../lib/form-a11y.js';
 import { t } from '../i18n/index.js';
 import { translateTerminalBadge } from '../i18n/meta-translations.js';
+import ReleaseCiArtifactsCard from './ReleaseCiArtifactsCard.vue';
 
 type CenterTab = 'device' | 'cloud' | 'store';
 
@@ -85,6 +86,8 @@ const googleJsonInputRef = ref<HTMLInputElement | null>(null);
 const wxKeyInputRef = ref<HTMLInputElement | null>(null);
 
 const isMiniProgram = computed(() => state.value?.terminalFormFactor === 'miniprogram');
+const isDesktop = computed(() => state.value?.terminalFormFactor === 'desktop');
+const ciWorkflowReady = computed(() => (state.value?.preflight.items ?? []).some((i) => i.id === 'common_ci_workflow' && i.status === 'pass'));
 const isMobile = computed(() => {
   const ff = state.value?.terminalFormFactor;
   return ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'hybrid-mobile';
@@ -93,8 +96,8 @@ const showMobileCard = computed(() => isMobile.value || showAllStorePlatforms.va
 const showMiniProgramCard = computed(() => isMiniProgram.value || showAllStorePlatforms.value);
 const autoFixableCount = computed(() => (state.value?.preflight.items ?? []).filter((i) => i.autoFixable).length);
 const cloudChoices = computed<{ id: DeployTarget; title: string; hint: string }[]>(() => [
-  { id: 'ssh-docker', title: t('SSH + 自动 HTTPS', 'SSH + Auto HTTPS'), hint: t('云服务器 + Caddy SSL', 'Linux VPS + Caddy TLS') },
-  { id: 'webhook-cd', title: t('云端 CD Webhook', 'CD Webhook'), hint: 'Vercel / Fly.io / GitHub' },
+  { id: 'ssh-docker', title: t('SSH + 自动 HTTPS', 'SSH + Auto HTTPS'), hint: t('阿里云 ECS / 腾讯云 CVM + Caddy SSL', 'Aliyun ECS / Tencent CVM / VPS + Caddy TLS') },
+  { id: 'webhook-cd', title: t('云端 CD Webhook', 'CD Webhook'), hint: t('云效 Flow / 腾讯云 CODING / Vercel', 'Aliyun Flow / Tencent CODING / Vercel') },
   { id: 'docker-local', title: t('本机 Docker', 'Local Docker'), hint: t('镜像打包校验', 'Build local image') },
   { id: 'local-sandbox', title: t('本地沙箱', 'Local Sandbox'), hint: t('零外部账号', 'No cloud account') },
 ]);
@@ -438,6 +441,7 @@ function jumpToPreflightItem(item: ReleasePreflightItem) {
               <button type="button" :disabled="executing === 'cloud'" class="h-9 px-4 rounded-xl text-xs font-medium ff-btn-primary disabled:opacity-50" @click="runChannel('cloud')">{{ executing === 'cloud' ? t('部署中…', 'Deploying…') : t('立即部署并验证', 'Deploy & Verify') }}</button>
             </div>
           </div>
+          <ReleaseCiArtifactsCard :deploy-target="form.cloud.deployTarget" :is-desktop="isDesktop" :ci-ready="ciWorkflowReady" :can-write="canWrite" :hydrating="hydrating" @hydrate="hydrateArtifacts" />
         </section>
 
         <!-- Tab 3: App Store / Google Play / WeChat Mini-Program -->

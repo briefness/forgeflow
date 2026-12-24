@@ -19,6 +19,11 @@ const slugify = (name: string) => {
   return ascii ? `${ascii}-${suffix}` : `app-${suffix}`;
 };
 
+export const normalizeDesignCreativity = (v?: number | null): number =>
+  v !== undefined && v !== null && Number.isFinite(Number(v))
+    ? Math.max(0, Math.min(100, Math.round(Number(v))))
+    : 50;
+
 export function prepareProjectRecord(
   input: CreateProjectInput,
   runners: RunnerRegistry,
@@ -40,6 +45,7 @@ export function prepareProjectRecord(
     sandboxImage: validateSandboxImage(input.sandboxImage),
     customCommands: sanitizeCustomCommands(input.customCommands),
     designMode: normalizeDesignMode(input.designMode),
+    designCreativity: normalizeDesignCreativity(input.designCreativity),
     webhookUrl: input.webhookUrl?.trim() ? validateExternalHttpUrl(input.webhookUrl, 'Webhook URL') : null,
     repoUrl: input.repoUrl?.trim() ? validateRepoUrl(input.repoUrl) : null,
     gitDeliveryMode: input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push',
@@ -82,6 +88,7 @@ export function buildProjectSettingsPatch(
     sandboxImage: input.sandboxImage !== undefined ? validateSandboxImage(input.sandboxImage) : undefined,
     customCommands: input.customCommands !== undefined ? sanitizeCustomCommands(input.customCommands) : undefined,
     designMode: input.designMode !== undefined ? normalizeDesignMode(input.designMode) : undefined,
+    designCreativity: input.designCreativity !== undefined ? normalizeDesignCreativity(input.designCreativity) : undefined,
     webhookUrl: input.webhookUrl !== undefined ? (input.webhookUrl?.trim() ? validateExternalHttpUrl(input.webhookUrl, 'Webhook URL') : null) : undefined,
     repoUrl: input.repoUrl !== undefined ? (input.repoUrl?.trim() ? validateRepoUrl(input.repoUrl) : null) : undefined,
     gitDeliveryMode: input.gitDeliveryMode !== undefined ? (input.gitDeliveryMode === 'pull-request' ? 'pull-request' : 'direct-push') : undefined,

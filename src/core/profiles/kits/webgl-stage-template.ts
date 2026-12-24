@@ -7,6 +7,7 @@
 import { WEBGL_EXTENDED_SHADER_CASES_SRC } from './webgl-shaders-extended.js';
 import { WEBGL_FIELD_SHADER_CASES_SRC } from './webgl-shaders-fields.js';
 import { WEBGL_GLSL_HEADER_SRC, WEBGL_SDF_SHADER_CASES_SRC } from './webgl-shaders-sdf.js';
+import { WEBGL_3D_SCENE_RUNTIME_SRC } from './webgl-3d-scene.js';
 
 export function buildWebglStageJs(): string {
   return `/**
@@ -25,9 +26,39 @@ export function buildWebglStageJs(): string {
  */
 import { isLowPowerDevice, prefersReducedMotion, schedulePostPaint } from './motion-kit.js';
 
+function oklchToSrgbArray(lRaw, cRaw, hDeg) {
+  const rad = (hDeg * Math.PI) / 180;
+  const a = cRaw * Math.cos(rad);
+  const b = cRaw * Math.sin(rad);
+  const l_ = lRaw + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = lRaw - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = lRaw - 0.0894841775 * a - 1.291485548 * b;
+  const l3 = l_ * l_ * l_;
+  const m3 = m_ * m_ * m_;
+  const s3 = s_ * s_ * s_;
+  const linToSrgb = (v) => (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(Math.max(0, v), 1 / 2.4) - 0.055);
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  return [
+    clamp01(linToSrgb(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)),
+    clamp01(linToSrgb(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3)),
+    clamp01(linToSrgb(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3)),
+  ];
+}
+
 function parseCssColorRgb(raw, fallback) {
   if (!raw) return fallback;
   const str = String(raw).trim();
+  const oklchMatch = str.match(/^oklch\\(\\s*([\\d.]+)(%?)\\s+([\\d.]+)\\s+([\\d.-]+)(deg|rad|turn)?(?:\\s*\\/\\s*([\\d.]+)(%?))?\\s*\\)$/i);
+  if (oklchMatch) {
+    const aVal = oklchMatch[6] !== undefined ? Number(oklchMatch[6]) / (oklchMatch[7] === '%' ? 100 : 1) : 1;
+    if (aVal <= 0.02) return null;
+    const L = Number(oklchMatch[1]) / (oklchMatch[2] === '%' ? 100 : 1);
+    const C = Number(oklchMatch[3]);
+    const hUnit = (oklchMatch[5] || 'deg').toLowerCase();
+    const rawH = Number(oklchMatch[4]);
+    const H = hUnit === 'rad' ? (rawH * 180) / Math.PI : hUnit === 'turn' ? rawH * 360 : rawH;
+    return oklchToSrgbArray(L, C, H);
+  }
   const hexMatch = str.match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
   if (hexMatch) {
     const h = hexMatch[1];
@@ -162,10 +193,25 @@ const VALID_WEBGL_PRESETS = new Set([
   'liquid',
   'vortex',
   'silk',
+  'caustics',
+  'iridescent',
+  'contour',
+  'halftone',
+  'particles',
+  'polyhedron',
+  'constellation-globe',
+  'orbital-sculpture',
+  'terrain-lattice',
+  'kinetic-swarm',
 ]);
+${WEBGL_3D_SCENE_RUNTIME_SRC}
 
 export function mountWebglStage(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') return () => {};
+  const rawPresetCheck = String(options.preset || canvas.dataset.ffWebgl || '').trim().toLowerCase();
+  if (canvas.hasAttribute('data-ff-scene') || options.scene || TRUE_3D_PRESETS.has(rawPresetCheck)) {
+    return mountTrue3dScene(canvas, { ...options, preset: rawPresetCheck || 'orbital-sculpture' });
+  }
   const lowPower = isLowPowerDevice();
   const rawPreset = String(options.preset || 'beams').trim().toLowerCase();
   const preset = VALID_WEBGL_PRESETS.has(rawPreset) ? rawPreset : 'mesh';
@@ -174,11 +220,14 @@ export function mountWebglStage(canvas, options = {}) {
   const intensity = Math.max(0.12, Math.min(1.5, Number(options.intensity ?? canvas.dataset.ffIntensity ?? 1.0) || 1.0));
   const defaultSpeed = rawMode === 'ambient' ? 0.62 : 1.0;
   const speedScale = Math.max(0.1, Math.min(2.0, Number(options.speed ?? canvas.dataset.ffSpeed ?? defaultSpeed) || defaultSpeed));
+  const densityVal = Math.max(0.25, Math.min(2.0, Number(options.density ?? canvas.dataset.ffDensity ?? 1.0) || 1.0));
+  const rawMat = String(options.material ?? canvas.dataset.ffMaterial ?? 'glass').toLowerCase();
+  const materialVal = rawMat === 'titanium' ? 1.0 : rawMat === 'ceramic' ? 2.0 : rawMat === 'wireframe' ? 3.0 : 0.0;
   let theme = resolveStageTheme(canvas, options);
 
   const gl =
-    canvas.getContext('webgl', { alpha: true, antialias: !lowPower, powerPreference: 'low-power' }) ||
-    canvas.getContext('experimental-webgl');
+    canvas.getContext('webgl', { alpha: true, antialias: !lowPower, premultipliedAlpha: true, powerPreference: 'low-power' }) ||
+    canvas.getContext('experimental-webgl', { alpha: true, premultipliedAlpha: true });
   if (!gl) return mountCanvas2dFallback(canvas, theme);
 
   const quadVs = 'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }';
@@ -213,6 +262,9 @@ export function mountWebglStage(canvas, options = {}) {
   const locLight = gl.getUniformLocation(prog, 'uLightMode');
   const locMode = gl.getUniformLocation(prog, 'uMode');
   const locIntensity = gl.getUniformLocation(prog, 'uIntensity');
+  const locSpeed = gl.getUniformLocation(prog, 'uSpeed');
+  const locDensity = gl.getUniformLocation(prog, 'uDensity');
+  const locMaterial = gl.getUniformLocation(prog, 'uMaterial');
   const locC1 = gl.getUniformLocation(prog, 'uC1');
   const locC2 = gl.getUniformLocation(prog, 'uC2');
   const locBg = gl.getUniformLocation(prog, 'uBg');
@@ -307,7 +359,7 @@ export function mountWebglStage(canvas, options = {}) {
 
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(prog);
@@ -326,12 +378,33 @@ export function mountWebglStage(canvas, options = {}) {
     if (locLight) gl.uniform1f(locLight, curLight);
     if (locMode) gl.uniform1f(locMode, modeVal);
     if (locIntensity) gl.uniform1f(locIntensity, intensity);
+    if (locSpeed) gl.uniform1f(locSpeed, speedScale);
+    if (locDensity) gl.uniform1f(locDensity, densityVal);
+    if (locMaterial) gl.uniform1f(locMaterial, materialVal);
     if (locC1) gl.uniform3fv(locC1, curC1);
     if (locC2) gl.uniform3fv(locC2, curC2);
     if (locBg) gl.uniform3fv(locBg, curBg);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     if (!prefersReducedMotion() && inView && !document.hidden) rafId = requestAnimationFrame(render);
+  };
+
+  // Zero-runtime-cost QA diagnostic hook (called on demand by headless Playwright)
+  canvas.__ffSampleVitality = () => {
+    render(performance.now());
+    const sw = Math.min(32, canvas.width), sh = Math.min(32, canvas.height);
+    const ox = Math.floor((canvas.width - sw) / 2), oy = Math.floor((canvas.height - sh) / 2);
+    const px = new Uint8Array(sw * sh * 4);
+    gl.readPixels(ox, oy, sw, sh, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let nonTrans = 0, sumL = 0, sumL2 = 0;
+    const total = sw * sh;
+    for (let i = 0; i < total; i++) {
+      if (px[i * 4 + 3] / 255 > 0.05) nonTrans++;
+      const l = (0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]) / 255;
+      sumL += l; sumL2 += l * l;
+    }
+    const mean = sumL / total;
+    return { nonTransparentRatio: nonTrans / total, luminanceStdDev: Math.sqrt(Math.max(0, sumL2 / total - mean * mean)), meanLuminance: mean, renderer: 'webgl' };
   };
 
   const schedule = () => {

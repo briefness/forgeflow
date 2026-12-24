@@ -7,7 +7,7 @@ import type { PipelineOrchestrator } from '../../core/orchestrator.js';
 import type { PostgresControlPlaneAdapter } from '../../core/postgres-adapter.js';
 import type { LivePreviewManager } from '../../core/preview-manager.js';
 import type { RunnerRegistry } from '../../core/runners/registry.js';
-import type { ProjectRecord } from '../../core/types.js';
+import type { FastAutoFixConfig, ProjectRecord } from '../../core/types.js';
 import type { ProductionWatchdog } from '../../core/watchdog.js';
 import type { LoginRateLimiter } from '../http-helpers.js';
 
@@ -35,5 +35,6 @@ export interface ServerRouteDeps {
     configs: ReturnType<RunnerRegistry['listConfigurableSummaries']>;
     runners: ReturnType<RunnerRegistry['listInfo']>;
     detectedOllamaModels: string[];
+    fastAutoFix: FastAutoFixConfig;
   };
 }

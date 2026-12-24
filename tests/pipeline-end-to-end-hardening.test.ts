@@ -47,6 +47,7 @@ function baseProject(ws: string, overrides: Partial<ProjectRecord> = {}): Projec
     sandboxMode: 'host',
     sandboxImage: null,
     designMode: 'auto',
+    designCreativity: 50,
     workspacePath: ws,
     repoUrl: null,
     gitDeliveryMode: 'direct-push',
