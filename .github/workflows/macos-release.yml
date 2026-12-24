@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       min_shell_version:
-        description: 'Minimum compatible ForgeFlow shell version (defaults to release version)'
+        description: 'Minimum compatible ForgeFlow shell version (defaults to package.json desktopMinShellVersion)'
         required: false
         type: string
       release_notes:
@@ -62,6 +62,9 @@ jobs:
             TAG="v${VER}"
           fi
           MIN_SHELL="${{ github.event.inputs.min_shell_version }}"
+          if [ -z "$MIN_SHELL" ]; then
+            MIN_SHELL="$(node -p 'require("./package.json").desktopMinShellVersion || ""')"
+          fi
           if [ -z "$MIN_SHELL" ]; then
             MIN_SHELL="$VER"
           fi

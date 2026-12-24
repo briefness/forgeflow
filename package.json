@@ -1,6 +1,7 @@
 {
   "name": "forgeflow",
   "version": "1.0.0",
+  "desktopMinShellVersion": "1.0.0",
   "description": "Local & cloud team autonomous SDLC orchestration platform with multi-device verification, deploy adapters, and Day-2 incident ops",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
