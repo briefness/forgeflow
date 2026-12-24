@@ -21,7 +21,14 @@ export interface AgentTaskContext {
   iterationNo: number;
   profile: StackProfile;
   stackPreferences?: StackPreferences | null;
+  designCreativity?: number;
+  ideationCandidate?: import('../design/ideation-sampler.js').IdeationCandidate | null;
+  tastePromptBlock?: string | null;
+  inspirationAnchorBlock?: string | null;
+  generatedAssetPaths?: string[];
   workspacePath: string;
+  runnerOverrideId?: string | null;
+  modelOverride?: string | null;
   humanFeedback?: string | null;
   visualCritique?: string | null;
   slice?: TaskSlice;
@@ -36,6 +43,9 @@ export interface AgentTaskContext {
     lockedTestFiles: string[];
     strategyInstruction?: string;
     previousAttemptsDigest?: string;
+    maxFilesBudget?: number;
+    maxLinesBudget?: number;
+    gateCommand?: string;
   };
 }
 
@@ -50,6 +60,7 @@ export interface AgentTaskResult {
   rootCause?: string;
   filesWritten: string[];
   skippedReadonlyFiles?: string[];
+  lockedConstraintReason?: string;
   rawOutput: string;
   usage?: AgentUsageMetrics;
 }

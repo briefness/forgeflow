@@ -243,7 +243,7 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     db.close();
   });
 
-  it('blocks destructive SQL DDL in migrations unless explicitly annotated', () => {
+  it('blocks destructive SQL DDL in migrations and rejects inline AI comment bypass by default', () => {
     const dir = makeTempDir('ff-sql-');
     fs.mkdirSync(path.join(dir, 'migrations'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'migrations/002_drop.sql'), 'DROP TABLE items;\n', 'utf8');
@@ -256,8 +256,13 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
       '-- forgeflow:allow-destructive\nDROP TABLE legacy_tmp;\n',
       'utf8'
     );
-    const allowed = scanDestructiveMigrations(dir);
-    expect(allowed.passed).toBe(true);
+    // Inline comments must NOT silently bypass GATE_DESTRUCTIVE_SQL
+    const stillBlocked = scanDestructiveMigrations(dir);
+    expect(stillBlocked.passed).toBe(false);
+    expect(stillBlocked.findings[0]!.rule).toBe('DROP_TABLE');
+
+    const legacyAllowed = scanDestructiveMigrations(dir, { allowLegacyCommentBypass: true });
+    expect(legacyAllowed.passed).toBe(true);
   });
 
   it('delivers unattended Webhook alerts on completion and enforces Team Multi-User RBAC', async () => {
@@ -887,5 +892,160 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     );
     expect(truncErr).toContain('TRUNCATED_MODULE_OVERWRITE');
     expect(truncErr).toContain('createRecord');
+  });
+
+  it('propagates secondary project settings to paused run and auto-unblocks GATE_BUDGET_EXCEEDED without re-running completed stage', async () => {
+    const root = makeTempDir('ff-live-budget-');
+    const db = new ForgeFlowDB(path.join(root, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    const stageCalls: Record<string, number> = {};
+
+    runners.register({
+      info: { id: 'sim-budget', name: 'Budget Sim', kind: 'builtin', available: true, description: 'Reports cost per stage', detail: 'test' },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        stageCalls[ctx.stageId] = (stageCalls[ctx.stageId] ?? 0) + 1;
+        const res = await base.runTask(ctx);
+        const cost = ctx.stageId === 'S3_TASKS_TESTS' ? 5.2854 : 0.4;
+        return { ...res, usage: { inputTokens: 1000, outputTokens: 500, estimatedCostUsd: cost } };
+      },
+    });
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(root, 'ws'));
+    const proj = orch.createProject({
+      name: '二次配置预算热生效测试',
+      requirement: '测试预算熔断后二次上调预算立即生效的网站系统',
+      requestedProfileId: 'web-fullstack',
+      runnerId: 'sim-budget',
+      maxRepairAttempts: 3,
+      maxBudgetUsd: 5,
+      requireGate1: false,
+      requireGate2: false,
+    });
+
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    const paused = orch.getRunDetail(run.id)!;
+    expect(paused.run.status).toBe('waiting_gate');
+    expect(paused.stages.find((s) => s.stageId === 'S3_TASKS_TESTS')?.status).toBe('completed');
+    expect(stageCalls.S3_TASKS_TESTS).toBe(1);
+    const budgetGate = paused.gates.find((g) => g.gateKey === 'GATE_BUDGET_EXCEEDED' && g.status === 'pending');
+    expect(budgetGate).toBeDefined();
+
+    orch.updateProjectSettings(proj.id, { maxBudgetUsd: 30, maxRepairAttempts: 6 });
+    await orch.waitForRunIdle(run.id);
+
+    const finished = orch.getRunDetail(run.id)!;
+    expect(finished.run.maxBudgetUsd).toBe(30);
+    expect(finished.run.maxRepairAttempts).toBe(6);
+    expect(finished.gates.find((g) => g.id === budgetGate!.id)?.status).toBe('approved');
+    expect(stageCalls.S3_TASKS_TESTS).toBe(1);
+    expect(finished.run.status).toBe('completed');
+    db.close();
+  });
+
+  it('grants budget headroom on manual GATE_BUDGET_EXCEEDED approval and advances past completed stage without re-tripping', async () => {
+    const root = makeTempDir('ff-manual-budget-');
+    const db = new ForgeFlowDB(path.join(root, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    const stageCalls: Record<string, number> = {};
+
+    runners.register({
+      info: { id: 'sim-budget-manual', name: 'Manual Budget Sim', kind: 'builtin', available: true, description: 'Reports cost per stage', detail: 'test' },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        stageCalls[ctx.stageId] = (stageCalls[ctx.stageId] ?? 0) + 1;
+        const res = await base.runTask(ctx);
+        const cost = ctx.stageId === 'S3_TASKS_TESTS' ? 5.2854 : 0.35;
+        return { ...res, usage: { inputTokens: 1000, outputTokens: 500, estimatedCostUsd: cost } };
+      },
+    });
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(root, 'ws'));
+    const proj = orch.createProject({
+      name: '手动放行预算熔断测试',
+      requirement: '测试手动放行预算熔断后自动扩容且不重复执行已完成阶段',
+      requestedProfileId: 'web-fullstack',
+      runnerId: 'sim-budget-manual',
+      maxRepairAttempts: 3,
+      maxBudgetUsd: 5,
+      requireGate1: false,
+      requireGate2: false,
+    });
+
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    const paused = orch.getRunDetail(run.id)!;
+    const budgetGate = paused.gates.find((g) => g.gateKey === 'GATE_BUDGET_EXCEEDED' && g.status === 'pending')!;
+    expect(budgetGate).toBeDefined();
+    expect(stageCalls.S3_TASKS_TESTS).toBe(1);
+
+    orch.resolveGate(budgetGate.id, 'approve', '临时放行继续');
+    await orch.waitForRunIdle(run.id);
+
+    const finished = orch.getRunDetail(run.id)!;
+    expect(finished.run.maxBudgetUsd).toBeGreaterThan(5.2854);
+    expect(stageCalls.S3_TASKS_TESTS).toBe(1);
+    expect(finished.gates.filter((g) => g.gateKey === 'GATE_BUDGET_EXCEEDED')).toHaveLength(1);
+    expect(finished.run.status).toBe('completed');
+    db.close();
+  });
+
+  it('reconciles already-desynced run budget/repair limits on getRunDetail and recoverInterruptedRuns', async () => {
+    const root = makeTempDir('ff-desync-budget-');
+    const db = new ForgeFlowDB(path.join(root, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    const stageCalls: Record<string, number> = {};
+
+    runners.register({
+      info: { id: 'sim-desync', name: 'Desync Sim', kind: 'builtin', available: true, description: 'Tracks stage calls', detail: 'test' },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        stageCalls[ctx.stageId] = (stageCalls[ctx.stageId] ?? 0) + 1;
+        const res = await base.runTask(ctx);
+        const cost = ctx.stageId === 'S3_TASKS_TESTS' ? 5.2854 : 0.2;
+        return { ...res, usage: { inputTokens: 800, outputTokens: 400, estimatedCostUsd: cost } };
+      },
+    });
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(root, 'ws'));
+    const proj = orch.createProject({
+      name: '存量预算失配对账测试',
+      requirement: '测试项目配置已为30但运行记录仍停留在5时的自动对账与放行',
+      requestedProfileId: 'web-fullstack',
+      runnerId: 'sim-desync',
+      maxRepairAttempts: 3,
+      maxBudgetUsd: 5,
+      requireGate1: false,
+      requireGate2: false,
+    });
+
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    // Simulate historical desync: projects table updated directly while runs table stayed at $5 / 3
+    db.updateProjectSettings(proj.id, { maxBudgetUsd: 30, maxRepairAttempts: 5 });
+    expect(db.getRun(run.id)!.maxBudgetUsd).toBe(5);
+
+    const detailBefore = orch.getRunDetail(run.id)!;
+    expect(detailBefore.run.maxBudgetUsd).toBe(30);
+    expect(detailBefore.run.maxRepairAttempts).toBe(5);
+
+    // Also verify startup reconciliation handles stale rows
+    db.updateRun(run.id, { maxBudgetUsd: 5, maxRepairAttempts: 2 });
+    orch.recoverInterruptedRuns();
+    expect(db.getRun(run.id)!.maxBudgetUsd).toBe(30);
+    expect(db.getRun(run.id)!.maxRepairAttempts).toBe(5);
+
+    const budgetGate = detailBefore.gates.find((g) => g.gateKey === 'GATE_BUDGET_EXCEEDED' && g.status === 'pending')!;
+    orch.resolveGate(budgetGate.id, 'approve', '放行');
+    await orch.waitForRunIdle(run.id);
+
+    const finished = orch.getRunDetail(run.id)!;
+    expect(stageCalls.S3_TASKS_TESTS).toBe(1);
+    expect(finished.run.status).toBe('completed');
+    db.close();
   });
 });

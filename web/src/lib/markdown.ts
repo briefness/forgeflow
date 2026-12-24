@@ -12,103 +12,55 @@ export type MarkdownBlock =
 
 export function parseInlineSpans(input: string): InlineSpan[] {
   const spans: InlineSpan[] = [];
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   let lastIdx = 0;
-
-  for (const match of input.matchAll(tokenRegex)) {
+  for (const match of input.matchAll(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g)) {
     const idx = match.index ?? 0;
-    if (idx > lastIdx) {
-      spans.push({ kind: 'text', value: input.slice(lastIdx, idx) });
-    }
+    if (idx > lastIdx) spans.push({ kind: 'text', value: input.slice(lastIdx, idx) });
     const raw = match[0];
-    if (raw.startsWith('`') && raw.endsWith('`')) {
-      spans.push({ kind: 'code', value: raw.slice(1, -1) });
-    } else if (raw.startsWith('**') && raw.endsWith('**')) {
-      spans.push({ kind: 'strong', value: raw.slice(2, -2) });
-    } else if (raw.startsWith('*') && raw.endsWith('*')) {
-      spans.push({ kind: 'em', value: raw.slice(1, -1) });
-    } else {
-      spans.push({ kind: 'text', value: raw });
-    }
+    if (raw.startsWith('`') && raw.endsWith('`')) spans.push({ kind: 'code', value: raw.slice(1, -1) });
+    else if (raw.startsWith('**') && raw.endsWith('**')) spans.push({ kind: 'strong', value: raw.slice(2, -2) });
+    else if (raw.startsWith('*') && raw.endsWith('*')) spans.push({ kind: 'em', value: raw.slice(1, -1) });
+    else spans.push({ kind: 'text', value: raw });
     lastIdx = idx + raw.length;
   }
-
-  if (lastIdx < input.length) {
-    spans.push({ kind: 'text', value: input.slice(lastIdx) });
-  }
+  if (lastIdx < input.length) spans.push({ kind: 'text', value: input.slice(lastIdx) });
   return spans.length > 0 ? spans : [{ kind: 'text', value: input }];
 }
 
-/**
- * Parses Markdown into structured AST blocks so Vue templates render pure DOM text nodes
- * without touching dangerous innerHTML / v-html sinks (eliminating DOM XSS structurally).
- */
+/** Parses Markdown into structured AST blocks so Vue templates render pure DOM nodes without v-html. */
 export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const blocks: MarkdownBlock[] = [];
   let inCode = false;
   let codeLines: string[] = [];
   let listItems: InlineSpan[][] | null = null;
-
   const flushList = () => {
-    if (listItems && listItems.length > 0) {
-      blocks.push({ kind: 'list', items: listItems });
-      listItems = null;
-    }
+    if (listItems?.length) blocks.push({ kind: 'list', items: listItems });
+    listItems = null;
   };
 
-  for (const rawLine of lines) {
+  for (const rawLine of markdown.replace(/\r\n/g, '\n').split('\n')) {
     if (rawLine.trim().startsWith('```')) {
       flushList();
-      if (!inCode) {
-        inCode = true;
-        codeLines = [];
-      } else {
-        blocks.push({ kind: 'code', code: codeLines.join('\n') });
-        inCode = false;
-      }
+      if (!inCode) { inCode = true; codeLines = []; }
+      else { blocks.push({ kind: 'code', code: codeLines.join('\n') }); inCode = false; }
       continue;
     }
-
-    if (inCode) {
-      codeLines.push(rawLine);
-      continue;
-    }
-
+    if (inCode) { codeLines.push(rawLine); continue; }
     const trimmed = rawLine.trim();
-    if (!trimmed) {
+    if (!trimmed) { flushList(); continue; }
+    const h = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (h) {
       flushList();
+      blocks.push({ kind: 'heading', level: Math.min(4, Math.max(1, h[1]!.length)) as 1 | 2 | 3 | 4, spans: parseInlineSpans(h[2]!) });
       continue;
     }
-
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (headingMatch) {
-      flushList();
-      const level = Math.min(4, Math.max(1, headingMatch[1]!.length)) as 1 | 2 | 3 | 4;
-      blocks.push({ kind: 'heading', level, spans: parseInlineSpans(headingMatch[2]!) });
-      continue;
-    }
-
-    if (trimmed.startsWith('> ')) {
-      flushList();
-      blocks.push({ kind: 'quote', spans: parseInlineSpans(trimmed.slice(2)) });
-      continue;
-    }
-
-    const listMatch = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
-    if (listMatch) {
-      listItems ??= [];
-      listItems.push(parseInlineSpans(listMatch[1]!));
-      continue;
-    }
-
+    if (trimmed.startsWith('> ')) { flushList(); blocks.push({ kind: 'quote', spans: parseInlineSpans(trimmed.slice(2)) }); continue; }
+    const li = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
+    if (li) { (listItems ??= []).push(parseInlineSpans(li[1]!)); continue; }
     flushList();
     blocks.push({ kind: 'paragraph', spans: parseInlineSpans(trimmed) });
   }
-
   flushList();
-  if (inCode && codeLines.length > 0) {
-    blocks.push({ kind: 'code', code: codeLines.join('\n') });
-  }
+  if (inCode && codeLines.length) blocks.push({ kind: 'code', code: codeLines.join('\n') });
   return blocks;
 }

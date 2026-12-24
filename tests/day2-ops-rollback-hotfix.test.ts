@@ -210,7 +210,13 @@ describe('Day-2 Production Operations: Watchdog, Instant Rollback, Sentry/Alertm
 
     // 2. Spin up mock Cloud CD Webhook server
     const cdPayloads: { env: string; auth: string | undefined; tag: string | null }[] = [];
+    let cdPort = 0;
     const cdServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, status: 'ok' }));
+        return;
+      }
       let raw = '';
       req.on('data', (c) => (raw += c));
       req.on('end', () => {
@@ -224,14 +230,14 @@ describe('Day-2 Production Operations: Watchdog, Instant Rollback, Sentry/Alertm
         res.end(
           JSON.stringify({
             ok: true,
-            deployedUrl: 'https://live-demo.forgeflow.example.com/api/health',
+            deployedUrl: `http://127.0.0.1:${cdPort}/api/health`,
             message: 'Deployed via Cloud CD',
           })
         );
       });
     });
     await new Promise<void>((resolve) => cdServer.listen(0, '127.0.0.1', resolve));
-    const cdPort = (cdServer.address() as { port: number }).port;
+    cdPort = (cdServer.address() as { port: number }).port;
 
     const root = makeTempDir('ff-cdp-deploy-');
     const app = createForgeFlowServer({
@@ -284,7 +290,7 @@ describe('Day-2 Production Operations: Watchdog, Instant Rollback, Sentry/Alertm
           (p) => p.env === 'production' && p.auth === 'Bearer cd_tok_live_987654' && Boolean(p.tag)
         )
       ).toBe(true);
-      expect(detail.project.productionUrl).toBe('https://live-demo.forgeflow.example.com/api/health');
+      expect(detail.project.productionUrl).toBe(`http://127.0.0.1:${cdPort}/api/health`);
 
       // Verify real Chrome CDP check executed (and if Chrome is installed locally, verify real PNG screenshots served over HTTP!)
       const browserCheck = detail.verificationReport!.checks.find((c) => c.id === 'WEB_REAL_BROWSER_E2E');

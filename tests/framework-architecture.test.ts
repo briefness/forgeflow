@@ -750,6 +750,10 @@ describe('Dynamic Framework & Modular Architecture System', () => {
       'vortex',
       'silk',
       'globe',
+      'caustics',
+      'iridescent',
+      'contour',
+      'halftone',
     ]);
 
     // 2. Domain-calibrated 3D preset & library routing with strict restraint
@@ -843,6 +847,10 @@ describe('Dynamic Framework & Modular Architecture System', () => {
         'vortex',
         'silk',
         'globe',
+        'caustics',
+        'iridescent',
+        'contour',
+        'halftone',
       ]);
     } finally {
       await app.gracefulShutdown('test');

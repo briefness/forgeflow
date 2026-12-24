@@ -1,40 +1,13 @@
-/**
- * Multi-Turn Native Tool-Use Coding Agent Loop (`src/core/runners/tool-agent-loop.ts`).
- *
- * Brings Claude Code / OpenHands / SWE-agent iterative tool-calling execution to ForgeFlow's
- * Direct API Runner across BOTH Anthropic Messages API and OpenAI-Compatible Chat Completions
- * APIs, with strict workspace path jailing, locked-test protection, read-only kit guards,
- * and automatic graceful fallback when a third-party endpoint does not support `tools`.
- */
-import { execFile } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { extractSalientErrorExcerpt } from '../anti-loop.js';
+import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 import {
-  assertSafeWorkspaceRelativeWrite,
-  buildSafeSubprocessEnv,
-  redactSecrets,
-} from '../security.js';
+  buildAnthropicMessagesUrl, fetchWithRetry, isAnthropicProtocolUrl, normalizeOpenAiCompatibleBaseUrl,
+} from './llm-transport.js';
+import { validateFileWriteIntegrity } from './output-parser.js';
 import type { AgentUsageMetrics } from './types.js';
-import {
-  buildAnthropicMessagesUrl,
-  fetchWithRetry,
-  isAnthropicProtocolUrl,
-  normalizeOpenAiCompatibleBaseUrl,
-} from './api-runner.js';
-
-const execFileAsync = promisify(execFile);
-
-const READONLY_BUILTIN_KIT_FILES = new Set([
-  'public/motion-kit.css',
-  'public/motion-kit.js',
-  'public/ui-kit.css',
-  'public/ui-kit.js',
-  'public/webgl-stage.js',
-  'public/globe-3d.js',
-]);
-
-const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'coverage']);
 
 export interface ToolAgentLoopInput {
   protocol: 'openai' | 'anthropic' | 'ollama';
@@ -45,6 +18,7 @@ export interface ToolAgentLoopInput {
   userPrompt: string;
   workspacePath: string;
   lockedFiles: Set<string>;
+  checkMissingDeliverables?: () => string[];
   maxTurns?: number;
   reasoningEffort?: 'low' | 'medium' | 'high';
   signal?: AbortSignal;
@@ -55,6 +29,7 @@ export interface ToolAgentLoopInput {
 export interface ToolAgentLoopResult {
   completed: boolean;
   fallbackToSingleShot?: boolean;
+  missingDeliverables?: string[];
   summary: string;
   rootCause?: string;
   filesWritten: string[];
@@ -64,102 +39,173 @@ export interface ToolAgentLoopResult {
   usage: AgentUsageMetrics;
 }
 
-interface ToolDef {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
+const READONLY_KITS = new Set([
+  'public/motion-kit.js', 'public/motion-kit.css', 'public/ui-kit.js',
+  'public/ui-kit.css', 'public/webgl-stage.js', 'public/globe-3d.js',
+]);
+const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'coverage']);
+const ALLOWED_CMD_RE = /^(npm|pnpm|node|npx|tsc|vitest|eslint|biome)\b/;
+const SHELL_META_RE = /[;&|`$<>\\]|\$\(|\r|\n/;
 
-const CODING_TOOL_DEFS: readonly ToolDef[] = [
-  {
-    name: 'list_files',
-    description: 'List files in the workspace directory (relative path, default ".").',
-    parameters: {
-      type: 'object',
-      properties: {
-        dir: { type: 'string', description: 'Optional relative directory path' },
-      },
-    },
-  },
-  {
-    name: 'read_file',
-    description: 'Read a workspace file with optional 1-based start_line and end_line.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Workspace-relative file path' },
-        start_line: { type: 'integer', description: 'Optional 1-based start line' },
-        end_line: { type: 'integer', description: 'Optional 1-based end line' },
-      },
-      required: ['path'],
-    },
-  },
-  {
-    name: 'search_code',
-    description: 'Search for a case-insensitive substring across workspace source files.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Substring to search for' },
-        dir: { type: 'string', description: 'Optional subdirectory to scope search' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'edit_file',
-    description:
-      'Surgically replace an exact target snippet inside an existing workspace file without rewriting the whole file.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Workspace-relative file path' },
-        target: { type: 'string', description: 'Exact existing text to replace' },
-        replacement: { type: 'string', description: 'Replacement text' },
-      },
-      required: ['path', 'target', 'replacement'],
-    },
-  },
-  {
-    name: 'write_file',
-    description: 'Create or completely overwrite a workspace file.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Workspace-relative file path' },
-        content: { type: 'string', description: 'Complete file content' },
-      },
-      required: ['path', 'content'],
-    },
-  },
+const CODING_TOOL_DEFS = [
+  { name: 'list_files', description: 'List files in workspace (optional dir).', parameters: { type: 'object', properties: { dir: { type: 'string' } } } },
+  { name: 'read_file', description: 'Read UTF-8 file (optional start_line/end_line 1-based).', parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' } }, required: ['path'] } },
+  { name: 'search_code', description: 'Search text substring across workspace files.', parameters: { type: 'object', properties: { query: { type: 'string' }, dir: { type: 'string' } }, required: ['query'] } },
+  { name: 'edit_file', description: 'Replace exact target string with replacement in a file.', parameters: { type: 'object', properties: { path: { type: 'string' }, target: { type: 'string' }, replacement: { type: 'string' } }, required: ['path', 'target', 'replacement'] } },
+  { name: 'write_file', description: 'Create or overwrite a workspace file.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } },
   {
     name: 'run_check',
-    description: 'Run workspace verification script ("typecheck" or "test") to immediately verify edits.',
+    description: 'Run workspace verification check: kind="typecheck" (npm run typecheck), kind="test" (npm run test), or syntax check on a single JS/MJS file via path.',
     parameters: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['typecheck', 'test'] },
+        kind: { type: 'string', enum: ['typecheck', 'test', 'syntax'], description: 'Check kind (default: typecheck)' },
+        path: { type: 'string', description: 'Optional relative JS/MJS file path when kind="syntax"' },
       },
-      required: ['kind'],
     },
   },
-];
+] as const;
 
-function normalizeRel(rawRel: string): string {
-  return path
-    .normalize(rawRel)
-    .replace(/^(\.\.[/\\])+/, '')
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '');
+const TOOL_LOOP_SYSTEM_PROMPT = [
+  'You are an autonomous software engineering agent inside ForgeFlow running in MULTI-TURN TOOL-USE CODING MODE.',
+  'You have direct workspace tools (`list_files`, `read_file`, `search_code`, `edit_file`, `write_file`, `run_check`).',
+  '1. Inspect files with `read_file` / `list_files` before editing; prefer surgical `edit_file` over full rewrites.',
+  '2. NEVER modify locked acceptance test files or read-only built-in kit files.',
+  '3. Use `run_check({ kind: "typecheck" })`, `run_check({ kind: "test" })`, or `run_check({ kind: "syntax", path: "tests/acceptance.test.mjs" })` to verify your work.',
+  '4. When done, reply with concise plain text starting with `SUMMARY:` (and `ROOT_CAUSE:` if repairing a failure).',
+].join('\n');
+
+const normRel = (p: string) => p.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '');
+
+function computeLineDelta(prev: string, next: string): { added: number; removed: number } {
+  const counts = new Map<string, number>();
+  for (const line of prev.split(/\r?\n/)) counts.set(line, (counts.get(line) ?? 0) + 1);
+  let added = 0;
+  for (const line of next.split(/\r?\n/)) {
+    const c = counts.get(line) ?? 0;
+    if (c > 0) counts.set(line, c - 1);
+    else added++;
+  }
+  let removed = 0;
+  for (const c of counts.values()) removed += c;
+  return { added, removed };
 }
 
-function resolveSafeReadPath(workspacePath: string, rawRel: string): { rel: string; abs: string } {
+/** Preserves both start and tail on complete line boundaries so top errors aren't cut mid-line. */
+export function clipCommandOutputPreservingHeadAndTail(raw: string, maxChars = 6000): string {
+  const text = redactSecrets(raw).trim();
+  if (text.length <= maxChars) return text;
+  const headBudget = Math.floor(maxChars * 0.36);
+  const tailBudget = Math.floor(maxChars * 0.6);
+  const headSlice = text.slice(0, headBudget);
+  const headEnd = headSlice.lastIndexOf('\n');
+  const head = headEnd > headBudget * 0.5 ? headSlice.slice(0, headEnd) : headSlice;
+  const tailRaw = text.slice(-tailBudget);
+  const tailStart = tailRaw.indexOf('\n');
+  const tail = tailStart >= 0 && tailStart < tailBudget * 0.3 ? tailRaw.slice(tailStart + 1) : tailRaw;
+  return `${head}\n... [middle output omitted] ...\n${tail}`;
+}
+
+function hasPackageTypecheckScript(workspacePath: string): boolean {
+  const pkgAbs = path.join(workspacePath, 'package.json');
+  if (!fs.existsSync(pkgAbs)) return false;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { scripts?: Record<string, unknown> };
+    return typeof pkg.scripts?.typecheck === 'string' && pkg.scripts.typecheck.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const CHECK_NOISE_RE = /^(?:EXIT NON-ZERO:?$|Command failed:|>\s+|TAP version\b|1\.\.\d+$|✔\s+|✓\s+|ok\s+\d+\b|ℹ\s+|#\s*(?:Subtest|tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|✖\s*failing tests:?$|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|at\s+|\(?file:\/\/.*:\d+:\d+\)?$|test at\s+|(?:duration_ms|type|failureType|location|stack|error|code|operator):\s*|[{}[\]();,:'"`+-]+$|\.\.\.\s+\d+\s+more characters)/i;
+
+/** Extracts a concise, user-meaningful failure reason from run_check output (never npm banners or internal stack tails). */
+export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): string {
+  const rawLines = rawOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cleaned = rawLines.filter((l) => !CHECK_NOISE_RE.test(l) && !/\bnode:internal\//.test(l));
+  let failedTest = '';
+  let errorLine = '';
+  let errorIdx = -1;
+  for (let i = 0; i < cleaned.length; i++) {
+    const l = cleaned[i]!;
+    if (!failedTest) {
+      const tm = l.match(/^(?:✖|✕|×|not ok\s+\d+\s*-|FAIL\b)\s*(.+)/);
+      if (tm?.[1] && !/^failing tests:?$/i.test(tm[1].trim())) failedTest = tm[1].trim();
+    }
+    if (!errorLine && /(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_[A-Z0-9_]+\b|BLOCKED:|^\S*Error\b)/i.test(l)) {
+      errorLine = l;
+      errorIdx = i;
+    }
+  }
+  const clip = (s: string) => (s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s);
+  if (failedTest && errorLine && !errorLine.includes(failedTest)) {
+    return clip(`${failedTest} — ${errorLine}`);
+  }
+  if (errorLine) {
+    const prev = errorIdx > 0 ? cleaned[errorIdx - 1]! : '';
+    const loc = prev.match(/([A-Za-z0-9_./-]+\.(?:tsx?|jsx?|m?js):\d+(?::\d+)?)/)?.[1];
+    return clip(loc && !errorLine.includes(loc) ? `${loc}: ${errorLine}` : errorLine);
+  }
+  if (failedTest) return clip(failedTest);
+  if (cleaned.length > 0) return clip(extractSalientErrorExcerpt(cleaned.join('\n'), maxChars));
+  return '';
+}
+
+function formatToolActionLog(name: string, args: Record<string, unknown>, out: string): string {
+  const fp = String(args.path ?? '');
+  if (name === 'read_file') return `📖 读取文件：${fp}\n`;
+  if (name === 'search_code') {
+    const hits = out === 'No matches' ? 0 : out.split('\n').filter(Boolean).length;
+    return `🔍 搜索代码："${String(args.query ?? '').slice(0, 48)}"（命中 ${hits} 处）\n`;
+  }
+  if (name === 'list_files') {
+    const count = out === '(empty)' ? 0 : out.split('\n').filter(Boolean).length;
+    return `📂 浏览目录：${String(args.dir ?? '.') || '.'}（${count} 个文件）\n`;
+  }
+  if (name === 'edit_file') {
+    if (out.startsWith('OK:')) return `✎ 已修改文件：${out.slice(3).trim()}\n`;
+    return `⚠ 修改文件未生效 (${fp})：${out.slice(0, 120)}\n`;
+  }
+  if (name === 'write_file') {
+    if (out.startsWith('OK: created ')) return `✓ 已新建文件：${out.slice(12).trim()}\n`;
+    if (out.startsWith('OK: updated ')) return `✎ 已修改文件：${out.slice(12).trim()}\n`;
+    return `⚠ 写入文件未生效 (${fp})：${out.slice(0, 120)}\n`;
+  }
+  if (name === 'run_check') {
+    const isTsLikeSyntax = args.kind === 'syntax' && /\.(?:tsx?|jsx)$/i.test(fp);
+    const label = args.kind === 'syntax' && fp
+      ? (isTsLikeSyntax ? 'npm run typecheck' : `node --check ${fp}`)
+      : args.kind === 'test' || args.kind === 'typecheck'
+        ? `npm run ${String(args.kind)}`
+        : String(args.command ?? 'npm run typecheck').trim();
+    const ok = out.startsWith('OK (exit 0)');
+    const reason = !ok ? extractToolCheckFailureReason(out, 160) : '';
+    return ok ? `$ ${label}\n✓ 命令校验通过\n` : `$ ${label}\n⚠ 命令校验未通过${reason ? `：${reason}` : ''}\n`;
+  }
+  return `ⓘ 工具 ${name}：${out.slice(0, 100)}\n`;
+}
+
+function resolveInWorkspace(workspacePath: string, rawRel: string): { rel: string; abs: string } {
   const root = path.resolve(workspacePath);
   const abs = path.resolve(root, rawRel || '.');
-  if (abs !== root && !abs.startsWith(root + path.sep)) {
+  if (abs !== root && !abs.startsWith(`${root}${path.sep}`)) {
     throw new Error(`Path traversal rejected: ${rawRel}`);
   }
   return { rel: path.relative(root, abs).replace(/\\/g, '/') || '.', abs };
+}
+
+function walkFiles(root: string, dir = ''): string[] {
+  const { abs } = resolveInWorkspace(root, dir);
+  if (!fs.existsSync(abs)) return [];
+  const out: string[] = [];
+  for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+    if (IGNORED_DIRS.has(ent.name)) continue;
+    const rel = dir && dir !== '.' ? `${normRel(dir)}/${ent.name}` : ent.name;
+    if (rel === '.pipeline/logs' || rel === '.pipeline/run-log.jsonl' || rel === '.pipeline/s4-progress.json') continue;
+    if (ent.isDirectory()) out.push(...walkFiles(root, rel));
+    else if (ent.isFile()) out.push(rel);
+  }
+  return out;
 }
 
 export async function executeWorkspaceTool(
@@ -174,364 +220,297 @@ export async function executeWorkspaceTool(
   }
 ): Promise<string> {
   const isLocked = (rel: string): boolean => {
-    const clean = normalizeRel(rel).toLowerCase();
-    for (const lf of ctx.lockedFiles) {
-      if (normalizeRel(lf).toLowerCase() === clean) return true;
-    }
+    const lower = normRel(rel).toLowerCase();
+    for (const lf of ctx.lockedFiles) if (normRel(lf).toLowerCase() === lower) return true;
     return false;
   };
+  const isReadonlyKit = (rel: string): boolean => READONLY_KITS.has(normRel(rel).toLowerCase());
 
   try {
     switch (toolName) {
       case 'list_files': {
-        const { abs } = resolveSafeReadPath(workspacePath, String(args.dir ?? '.'));
-        if (!fs.existsSync(abs)) return `Directory not found: ${String(args.dir ?? '.')}`;
-        const out: string[] = [];
-        const walk = (d: string, depth: number) => {
-          if (depth > 4 || out.length >= 160) return;
-          for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
-            if (IGNORED_DIRS.has(entry.name)) continue;
-            const full = path.join(d, entry.name);
-            const rel = path.relative(workspacePath, full).replace(/\\/g, '/');
-            if (entry.isDirectory()) {
-              walk(full, depth + 1);
-            } else {
-              out.push(rel);
-            }
-          }
-        };
-        walk(abs, 0);
-        return out.sort().join('\n') || '(empty directory)';
+        const files = walkFiles(workspacePath, typeof args.dir === 'string' ? args.dir : '.').slice(0, 250);
+        return files.join('\n') || '(empty)';
       }
       case 'read_file': {
-        const rawPath = String(args.path ?? '').trim();
-        if (!rawPath) return 'Error: path is required';
-        const { rel, abs } = resolveSafeReadPath(workspacePath, rawPath);
-        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-          return `Error: file not found: ${rel}`;
-        }
-        const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
-        const start = Math.max(1, Number(args.start_line ?? 1) || 1);
-        const end = Math.min(lines.length, Number(args.end_line ?? start + 220) || start + 220);
-        const slice = lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`);
-        return `[${rel} lines ${start}-${end} of ${lines.length}]\n${redactSecrets(slice.join('\n')).slice(0, 14_000)}`;
+        const { rel, abs } = resolveInWorkspace(workspacePath, String(args.path ?? ''));
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return `ERROR: file not found: ${rel}`;
+        const lines = fs.readFileSync(abs, 'utf8').split('\n');
+        const start = Math.max(1, Number(args.start_line ?? 1));
+        const end = Math.min(lines.length, Number(args.end_line ?? start + 299));
+        return lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n').slice(0, 24_000);
       }
       case 'search_code': {
-        const query = String(args.query ?? '').trim();
-        if (!query) return 'Error: query is required';
-        const { abs } = resolveSafeReadPath(workspacePath, String(args.dir ?? '.'));
-        if (!fs.existsSync(abs)) return `Directory not found: ${String(args.dir ?? '.')}`;
-        const lowerQ = query.toLowerCase();
+        const q = String(args.query ?? '').trim();
+        if (!q) return 'ERROR: missing query';
         const hits: string[] = [];
-        const walk = (d: string) => {
-          if (hits.length >= 40) return;
-          for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
-            if (IGNORED_DIRS.has(entry.name)) continue;
-            const full = path.join(d, entry.name);
-            if (entry.isDirectory()) {
-              walk(full);
-            } else if (/\.(?:mjs|js|ts|tsx|vue|json|css|html|sql|md|py|go|swift|kt|dart)$/i.test(entry.name)) {
-              const text = fs.readFileSync(full, 'utf8');
-              if (!text.toLowerCase().includes(lowerQ)) continue;
-              const rel = path.relative(workspacePath, full).replace(/\\/g, '/');
-              const lines = text.split(/\r?\n/);
-              for (let i = 0; i < lines.length && hits.length < 40; i += 1) {
-                if (lines[i]!.toLowerCase().includes(lowerQ)) {
-                  hits.push(`${rel}:${i + 1}: ${lines[i]!.trim().slice(0, 140)}`);
-                }
-              }
-            }
-          }
-        };
-        walk(abs);
-        return hits.length > 0 ? redactSecrets(hits.join('\n')) : `No matches for "${query}"`;
+        for (const rel of walkFiles(workspacePath, typeof args.dir === 'string' ? args.dir : '.')) {
+          if (hits.length >= 60) break;
+          let text: string;
+          try { text = fs.readFileSync(path.join(workspacePath, rel), 'utf8'); } catch { continue; }
+          if (!text.includes(q)) continue;
+          text.split('\n').forEach((line, idx) => {
+            if (hits.length < 60 && line.includes(q)) hits.push(`${rel}:${idx + 1}: ${line.trim().slice(0, 140)}`);
+          });
+        }
+        return hits.join('\n') || 'No matches';
       }
       case 'edit_file': {
-        const rawPath = String(args.path ?? '').trim();
-        const target = String(args.target ?? '');
-        const replacement = String(args.replacement ?? '');
-        if (!rawPath || !target) return 'Error: path and non-empty target are required';
-        const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(workspacePath, rawPath);
-        if (isLocked(normalized)) return `BLOCKED: ${normalized} is a locked acceptance test file`;
-        if (READONLY_BUILTIN_KIT_FILES.has(normalized) && fs.existsSync(absPath)) {
-          ctx.skippedReadonlyFiles.add(normalized);
-          return `BLOCKED: ${normalized} is a read-only built-in ForgeFlow kit file`;
-        }
-        if (!fs.existsSync(absPath)) return `Error: file does not exist: ${normalized}`;
-        const current = fs.readFileSync(absPath, 'utf8');
-        if (!current.includes(target)) {
-          return `Error: target text not found in ${normalized}. Call read_file to verify exact lines.`;
-        }
-        const next = current.replace(target, replacement);
-        fs.writeFileSync(absPath, next, 'utf8');
-        ctx.filesWritten.add(normalized);
-        ctx.onLog?.(`✎ [Tool-Agent] 局部编辑：${normalized}\n`, 'stdout');
-        return `OK: updated ${normalized}`;
+        const { rel, abs } = resolveInWorkspace(workspacePath, String(args.path ?? ''));
+        if (isLocked(rel)) return `BLOCKED: ${rel} is locked by test-lock`;
+        if (isReadonlyKit(rel)) { ctx.skippedReadonlyFiles.add(rel); return `BLOCKED: ${rel} is a read-only platform kit`; }
+        if (!fs.existsSync(abs)) return `ERROR: file not found: ${rel}`;
+        const prev = fs.readFileSync(abs, 'utf8');
+        const target = String(args.target ?? args.search ?? '');
+        const replacement = String(args.replacement ?? args.replace ?? '');
+        if (!target || !prev.includes(target)) return `ERROR: target snippet not found in ${rel}`;
+        const next = prev.replace(target, replacement);
+        fs.writeFileSync(abs, next, 'utf8');
+        ctx.filesWritten.add(rel);
+        const d = computeLineDelta(prev, next);
+        return `OK: ${rel}（+${d.added} / -${d.removed} 行）`;
       }
       case 'write_file': {
-        const rawPath = String(args.path ?? '').trim();
+        const { rel, abs } = resolveInWorkspace(workspacePath, String(args.path ?? ''));
+        if (isLocked(rel)) return `BLOCKED: ${rel} is locked by test-lock`;
+        if (isReadonlyKit(rel)) { ctx.skippedReadonlyFiles.add(rel); return `BLOCKED: ${rel} is a read-only platform kit`; }
         const content = String(args.content ?? '');
-        if (!rawPath) return 'Error: path is required';
-        const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(workspacePath, rawPath);
-        if (isLocked(normalized)) return `BLOCKED: ${normalized} is a locked acceptance test file`;
-        if (READONLY_BUILTIN_KIT_FILES.has(normalized) && fs.existsSync(absPath)) {
-          ctx.skippedReadonlyFiles.add(normalized);
-          return `BLOCKED: ${normalized} is a read-only built-in ForgeFlow kit file`;
+        const integrityErr = validateFileWriteIntegrity(workspacePath, rel, content);
+        if (integrityErr) return `ERROR: ${integrityErr}`;
+        const existed = fs.existsSync(abs);
+        const prev = existed ? fs.readFileSync(abs, 'utf8') : null;
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, 'utf8');
+        ctx.filesWritten.add(rel);
+        const lines = content.split(/\r?\n/).length;
+        if (prev !== null) {
+          const d = computeLineDelta(prev, content);
+          return `OK: updated ${rel}（+${d.added} / -${d.removed} 行 · 共 ${lines} 行）`;
         }
-        fs.mkdirSync(path.dirname(absPath), { recursive: true });
-        fs.writeFileSync(absPath, content, 'utf8');
-        ctx.filesWritten.add(normalized);
-        ctx.onLog?.(`📄 [Tool-Agent] 写入文件：${normalized}\n`, 'stdout');
-        return `OK: wrote ${normalized} (${content.length} chars)`;
+        return `OK: created ${rel}（${lines} 行）`;
       }
       case 'run_check': {
-        const kind = args.kind === 'test' ? 'test' : 'typecheck';
-        ctx.onLog?.(`⚡ [Tool-Agent] 执行即时自检：npm run ${kind}\n`, 'stdout');
+        let bin = 'npm';
+        let argv: string[] = ['run', 'typecheck'];
+        if (args.kind === 'syntax' && typeof args.path === 'string' && args.path.trim()) {
+          const { rel } = resolveInWorkspace(workspacePath, args.path.trim());
+          if (/\.(?:tsx?|jsx)$/i.test(rel) && hasPackageTypecheckScript(workspacePath)) {
+            bin = 'npm';
+            argv = ['run', 'typecheck'];
+          } else {
+            bin = 'node';
+            argv = ['--check', rel];
+          }
+        } else if (args.kind === 'test' || args.kind === 'typecheck') {
+          bin = 'npm';
+          argv = ['run', args.kind];
+        } else if (typeof args.command === 'string' && args.command.trim()) {
+          const cmd = args.command.trim();
+          if (!ALLOWED_CMD_RE.test(cmd) || SHELL_META_RE.test(cmd)) {
+            return `BLOCKED: 不支持含 shell 元字符的复合命令，请改用 run_check({ kind: "typecheck" | "test" | "syntax", path })`;
+          }
+          const parts = cmd.split(/\s+/);
+          bin = parts[0]!;
+          argv = parts.slice(1);
+        }
         try {
-          const { stdout, stderr } = await execFileAsync('npm', ['run', kind], {
+          const out = execFileSync(bin, argv, {
             cwd: workspacePath,
             env: buildSafeSubprocessEnv(),
-            timeout: 25_000,
-            maxBuffer: 2 * 1024 * 1024,
+            timeout: 45_000,
+            maxBuffer: 4 * 1024 * 1024,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
           });
-          return `PASS (npm run ${kind}):\n${redactSecrets(`${stdout}\n${stderr}`).trim().slice(-2500)}`;
-        } catch (err) {
+          return `OK (exit 0):\n${clipCommandOutputPreservingHeadAndTail(out, 6000)}`;
+        } catch (err: unknown) {
           const e = err as { stdout?: string; stderr?: string; message?: string };
-          const combined = `${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.message ?? ''}`.trim();
-          return `FAIL (npm run ${kind}):\n${redactSecrets(combined).slice(-3500)}`;
+          const combined = [e.stdout, e.stderr].filter((s) => typeof s === 'string' && s.trim().length > 0).join('\n').trim() || (e.message ?? '');
+          return `EXIT NON-ZERO:\n${clipCommandOutputPreservingHeadAndTail(combined, 6000)}`;
         }
       }
+      case '__truncated_args__': {
+        return `ERROR: Tool arguments JSON for "${String(args.tool ?? 'unknown')}" was truncated or invalid (single-turn output too large). Write smaller modular files or split across multiple tool calls.`;
+      }
       default:
-        return `Error: unknown tool "${toolName}"`;
+        return `ERROR: unknown tool ${toolName}`;
     }
   } catch (err) {
-    return `Tool error: ${err instanceof Error ? err.message : String(err)}`;
+    return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
-export async function runToolUseCodingLoop(
-  input: ToolAgentLoopInput
-): Promise<ToolAgentLoopResult> {
-  const maxTurns = Math.max(
-    2,
-    Math.min(18, input.maxTurns ?? (Number(process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS ?? 10) || 10))
-  );
-  const useAnthropic =
-    input.protocol === 'anthropic' ||
-    (input.protocol === 'openai' && isAnthropicProtocolUrl(input.baseUrl));
-
+export async function runToolUseCodingLoop(input: ToolAgentLoopInput): Promise<ToolAgentLoopResult> {
+  const maxTurns = Math.max(2, Math.min(22, input.maxTurns ?? (Number(process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS ?? 14) || 14)));
   const filesWritten = new Set<string>();
   const skippedReadonlyFiles = new Set<string>();
   const usage: AgentUsageMetrics = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
-  let finalText = '';
-  let turnsUsed = 0;
+  let lastText = '';
+  let turnMaxTokens = 16384;
+  let downgradedMaxTokens = false;
 
-  const toolSysPrompt = [
-    input.systemPrompt,
-    '',
-    'MULTI-TURN TOOL-USE CODING MODE (Claude Code / OpenHands Protocol):',
-    'You have direct workspace tools (`list_files`, `read_file`, `search_code`, `edit_file`, `write_file`, `run_check`).',
-    '1. Inspect files before editing; prefer surgical `edit_file` over full overwrites when modifying existing files.',
-    '2. NEVER modify locked acceptance test files or read-only built-in kit files.',
-    '3. Before finishing, run `run_check("typecheck")` (and `run_check("test")` for final fixes) to verify your changes pass.',
-    '4. When done, reply with concise plain text starting with `SUMMARY:` (and `ROOT_CAUSE:` if repairing a failure).',
-  ].join('\n');
+  const isAnthropic = input.protocol === 'anthropic' || (input.protocol === 'openai' && isAnthropicProtocolUrl(input.baseUrl));
+  const endpoint = isAnthropic
+    ? buildAnthropicMessagesUrl(input.baseUrl)
+    : `${normalizeOpenAiCompatibleBaseUrl(input.baseUrl)}/chat/completions`;
+  const headers: Record<string, string> = isAnthropic
+    ? { 'content-type': 'application/json', 'x-api-key': input.apiKey, 'anthropic-version': '2023-06-01' }
+    : { 'content-type': 'application/json', ...(input.apiKey ? { authorization: `Bearer ${input.apiKey}` } : {}) };
 
-  if (useAnthropic) {
-    const endpoint = buildAnthropicMessagesUrl(input.baseUrl);
-    const anthropicTools = CODING_TOOL_DEFS.map((t) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.parameters,
-    }));
-    const messages: { role: 'user' | 'assistant'; content: unknown }[] = [
-      { role: 'user', content: input.userPrompt },
-    ];
+  const effectiveSystem = input.systemPrompt.trim() ? `${TOOL_LOOP_SYSTEM_PROMPT}\n\n${input.systemPrompt}` : TOOL_LOOP_SYSTEM_PROMPT;
+  const messages: Array<Record<string, unknown>> = isAnthropic
+    ? [{ role: 'user', content: input.userPrompt }]
+    : [{ role: 'system', content: effectiveSystem }, { role: 'user', content: input.userPrompt }];
 
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
-      if (input.signal?.aborted) throw new Error('RUN_CANCELLED');
-      turnsUsed = turn;
-      const res = await fetchWithRetry(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-api-key': input.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model: input.model,
-            max_tokens: 8192,
-            system: toolSysPrompt,
-            tools: anthropicTools,
-            messages,
-          }),
-        },
-        { signal: input.signal, onLog: input.onLog, label: `${input.label ?? 'tool-loop'}:t${turn}` }
-      );
-      if (!res.ok) {
-        const bodyText = redactSecrets(await res.text());
-        if ((res.status === 400 || res.status === 422 || res.status === 404) && turn === 1) {
-          return {
-            completed: false,
-            fallbackToSingleShot: true,
-            summary: '',
-            filesWritten: [],
-            skippedReadonlyFiles: [],
-            rawOutput: bodyText,
-            turnsUsed: 0,
-            usage,
-          };
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    if (input.signal?.aborted) throw new Error('RUN_CANCELLED');
+    const buildBody = () => isAnthropic
+      ? {
+          model: input.model,
+          max_tokens: turnMaxTokens,
+          system: effectiveSystem,
+          tools: CODING_TOOL_DEFS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
+          messages,
         }
-        throw new Error(`Anthropic Tool-Loop HTTP ${res.status}: ${bodyText.slice(0, 320)}`);
+      : {
+          model: input.model,
+          temperature: 0.2,
+          max_tokens: turnMaxTokens,
+          ...(input.reasoningEffort && input.protocol !== 'ollama' ? { reasoning_effort: input.reasoningEffort } : {}),
+          tools: CODING_TOOL_DEFS.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })),
+          messages,
+        };
+
+    let res: Response;
+    try {
+      res = await fetchWithRetry(endpoint, { method: 'POST', headers, body: JSON.stringify(buildBody()) }, { signal: input.signal, onLog: input.onLog, maxRetries: 2, label: input.label ?? 'tool-loop' });
+    } catch {
+      const missing = input.checkMissingDeliverables?.() ?? [];
+      return { completed: false, fallbackToSingleShot: true, ...(missing.length ? { missingDeliverables: missing } : {}), summary: '', filesWritten: [...filesWritten], skippedReadonlyFiles: [...skippedReadonlyFiles], rawOutput: lastText, turnsUsed: turn - 1, usage };
+    }
+    if (!res.ok) {
+      const errBody = await res.text();
+      if (res.status === 400 && !downgradedMaxTokens && /max[_\s-]?tokens|max_completion_tokens/i.test(errBody) && turnMaxTokens > 8192) {
+        downgradedMaxTokens = true;
+        turnMaxTokens = 8192;
+        input.onLog?.('ⓘ 端点限制单轮 max_tokens，已自动降级为 8192 重试本轮...\n', 'stdout');
+        turn -= 1;
+        continue;
       }
-      const data = (await res.json()) as {
-        content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
-        usage?: { input_tokens?: number; output_tokens?: number };
-      };
-      const inTok = data.usage?.input_tokens ?? 0;
-      const outTok = data.usage?.output_tokens ?? 0;
-      usage.inputTokens += inTok;
-      usage.outputTokens += outTok;
-      usage.estimatedCostUsd = Number(
-        (usage.estimatedCostUsd + (inTok * 3 + outTok * 15) / 1_000_000).toFixed(4)
-      );
+      if (turn === 1 && (res.status === 400 || res.status === 404 || res.status === 422)) {
+        return { completed: false, fallbackToSingleShot: true, summary: '', filesWritten: [], skippedReadonlyFiles: [], rawOutput: '', turnsUsed: 0, usage };
+      }
+      throw new Error(`Tool-Use API ${res.status}: ${errBody.slice(0, 300)}`);
+    }
 
-      const blocks = data.content ?? [];
-      const textParts = blocks.filter((b) => b.type === 'text' && b.text).map((b) => b.text!);
-      if (textParts.length > 0) finalText = textParts.join('\n');
-      const toolCalls = blocks.filter((b) => b.type === 'tool_use' && b.id && b.name);
-      if (toolCalls.length === 0) break;
+    const json = (await res.json()) as Record<string, unknown>;
+    const u = json.usage as { input_tokens?: number; output_tokens?: number; prompt_tokens?: number; completion_tokens?: number } | undefined;
+    if (u) {
+      const iT = u.input_tokens ?? u.prompt_tokens ?? 0;
+      const oT = u.output_tokens ?? u.completion_tokens ?? 0;
+      usage.inputTokens += iT;
+      usage.outputTokens += oT;
+      usage.estimatedCostUsd = Number(((usage.inputTokens * 3 + usage.outputTokens * 15) / 1_000_000).toFixed(5));
+    }
 
+    const calls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    if (isAnthropic) {
+      const blocks = (json.content as Array<Record<string, unknown>> | undefined) ?? [];
       messages.push({ role: 'assistant', content: blocks });
-      const toolResults: Array<{ type: 'tool_result'; tool_use_id: string; content: string }> = [];
-      for (const tc of toolCalls) {
-        const out = await executeWorkspaceTool(input.workspacePath, tc.name!, tc.input ?? {}, {
-          lockedFiles: input.lockedFiles,
-          filesWritten,
-          skippedReadonlyFiles,
-          onLog: input.onLog,
-        });
-        toolResults.push({ type: 'tool_result', tool_use_id: tc.id!, content: out });
+      for (const b of blocks) {
+        if (b.type === 'text' && typeof b.text === 'string') lastText = b.text;
+        if (b.type === 'tool_use') calls.push({ id: String(b.id), name: String(b.name), args: (b.input as Record<string, unknown>) ?? {} });
       }
-      messages.push({ role: 'user', content: toolResults });
-    }
-  } else {
-    const cleanBase = normalizeOpenAiCompatibleBaseUrl(input.baseUrl);
-    const endpoint = `${cleanBase}/chat/completions`;
-    const openaiTools = CODING_TOOL_DEFS.map((t) => ({
-      type: 'function',
-      function: { name: t.name, description: t.description, parameters: t.parameters },
-    }));
-    const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: toolSysPrompt },
-      { role: 'user', content: input.userPrompt },
-    ];
-
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
-      if (input.signal?.aborted) throw new Error('RUN_CANCELLED');
-      turnsUsed = turn;
-      const res = await fetchWithRetry(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${input.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: input.model,
-            ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {}),
-            tools: openaiTools,
-            tool_choice: 'auto',
-            messages,
-          }),
-        },
-        { signal: input.signal, onLog: input.onLog, label: `${input.label ?? 'tool-loop'}:t${turn}` }
-      );
-      if (!res.ok) {
-        const bodyText = redactSecrets(await res.text());
-        if ((res.status === 400 || res.status === 422 || res.status === 404) && turn === 1) {
-          return {
-            completed: false,
-            fallbackToSingleShot: true,
-            summary: '',
-            filesWritten: [],
-            skippedReadonlyFiles: [],
-            rawOutput: bodyText,
-            turnsUsed: 0,
-            usage,
-          };
-        }
-        throw new Error(`OpenAI Tool-Loop HTTP ${res.status}: ${bodyText.slice(0, 320)}`);
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{
-          message?: {
-            role?: string;
-            content?: string | null;
-            tool_calls?: Array<{ id: string; function?: { name?: string; arguments?: string } }>;
-          };
-        }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number };
-      };
-      const inTok = data.usage?.prompt_tokens ?? 0;
-      const outTok = data.usage?.completion_tokens ?? 0;
-      usage.inputTokens += inTok;
-      usage.outputTokens += outTok;
-      usage.estimatedCostUsd = Number(
-        (usage.estimatedCostUsd + (inTok * 2 + outTok * 8) / 1_000_000).toFixed(4)
-      );
-
-      const msg = data.choices?.[0]?.message;
-      if (msg?.content) finalText = msg.content;
-      const toolCalls = msg?.tool_calls ?? [];
-      if (toolCalls.length === 0) break;
-
-      messages.push({
-        role: 'assistant',
-        content: msg?.content ?? null,
-        tool_calls: toolCalls,
-      });
-      for (const tc of toolCalls) {
-        let parsedArgs: Record<string, unknown> = {};
-        try {
-          parsedArgs = JSON.parse(tc.function?.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          parsedArgs = {};
-        }
-        const out = await executeWorkspaceTool(
-          input.workspacePath,
-          tc.function?.name || '',
-          parsedArgs,
-          {
-            lockedFiles: input.lockedFiles,
-            filesWritten,
-            skippedReadonlyFiles,
-            onLog: input.onLog,
+    } else {
+      const msg = ((json.choices as Array<{ message?: Record<string, unknown> }> | undefined)?.[0]?.message) ?? {};
+      messages.push(msg);
+      if (typeof msg.content === 'string' && msg.content.trim()) lastText = msg.content;
+      for (const tc of (msg.tool_calls as Array<{ id: string; function?: { name?: string; arguments?: string } }> | undefined) ?? []) {
+        const rawArgs = tc.function?.arguments ?? '';
+        let parsed: Record<string, unknown> = {};
+        if (rawArgs.trim()) {
+          try {
+            parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+          } catch {
+            calls.push({ id: tc.id, name: '__truncated_args__', args: { tool: tc.function?.name ?? 'unknown' } });
+            continue;
           }
-        );
-        messages.push({
-          role: 'tool',
-          tool_call_id: tc.id,
-          content: out,
-        });
+        }
+        calls.push({ id: tc.id, name: tc.function?.name ?? '', args: parsed });
       }
     }
+
+    if (calls.length === 0) {
+      const missing = input.checkMissingDeliverables?.() ?? [];
+      if (missing.length > 0 && turn < maxTurns) {
+        input.onLog?.(`⚠ 阶段契约自检：尚缺必要产物 (${missing.join(', ')})，继续引导 Agent 补齐...\n`, 'stdout');
+        messages.push({
+          role: 'user',
+          content: `[SYSTEM CONTRACT CHECK]: You cannot finish yet — required deliverable file(s) are still missing on disk: ${missing.join(', ')}. Use write_file right now to create every missing file completely.`,
+        });
+        continue;
+      }
+      const dumpedStructuredText = filesWritten.size === 0 && /<<<\s*FILE\b|<<<<<<< SEARCH/.test(lastText);
+      const hasContract = Boolean(input.checkMissingDeliverables);
+      const completed = !dumpedStructuredText && (hasContract
+        ? missing.length === 0 && (filesWritten.size > 0 || turn > 1)
+        : filesWritten.size > 0);
+      return {
+        completed,
+        fallbackToSingleShot: !completed,
+        ...(missing.length ? { missingDeliverables: missing } : {}),
+        summary: lastText.slice(0, 240) || `Tool-Use loop completed (${filesWritten.size} files)`,
+        rootCause: lastText.match(/ROOT_CAUSE:\s*(.+)/i)?.[1]?.trim(),
+        filesWritten: [...filesWritten],
+        skippedReadonlyFiles: [...skippedReadonlyFiles],
+        rawOutput: lastText,
+        turnsUsed: turn,
+        usage,
+      };
+    }
+
+    if (calls.length > 0 && lastText.trim()) {
+      const thought = lastText.replace(/\s+/g, ' ').trim();
+      if (thought.length >= 12) input.onLog?.(`💭 思考：${redactSecrets(thought.slice(0, 260))}\n`, 'stdout');
+    }
+
+    const remainingTurns = maxTurns - turn;
+    const budgetNotice = remainingTurns >= 1 && remainingTurns <= 2
+      ? (() => {
+          const stillMissing = input.checkMissingDeliverables?.() ?? [];
+          return `\n\n[SYSTEM TURN BUDGET NOTICE]: Only ${remainingTurns} tool turn(s) remain. Stop reading/searching and immediately write all remaining deliverables${stillMissing.length ? ` (missing: ${stillMissing.join(', ')})` : ''}.`;
+        })()
+      : '';
+
+    const anthropicResults: Array<Record<string, unknown>> = [];
+    for (let ci = 0; ci < calls.length; ci++) {
+      const c = calls[ci]!;
+      const out = await executeWorkspaceTool(input.workspacePath, c.name, c.args, {
+        lockedFiles: input.lockedFiles,
+        filesWritten,
+        skippedReadonlyFiles,
+        onLog: input.onLog,
+      });
+      input.onLog?.(formatToolActionLog(c.name, c.args, out), 'stdout');
+      const isLastCall = ci === calls.length - 1;
+      const contentWithNotice = isLastCall && budgetNotice ? `${out}${budgetNotice}` : out;
+      if (isAnthropic) anthropicResults.push({ type: 'tool_result', tool_use_id: c.id, content: contentWithNotice, is_error: out.startsWith('ERROR:') || out.startsWith('BLOCKED:') });
+      else messages.push({ role: 'tool', tool_call_id: c.id, content: contentWithNotice });
+    }
+    if (isAnthropic) messages.push({ role: 'user', content: anthropicResults });
   }
 
-  const rootCauseMatch = finalText.match(/ROOT_CAUSE:\s*(.+)/i);
-  const summaryMatch = finalText.match(/SUMMARY:\s*(.+)/i);
+  const finalMissing = input.checkMissingDeliverables?.() ?? [];
+  const completed = filesWritten.size > 0 && finalMissing.length === 0;
   return {
-    completed: filesWritten.size > 0,
-    fallbackToSingleShot: filesWritten.size === 0,
-    summary: summaryMatch?.[1]?.trim() || finalText.trim().slice(0, 220) || 'Tool-Use Agent 完成修改',
-    rootCause: rootCauseMatch?.[1]?.trim(),
+    completed,
+    fallbackToSingleShot: !completed,
+    ...(finalMissing.length ? { missingDeliverables: finalMissing } : {}),
+    summary: lastText.slice(0, 240) || `Tool-Use loop reached ${maxTurns} turns`,
     filesWritten: [...filesWritten],
     skippedReadonlyFiles: [...skippedReadonlyFiles],
-    rawOutput: redactSecrets(finalText),
-    turnsUsed,
+    rawOutput: lastText,
+    turnsUsed: maxTurns,
     usage,
   };
 }

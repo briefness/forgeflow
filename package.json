@@ -2,7 +2,7 @@
   "name": "forgeflow",
   "version": "1.0.0",
   "description": "Local & cloud team autonomous SDLC orchestration platform with multi-device verification, deploy adapters, and Day-2 incident ops",
-  "license": "AGPL-3.0-only",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.12.2",
@@ -27,11 +27,19 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "vue": "^3.5.13"
+    "@hono/node-server": "^2.1.13",
+    "hono": "^5.0.3",
+    "pixelmatch": "^8.0.0",
+    "playwright-core": "^1.66.0",
+    "pngjs": "^7.0.0",
+    "vue": "^3.5.13",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
     "@types/node": "^22.13.4",
+    "@types/pixelmatch": "^7.1.0",
+    "@types/pngjs": "^6.0.5",
     "@vitejs/plugin-vue": "^5.2.1",
     "concurrently": "^9.1.2",
     "tailwindcss": "^4.0.9",

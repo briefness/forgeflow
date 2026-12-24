@@ -2,408 +2,285 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeWorkspaceRelativeWrite, redactSecrets } from './security.js';
 
-export interface SearchReplaceEdit {
-  search: string;
-  replace: string;
-}
-
-export interface FilePatchOperation {
-  path: string;
-  edits: SearchReplaceEdit[];
-}
+export interface SearchReplaceEdit { search: string; replace: string; }
+export interface FilePatchOperation { path: string; edits: SearchReplaceEdit[]; }
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline', 'coverage']);
 const HARNESS_DOCS = ['AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md'];
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.vue', '.py', '.go', '.sql']);
 
-/**
- * Extracts high-signal symbol signatures (exports, classes, interfaces, SQL tables, routes)
- * from a workspace to give LLMs Aider-style macro codebase awareness in minimal tokens,
- * alongside any repository-level harness instructions (AGENTS.md / CLAUDE.md).
- */
 export function buildRepoMap(workspacePath: string, maxChars = 8000): string {
   if (!fs.existsSync(workspacePath)) return '';
   const sections: string[] = [];
-  let remaining = maxChars;
+  let rem = maxChars;
 
-  // 1. Load repository-level agent harness docs (AGENTS.md / CLAUDE.md)
   for (const docRel of HARNESS_DOCS) {
     const abs = path.join(workspacePath, docRel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const content = redactSecrets(fs.readFileSync(abs, 'utf8')).slice(0, 2400);
-    const block = `### Repository Harness (${docRel})\n${content}`;
-    if (block.length < remaining) {
-      sections.push(block);
-      remaining -= block.length;
-    }
+    const block = `### Repository Harness (${docRel})\n${redactSecrets(fs.readFileSync(abs, 'utf8')).slice(0, 2400)}`;
+    if (block.length < rem) { sections.push(block); rem -= block.length; }
   }
 
-  // 2. Walk codebase and extract compact structural symbols per file
   const entries: string[] = [];
   const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
-      if (entry.name.startsWith('.env') && entry.name !== '.env.example') continue;
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs);
-      } else if (entry.isFile() && CODE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_DIRS.has(e.name) || (e.name.startsWith('.env') && e.name !== '.env.example')) continue;
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) walk(abs);
+      else if (e.isFile() && CODE_EXTS.has(path.extname(e.name).toLowerCase()) && fs.statSync(abs).size <= 128 * 1024) {
+        const syms = extractFileSymbols(fs.readFileSync(abs, 'utf8'));
         const rel = path.relative(workspacePath, abs);
-        const stat = fs.statSync(abs);
-        if (stat.size > 128 * 1024) continue;
-        const symbols = extractFileSymbols(fs.readFileSync(abs, 'utf8'));
-        entries.push(
-          symbols.length > 0 ? `- ${rel}\n  ${symbols.slice(0, 12).join(' | ')}` : `- ${rel}`
-        );
+        entries.push(syms.length ? `- ${rel}\n  ${syms.slice(0, 12).join(' | ')}` : `- ${rel}`);
       }
     }
   };
   walk(workspacePath);
 
-  if (entries.length > 0) {
-    const mapLines: string[] = ['### Repository Symbol Map'];
-    for (const line of entries.sort()) {
-      if (line.length + 2 > remaining) break;
-      mapLines.push(line);
-      remaining -= line.length + 2;
-    }
-    sections.push(mapLines.join('\n'));
+  if (entries.length) {
+    const lines = ['### Repository Symbol Map'];
+    for (const l of entries.sort()) { if (l.length + 2 > rem) break; lines.push(l); rem -= l.length + 2; }
+    sections.push(lines.join('\n'));
   }
-
   return sections.join('\n\n');
 }
 
 function extractFileSymbols(source: string): string[] {
-  const symbols: string[] = [];
   const seen = new Set<string>();
-  const add = (sym: string) => {
-    const clean = sym.replace(/\s+/g, ' ').trim().slice(0, 90);
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      symbols.push(clean);
-    }
-  };
-
+  const add = (s: string) => { const c = s.replace(/\s+/g, ' ').trim().slice(0, 90); if (c) seen.add(c); };
   for (const line of source.split('\n')) {
-    const trimmed = line.trim();
-    const fnMatch = trimmed.match(
-      /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z0-9_]+)/
-    );
-    if (fnMatch?.[0]) {
-      add(fnMatch[0]);
-      continue;
-    }
-    const constFnMatch = trimmed.match(/^export\s+const\s+([A-Za-z0-9_]+)\s*=/);
-    if (constFnMatch?.[1]) {
-      add(`export const ${constFnMatch[1]}`);
-      continue;
-    }
-    const sqlMatch = trimmed.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_]+)/i);
-    if (sqlMatch?.[1]) {
-      add(`TABLE ${sqlMatch[1]}`);
-      continue;
-    }
-    const routeMatch = trimmed.match(
-      /url\.pathname\s*===\s*['"]([^'"]+)['"]|\.(?:get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]/i
-    );
-    if (routeMatch) {
-      add(`ROUTE ${routeMatch[1] ?? routeMatch[2]}`);
-    }
+    const t = line.trim();
+    const fn = t.match(/^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z0-9_]+)/);
+    if (fn?.[0]) { add(fn[0]); continue; }
+    const cv = t.match(/^export\s+const\s+([A-Za-z0-9_]+)\s*=/);
+    if (cv?.[1]) { add(`export const ${cv[1]}`); continue; }
+    const sql = t.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_]+)/i);
+    if (sql?.[1]) { add(`TABLE ${sql[1]}`); continue; }
+    const rt = t.match(/url\.pathname\s*===\s*['"]([^'"]+)['"]|\.(?:get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]/i);
+    if (rt) add(`ROUTE ${rt[1] ?? rt[2]}`);
   }
-  return symbols;
+  return [...seen];
 }
 
-/**
- * Parses Aider-style fenced SEARCH/REPLACE blocks when models emit diff blocks in raw text,
- * including consecutive hunks under a single `FILE: path/to/file.ext` header:
- *   path/to/file.ts
- *   <<<<<<< SEARCH
- *   old code
- *   =======
- *   new code
- *   >>>>>>> REPLACE
- */
 export function parseSearchReplaceBlocks(raw: string): FilePatchOperation[] {
   const ops = new Map<string, SearchReplaceEdit[]>();
   const lines = raw.split(/\r?\n/);
-  const fileHeaderRe =
-    /^[ \t]*(?:FILE:\s*|#{1,4}\s*|\*\*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?(?:\*\*)?[ \t]*$/;
-  const searchStartRe = /^[ \t]*<<<<<<< SEARCH[ \t]*$/;
-  const dividerRe = /^[ \t]*=======[ \t]*$/;
-  const replaceEndRe = /^[ \t]*>>>>>>> REPLACE[ \t]*$/;
-  const fenceRe = /^[ \t]*```[a-zA-Z0-9_-]*[ \t]*$/;
+  const hdrRe = /^[ \t]*(?:FILE:\s*|#{1,4}\s*|\*\*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?(?:\*\*)?[ \t]*$/;
+  const startRe = /^[ \t]*<<<<<<< SEARCH[ \t]*$/, divRe = /^[ \t]*=======[ \t]*$/, endRe = /^[ \t]*>>>>>>> REPLACE[ \t]*$/, fenceRe = /^[ \t]*```[a-zA-Z0-9_-]*[ \t]*$/;
+  let lastPath: string | null = null;
 
-  let lastHeaderPath: string | null = null;
-  let i = 0;
-  while (i < lines.length) {
+  for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (searchStartRe.test(line)) {
-      let candidatePath: string | null = lastHeaderPath;
-      for (let back = i - 1; back >= Math.max(0, i - 3); back -= 1) {
-        const prev = lines[back]!;
-        if (fenceRe.test(prev) || prev.trim() === '') continue;
-        const hm = prev.match(fileHeaderRe);
-        if (hm?.[1]) {
-          candidatePath = hm[1].trim();
-        }
-        break;
-      }
-
-      let divIdx = -1;
-      let endIdx = -1;
-      for (let j = i + 1; j < lines.length; j += 1) {
-        if (divIdx < 0 && dividerRe.test(lines[j]!)) {
-          divIdx = j;
-        } else if (divIdx >= 0 && replaceEndRe.test(lines[j]!)) {
-          endIdx = j;
-          break;
-        } else if (searchStartRe.test(lines[j]!)) {
-          break;
-        }
-      }
-
-      if (candidatePath && divIdx > i && endIdx > divIdx) {
-        const search = lines.slice(i + 1, divIdx).join('\n');
-        const replace = lines.slice(divIdx + 1, endIdx).join('\n');
-        const list = ops.get(candidatePath) ?? [];
-        list.push({ search, replace });
-        ops.set(candidatePath, list);
-        lastHeaderPath = candidatePath;
-        i = endIdx + 1;
-        continue;
-      }
-    } else {
-      const hm = line.match(fileHeaderRe);
-      if (hm?.[1]) {
-        lastHeaderPath = hm[1].trim();
-      }
+    if (!startRe.test(line)) { const hm = line.match(hdrRe); if (hm?.[1]) lastPath = hm[1].trim(); continue; }
+    let filePath: string | null = lastPath;
+    for (let b = i - 1; b >= Math.max(0, i - 3); b--) {
+      if (fenceRe.test(lines[b]!) || !lines[b]!.trim()) continue;
+      const hm = lines[b]!.match(hdrRe);
+      if (hm?.[1]) filePath = hm[1].trim();
+      break;
     }
-    i += 1;
+    let divIdx = -1, endIdx = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (divIdx < 0 && divRe.test(lines[j]!)) divIdx = j;
+      else if (divIdx >= 0 && endRe.test(lines[j]!)) { endIdx = j; break; }
+      else if (startRe.test(lines[j]!)) break;
+    }
+    if (filePath && divIdx > i && endIdx > divIdx) {
+      const list = ops.get(filePath) ?? [];
+      list.push({ search: lines.slice(i + 1, divIdx).join('\n'), replace: lines.slice(divIdx + 1, endIdx).join('\n') });
+      ops.set(filePath, list);
+      lastPath = filePath;
+      i = endIdx;
+    }
   }
   return [...ops.entries()].map(([p, edits]) => ({ path: p, edits }));
 }
 
-interface IndexedLine {
-  raw: string;
-  trimmedRight: string;
-  start: number;
-  end: number;
+interface IndexedLine { trimmedRight: string; start: number; end: number; }
+
+function indexLines(content: string): IndexedLine[] {
+  const out: IndexedLine[] = [];
+  for (let cur = 0; cur <= content.length;) {
+    const nl = content.indexOf('\n', cur);
+    if (nl < 0) { out.push({ trimmedRight: content.slice(cur).replace(/[ \t\r]+$/, ''), start: cur, end: content.length }); break; }
+    const end = nl > cur && content[nl - 1] === '\r' ? nl - 1 : nl;
+    out.push({ trimmedRight: content.slice(cur, end).replace(/[ \t]+$/, ''), start: cur, end });
+    cur = nl + 1;
+  }
+  return out;
 }
 
-function indexContentLines(content: string): IndexedLine[] {
-  const indexed: IndexedLine[] = [];
-  let cursor = 0;
-  while (cursor <= content.length) {
-    const nl = content.indexOf('\n', cursor);
-    if (nl < 0) {
-      const raw = content.slice(cursor);
-      indexed.push({
-        raw,
-        trimmedRight: raw.replace(/[ \t\r]+$/, ''),
-        start: cursor,
-        end: content.length,
-      });
-      break;
-    }
-    const lineEnd = nl > cursor && content[nl - 1] === '\r' ? nl - 1 : nl;
-    const raw = content.slice(cursor, lineEnd);
-    indexed.push({
-      raw,
-      trimmedRight: raw.replace(/[ \t]+$/, ''),
-      start: cursor,
-      end: lineEnd,
-    });
-    cursor = nl + 1;
-  }
-  return indexed;
-}
+const minSpaces = (ls: string[]) => ls.reduce((m, l) => (l.trim() ? Math.min(m, l.match(/^[ ]*/)?.[0].length ?? 0) : m), Infinity);
 
-function minLeadingSpaces(lines: string[]): number {
-  let min = Infinity;
-  for (const line of lines) {
-    if (line.trim().length === 0) continue;
-    const m = line.match(/^[ ]*/);
-    const count = m ? m[0].length : 0;
-    if (count < min) min = count;
-  }
-  return min === Infinity ? 0 : min;
-}
-
-function findUniquePatchSpan(
-  content: string,
-  search: string,
-  replace: string
-):
-  | { kind: 'matched'; start: number; end: number; replacement: string }
-  | { kind: 'not_found' }
-  | { kind: 'ambiguous' } {
-  // Pass 1: Exact substring match
-  const exactIdx = content.indexOf(search);
-  if (exactIdx >= 0) {
-    const secondIdx = content.indexOf(search, exactIdx + search.length);
-    if (secondIdx >= 0) return { kind: 'ambiguous' };
-    return {
-      kind: 'matched',
-      start: exactIdx,
-      end: exactIdx + search.length,
-      replacement: replace,
-    };
-  }
+function findUniquePatchSpan(content: string, search: string, replace: string):
+  | { kind: 'matched'; start: number; end: number; replacement: string } | { kind: 'not_found' } | { kind: 'ambiguous' } {
+  const exact = content.indexOf(search);
+  if (exact >= 0) return content.indexOf(search, exact + search.length) >= 0 ? { kind: 'ambiguous' } : { kind: 'matched', start: exact, end: exact + search.length, replacement: replace };
 
   const eol = content.includes('\r\n') ? '\r\n' : '\n';
-  const contentLines = indexContentLines(content);
-  const rawSearchLines = search.split(/\r?\n/);
-  const rawReplaceLines = replace.split(/\r?\n/);
+  const cLines = indexLines(content), sRaw = search.split(/\r?\n/), rRaw = replace.split(/\r?\n/);
+  let ts = 0, te = sRaw.length;
+  while (ts < te && !sRaw[ts]!.trim()) ts++;
+  while (te > ts && !sRaw[te - 1]!.trim()) te--;
+  const cands = ts > 0 || te < sRaw.length ? [sRaw, sRaw.slice(ts, te)].filter((c) => c.length) : [sRaw];
 
-  // Try both verbatim line array and outer-blank-trimmed line array
-  const candidates: string[][] = [rawSearchLines];
-  let trimStart = 0;
-  let trimEnd = rawSearchLines.length;
-  while (trimStart < trimEnd && rawSearchLines[trimStart]!.trim() === '') trimStart += 1;
-  while (trimEnd > trimStart && rawSearchLines[trimEnd - 1]!.trim() === '') trimEnd -= 1;
-  if (trimStart > 0 || trimEnd < rawSearchLines.length) {
-    const stripped = rawSearchLines.slice(trimStart, trimEnd);
-    if (stripped.length > 0) candidates.push(stripped);
-  }
-
-  // Pass 2: Line-ending & trailing-whitespace-normalized exact-indentation match
-  for (const sLines of candidates) {
-    if (sLines.length === 0 || sLines.length > contentLines.length) continue;
-    const sTrimmed = sLines.map((l) => l.replace(/[ \t]+$/, ''));
+  for (const sLines of cands) {
+    if (sLines.length > cLines.length) continue;
+    const sTrim = sLines.map((l) => l.replace(/[ \t]+$/, ''));
     const hits: number[] = [];
-    for (let start = 0; start <= contentLines.length - sTrimmed.length; start += 1) {
-      let ok = true;
-      for (let k = 0; k < sTrimmed.length; k += 1) {
-        if (contentLines[start + k]!.trimmedRight !== sTrimmed[k]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) hits.push(start);
+    for (let s = 0; s <= cLines.length - sTrim.length; s++) {
+      if (sTrim.every((l, k) => cLines[s + k]!.trimmedRight === l)) hits.push(s);
+    }
+    if (hits.length > 1) return { kind: 'ambiguous' };
+    if (hits.length === 1) return { kind: 'matched', start: cLines[hits[0]!]!.start, end: cLines[hits[0]! + sTrim.length - 1]!.end, replacement: rRaw.join(eol) };
+  }
+
+  const core = cands.at(-1)!;
+  if (core.filter((l) => l.trim()).length >= 2 && core.reduce((s, l) => s + l.trim().length, 0) >= 20 && core.length <= cLines.length && core.every((l) => !l.startsWith('\t'))) {
+    const base = minSpaces(core), sDed = core.map((l) => (l.trim() ? l.slice(base).replace(/[ \t]+$/, '') : ''));
+    const hits: { idx: number; indent: number }[] = [];
+    for (let s = 0; s <= cLines.length - core.length; s++) {
+      const win = cLines.slice(s, s + core.length).map((cl) => cl.trimmedRight);
+      if (win.some((l) => l.startsWith('\t'))) continue;
+      const wi = minSpaces(win);
+      if (win.every((l, k) => (l.trim() ? l.slice(wi) : '') === sDed[k])) hits.push({ idx: s, indent: wi });
     }
     if (hits.length > 1) return { kind: 'ambiguous' };
     if (hits.length === 1) {
-      const m = hits[0]!;
-      return {
-        kind: 'matched',
-        start: contentLines[m]!.start,
-        end: contentLines[m + sTrimmed.length - 1]!.end,
-        replacement: rawReplaceLines.join(eol),
-      };
+      const { idx, indent } = hits[0]!, delta = indent - base;
+      const reind = rRaw.map((l) => (!l.trim() ? '' : delta > 0 ? `${' '.repeat(delta)}${l}` : delta < 0 ? l.slice(Math.min(-delta, l.match(/^[ ]*/)?.[0].length ?? 0)) : l));
+      return { kind: 'matched', start: cLines[idx]!.start, end: cLines[idx + core.length - 1]!.end, replacement: reind.join(eol) };
     }
   }
-
-  // Pass 3: Uniform leading-indentation-offset match (requires >= 2 non-empty lines & >= 20 non-ws chars)
-  const coreSearch = candidates[candidates.length - 1]!;
-  const nonEmptyCount = coreSearch.filter((l) => l.trim().length > 0).length;
-  const nonWsChars = coreSearch.reduce((sum, l) => sum + l.trim().length, 0);
-  if (
-    nonEmptyCount >= 2 &&
-    nonWsChars >= 20 &&
-    coreSearch.length <= contentLines.length &&
-    coreSearch.every((l) => !l.startsWith('\t'))
-  ) {
-    const searchBaseIndent = minLeadingSpaces(coreSearch);
-    const sDedented = coreSearch.map((l) =>
-      l.trim().length === 0 ? '' : l.slice(searchBaseIndent).replace(/[ \t]+$/, '')
-    );
-    const hits: { lineIdx: number; targetIndent: number }[] = [];
-
-    for (let start = 0; start <= contentLines.length - coreSearch.length; start += 1) {
-      const windowRaw = contentLines
-        .slice(start, start + coreSearch.length)
-        .map((cl) => cl.trimmedRight);
-      if (windowRaw.some((l) => l.startsWith('\t'))) continue;
-      const winIndent = minLeadingSpaces(windowRaw);
-      let ok = true;
-      for (let k = 0; k < coreSearch.length; k += 1) {
-        const wNorm = windowRaw[k]!.trim().length === 0 ? '' : windowRaw[k]!.slice(winIndent);
-        if (wNorm !== sDedented[k]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) hits.push({ lineIdx: start, targetIndent: winIndent });
-    }
-
-    if (hits.length > 1) return { kind: 'ambiguous' };
-    if (hits.length === 1) {
-      const { lineIdx, targetIndent } = hits[0]!;
-      const indentDelta = targetIndent - searchBaseIndent;
-      const reindented = rawReplaceLines.map((line) => {
-        if (line.trim().length === 0) return '';
-        if (indentDelta > 0) return `${' '.repeat(indentDelta)}${line}`;
-        if (indentDelta < 0) {
-          const removable = Math.min(-indentDelta, (line.match(/^[ ]*/)?.[0].length ?? 0));
-          return line.slice(removable);
-        }
-        return line;
-      });
-      return {
-        kind: 'matched',
-        start: contentLines[lineIdx]!.start,
-        end: contentLines[lineIdx + coreSearch.length - 1]!.end,
-        replacement: reindented.join(eol),
-      };
-    }
-  }
-
   return { kind: 'not_found' };
 }
 
-/**
- * Applies Aider-style SEARCH/REPLACE patches atomically across the entire batch, refusing ambiguous
- * or missing search blocks and enforcing locked-test & path-traversal guardrails.
- */
-export function applySearchReplacePatches(
+export interface PartialPatchFailure {
+  index: number;
+  edit: { search: string; replace: string };
+  errorMessage: string;
+  nearbyContext: string;
+}
+
+export interface PartialPatchResult {
+  path: string;
+  appliedCount: number;
+  addedLines: number;
+  removedLines: number;
+  failedEdits: PartialPatchFailure[];
+}
+
+function extractNearbyContext(content: string, search: string, radiusLines = 18): string {
+  const docLines = content.split(/\r?\n/);
+  const lineAnchors = search
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 6)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 4);
+  const tokenAnchors = (search.match(/[A-Za-z0-9_./:-]{6,}/g) ?? [])
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+  const anchors = [...new Set([...lineAnchors, ...tokenAnchors])];
+  if (!anchors.length) return '';
+  let bestIdx = -1;
+  let bestScore = 0;
+  for (let i = 0; i < docLines.length; i++) {
+    const line = docLines[i]!;
+    let score = 0;
+    for (const a of anchors) {
+      if (line.includes(a)) score += a.length;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0 || bestScore === 0) return '';
+  const start = Math.max(0, bestIdx - radiusLines);
+  const end = Math.min(docLines.length - 1, bestIdx + radiusLines);
+  const out: string[] = [];
+  for (let i = start; i <= end; i++) out.push(`L${i + 1}: ${docLines[i]}`);
+  return out.join('\n').slice(0, 4000);
+}
+
+export function applySearchReplacePatchBestEffort(
   workspacePath: string,
-  patches: FilePatchOperation[],
-  lockedFiles: Set<string> = new Set()
-): string[] {
-  const stagedWrites = new Map<string, { normalized: string; absPath: string; content: string }>();
-  const modifiedOrder: string[] = [];
+  patch: FilePatchOperation,
+  lockedFiles = new Set<string>()
+): PartialPatchResult {
+  const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(workspacePath, patch.path, lockedFiles);
+  if (!fs.existsSync(absPath)) {
+    return {
+      path: normalized,
+      appliedCount: 0,
+      addedLines: 0,
+      removedLines: 0,
+      failedEdits: patch.edits.map((edit, i) => ({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_TARGET_MISSING: Cannot apply SEARCH/REPLACE to non-existent file ${normalized}`,
+        nearbyContext: '',
+      })),
+    };
+  }
+  let content = fs.readFileSync(absPath, 'utf8');
+  let appliedCount = 0;
+  let addedLines = 0;
+  let removedLines = 0;
+  const failedEdits: PartialPatchFailure[] = [];
 
+  patch.edits.forEach((edit, i) => {
+    if (!edit.search?.trim()) {
+      failedEdits.push({ index: i + 1, edit, errorMessage: `PATCH_EMPTY_SEARCH: Edit #${i + 1} for ${normalized} has empty search block`, nearbyContext: '' });
+      return;
+    }
+    const m = findUniquePatchSpan(content, edit.search, edit.replace);
+    if (m.kind === 'not_found') {
+      failedEdits.push({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_SEARCH_NOT_FOUND: Edit #${i + 1} for ${normalized} did not match current file contents`,
+        nearbyContext: extractNearbyContext(content, edit.search),
+      });
+      return;
+    }
+    if (m.kind === 'ambiguous') {
+      failedEdits.push({
+        index: i + 1,
+        edit,
+        errorMessage: `PATCH_AMBIGUOUS_MATCH: Edit #${i + 1} for ${normalized} matched multiple locations; include more surrounding context`,
+        nearbyContext: extractNearbyContext(content, edit.search),
+      });
+      return;
+    }
+    content = content.slice(0, m.start) + m.replacement + content.slice(m.end);
+    appliedCount++;
+    addedLines += edit.replace.split(/\r?\n/).length;
+    removedLines += edit.search.split(/\r?\n/).length;
+  });
+
+  if (appliedCount > 0) fs.writeFileSync(absPath, content, 'utf8');
+  return { path: normalized, appliedCount, addedLines, removedLines, failedEdits };
+}
+
+export function applySearchReplacePatches(workspacePath: string, patches: FilePatchOperation[], lockedFiles = new Set<string>()): string[] {
+  const staged = new Map<string, { absPath: string; content: string }>();
+  const order: string[] = [];
   for (const patch of patches) {
-    const { normalized, absPath: abs } = assertSafeWorkspaceRelativeWrite(
-      workspacePath,
-      patch.path,
-      lockedFiles
-    );
-    const existingStaged = stagedWrites.get(normalized);
-    if (!existingStaged && !fs.existsSync(abs)) {
-      throw new Error(`PATCH_TARGET_MISSING: Cannot apply SEARCH/REPLACE to non-existent file ${normalized}`);
-    }
-
-    let content = existingStaged ? existingStaged.content : fs.readFileSync(abs, 'utf8');
-    for (let i = 0; i < patch.edits.length; i += 1) {
-      const edit = patch.edits[i]!;
-      if (!edit.search || edit.search.trim().length === 0) {
-        throw new Error(`PATCH_EMPTY_SEARCH: Edit #${i + 1} for ${normalized} has empty search block`);
-      }
-      const match = findUniquePatchSpan(content, edit.search, edit.replace);
-      if (match.kind === 'not_found') {
-        throw new Error(
-          `PATCH_SEARCH_NOT_FOUND: Edit #${i + 1} for ${normalized} did not match current file contents`
-        );
-      }
-      if (match.kind === 'ambiguous') {
-        throw new Error(
-          `PATCH_AMBIGUOUS_MATCH: Edit #${i + 1} for ${normalized} matched multiple locations; include more surrounding context`
-        );
-      }
-      content = content.slice(0, match.start) + match.replacement + content.slice(match.end);
-    }
-
-    stagedWrites.set(normalized, { normalized, absPath: abs, content });
-    if (!modifiedOrder.includes(normalized)) {
-      modifiedOrder.push(normalized);
-    }
+    const { normalized, absPath } = assertSafeWorkspaceRelativeWrite(workspacePath, patch.path, lockedFiles);
+    const existing = staged.get(normalized);
+    if (!existing && !fs.existsSync(absPath)) throw new Error(`PATCH_TARGET_MISSING: Cannot apply SEARCH/REPLACE to non-existent file ${normalized}`);
+    let content = existing ? existing.content : fs.readFileSync(absPath, 'utf8');
+    patch.edits.forEach((edit, i) => {
+      if (!edit.search?.trim()) throw new Error(`PATCH_EMPTY_SEARCH: Edit #${i + 1} for ${normalized} has empty search block`);
+      const m = findUniquePatchSpan(content, edit.search, edit.replace);
+      if (m.kind === 'not_found') throw new Error(`PATCH_SEARCH_NOT_FOUND: Edit #${i + 1} for ${normalized} did not match current file contents`);
+      if (m.kind === 'ambiguous') throw new Error(`PATCH_AMBIGUOUS_MATCH: Edit #${i + 1} for ${normalized} matched multiple locations; include more surrounding context`);
+      content = content.slice(0, m.start) + m.replacement + content.slice(m.end);
+    });
+    staged.set(normalized, { absPath, content });
+    if (!order.includes(normalized)) order.push(normalized);
   }
-
-  for (const key of modifiedOrder) {
-    const entry = stagedWrites.get(key)!;
-    fs.writeFileSync(entry.absPath, entry.content, 'utf8');
-  }
-
-  return modifiedOrder;
+  for (const k of order) fs.writeFileSync(staged.get(k)!.absPath, staged.get(k)!.content, 'utf8');
+  return order;
 }

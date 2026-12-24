@@ -21,6 +21,7 @@ import {
   buildMotionKitJs,
 } from '../src/core/profiles/motion-kit-template.js';
 import { evaluateWorkspaceQuality } from '../src/core/quality-gate.js';
+import { auditInteractiveDesignPrototype } from '../src/core/visual-qa.js';
 import {
   DESIGN_PROTOTYPE_REL,
   DESIGN_SPEC_REL,
@@ -1768,5 +1769,385 @@ describe('UI Design Workflow (Greenfield Prototype, Brownfield Preserve-Existing
     const quality = evaluateWorkspaceQuality(ws, 'web');
     expect(quality.blockers.filter((f) => f.rule === 'NO_SWALLOWED_ERRORS' || f.rule === 'GOD_FILE_MONOLITH')).toHaveLength(0);
     expect([...quality.blockers, ...quality.warnings].some((f) => f.file === 'public/motion-kit.js')).toBe(false);
+  });
+
+  it('prevents .ff-3d-stage double-frame clipping on HTML cards and deterministically catches ancestor clipping + floating overlay occlusion in Headless Chrome', async () => {
+    const kitCss = buildMotionKitCss();
+    expect(kitCss).toContain('.ff-3d-stage:not(:has(canvas))');
+
+    const badWs = makeTempDir('ff-clip-overlap-bad-');
+    fs.mkdirSync(path.join(badWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(badWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; padding: 32px; background: #0a1410; color: #f0f5f2; font-family: sans-serif; }
+        .clip-box { position: relative; width: 340px; padding: 24px; border: 1px solid #31463a; border-radius: 18px; overflow: hidden; }
+        .status-row { display: flex; justify-content: space-between; margin-top: 24px; }
+        .float-badge { position: absolute; right: -22px; bottom: 16px; width: 200px; padding: 10px 14px; background: #0d1e16; border: 1px solid #3b5043; border-radius: 12px; }
+      </style></head><body>
+        <main><section><h1>Protocol Telemetry</h1>
+        <div class="clip-box">
+          <div>当前区块 #8,426,913</div>
+          <div class="status-row"><span>0x7ae4...91c2</span><span>FINALIZED · 128 已确认</span></div>
+          <div class="float-badge">模块化安全共识 ZK READY</div>
+        </div></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const badAudit = await auditInteractiveDesignPrototype(badWs, { requirement: '协议监控展示页' });
+    if (badAudit.screenshotCaptured) {
+      expect(badAudit.passed).toBe(false);
+      expect(badAudit.layoutViolations.some((v) => v.includes('overflow:hidden/clip 裁切溢出'))).toBe(true);
+      expect(badAudit.layoutViolations.some((v) => v.includes('重叠遮挡'))).toBe(true);
+    }
+
+    const cleanWs = makeTempDir('ff-clip-overlap-clean-');
+    fs.mkdirSync(path.join(cleanWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cleanWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; padding: 32px; background: #0a1410; color: #f0f5f2; font-family: sans-serif; }
+        .clean-card { width: 360px; padding: 24px; border: 1px solid #31463a; border-radius: 18px; display: flex; flex-direction: column; gap: 16px; }
+        .status-row { display: flex; justify-content: space-between; }
+        .flow-badge { padding: 10px 14px; background: #0d1e16; border: 1px solid #3b5043; border-radius: 12px; }
+      </style></head><body>
+        <main><section><h1>Protocol Telemetry</h1>
+        <div class="ff-3d-stage"><div class="clean-card">
+          <div>当前区块 #8,426,913</div>
+          <div class="status-row"><span>0x7ae4...91c2</span><span>FINALIZED · 128 已确认</span></div>
+          <div class="flow-badge">模块化安全共识 ZK READY</div>
+        </div></div></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const cleanAudit = await auditInteractiveDesignPrototype(cleanWs, { requirement: '协议监控展示页' });
+    if (cleanAudit.screenshotCaptured) {
+      expect(cleanAudit.layoutViolations.filter((v) => v.includes('裁切溢出') || v.includes('重叠遮挡'))).toHaveLength(0);
+    }
+  });
+
+  it('prevents [data-ff-scroll-progress] nested inside backdrop-filter headers from expanding over the brand logo and catches oversized progress overlays when scrolled', async () => {
+    const kitCss = buildMotionKitCss();
+    expect(kitCss).toContain('max-height: 6px');
+    expect(kitCss).toContain(':is(header, nav) > [data-ff-scroll-progress]');
+    expect(kitCss).toContain(':is([class*="progress"], [class*="track"]) > [data-ff-scroll-progress]');
+
+    // 1. Nested [data-ff-scroll-progress] inside a backdrop-filter sticky header with unlayered height: 100%
+    //    must stay a crisp 1px bottom hairline and NEVER expand to cover the brand logo!
+    const nestedWs = makeTempDir('ff-scroll-progress-nested-');
+    fs.mkdirSync(path.join(nestedWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #090d0a; color: #f4f7f5; font-family: sans-serif; }
+        .nav-header { position: sticky; top: 0; z-index: 50; height: 68px; background: rgba(9, 13, 10, 0.85); backdrop-filter: blur(18px); border-bottom: 1px solid #222; }
+        .nav-shell { height: 100%; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+        .brand { color: #fff; font-weight: 700; text-decoration: none; }
+        .scroll-progress { position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; pointer-events: none; }
+        .scroll-progress span { display: block; width: 100%; height: 100%; background: #d4ff00; transform: scaleX(0); transform-origin: left; }
+        main section { min-height: 900px; padding: 64px 32px; }
+      </style></head><body>
+        <header class="nav-header">
+          <div class="nav-shell"><a class="brand" href="#top">NOVA NETWORK</a><nav><a href="#s2" style="color:#ccc">生态</a></nav></div>
+          <div class="scroll-progress" aria-hidden="true"><span data-ff-scroll-progress></span></div>
+        </header>
+        <main><section id="top"><h1>NOVA Protocol</h1><p>Layer 1 infrastructure showcase.</p></section><section id="s2"><h2>Ecosystem</h2><p>Scrollable content section.</p></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const nestedAudit = await auditInteractiveDesignPrototype(nestedWs, { requirement: '区块链官网' });
+    if (nestedAudit.screenshotCaptured) {
+      expect(nestedAudit.layoutViolations.filter((v) => v.includes('滚动进度条高度异常') || v.includes('顶部导航区域存在不透明定位浮层'))).toHaveLength(0);
+    }
+
+    // 2. Deliberately broken custom progress overlay (64px tall covering top-left brand when scrolled)
+    //    must be deterministically caught by scrolled-state Headless Chrome audit.
+    const brokenWs = makeTempDir('ff-scroll-progress-broken-');
+    fs.mkdirSync(path.join(brokenWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(brokenWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #090d0a; color: #f4f7f5; font-family: sans-serif; }
+        .nav-header { position: sticky; top: 0; z-index: 50; height: 68px; background: rgba(9, 13, 10, 0.85); backdrop-filter: blur(18px); border-bottom: 1px solid #222; }
+        .nav-shell { height: 100%; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+        .brand { color: #fff; font-weight: 700; text-decoration: none; }
+        .broken-scroll-progress { position: fixed; top: 0; left: 0; width: 240px; height: 64px; z-index: 90; background: #d4ff00; pointer-events: none; }
+        main section { min-height: 900px; padding: 64px 32px; }
+      </style></head><body>
+        <header class="nav-header">
+          <div class="nav-shell"><a class="brand" href="#top">NOVA NETWORK</a><nav><a href="#s2" style="color:#ccc">生态</a></nav></div>
+          <div class="broken-scroll-progress" aria-hidden="true"></div>
+        </header>
+        <main><section id="top"><h1>NOVA Protocol</h1><p>Layer 1 infrastructure showcase.</p></section><section id="s2"><h2>Ecosystem</h2><p>Scrollable content section.</p></section></main>
+      </body></html>`,
+      'utf8'
+    );
+    const brokenAudit = await auditInteractiveDesignPrototype(brokenWs, { requirement: '区块链官网' });
+    if (brokenAudit.screenshotCaptured) {
+      expect(brokenAudit.passed).toBe(false);
+      expect(brokenAudit.layoutViolations.some((v) => v.includes('滚动进度条高度异常'))).toBe(true);
+      expect(brokenAudit.layoutViolations.some((v) => v.includes('顶部导航区域存在不透明定位浮层'))).toBe(true);
+    }
+  });
+
+  it('upgrades <select> dropdowns to token-themed dark/light popovers compatible with Playwright selectOption and audits color-scheme parity', async () => {
+    const { buildInlineUiKitBundleJs } = await import('../src/core/profiles/ui-kit-template.js');
+    const { prepareSandboxedPrototypeHtml } = await import('../src/core/design-system.js');
+    const { withPlaywrightPage, detectBrowserToolchain } = await import('../src/core/web-browser-verifier.js');
+    const { OVERLAP_AND_CLIP_AUDIT_JS } = await import('../src/core/qa/dom-geometry-checks.js');
+
+    const uiJs = buildInlineUiKitBundleJs();
+    expect(() => new vm.Script(uiJs)).not.toThrow();
+    expect(uiJs).toContain('mountThemedSelects');
+    expect(uiJs).toContain('syncNativeTheme');
+
+    const ws = makeTempDir('ff-themed-select-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    // Intentionally omit `color-scheme: dark` to verify automatic polarity inference + themed select popover
+    const rawHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+      :root { --ff-color-bg: #090a0b; --ff-color-surface: #111411; --ff-color-text: #f2f5ee; --ff-color-primary: #d4ff00; --ff-color-border: #282f28; }
+      body { margin: 0; padding: 32px; background: var(--ff-color-bg); color: var(--ff-color-text); font-family: sans-serif; }
+      .ff-select { width: 320px; height: 46px; background: #090c09; color: var(--ff-color-text); border: 1px solid var(--ff-color-border); border-radius: 10px; }
+    </style></head><body>
+      <main><section><h1>测试网登记</h1>
+      <form id="f">
+        <label for="role">你的身份</label>
+        <select id="role" class="ff-select">
+          <option value="">请选择最接近的角色</option>
+          <option value="developer">开发者</option>
+          <option value="researcher">研究者 / 学生</option>
+        </select>
+        <div id="out">none</div>
+      </form></section></main>
+      <script>
+        document.getElementById('role').addEventListener('change', (e) => {
+          document.getElementById('out').textContent = e.target.value;
+        });
+      </script>
+    </body></html>`;
+    const sandboxed = prepareSandboxedPrototypeHtml(ws, rawHtml);
+    expect(sandboxed).toContain('color-scheme: dark;');
+    expect(sandboxed).toContain('id="ff-ui-kit-runtime"');
+
+    const browser = detectBrowserToolchain(true);
+    if (browser.available && browser.executablePath) {
+      await withPlaywrightPage({ executablePath: browser.executablePath, viewport: { width: 1280, height: 800 } }, async (page) => {
+        await page.setContent(sandboxed, { waitUntil: 'load' });
+
+        // 1. Clicking <select> opens dark token-themed popover (.ff-select-menu) instead of OS light popup
+        await page.click('#role');
+        await page.waitForSelector('.ff-select-menu.is-open');
+        const menuTheme = await page.evaluate(() => {
+          const menu = document.querySelector('.ff-select-menu.is-open');
+          const st = menu ? getComputedStyle(menu) : null;
+          return { bg: st?.backgroundColor, color: st?.color, rootCs: getComputedStyle(document.documentElement).colorScheme };
+        });
+        expect(menuTheme.bg).toBe('rgb(17, 20, 17)');
+        expect(menuTheme.color).toBe('rgb(242, 245, 238)');
+        expect(menuTheme.rootCs).toContain('dark');
+
+        // 2. Clicking an option in the themed popover updates native <select> and fires `change`
+        await page.locator('.ff-select-option', { hasText: '开发者' }).dispatchEvent('mousedown');
+        expect(await page.locator('#role').inputValue()).toBe('developer');
+        expect(await page.locator('#out').textContent()).toBe('developer');
+        expect(await page.locator('.ff-select-display').textContent()).toBe('开发者');
+
+        // 3. Native Playwright selectOption() continues to work seamlessly & syncs display label
+        await page.locator('#role').selectOption('researcher');
+        expect(await page.locator('#role').inputValue()).toBe('researcher');
+        expect(await page.locator('.ff-select-display').textContent()).toBe('研究者 / 学生');
+
+        // 4. Clean themed page passes native form control theme parity audit
+        const cleanIssues = (await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS)) as string[];
+        expect(cleanIssues.filter((v) => v.includes('color-scheme') || v.includes('亮白背景'))).toHaveLength(0);
+
+        // 5. Raw dark page missing color-scheme & with unstyled native <select> is caught deterministically
+        await page.setContent(
+          '<!doctype html><html><body style="background:#090a0b;color:#fff"><select data-ff-native style="background:#ffffff;color:#000"><option>A</option></select></body></html>',
+          { waitUntil: 'load' }
+        );
+        const badIssues = (await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS)) as string[];
+        expect(badIssues.some((v) => v.includes('color-scheme: dark'))).toBe(true);
+      });
+    }
+  });
+
+  it('supports 1:1 bidirectional Figma export (Playwright DOM capture -> Scene JSON + Layered SVG) and 1:1 Figma-to-HTML project import', async () => {
+    const {
+      capturePrototypeToFigmaScene,
+      compileFigmaSceneToPrototype,
+      parseFigmaShareUrl,
+      saveImportedDesignAssets,
+    } = await import('../src/core/design-system.js');
+
+    // 1. Bundled Figma Bridge plugin syntax & manifest sanity (every devAllowedDomain must be a valid URL for Figma Desktop)
+    const pluginManifest = JSON.parse(fs.readFileSync(path.resolve('figma-plugin/manifest.json'), 'utf8')) as {
+      main: string; ui: string; networkAccess?: { devAllowedDomains?: string[] };
+    };
+    expect(pluginManifest.main).toBe('code.js');
+    expect(pluginManifest.ui).toBe('ui.html');
+    for (const u of pluginManifest.networkAccess?.devAllowedDomains ?? []) {
+      const parsed = new URL(u);
+      expect(parsed.hostname).not.toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    }
+    const pluginCode = fs.readFileSync(path.resolve('figma-plugin/code.js'), 'utf8');
+    expect(() => new vm.Script(pluginCode)).not.toThrow();
+
+    // 2. Strict Figma URL parsing & SSRF protection
+    expect(parseFigmaShareUrl('https://www.figma.com/design/AbCdEf1234567890/Nova-Site?node-id=42-108')).toEqual({
+      fileKey: 'AbCdEf1234567890',
+      nodeId: '42:108',
+    });
+    expect(() => parseFigmaShareUrl('https://evil.example.com/design/AbCdEf1234567890')).toThrow(/官方 figma\.com/);
+
+    // 3. Round-trip: Real Prototype -> Playwright 1:1 Capture -> Modify in Figma IR -> 1:1 Compile & Import back into workspace
+    const srcWs = makeTempDir('ff-figma-roundtrip-src-');
+    fs.mkdirSync(path.join(srcWs, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcWs, DESIGN_PROTOTYPE_REL),
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        :root { color-scheme: dark; --ff-color-bg: #090a0b; --ff-color-surface: #111411; --ff-color-text: #f2f5ee; --ff-color-primary: #d4ff00; --ff-color-border: #282f28; }
+        body { margin: 0; background: var(--ff-color-bg); color: var(--ff-color-text); font-family: sans-serif; }
+        header { display: flex; align-items: center; justify-content: space-between; padding: 18px 40px; border-bottom: 1px solid var(--ff-color-border); background: #111411; }
+        .card { margin: 40px; padding: 28px; border-radius: 16px; border: 1px solid var(--ff-color-border); background: linear-gradient(135deg, #111411 0%, #182018 100%); box-shadow: 0 18px 40px rgba(0,0,0,0.45); }
+        .cta { display: inline-flex; padding: 10px 20px; border-radius: 999px; background: var(--ff-color-primary); color: #090a0b; font-weight: 700; }
+        .icon-box { display: grid; place-items: center; width: 42px; height: 42px; color: var(--ff-color-primary); background: #161d17; border-radius: 12px; }
+        .icon { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      </style></head><body>
+        <svg width="0" height="0" style="position:absolute;overflow:hidden"><defs><symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></symbol></defs></svg>
+        <header>
+          <div style="display:flex;align-items:center;gap:10px">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/></svg>
+            <span>NOVA NETWORK</span>
+          </div>
+          <button class="cta" type="button">加入测试网</button>
+        </header>
+        <main><section class="card">
+          <span class="icon-box"><svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg></span>
+          <h1>下一代价值清算网络</h1>
+          <p>低延迟确定性确认与模块化状态证明。</p>
+          <svg width="160" height="160" viewBox="0 0 240 240"><circle cx="120" cy="120" r="88" pathLength="100" fill="none" stroke="#d4ff00" stroke-width="18" stroke-dasharray="40 60"/></svg>
+        </section></main>
+      </body></html>`,
+      'utf8'
+    );
+
+    const captured = await capturePrototypeToFigmaScene(srcWs, 'NOVA', { force: true });
+    if (captured) {
+      expect(captured.fromCache).toBe(false);
+      expect(captured.bundle.artboards).toHaveLength(1);
+      expect(captured.bundle.artboards[0]!.width).toBe(1440);
+      expect(captured.bundle.tokens['--ff-color-primary']).toBe('#d4ff00');
+      expect(captured.svg).toContain('NOVA NETWORK');
+      expect(captured.svg).toContain('下一代价值清算网络');
+      expect(captured.svg).toContain('<linearGradient');
+
+      // Verify <use href="#i-bolt"> inherits <symbol viewBox="0 0 24 24">, fill="none", and live stroke color
+      const capturedSvgs: string[] = [];
+      const walkSvgs = (n: { type?: string; svgMarkup?: string; children?: unknown[] }) => {
+        if (n.type === 'SVG' && n.svgMarkup) capturedSvgs.push(n.svgMarkup);
+        for (const c of (n.children ?? []) as Array<{ type?: string; svgMarkup?: string; children?: unknown[] }>) walkSvgs(c);
+      };
+      walkSvgs(captured.bundle.artboards[0]!.root);
+      const boltSvg = capturedSvgs.find((m) => m.includes('M13 2L4 14h7l-1 8 9-12h-7z'));
+      expect(boltSvg).toBeDefined();
+      expect(boltSvg).toContain('viewBox="0 0 24 24"');
+      expect(boltSvg).toContain('fill="none"');
+      expect(boltSvg).toContain('stroke="rgb(212, 255, 0)"');
+      const ringSvg = capturedSvgs.find((m) => m.includes('r="88"'));
+      expect(ringSvg).toBeDefined();
+      expect(ringSvg).not.toContain('pathLength=');
+      expect(ringSvg).toMatch(/stroke-dasharray="\d+(?:\.\d+)?\s+\d+(?:\.\d+)?"/);
+
+      // Verify Figma plugin code.js builds all layers synchronously and isolates single-node failures
+      const vm = await import('node:vm');
+      const pluginMessages: Array<{ ok?: boolean; text?: string }> = [];
+      const loadedFonts = new Set<string>();
+      const makeMockNode = (type: string) => {
+        const node: Record<string, unknown> = {
+          type,
+          children: [] as unknown[],
+          width: 10,
+          height: 10,
+          x: 0,
+          y: 0,
+          resize(w: number, h: number) { this.width = w; this.height = h; },
+          appendChild(c: unknown) { (this.children as unknown[]).push(c); },
+        };
+        if (type === 'TEXT') {
+          let fontVal: { family: string; style: string } | null = null;
+          Object.defineProperty(node, 'fontName', {
+            get: () => fontVal,
+            set(v: { family: string; style: string }) {
+              if (!loadedFonts.has(`${v.family}::${v.style}`)) throw new Error(`unloaded font ${v.family}::${v.style}`);
+              fontVal = v;
+            },
+          });
+        }
+        return node;
+      };
+      const mockFigma = {
+        showUI() {},
+        viewport: { center: { x: 0, y: 0 }, scrollAndZoomIntoView() {} },
+        currentPage: { children: [] as unknown[], selection: [] as unknown[], appendChild(c: unknown) { this.children.push(c); } },
+        root: { name: 'Doc' },
+        async listAvailableFontsAsync() {
+          return [
+            { fontName: { family: 'PingFang SC', style: 'Regular' } },
+            { fontName: { family: 'PingFang SC', style: 'Semibold' } },
+            { fontName: { family: 'Inter', style: 'Regular' } },
+            { fontName: { family: 'Inter', style: 'Bold' } },
+          ];
+        },
+        async loadFontAsync(fn: { family: string; style: string }) { loadedFonts.add(`${fn.family}::${fn.style}`); },
+        createFrame: () => makeMockNode('FRAME'),
+        createRectangle: () => makeMockNode('RECTANGLE'),
+        createText: () => makeMockNode('TEXT'),
+        createNodeFromSvg: (svg: string) => {
+          if (svg.includes('BROKEN_SVG')) throw new Error('invalid svg');
+          return makeMockNode('FRAME');
+        },
+        createImage: () => ({ hash: 'h1' }),
+        variables: {
+          createVariableCollection: () => ({ modes: [{ modeId: 'm1' }] }),
+          createVariable: () => ({ setValueForMode() {} }),
+        },
+        ui: { onmessage: null as ((m: unknown) => Promise<void>) | null, postMessage(m: { ok?: boolean; text?: string }) { pluginMessages.push(m); } },
+      };
+      const pluginCode = fs.readFileSync(path.resolve(process.cwd(), 'figma-plugin/code.js'), 'utf8');
+      vm.runInNewContext(pluginCode, { figma: mockFigma, __html__: '', console, Map, Set, Uint8Array, Array, Number, String, Math, JSON, Object, Error, RegExp, parseInt, parseFloat, isFinite });
+      const bundleWithFault = JSON.parse(JSON.stringify(captured.bundle));
+      bundleWithFault.artboards[0].root.children.splice(1, 0, { id: 'bad-svg', name: 'bad', type: 'SVG', x: 0, y: 0, width: 10, height: 10, svgMarkup: 'BROKEN_SVG' });
+      await mockFigma.ui.onmessage?.({ type: 'import-scene', payload: bundleWithFault });
+      const pluginStatus = pluginMessages.at(-1);
+      expect(pluginStatus?.ok).toBe(true);
+      expect(pluginStatus?.text).toContain('跳过 1 个异常节点');
+      // Siblings after the broken node must still be created!
+      expect((mockFigma.currentPage.children[0] as { children: unknown[] }).children.length).toBeGreaterThanOrEqual(2);
+
+      // Second call hits fast hash cache
+      const cached = await capturePrototypeToFigmaScene(srcWs, 'NOVA');
+      expect(cached?.fromCache).toBe(true);
+
+      // Compile captured Figma scene back into 1:1 HTML/CSS prototype & import into a fresh project
+      const compiled = compileFigmaSceneToPrototype(captured.bundle);
+      expect(compiled.prototypeHtml).toContain('NOVA NETWORK');
+      expect(compiled.prototypeHtml).toContain('下一代价值清算网络');
+      expect(compiled.prototypeHtml).toContain('linear-gradient');
+      expect(compiled.tokensCss).toContain('color-scheme: dark');
+
+      const destWs = makeTempDir('ff-figma-roundtrip-dest-');
+      const spec = saveImportedDesignAssets(
+        destWs,
+        { figmaSceneJson: JSON.stringify(captured.bundle), designMode: 'imported', referenceKind: 'exact-mockup' },
+        { projectName: 'NOVA Import', requirement: '区块链官网', isBrownfield: false, targetType: 'web', requestedMode: 'imported' }
+      );
+      expect(spec.mode).toBe('imported');
+      expect(spec.customPrototypeImported).toBe(true);
+      expect(spec.summary).toContain('Figma 1:1 场景稿');
+      expect(fs.existsSync(path.join(destWs, DESIGN_PROTOTYPE_REL))).toBe(true);
+      expect(fs.readFileSync(path.join(destWs, DESIGN_PROTOTYPE_REL), 'utf8')).toContain('下一代价值清算网络');
+      expect(spec.references.length).toBeGreaterThanOrEqual(1);
+    }
   });
 });

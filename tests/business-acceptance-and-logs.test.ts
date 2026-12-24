@@ -122,16 +122,16 @@ describe('Company Production Readiness: Business Acceptance Scenarios, Custom Ap
       path.join(customWs, 'custom-server.mjs'),
       `import http from 'node:http';
 const port = Number(process.env.PORT || 3000);
-const headers = { 'x-content-type-options': 'nosniff', 'content-type': 'text/html; charset=utf-8' };
+const headers = { 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin', 'content-type': 'text/html; charset=utf-8' };
 const server = http.createServer((req, res) => {
   const rawUrl = req.url || '/';
   if (rawUrl.includes('..') || /%2e%2e/i.test(rawUrl) || rawUrl.startsWith('/.env')) {
-    res.writeHead(400, { 'x-content-type-options': 'nosniff' });
+    res.writeHead(400, { 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin' });
     return res.end('Bad path');
   }
   const url = new URL(rawUrl, 'http://127.0.0.1');
   if (url.pathname === '/healthz') {
-    res.writeHead(200, { 'x-content-type-options': 'nosniff', 'content-type': 'application/json' });
+    res.writeHead(200, { 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin', 'cache-control': 'no-store', 'content-type': 'application/json' });
     return res.end(JSON.stringify({ ok: true }));
   }
   if (url.pathname === '/api/pay-ok' && req.method === 'POST') {

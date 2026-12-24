@@ -1,0 +1,17 @@
+{
+  "name": "ForgeFlow 1:1 Bridge",
+  "id": "forgeflow-1to1-figma-bridge",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": [
+      "http://localhost:8787",
+      "http://localhost:5178"
+    ],
+    "reasoning": "Connects only to local ForgeFlow server when user clicks direct sync."
+  }
+}

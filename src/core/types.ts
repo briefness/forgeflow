@@ -120,6 +120,25 @@ export type RunnerKind = 'builtin' | 'cli' | 'api';
 
 export type TargetType = 'web' | 'mobile' | 'api' | 'desktop';
 
+export type StressTestTier = 'auto' | 'fast' | 'standard' | 'deep';
+
+export type VerificationPackId =
+  | 'terminal-web'
+  | 'terminal-miniprogram'
+  | 'terminal-mobile-app'
+  | 'terminal-hybrid-app'
+  | 'terminal-desktop'
+  | 'terminal-api'
+  | 'domain-financial-ledger'
+  | 'domain-rbac-idor'
+  | 'domain-public-seo';
+
+export interface VerificationPolicyConfig {
+  stressTier?: StressTestTier;
+  forceEnablePacks?: VerificationPackId[];
+  forceSkipPacks?: VerificationPackId[];
+}
+
 export type MobileTestTarget =
   | 'auto'
   | 'local-usb'
@@ -189,7 +208,8 @@ export type DeployTarget =
   | 'docker-local'
   | 'webhook-cd'
   | 'ssh-docker'
-  | 'eas-build';
+  | 'eas-build'
+  | 'wechat-miniprogram-ci';
 
 export const DEPLOY_TARGETS: readonly {
   id: DeployTarget;
@@ -206,15 +226,15 @@ export const DEPLOY_TARGETS: readonly {
   },
   {
     id: 'webhook-cd',
-    label: '云端 CD Webhook（Vercel / Fly.io / GitHub Actions / ArgoCD）',
+    label: '云端 CD Webhook（阿里云云效 / 腾讯云 CODING / Vercel / GitHub Actions）',
     description: '向外部 CD 平台发送带 HMAC 签名与 DEPLOY_TOKEN 鉴权的发布请求，自动回填线上 URL 供哨兵持续巡检',
     needsEndpoint: true,
     endpointPlaceholder: 'https://api.deploy.example.com/v1/deployments',
   },
   {
     id: 'ssh-docker',
-    label: '远程 Linux 云服务器（SSH + Docker Compose）',
-    description: '通过非交互 SSH 连接目标主机，自动拉取最新 Release Tag 并执行 docker compose up -d --build',
+    label: '阿里云 ECS / 腾讯云 CVM / Linux 服务器（SSH + Docker + 自动 HTTPS）',
+    description: '通过非交互 SSH 连接目标主机，自动拉取最新 Release Tag 并执行 docker compose up -d --build（有 Caddyfile 时自动签发 HTTPS）',
     needsEndpoint: true,
     endpointPlaceholder: 'deploy@203.0.113.10:/srv/apps/my-app',
   },
@@ -226,8 +246,14 @@ export const DEPLOY_TARGETS: readonly {
   },
   {
     id: 'eas-build',
-    label: 'Expo EAS 移动端云端构建发布（iOS / Android）',
-    description: '调用 eas build --non-interactive 触发双端打包（需配置 EXPO_TOKEN；未装 CLI 时自动降级预发清单）',
+    label: 'Expo EAS 云端构建与商店自动提审（iOS / Android）',
+    description: '自动补齐图标/隐私清单并调用 eas build / --auto-submit 推送至 TestFlight 与 Google Play（凭据隔离存于 .env.local）',
+    needsEndpoint: false,
+  },
+  {
+    id: 'wechat-miniprogram-ci',
+    label: '微信小程序官方 CI（真机扫码预览 / 自动上传体验版）',
+    description: '自动生成完整多页 Taro/uni-app 小程序工程并调用 miniprogram-ci 出码预览或上传体验版（需 AppID 与上传私钥）',
     needsEndpoint: false,
   },
 ] as const;
@@ -246,6 +272,7 @@ export interface ProjectRecord {
   sandboxImage: string | null;
   customCommands: ProjectCustomCommands | null;
   designMode: DesignMode;
+  designCreativity: number;
   webhookUrl: string | null;
   repoUrl: string | null;
   gitDeliveryMode: GitDeliveryMode;
@@ -254,6 +281,7 @@ export interface ProjectRecord {
   mobileTestTarget: MobileTestTarget;
   mobileDeviceEndpoint: string | null;
   mobileStrictRealDevice: boolean;
+  verificationPolicy?: VerificationPolicyConfig | null;
   deployTarget: DeployTarget;
   deployEndpoint: string | null;
   appStartCommand: string | null;
@@ -415,6 +443,7 @@ export interface CreateProjectInput {
   sandboxImage?: string | null;
   customCommands?: ProjectCustomCommands | null;
   designMode?: DesignMode;
+  designCreativity?: number;
   designImport?: DesignUploadInput | null;
   webhookUrl?: string | null;
   repoUrl?: string | null;
@@ -424,6 +453,7 @@ export interface CreateProjectInput {
   mobileTestTarget?: MobileTestTarget;
   mobileDeviceEndpoint?: string | null;
   mobileStrictRealDevice?: boolean;
+  verificationPolicy?: VerificationPolicyConfig | null;
   deployTarget?: DeployTarget;
   deployEndpoint?: string | null;
   appStartCommand?: string | null;
@@ -440,37 +470,23 @@ export interface CreateProjectInput {
   requireGate2?: boolean;
 }
 
-export interface UpdateProjectInput {
-  name?: string;
-  requirement?: string;
-  stackPreferences?: StackPreferences | null;
-  runnerId?: string;
-  sandboxMode?: SandboxMode;
-  sandboxImage?: string | null;
-  customCommands?: ProjectCustomCommands | null;
-  designMode?: DesignMode;
-  designImport?: DesignUploadInput | null;
-  webhookUrl?: string | null;
-  repoUrl?: string | null;
-  gitDeliveryMode?: GitDeliveryMode;
-  canaryEnabled?: boolean;
-  freezeWindows?: string | null;
-  mobileTestTarget?: MobileTestTarget;
-  mobileDeviceEndpoint?: string | null;
-  mobileStrictRealDevice?: boolean;
-  deployTarget?: DeployTarget;
-  deployEndpoint?: string | null;
-  appStartCommand?: string | null;
-  appHealthPath?: string | null;
-  productionUrl?: string | null;
-  autoRollbackOnIncident?: boolean;
-  autoHotfixOnIncident?: boolean;
-  maxRepairAttempts?: number;
-  maxBudgetUsd?: number;
-  requirePrdGate?: boolean;
-  requireGate1?: boolean;
-  requireTestGate?: boolean;
-  requireGate2?: boolean;
+export type UpdateProjectInput = Partial<Omit<CreateProjectInput, 'requestedProfileId' | 'createdBy'>>;
+
+export interface FastAutoFixConfig {
+  enabled: boolean;
+  runnerId: string | null;
+  model: string | null;
+}
+
+export interface GateEscalationOption {
+  id: string;
+  label: string;
+  labelEn: string;
+  description: string;
+  descriptionEn: string;
+  action: GateAction;
+  note: string;
+  recommended?: boolean;
 }
 
 export interface GateReviewDigest {
@@ -479,6 +495,7 @@ export interface GateReviewDigest {
   isBriefRequirement?: boolean;
   uxCompletions?: string[];
   restrainedNonGoals?: string[];
+  autoAssumptions?: string[];
   taskSlices: {
     id: string;
     title: string;
@@ -489,6 +506,7 @@ export interface GateReviewDigest {
   lockedTestFiles: string[];
   acceptanceScenarioTitles: string[];
   destructiveSqlFindings: { file: string; rule: string; detail: string }[];
+  escalationOptions?: GateEscalationOption[];
   releaseSummary: {
     verificationScore: number | null;
     verificationPassed: boolean | null;
@@ -498,6 +516,14 @@ export interface GateReviewDigest {
     codeReviewSummary: string | null;
     warningFindingsCount: number;
     repairCount: number;
+    deliveryPack?: {
+      acItems: { id: string; covered: boolean }[];
+      dimensions: { id: string; label: string; score: number; passed: boolean }[];
+      changedFilesCount: number;
+      changedFilesSample: string[];
+      screenshots: string[];
+      riskNotes: string[];
+    };
   } | null;
 }
 
@@ -536,6 +562,7 @@ export interface RunDetail {
   designSpec: DesignSpec | null;
   hasDesignPrototype: boolean;
   designRefs: DesignReferenceAsset[];
+  designVariants?: import('./design/variant-explorer.js').DesignVariantsManifest | null;
   gateDigest?: GateReviewDigest | null;
 }
 

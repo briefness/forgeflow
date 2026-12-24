@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>ForgeFlow 1:1 Figma Bridge</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 14px; font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif; color: var(--figma-color-text, #111827); background: var(--figma-color-bg, #ffffff); }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 8px; background: var(--figma-color-bg-secondary, #f1f5f9); margin-bottom: 12px; }
+    .tab { border: 0; border-radius: 6px; padding: 7px 8px; font: inherit; font-weight: 600; cursor: pointer; background: transparent; color: var(--figma-color-text-secondary, #64748b); }
+    .tab.active { background: var(--figma-color-bg, #ffffff); color: var(--figma-color-text, #111827); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+    .panel { display: none; }
+    .panel.active { display: flex; flex-direction: column; gap: 10px; }
+    label { font-weight: 600; font-size: 11px; color: var(--figma-color-text-secondary, #475569); display: block; margin-bottom: 4px; }
+    input[type="text"], textarea { width: 100%; border: 1px solid var(--figma-color-border, #cbd5e1); border-radius: 8px; padding: 8px 10px; font: 11.5px/1.45 ui-monospace, Menlo, monospace; color: inherit; background: var(--figma-color-bg-secondary, #f8fafc); }
+    textarea { min-height: 170px; resize: vertical; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button.btn { flex: 1; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--figma-color-border, #cbd5e1); background: var(--figma-color-bg-secondary, #f8fafc); color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+    button.btn-primary { background: #18a0fb; border-color: #18a0fb; color: #ffffff; }
+    button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .hint { font-size: 11px; color: var(--figma-color-text-secondary, #64748b); margin: 0; }
+    .status { padding: 8px 10px; border-radius: 8px; font-size: 11.5px; display: none; }
+    .status.ok { display: block; background: rgba(16,185,129,0.12); color: #059669; }
+    .status.err { display: block; background: rgba(239,68,68,0.12); color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div class="tabs">
+    <button type="button" class="tab active" data-tab="import">导入到 Figma (1:1 · v2.2)</button>
+    <button type="button" class="tab" data-tab="export">导出回 ForgeFlow</button>
+  </div>
+
+  <div id="status" class="status"></div>
+
+  <section id="panel-import" class="panel active">
+    <p class="hint">在 ForgeFlow「设计工作室 → Figma 1:1 桥接」点击「导出/复制 1:1 场景包」，粘贴或拖入下方即可 1:1 生成原生 Figma 图层与 Variables。</p>
+    <div>
+      <label for="import-file">选择 .figma-scene.json 文件</label>
+      <input id="import-file" type="file" accept=".json,application/json">
+    </div>
+    <div>
+      <label for="import-json">或直接粘贴 Scene JSON</label>
+      <textarea id="import-json" placeholder='{"version":1,"generator":"forgeflow-figma-bridge",...}'></textarea>
+    </div>
+    <button id="btn-import" type="button" class="btn btn-primary">1:1 导入到 Figma 画布</button>
+  </section>
+
+  <section id="panel-export" class="panel">
+    <p class="hint">在 Figma 中选中 1 个或多个顶层画板（可同时选 Desktop + Mobile），点击下方抓取，即可复制/下载回 ForgeFlow，或直接推送到本地项目。</p>
+    <button id="btn-capture" type="button" class="btn btn-primary">抓取当前选中画板 (1:1)</button>
+    <div>
+      <label for="export-json">导出结果 (.figma-scene.json)</label>
+      <textarea id="export-json" readonly placeholder="点击上方按钮抓取选中画板…"></textarea>
+    </div>
+    <div class="row">
+      <button id="btn-copy" type="button" class="btn" disabled>复制 JSON</button>
+      <button id="btn-download" type="button" class="btn" disabled>下载 .json</button>
+    </div>
+    <div>
+      <label for="sync-url">可选：直推本地 ForgeFlow 项目接口</label>
+      <input id="sync-url" type="text" placeholder="http://localhost:8787/api/projects/<projectId>/design">
+    </div>
+    <button id="btn-push" type="button" class="btn" disabled>一键同步回 ForgeFlow 项目</button>
+  </section>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const importJson = document.getElementById('import-json');
+    const exportJson = document.getElementById('export-json');
+    const btnCopy = document.getElementById('btn-copy');
+    const btnDownload = document.getElementById('btn-download');
+    const btnPush = document.getElementById('btn-push');
+    const syncUrl = document.getElementById('sync-url');
+    let latestExportedText = '';
+
+    function showStatus(ok, text) {
+      statusEl.className = 'status ' + (ok ? 'ok' : 'err');
+      statusEl.textContent = text;
+    }
+
+    for (const tabBtn of document.querySelectorAll('.tab')) {
+      tabBtn.addEventListener('click', () => {
+        for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b === tabBtn);
+        for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'panel-' + tabBtn.dataset.tab);
+      });
+    }
+
+    document.getElementById('import-file').addEventListener('change', (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { importJson.value = String(reader.result || ''); showStatus(true, '已载入文件 ' + f.name + '，点击下方按钮即可导入画布'); };
+      reader.readAsText(f);
+    });
+
+    const btnImport = document.getElementById('btn-import');
+    btnImport.addEventListener('click', () => {
+      const raw = importJson.value.trim();
+      if (!raw) { showStatus(false, '请先粘贴或选择 .figma-scene.json 文件'); return; }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        showStatus(false, 'JSON 不完整或格式无效（若内容较大请直接选择 .figma-scene.json 文件导入）：' + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      // Drop unused base64 screenshot before crossing plugin IPC boundary to keep import instant
+      if (parsed && typeof parsed === 'object' && parsed.referenceImageDataUrl) {
+        delete parsed.referenceImageDataUrl;
+      }
+      btnImport.disabled = true;
+      showStatus(true, '正在预加载字体并一次性 1:1 构建全部 Figma 图层…');
+      parent.postMessage({ pluginMessage: { type: 'import-scene', payload: parsed } }, '*');
+    });
+
+    document.getElementById('btn-capture').addEventListener('click', () => {
+      showStatus(true, '正在提取选中画板的布局、文字、矢量 SVG 与参考图…');
+      parent.postMessage({ pluginMessage: { type: 'export-selected' } }, '*');
+    });
+
+    btnCopy.addEventListener('click', async () => {
+      if (!latestExportedText) return;
+      try {
+        await navigator.clipboard.writeText(latestExportedText);
+        showStatus(true, '已复制 1:1 Figma Scene JSON！切回 ForgeFlow「设计工作室 → Figma 1:1 桥接」粘贴即可导入');
+      } catch (_) {
+        exportJson.select();
+        document.execCommand('copy');
+        showStatus(true, '已复制 1:1 Figma Scene JSON！');
+      }
+    });
+
+    btnDownload.addEventListener('click', () => {
+      if (!latestExportedText) return;
+      const blob = new Blob([latestExportedText], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'forgeflow-export.figma-scene.json';
+      a.click();
+    });
+
+    btnPush.addEventListener('click', async () => {
+      const url = syncUrl.value.trim();
+      if (!url || !latestExportedText) { showStatus(false, '请先填写本地 ForgeFlow 项目接口地址'); return; }
+      try {
+        showStatus(true, '正在推送到 ForgeFlow…');
+        const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ figmaSceneJson: latestExportedText, designMode: 'imported', referenceKind: 'exact-mockup' }) });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        showStatus(true, '已 1:1 同步回 ForgeFlow 项目！刷新项目预览即可看到最新页面。');
+      } catch (err) {
+        showStatus(false, '直推失败（可改用「复制 JSON」手动粘贴）：' + (err && err.message ? err.message : String(err)));
+      }
+    });
+
+    window.onmessage = (event) => {
+      const msg = event.data && event.data.pluginMessage;
+      if (!msg) return;
+      if (msg.type === 'status') { btnImport.disabled = false; showStatus(msg.ok, msg.text); }
+      else if (msg.type === 'exported-scene') {
+        latestExportedText = JSON.stringify(msg.bundle);
+        exportJson.value = latestExportedText;
+        btnCopy.disabled = btnDownload.disabled = btnPush.disabled = false;
+        showStatus(true, `抓取完成（${msg.bundle.artboards.length} 个画板 · ${(latestExportedText.length / 1024).toFixed(1)} KB），可复制、下载或直推回 ForgeFlow！`);
+      }
+    };
+  </script>
+</body>
+</html>
