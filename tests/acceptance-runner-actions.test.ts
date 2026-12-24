@@ -701,4 +701,130 @@ export default function App() {
     expect(resolvedSummary).toContain('/api/v1/orders/ord-42/cancel');
     expect(resolvedSummary).not.toContain('{{create-step.data.id}}');
   });
+
+  it('chains API variables across sequential scenarios and infers mobile viewport & scenario-level path in headless Chrome', async () => {
+    const baseUrl = await startServer((req, res) => {
+      if (req.url === '/api/v1/orders' && req.method === 'POST') {
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { id: 'ord-cross-99', symbol: 'BTC/USDT' } }));
+        return;
+      }
+      if (req.url === '/api/v1/orders/ord-cross-99/cancel' && req.method === 'POST') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { id: 'ord-cross-99', status: 'canceled' } }));
+        return;
+      }
+      if (req.url === '/api/v1/orders/ord-cross-99' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { id: 'ord-cross-99', status: 'canceled' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        #menuBtn { display: none; }
+        @media (max-width: 640px) { #menuBtn { display: inline-block; } }
+      </style></head><body>
+        <main data-testid="market-screen"><h1>Markets</h1><button id="menuBtn" type="button">Menu</button><p id="out"></p></main>
+        <script>document.getElementById('menuBtn').addEventListener('click', () => { document.getElementById('out').textContent = 'opened'; });</script>
+      </body></html>`);
+    });
+
+    const ws = makeTemp('ff-acc-cross-');
+    writeScenarios(ws, {
+      version: 1,
+      scenarios: [
+        {
+          id: 'create-order-replay',
+          title: '创建订单并导出响应与变量',
+          kind: 'api',
+          steps: [
+            {
+              action: 'api_assert',
+              id: 'create-order-replay',
+              method: 'POST',
+              path: '/api/v1/orders',
+              expectStatus: 201,
+              saveJsonPath: { from: 'data.id', as: 'orderId' },
+            },
+          ],
+        },
+        {
+          id: 'cancel-created-order',
+          title: '跨剧本引用前置步骤 ID 取消订单',
+          kind: 'api',
+          steps: [
+            {
+              action: 'api_assert',
+              id: 'cancel-created-order',
+              method: 'POST',
+              path: '/api/v1/orders/{{create-order-replay.data.id}}/cancel',
+              expectStatus: 200,
+              expectJsonContains: { data: { status: 'canceled' } },
+            },
+          ],
+        },
+        {
+          id: 'fetch-by-saved-var',
+          title: '跨剧本引用 saveJsonPath.as 变量查询订单',
+          kind: 'api',
+          steps: [
+            {
+              action: 'api_assert',
+              method: 'GET',
+              path: '/api/v1/orders/{{orderId}}',
+              expectStatus: 200,
+            },
+          ],
+        },
+        {
+          id: 'web-responsive-navigation-journey',
+          title: '移动端导航可达',
+          kind: 'browser',
+          steps: [
+            { action: 'goto', path: '/', note: '在 375px 移动视口打开首页' },
+            { action: 'click', selector: '#menuBtn', note: '打开移动导航' },
+            { action: 'assert_text', selector: '#out', text: 'opened' },
+          ],
+        },
+        {
+          id: 'scenario-level-path',
+          title: '支持剧本级 path 自动跳转',
+          kind: 'browser',
+          path: '/',
+          steps: [
+            { action: 'wait_for', selector: 'testid=market-screen' },
+          ],
+        },
+      ],
+    });
+
+    expect(validateAcceptanceScenariosFile(ws)).toEqual([]);
+    const { results } = await runAcceptanceScenarios(ws, baseUrl);
+    expect(results.find((r) => r.id === 'create-order-replay')?.passed).toBe(true);
+    expect(results.find((r) => r.id === 'cancel-created-order')?.passed).toBe(true);
+    expect(results.find((r) => r.id === 'fetch-by-saved-var')?.passed).toBe(true);
+    if (detectBrowserToolchain(true).available) {
+      const mobileRes = results.find((r) => r.id === 'web-responsive-navigation-journey');
+      expect(mobileRes?.passed).toBe(true);
+      expect(mobileRes?.viewportLabel).toBe('375×812 Mobile');
+      expect(results.find((r) => r.id === 'scenario-level-path')?.passed).toBe(true);
+    }
+
+    // Forward/missing cross-scenario reference must still fail schema validation
+    const badWs = makeTemp('ff-acc-cross-bad-');
+    writeScenarios(badWs, {
+      version: 1,
+      scenarios: [
+        {
+          id: 'use-missing-first',
+          title: '未定义前置变量仍拦截',
+          kind: 'api',
+          steps: [
+            { action: 'api_assert', method: 'GET', path: '/api/v1/orders/{{missing-step.data.id}}', expectStatus: 200 },
+          ],
+        },
+      ],
+    });
+    expect(validateAcceptanceScenariosFile(badWs).join('\n')).toContain('未定义的模板变量 "{{missing-step.data.id}}"');
+  });
 });

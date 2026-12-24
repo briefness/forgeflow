@@ -52,7 +52,7 @@ export const SUPPORTED_ACCEPTANCE_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 export interface ScenarioViewport { width?: number; height?: number; deviceScaleFactor?: number; isMobile?: boolean; mobile?: boolean; }
-export interface AcceptanceScenario { id: string; title: string; kind: 'browser' | 'api'; allowHttpError?: boolean; viewport?: ScenarioViewport; steps: AcceptanceStep[]; }
+export interface AcceptanceScenario { id: string; title: string; kind: 'browser' | 'api'; path?: string; allowHttpError?: boolean; viewport?: ScenarioViewport; steps: AcceptanceStep[]; }
 export interface AcceptanceScenarioSuite { version: 1; scenarios: AcceptanceScenario[]; }
 export interface ScenarioStepTrace { index: number; action: AcceptanceStep['action']; summary: string; passed: boolean; durationMs: number; error?: string; }
 export interface FailedNetworkRecord { method: string; url: string; status: number; requestBody?: string | null; responseBody?: string | null; }
@@ -428,6 +428,8 @@ export function validateAcceptanceScenariosFile(workspacePath: string): string[]
     return errors;
   }
 
+  const suiteApiVars = new Set<string>();
+  const suiteApiStepIds = new Set<string>();
   for (const s of parsed.scenarios) {
     if (!s || typeof s !== 'object') {
       errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${ACCEPTANCE_SCENARIOS_FILE}: scenarios 中存在非对象条目`);
@@ -537,17 +539,29 @@ export function validateAcceptanceScenariosFile(workspacePath: string): string[]
           collectTemplateTokens(step.body ?? reqObj.body, tokens);
           collectTemplateTokens(step.rawBody ?? reqObj.rawBody, tokens);
           for (const tok of tokens) {
-            const validVar = knownVars.has(tok) || (tok.includes('.') && knownStepIds.has(tok.slice(0, tok.indexOf('.'))));
+            const prefix = tok.includes('.') ? tok.slice(0, tok.indexOf('.')) : '';
+            const validVar = knownVars.has(tok)
+              || (s.kind === 'api' && suiteApiVars.has(tok))
+              || (Boolean(prefix) && (knownStepIds.has(prefix) || (s.kind === 'api' && suiteApiStepIds.has(prefix))));
             if (!validVar) {
               errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: 引用了未定义的模板变量 "{{${tok}}}"（请在前置步骤声明对应的 id 或 saveJsonPath.as）`);
             }
           }
-          if (norm.id) knownStepIds.add(norm.id);
-          if (norm.saveJsonPath?.as) knownVars.add(norm.saveJsonPath.as);
+          if (norm.id) {
+            knownStepIds.add(norm.id);
+            if (s.kind === 'api') suiteApiStepIds.add(norm.id);
+          }
+          if (norm.saveJsonPath?.as) {
+            knownVars.add(norm.saveJsonPath.as);
+            if (s.kind === 'api') suiteApiVars.add(norm.saveJsonPath.as);
+          }
           break;
         }
       }
     });
+    if (s.kind === 'api' && sid !== '(missing-id)' && s.steps.length === 1) {
+      suiteApiStepIds.add(sid);
+    }
   }
   return errors;
 }
@@ -707,9 +721,17 @@ function resolveLocator(page: Page, sel: string): Locator {
   return page.locator(sel).first();
 }
 
-async function runApiScenario(s: AcceptanceScenario, baseUrl: string): Promise<ScenarioExecutionResult> {
+async function runApiScenario(
+  s: AcceptanceScenario,
+  baseUrl: string,
+  sharedVars?: Record<string, string>,
+  sharedStepResponses?: Record<string, unknown>
+): Promise<ScenarioExecutionResult> {
   const uid = Math.random().toString(36).slice(2, 8);
-  const tStart = performance.now(), vars: Record<string, string> = { uid, runId: uid }, stepResponses: Record<string, unknown> = {}, steps: ScenarioStepTrace[] = [];
+  const tStart = performance.now();
+  const vars: Record<string, string> = { ...(sharedVars ?? {}), uid, runId: uid };
+  const stepResponses: Record<string, unknown> = { ...(sharedStepResponses ?? {}) };
+  const steps: ScenarioStepTrace[] = [];
   for (let i = 0; i < s.steps.length; i++) {
     const step = s.steps[i]!, t0 = performance.now();
     let summary = `步骤 #${i + 1}`;
@@ -717,6 +739,16 @@ async function runApiScenario(s: AcceptanceScenario, baseUrl: string): Promise<S
       summary = describeStep(step, vars, stepResponses);
       if (step.action !== 'api_assert') throw new Error(`API 剧本不支持浏览器动作 "${step.action}"`);
       await execApiStep(step, baseUrl, vars, stepResponses);
+      if (sharedVars || sharedStepResponses) {
+        const norm = normalizeApiStep(step);
+        if (sharedVars && norm.saveJsonPath?.as && Object.hasOwn(vars, norm.saveJsonPath.as)) {
+          sharedVars[norm.saveJsonPath.as] = vars[norm.saveJsonPath.as]!;
+        }
+        if (sharedStepResponses && norm.id && Object.hasOwn(stepResponses, norm.id)) {
+          sharedStepResponses[norm.id] = stepResponses[norm.id];
+          if (s.steps.length === 1 && s.id) sharedStepResponses[s.id] = stepResponses[norm.id];
+        }
+      }
       steps.push({ index: i + 1, action: step.action, summary, passed: true, durationMs: Number((performance.now() - t0).toFixed(2)) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -757,9 +789,15 @@ async function runBrowserScenario(
   };
   page.on('console', onConsole); page.on('pageerror', onError); page.on('response', onResp);
 
-  const w = Math.min(2560, Math.max(280, Number(s.viewport?.width ?? (defaultMobile ? 390 : 1280))));
-  const h = Math.min(2000, Math.max(400, Number(s.viewport?.height ?? (defaultMobile ? 844 : 800))));
-  const isMob = Boolean(s.viewport?.isMobile ?? s.viewport?.mobile ?? (defaultMobile || w <= 640));
+  const hintText = `${s.title ?? ''} ${s.steps.find((st) => st.action === 'goto')?.note ?? ''}`;
+  const matchedPx = hintText.match(/(?:^|[^0-9])(360|375|390|414|430)\s*px/i);
+  const hasMobileHint = !s.viewport
+    && !s.steps.some((st) => st.action === 'set_viewport')
+    && !defaultMobile
+    && (Boolean(matchedPx) || /(?:移动视口|移动端导航|手机视口|小屏导航|mobile\s*(?:viewport|nav|menu|drawer))/i.test(hintText));
+  const w = Math.min(2560, Math.max(280, Number(s.viewport?.width ?? (hasMobileHint ? (matchedPx ? Number(matchedPx[1]) : 390) : defaultMobile ? 390 : 1280))));
+  const h = Math.min(2000, Math.max(400, Number(s.viewport?.height ?? (hasMobileHint ? (matchedPx && Number(matchedPx[1]) <= 375 ? 812 : 844) : defaultMobile ? 844 : 800))));
+  const isMob = Boolean(s.viewport?.isMobile ?? s.viewport?.mobile ?? (defaultMobile || hasMobileHint || w <= 640));
   const viewportLabel = `${w}×${h}${isMob ? ' Mobile' : ' Desktop'}`;
   await page.setViewportSize({ width: w, height: h });
 
@@ -781,6 +819,10 @@ async function runBrowserScenario(
 
   let beforeShot: string | null = null, afterShot: string | null = null;
   try {
+    if (typeof s.path === 'string' && s.path.trim() && s.steps[0]?.action !== 'goto') {
+      await page.goto(resolveStagingUrl(interp(s.path, vars), baseUrl), { waitUntil: 'load', timeout: 12_000 });
+      beforeShot = await snap(`scenario-${sanitize(`${s.id}-before`)}.png`);
+    }
     for (let i = 0; i < s.steps.length; i++) {
       const step = s.steps[i]!, rawStep = step as unknown as Record<string, unknown>, t0 = performance.now();
       let summary = `步骤 #${i + 1}`;
@@ -923,9 +965,11 @@ export async function runAcceptanceScenarios(
   const defaultMobile = isMobileLikeTerminal(formFactor);
   const results: ScenarioExecutionResult[] = [];
 
+  const sharedApiVars: Record<string, string> = {};
+  const sharedApiStepResponses: Record<string, unknown> = {};
   for (const s of suite.scenarios.filter((x) => x.kind === 'api')) {
     try {
-      results.push(await runApiScenario(s, baseUrl));
+      results.push(await runApiScenario(s, baseUrl, sharedApiVars, sharedApiStepResponses));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       results.push({ id: s.id, title: s.title, kind: 'api', passed: false, durationMs: 0, steps: [{ index: 1, action: 'api_assert', summary: '执行 API 验收剧本异常', passed: false, durationMs: 0, error: msg }], screenshots: [] });

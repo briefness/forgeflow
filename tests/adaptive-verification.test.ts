@@ -364,4 +364,77 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
     expect(detail.gates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.stageId === 'S5_STAGE_VERIFY')).toBe(true);
     db.close();
   });
+
+  it('does not falsely activate domain-financial-ledger for brand websites disclaiming trading/payment with read-only price_usd_cents', () => {
+    const brandWs = makeTemp('ff-crypto-brand-');
+    write(brandWs, '.pipeline/01-prd.md', [
+      '# 虚拟币官网 PRD',
+      '首期不建设交易所、撮合、钱包托管、代币销售、支付结算或真实行情链路。',
+      '页面中出现的价格仅为示例数据，不提供入金、交易、托管或保本收益服务。',
+    ].join('\n'));
+    write(brandWs, '.pipeline/02-spec.md', '本站是品牌官网与生态体验申请演示，不提供真实交易、撮合、入金、支付、托管。');
+    write(brandWs, 'migrations/001_market.sql', `
+      CREATE TABLE market_assets (
+        id TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        price_usd_cents INTEGER NOT NULL CHECK (price_usd_cents >= 0),
+        market_cap_usd_cents INTEGER NOT NULL CHECK (market_cap_usd_cents >= 0)
+      );
+    `);
+    write(brandWs, 'src/server.mjs', 'const route = "/api/experience-requests"; // POST');
+
+    const brandPlan = resolveVerificationPlan(brandWs, {
+      targetType: 'web',
+      requirement: '主要是官网的风格，炫酷的动画效果，大背景可以适当使用3d效果',
+    });
+    expect(brandPlan.activePackIds).not.toContain('domain-financial-ledger');
+
+    // Genuine ledger/payment service MUST still activate domain-financial-ledger
+    const realFinWs = makeTemp('ff-crypto-real-');
+    write(realFinWs, 'migrations/001_ledger.sql', 'CREATE TABLE wallets (id TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL CHECK (balance_cents >= 0));');
+    write(realFinWs, 'src/server.mjs', 'const route = "/api/v1/transfers"; // POST');
+    const realPlan = resolveVerificationPlan(realFinWs, {
+      targetType: 'api',
+      requirement: '钱包余额与支付结算清结算服务',
+    });
+    expect(realPlan.activePackIds).toContain('domain-financial-ledger');
+  });
+
+  it('ignores build/runtime artifacts in blast radius and avoids false RBAC-IDOR activation from CORS/redaction headers', async () => {
+    const { measureDiffBlastRadius } = await import('../src/core/anti-loop.js');
+    const artifactDiff = [
+      'diff --git a/dist/bundle.js b/dist/bundle.js\n@@ -1 +1 @@\n-old\n+new',
+      'diff --git a/coverage/lcov.info b/coverage/lcov.info\n@@ -1 +1 @@\n-a\n+b',
+      'diff --git a/data/app.sqlite-wal b/data/app.sqlite-wal\n@@ -1 +1 @@\n-x\n+y',
+      'diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n@@ -1 +1 @@\n-1\n+2',
+      'diff --git a/src/real-fix.mjs b/src/real-fix.mjs\n@@ -1 +1 @@\n-bug\n+fix',
+    ].join('\n');
+    const blast = measureDiffBlastRadius(artifactDiff);
+    expect(blast.filesChanged).toBe(1);
+    expect(blast.linesChanged).toBe(2);
+
+    const publicWs = makeTemp('ff-no-rbac-');
+    write(publicWs, '.pipeline/01-prd.md', '免登录展示官网，首期不做多租户与角色权限管理。');
+    write(publicWs, 'src/http-utils.mjs', `
+      const REDACT_KEYS = ['authorization', 'cookie'];
+      const cors = { 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
+      // POST /api/experience-requests
+    `);
+    const publicPlan = resolveVerificationPlan(publicWs, {
+      targetType: 'web',
+      terminalFormFactor: 'web',
+      requirement: '公开品牌官网与体验申请演示',
+    });
+    expect(publicPlan.activePackIds).not.toContain('domain-rbac-idor');
+
+    const authWs = makeTemp('ff-real-rbac-');
+    write(authWs, 'src/server.mjs', `
+      app.get('/api/v1/profile', (req) => { const auth = req.headers.authorization; return auth; });
+    `);
+    const authPlan = resolveVerificationPlan(authWs, {
+      targetType: 'api',
+      requirement: '用户资料接口',
+    });
+    expect(authPlan.activePackIds).toContain('domain-rbac-idor');
+  });
 });
