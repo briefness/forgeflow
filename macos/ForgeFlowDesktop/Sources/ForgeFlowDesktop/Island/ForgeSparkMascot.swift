@@ -234,7 +234,7 @@ struct ForgeSparkMascot: View {
         blink = false
         celebrateBurst = false
 
-        guard shouldAnimate else { return }
+        guard shouldAnimate, mood != .sleeping, mood != .paused else { return }
 
         withAnimation(.easeInOut(duration: mood == .forging ? 0.55 : 1.35).repeatForever(autoreverses: true)) {
             pulse = true

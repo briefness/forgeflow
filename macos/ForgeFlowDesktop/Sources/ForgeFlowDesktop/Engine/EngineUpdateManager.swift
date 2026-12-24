@@ -226,23 +226,36 @@ final class EngineUpdateManager: ObservableObject {
     }
 
     private func downloadVerifyAndStage(manifest: UpdateManifestDTO, downloadURL: URL) async throws {
+        // Prepare staging paths up front so the download streams directly to disk (<=64KB RAM)
+        let fm = FileManager.default
+        let safeVer = Self.sanitizeVersion(manifest.version)
+        guard !safeVer.isEmpty else {
+            throw NSError(domain: "ForgeFlowUpdate", code: 11, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("版本号格式非法", "Invalid version format")])
+        }
+        let releasesDir = Self.updatesDir(in: dataDir).appendingPathComponent("releases", isDirectory: true)
+        try fm.createDirectory(at: releasesDir, withIntermediateDirectories: true)
+
+        let tmpTar = releasesDir.appendingPathComponent(".\(safeVer)-\(UUID().uuidString).tar.gz")
+        let stagingDir = releasesDir.appendingPathComponent(".\(safeVer).staging", isDirectory: true)
+        let finalDir = releasesDir.appendingPathComponent(safeVer, isDirectory: true)
+        defer {
+            try? fm.removeItem(at: tmpTar)
+            if fm.fileExists(atPath: stagingDir.path) { try? fm.removeItem(at: stagingDir) }
+        }
+
         var req = URLRequest(url: downloadURL)
         req.timeoutInterval = 60
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            throw NSError(domain: "ForgeFlowUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("下载引擎更新包失败 (HTTP \(code))", "Engine update download failed (HTTP \(code))")])
-        }
-        guard data.count > 0 && data.count <= maxTarballBytes else {
-            throw NSError(domain: "ForgeFlowUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("更新包体积超出安全上限 (50MB)", "Update package exceeds 50MB limit")])
-        }
-        guard Int64(data.count) == manifest.sizeBytes else {
+        let (actualSize, digest) = try await Self.streamDownloadAndHash(
+            request: req,
+            destination: tmpTar,
+            maxBytes: Int64(maxTarballBytes)
+        )
+        guard actualSize == manifest.sizeBytes else {
             throw NSError(domain: "ForgeFlowUpdate", code: 6, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("更新包大小与签名清单不匹配", "Update package size mismatch")])
         }
 
         // 1. Verify SHA-256 digest
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard digest == manifest.sha256.lowercased() else {
             throw NSError(domain: "ForgeFlowUpdate", code: 7, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("更新包 SHA-256 校验失败，已拒绝安装", "SHA-256 checksum mismatch — rejected")])
         }
@@ -260,24 +273,7 @@ final class EngineUpdateManager: ObservableObject {
             throw NSError(domain: "ForgeFlowUpdate", code: 10, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("Ed25519 签名校验失败，已拦截可疑更新包", "Invalid Ed25519 signature — blocked")])
         }
 
-        // 3. Stage tarball and audit every tar entry against path traversal before extracting
-        let fm = FileManager.default
-        let safeVer = Self.sanitizeVersion(manifest.version)
-        guard !safeVer.isEmpty else {
-            throw NSError(domain: "ForgeFlowUpdate", code: 11, userInfo: [NSLocalizedDescriptionKey: DesktopL10n.t("版本号格式非法", "Invalid version format")])
-        }
-        let releasesDir = Self.updatesDir(in: dataDir).appendingPathComponent("releases", isDirectory: true)
-        try fm.createDirectory(at: releasesDir, withIntermediateDirectories: true)
-
-        let tmpTar = releasesDir.appendingPathComponent(".\(safeVer)-\(UUID().uuidString).tar.gz")
-        let stagingDir = releasesDir.appendingPathComponent(".\(safeVer).staging", isDirectory: true)
-        let finalDir = releasesDir.appendingPathComponent(safeVer, isDirectory: true)
-        defer {
-            try? fm.removeItem(at: tmpTar)
-            if fm.fileExists(atPath: stagingDir.path) { try? fm.removeItem(at: stagingDir) }
-        }
-
-        try data.write(to: tmpTar, options: .atomic)
+        // 3. Audit every tar entry against path traversal before extracting
         try Self.auditTarEntries(tarballURL: tmpTar)
 
         if fm.fileExists(atPath: stagingDir.path) { try fm.removeItem(at: stagingDir) }
@@ -304,6 +300,61 @@ final class EngineUpdateManager: ObservableObject {
         if fm.fileExists(atPath: finalDir.path) { try fm.removeItem(at: finalDir) }
         try fm.moveItem(at: stagingDir, to: finalDir)
         Self.pruneOldReleases(in: releasesDir, keepingNewest: 2, activeVersion: activeEngineVersion, newVersion: safeVer)
+    }
+
+    /// Streams response directly to disk in 64KB chunks while computing SHA-256 incrementally,
+    /// aborting immediately if Content-Length or actual bytes exceed `maxBytes`.
+    nonisolated private static func streamDownloadAndHash(
+        request: URLRequest,
+        destination: URL,
+        maxBytes: Int64
+    ) async throws -> (sizeBytes: Int64, sha256Hex: String) {
+        let (bytes, resp) = try await URLSession.shared.bytes(for: request)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "ForgeFlowUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: "Engine update download failed (HTTP \(code))"])
+        }
+        if http.expectedContentLength > 0 && http.expectedContentLength > maxBytes {
+            throw NSError(domain: "ForgeFlowUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update package exceeds 50MB limit"])
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) { try? fm.removeItem(at: destination) }
+        fm.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        var didFinish = false
+        defer {
+            try? handle.close()
+            if !didFinish { try? fm.removeItem(at: destination) }
+        }
+
+        var hasher = SHA256()
+        var chunk = Data()
+        chunk.reserveCapacity(64 * 1024)
+        var totalBytes: Int64 = 0
+
+        for try await byte in bytes {
+            chunk.append(byte)
+            totalBytes += 1
+            if totalBytes > maxBytes {
+                throw NSError(domain: "ForgeFlowUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update package exceeds 50MB limit"])
+            }
+            if chunk.count >= 64 * 1024 {
+                hasher.update(data: chunk)
+                try handle.write(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            hasher.update(data: chunk)
+            try handle.write(contentsOf: chunk)
+        }
+        guard totalBytes > 0 else {
+            throw NSError(domain: "ForgeFlowUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "Update package is empty"])
+        }
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        didFinish = true
+        return (totalBytes, hex)
     }
 
     // MARK: - Static Persistence & Verification Helpers

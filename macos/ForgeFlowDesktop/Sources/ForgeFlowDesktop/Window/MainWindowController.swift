@@ -4,14 +4,17 @@ import WebKit
 
 @MainActor
 final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    private let dataDir: URL
     private let window: NSWindow
     private let webView: WKWebView
     private var hasLoadedAuth = false
+    private var trustedOrigin: (host: String, port: Int)?
     private var pendingNavigate: (projectId: String?, runId: String?, tab: String?)?
     var onShowIsland: (() -> Void)?
     var onSelectContext: ((String?, String?) -> Void)?
 
-    override init() {
+    init(dataDir: URL) {
+        self.dataDir = dataDir
         let config = WKWebViewConfiguration()
         let contentController = WKUserContentController()
         let initialLocale = DesktopL10n.shared.locale.rawValue
@@ -22,7 +25,13 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         )
         contentController.addUserScript(desktopMarkerScript)
         config.userContentController = contentController
+        #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        #else
+        if ProcessInfo.processInfo.environment["FORGEFLOW_DEBUG_WEBVIEW"] == "1" {
+            config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
+        #endif
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         self.window = NSWindow(
@@ -54,6 +63,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
     func loadEngine(baseURL: URL, token: String) {
         guard !hasLoadedAuth else { return }
         hasLoadedAuth = true
+        trustedOrigin = (host: (baseURL.host ?? "127.0.0.1").lowercased(), port: baseURL.port ?? 80)
         var comps = URLComponents(url: baseURL.appendingPathComponent("desktop-auth"), resolvingAgainstBaseURL: false)!
         comps.queryItems = [URLQueryItem(name: "token", value: token), URLQueryItem(name: "next", value: "/")]
         if let authURL = comps.url {
@@ -108,8 +118,30 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         flushPendingNavigation()
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard navigationAction.targetFrame?.isMainFrame == true,
+              let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            decisionHandler(.allow)
+            return
+        }
+        if let origin = trustedOrigin {
+            let host = (url.host ?? "").lowercased()
+            let port = url.port ?? (scheme == "https" ? 443 : 80)
+            if scheme == "http" && host == origin.host && port == origin.port {
+                decisionHandler(.allow)
+                return
+            }
+        }
+        NSWorkspace.shared.open(url)
+        decisionHandler(.cancel)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
             NSWorkspace.shared.open(url)
         }
         return nil
@@ -117,6 +149,12 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "forgeflow",
+              message.frameInfo.isMainFrame,
+              let origin = trustedOrigin,
+              message.frameInfo.securityOrigin.protocol.lowercased() == "http",
+              message.frameInfo.securityOrigin.host.lowercased() == origin.host,
+              message.frameInfo.securityOrigin.port == origin.port,
+              message.frameInfo.request.url?.path.hasPrefix("/preview/") != true,
               let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
         switch type {
@@ -127,15 +165,19 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         case "open_external":
             if let raw = body["url"] as? String,
                let url = URL(string: raw),
-               (url.scheme == "http" || url.scheme == "https") {
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
         case "reveal_finder":
-            if let path = body["path"] as? String {
-                let url = URL(fileURLWithPath: path)
-                if FileManager.default.fileExists(atPath: url.path) {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                }
+            if let rawPath = body["path"] as? String, !rawPath.isEmpty {
+                let targetURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
+                let baseURL = dataDir.resolvingSymlinksInPath().standardizedFileURL
+                let targetPath = targetURL.path
+                let basePath = baseURL.path
+                guard (targetPath == basePath || targetPath.hasPrefix(basePath + "/")),
+                      FileManager.default.fileExists(atPath: targetPath) else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([targetURL])
             }
         case "show_island":
             onShowIsland?()

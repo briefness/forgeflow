@@ -217,7 +217,11 @@ struct NotchIslandView: View {
         HStack(spacing: 0) {
             // Left wing: animated mascot + stage badge
             HStack(spacing: 6) {
-                ForgeSparkMascot(mood: mood, size: 17, isActive: mode == .compact)
+                ForgeSparkMascot(
+                    mood: mood,
+                    size: 17,
+                    isActive: mode == .compact && (item?.isRunning == true || item?.isWaitingGate == true)
+                )
                 if let item {
                     Text(
                         item.isWaitingGate

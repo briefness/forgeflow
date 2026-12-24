@@ -43,7 +43,7 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         islandController = NotchPanelController(store: store, updater: updater)
-        mainWindow = MainWindowController()
+        mainWindow = MainWindowController(dataDir: sidecar.dataDir)
         mainWindow.onShowIsland = { [weak self] in self?.islandController.expand() }
         mainWindow.onSelectContext = { [weak self] pid, rid in
             self?.store.focusFromMainWindow(projectId: pid, runId: rid)

@@ -1,6 +1,146 @@
 import AppKit
 import Foundation
 
+/// Chunked background SSE parser backed by a serial DispatchQueue so high-frequency
+/// agent log streaming never hops onto @MainActor per byte.
+private final class BackgroundSSEClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "dev.forgeflow.sse", qos: .utility)
+    private let opQueue: OperationQueue
+    private let maxLineBytes = 512 * 1024
+
+    private var lineBuffer = Data()
+    private var currentEvent = ""
+    private var dataLines: [String] = []
+    private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var onConnected: (@Sendable () -> Void)?
+    private var onPipelineEvent: (@Sendable (String) -> Void)?
+    private var finished = false
+
+    override init() {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.underlyingQueue = self.queue
+        self.opQueue = q
+        super.init()
+        self.lineBuffer.reserveCapacity(2048)
+    }
+
+    func connect(
+        request: URLRequest,
+        onConnected: @escaping @Sendable () -> Void,
+        onPipelineEvent: @escaping @Sendable (String) -> Void
+    ) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    self.continuation = cont
+                    self.onConnected = onConnected
+                    self.onPipelineEvent = onPipelineEvent
+                    self.finished = false
+                    self.lineBuffer.removeAll(keepingCapacity: true)
+                    self.currentEvent = ""
+                    self.dataLines.removeAll(keepingCapacity: true)
+
+                    let cfg = URLSessionConfiguration.ephemeral
+                    cfg.timeoutIntervalForRequest = 3600
+                    cfg.timeoutIntervalForResource = 0
+                    let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: self.opQueue)
+                    self.session = sess
+                    let task = sess.dataTask(with: request)
+                    self.dataTask = task
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    func cancel() {
+        queue.async {
+            self.finish(error: CancellationError())
+        }
+    }
+
+    private func finish(error: Error?) {
+        guard !finished else { return }
+        finished = true
+        dataTask?.cancel()
+        dataTask = nil
+        session?.invalidateAndCancel()
+        session = nil
+        let cont = continuation
+        continuation = nil
+        onConnected = nil
+        onPipelineEvent = nil
+        if let error {
+            cont?.resume(throwing: error)
+        } else {
+            cont?.resume()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+            onConnected?()
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+            finish(error: URLError(.badServerResponse))
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var remaining = data
+        while let nlIndex = remaining.firstIndex(of: 0x0A) {
+            let chunk = remaining[remaining.startIndex..<nlIndex]
+            if lineBuffer.count < maxLineBytes {
+                let allowed = max(0, maxLineBytes - lineBuffer.count)
+                lineBuffer.append(chunk.prefix(allowed))
+            }
+            if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+            let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+            lineBuffer.removeAll(keepingCapacity: true)
+            processLine(line)
+
+            let nextStart = remaining.index(after: nlIndex)
+            remaining = remaining[nextStart...]
+        }
+        if !remaining.isEmpty && lineBuffer.count < maxLineBytes {
+            let allowed = max(0, maxLineBytes - lineBuffer.count)
+            lineBuffer.append(remaining.prefix(allowed))
+        }
+    }
+
+    private func processLine(_ line: String) {
+        if line.isEmpty {
+            if currentEvent == "pipeline" && !dataLines.isEmpty {
+                let payload = dataLines.joined(separator: "\n")
+                onPipelineEvent?(payload)
+            }
+            currentEvent = ""
+            dataLines.removeAll(keepingCapacity: true)
+        } else if line.hasPrefix(":") {
+            return
+        } else if line.hasPrefix("event:") {
+            currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("data:") {
+            dataLines.append(line.dropFirst(5).trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(error: error)
+    }
+}
+
 @MainActor
 final class ForgeFlowStore: ObservableObject {
     @Published private(set) var projects: [ProjectDTO] = []
@@ -23,6 +163,7 @@ final class ForgeFlowStore: ObservableObject {
     private var baseURL: URL?
     private var desktopToken: String = ""
     private var sseTask: Task<Void, Never>?
+    private var activeSSEClient: BackgroundSSEClient?
     private var refreshDebounceTasks: [String: Task<Void, Never>] = [:]
     private var pendingLogs: [String: [LiveLogItem]] = [:]
     private var logFlushTask: Task<Void, Never>?
@@ -110,6 +251,8 @@ final class ForgeFlowStore: ObservableObject {
     func shutdown() {
         sseTask?.cancel()
         sseTask = nil
+        activeSSEClient?.cancel()
+        activeSSEClient = nil
         logFlushTask?.cancel()
         logFlushTask = nil
         refreshDebounceTasks.values.forEach { $0.cancel() }
@@ -411,50 +554,36 @@ final class ForgeFlowStore: ObservableObject {
             req.setValue(desktopToken, forHTTPHeaderField: "X-Desktop-Token")
             req.timeoutInterval = 3600
 
+            let client = BackgroundSSEClient()
+            activeSSEClient = client
             do {
-                let (bytes, response) = try await URLSession.shared.bytes(for: req)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    throw URLError(.badServerResponse)
-                }
-                isConnected = true
-                retryDelaySec = 1.0
-                Task { await self.refreshProjects() }
-
-                var currentEvent = ""
-                var dataLines: [String] = []
-                var lineBuffer = Data()
-                lineBuffer.reserveCapacity(1024)
-                for try await byte in bytes {
-                    if Task.isCancelled { break }
-                    if byte == 0x0A { // '\n' — preserves empty SSE event boundary lines
-                        if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
-                        let line = String(data: lineBuffer, encoding: .utf8) ?? ""
-                        lineBuffer.removeAll(keepingCapacity: true)
-                        if line.isEmpty {
-                            if currentEvent == "pipeline" && !dataLines.isEmpty {
-                                handleStreamPayload(dataLines.joined(separator: "\n"))
-                            }
-                            currentEvent = ""
-                            dataLines.removeAll(keepingCapacity: true)
-                        } else if line.hasPrefix(":") {
-                            continue
-                        } else if line.hasPrefix("event:") {
-                            currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                        } else if line.hasPrefix("data:") {
-                            dataLines.append(line.dropFirst(5).trimmingCharacters(in: .whitespaces))
+                try await client.connect(
+                    request: req,
+                    onConnected: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.isConnected = true
+                            await self.refreshProjects()
                         }
-                    } else if lineBuffer.count < 512 * 1024 {
-                        lineBuffer.append(byte)
+                    },
+                    onPipelineEvent: { [weak self] payload in
+                        Task { @MainActor [weak self] in
+                            self?.handleStreamPayload(payload)
+                        }
                     }
-                }
+                )
+                retryDelaySec = 1.0
             } catch {
                 if Task.isCancelled { break }
                 isConnected = false
             }
+            if activeSSEClient === client { activeSSEClient = nil }
 
             try? await Task.sleep(nanoseconds: UInt64(retryDelaySec * 1_000_000_000))
             retryDelaySec = min(8.0, retryDelaySec * 2.0)
         }
+        activeSSEClient?.cancel()
+        activeSSEClient = nil
         isConnected = false
     }
 
