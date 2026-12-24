@@ -116,8 +116,45 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') { commandPaletteOpen.value = mobileSidebarOpen.value = designExportMenuOpen.value = artifactExportMenuOpen.value = moreTabsMenuOpen.value = infoDrawerOpen.value = false; }
 }
 
-onMounted(() => { window.addEventListener('click', handleGlobalClick); window.addEventListener('keydown', handleGlobalKeydown); });
-onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); window.removeEventListener('keydown', handleGlobalKeydown); });
+function handleMacHeaderDrag(e: MouseEvent) {
+  if (e.button !== 0 || typeof document === 'undefined' || document.documentElement.dataset.ffDesktop !== 'macos') return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('button, input, a, select, textarea, [role="button"], [role="menu"]')) return;
+  const bridge = (window as unknown as { webkit?: { messageHandlers?: { forgeflow?: { postMessage: (msg: unknown) => void } } } }).webkit?.messageHandlers?.forgeflow;
+  bridge?.postMessage({ type: 'window_drag' });
+}
+
+type DesktopNavigatePayload = { projectId?: string; runId?: string; tab?: ActiveTab };
+function handleDesktopNavigate(payload: DesktopNavigatePayload) {
+  if (payload.projectId) {
+    const target = ws.projects.value.find((p) => p.id === payload.projectId);
+    if (target) selectProject(target);
+    else ws.selectedProjectId.value = payload.projectId;
+  }
+  if (payload.runId) ws.selectedRunId.value = payload.runId;
+  if (payload.tab && VALID_TABS.has(payload.tab)) activeTab.value = payload.tab;
+}
+
+watch(
+  [() => ws.selectedProjectId.value, () => ws.selectedRunId.value],
+  ([projectId, runId]) => {
+    if (typeof document === 'undefined' || document.documentElement.dataset.ffDesktop !== 'macos') return;
+    const bridge = (window as unknown as { webkit?: { messageHandlers?: { forgeflow?: { postMessage: (msg: unknown) => void } } } }).webkit?.messageHandlers?.forgeflow;
+    bridge?.postMessage({ type: 'select_context', projectId: projectId ?? null, runId: runId ?? null });
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  window.addEventListener('click', handleGlobalClick);
+  window.addEventListener('keydown', handleGlobalKeydown);
+  (window as unknown as { __ffDesktopNavigate?: typeof handleDesktopNavigate }).__ffDesktopNavigate = handleDesktopNavigate;
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('click', handleGlobalClick);
+  window.removeEventListener('keydown', handleGlobalKeydown);
+  delete (window as unknown as { __ffDesktopNavigate?: typeof handleDesktopNavigate }).__ffDesktopNavigate;
+});
 </script>
 
 <template>
@@ -177,7 +214,7 @@ onBeforeUnmount(() => { window.removeEventListener('click', handleGlobalClick); 
       </template>
 
       <template v-else>
-        <header class="shrink-0 h-12 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
+        <header class="shrink-0 h-12 px-2.5 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2 ff-macos-drag-strip" @mousedown="handleMacHeaderDrag">
           <div class="flex items-center gap-2 min-w-0 flex-1">
             <button type="button" :aria-label="t('打开项目侧栏', 'Open sidebar')" class="lg:hidden ff-hit-40 ff-btn-ghost h-8 w-8 rounded-lg grid place-items-center shrink-0" @click="mobileSidebarOpen = true">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" /></svg>

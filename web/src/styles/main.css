@@ -173,3 +173,7 @@ select option, select optgroup { background-color: var(--bg-surface); color: var
     animation: none !important; transition-duration: 0ms !important; transform: none !important;
   }
 }
+
+/* macOS native desktop wrapper (WKWebView) immersion helpers — zero impact in browsers */
+[data-ff-desktop="macos"] .ff-macos-sidebar-top { padding-top: 2.35rem; }
+[data-ff-desktop="macos"] .ff-macos-drag-strip { cursor: default; -webkit-user-select: none; user-select: none; }

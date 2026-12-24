@@ -558,6 +558,7 @@ export class PipelineOrchestrator extends EventEmitter {
       await ensureGitRepoAsync(project.workspacePath);
       this.db.updateRun(runId, { currentStage: stageMeta.id, status: 'running' });
       this.db.updateProject(project.id, { status: 'running' });
+      this.emitStream('run_updated', project.id, runId, { status: 'running', currentStage: stageMeta.id });
       const stageStartMs = Date.now(), stageStartIso = new Date(stageStartMs).toISOString();
       this.upsertStage(run, { stageId: stageMeta.id, status: 'running', summary: `正在执行 ${stageMeta.label}...`, commitSha: null, artifactFiles: [], startedAt: stageStartIso, finishedAt: null });
       this.recordAudit(run, 'stage_started', stageMeta.id, 'orchestrator', `进入阶段 ${stageMeta.order}/6：${stageMeta.label}`, { runnerId: project.runnerId, sandboxMode: project.sandboxMode, iterationNo: run.iterationNo });

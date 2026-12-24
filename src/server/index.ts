@@ -49,13 +49,41 @@ export function createForgeFlowServer(options?: {
   enforceTeamAuth?: boolean;
   maxConcurrency?: number;
   maxBodyBytes?: number;
+  desktopToken?: string | null;
 }): ServerApp {
   const rootDir = resolveRepoRootDir();
-  const dbPath = options?.dbPath ?? path.join(rootDir, 'data/forgeflow.sqlite');
-  const workspacesRoot = options?.workspacesRoot ?? path.join(rootDir, 'data/workspaces');
+  const dataDir = process.env.FORGEFLOW_DATA_DIR?.trim() ? path.resolve(process.env.FORGEFLOW_DATA_DIR.trim()) : null;
+  const dbPath = options?.dbPath ?? (dataDir ? path.join(dataDir, 'forgeflow.sqlite') : path.join(rootDir, 'data/forgeflow.sqlite'));
+  const workspacesRoot = options?.workspacesRoot ?? (dataDir ? path.join(dataDir, 'workspaces') : path.join(rootDir, 'data/workspaces'));
   const staticDir = options?.staticDir ?? path.join(rootDir, 'dist/web');
   const enforceTeamAuth = options?.enforceTeamAuth ?? process.env.FORGEFLOW_AUTH_MODE === 'team';
   const maxBodyBytes = options?.maxBodyBytes ?? MAX_JSON_BODY_BYTES;
+  const desktopToken = (options?.desktopToken !== undefined ? options.desktopToken : process.env.FORGEFLOW_DESKTOP_TOKEN)?.trim() || null;
+
+  const DESKTOP_COOKIE_NAME = 'ff_desktop_token';
+  const safeTokenEquals = (provided: string | null | undefined, expected: string): boolean => {
+    if (!provided) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
+  const readCookieValue = (cookieHeader: string | undefined, name: string): string | null => {
+    if (!cookieHeader) return null;
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      if (part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+    return null;
+  };
+  const isDesktopTokenAuthorized = (req: http.IncomingMessage): boolean => {
+    if (!desktopToken) return true;
+    const hdr = req.headers['x-desktop-token'];
+    const headerVal = Array.isArray(hdr) ? hdr[0] : hdr;
+    if (safeTokenEquals(headerVal?.trim(), desktopToken)) return true;
+    const cookieVal = readCookieValue(req.headers.cookie, DESKTOP_COOKIE_NAME);
+    return safeTokenEquals(cookieVal, desktopToken);
+  };
 
   const db = new ForgeFlowDB(dbPath);
   const auth = new TeamAuthService(db, enforceTeamAuth);
@@ -164,6 +192,9 @@ export function createForgeFlowServer(options?: {
   };
 
   app.use('/api/*', async (c, next) => {
+    if (desktopToken && c.req.path !== '/api/health' && !isDesktopTokenAuthorized(c.env.incoming)) {
+      return json(c, { error: '桌面端本地会话凭证无效' }, 401);
+    }
     const blocked = checkPreviewIsolationAndCsrf(c.env.incoming, c.req.method, c.req.path);
     if (blocked) return json(c, { error: blocked }, 403);
     if (c.req.path !== '/api/health' && c.req.path !== '/api/events') {
@@ -272,8 +303,28 @@ export function createForgeFlowServer(options?: {
     const url = new URL(rawUrl, 'http://127.0.0.1');
     const method = req.method ?? 'GET', pathname = url.pathname;
     try {
+      if (desktopToken && method === 'GET' && pathname === '/desktop-auth') {
+        const provided = url.searchParams.get('token');
+        if (!safeTokenEquals(provided, desktopToken)) {
+          return sendJson(res, 403, { error: 'Invalid desktop auth token' });
+        }
+        const nextParam = url.searchParams.get('next') ?? '/';
+        const safeNext = nextParam.startsWith('/') && !nextParam.startsWith('//') ? nextParam : '/';
+        res.writeHead(302, {
+          ...SECURITY_HEADERS,
+          'cache-control': 'no-store',
+          'set-cookie': `${DESKTOP_COOKIE_NAME}=${encodeURIComponent(desktopToken)}; HttpOnly; SameSite=Strict; Path=/`,
+          location: safeNext,
+        });
+        res.end();
+        return;
+      }
+
       const previewMatch = pathname.match(/^\/preview\/([^/]+)(\/.*)?$/);
       if (previewMatch) {
+        if (desktopToken && method !== 'OPTIONS' && !isDesktopTokenAuthorized(req)) {
+          return sendJson(res, 401, { error: '桌面端本地会话凭证无效' });
+        }
         const runId = decodeURIComponent(previewMatch[1]!);
         const actor = auth.isTeamAuthActive() && method !== 'OPTIONS' ? auth.authenticate(req) : null;
         if (auth.isTeamAuthActive() && method !== 'OPTIONS' && !actor && !previewManager.hasValidPreviewAccessKey(runId, req)) {
@@ -301,6 +352,9 @@ export function createForgeFlowServer(options?: {
       }
 
       if (method === 'GET' && (pathname === '/api/events' || /^\/api\/runs\/[^/]+\/(?:download|export-terminal)$/.test(pathname))) {
+        if (desktopToken && !isDesktopTokenAuthorized(req)) {
+          return sendJson(res, 401, { error: '桌面端本地会话凭证无效' });
+        }
         const blocked = checkPreviewIsolationAndCsrf(req, method, pathname);
         if (blocked) return sendJson(res, 403, { error: blocked });
         const actor = auth.authenticate(req);
@@ -360,9 +414,16 @@ export function createForgeFlowServer(options?: {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const port = Number(process.env.PORT ?? 4318);
+  const rawPort = process.env.PORT?.trim();
+  const port = rawPort !== undefined && rawPort !== '' ? Number(rawPort) : 4318;
+  const host = process.env.FORGEFLOW_HOST?.trim() || '0.0.0.0';
   const app = createForgeFlowServer();
-  app.server.listen(port, '0.0.0.0', () => console.log(`[forgeflow] Cloud & Team Server listening on http://0.0.0.0:${port}`));
+  app.server.listen(Number.isFinite(port) ? port : 4318, host, () => {
+    const addr = app.server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    console.log(`[forgeflow] Cloud & Team Server listening on http://${host}:${actualPort}`);
+    console.log(`[forgeflow] READY ${JSON.stringify({ host, port: actualPort })}`);
+  });
   let shuttingDown = false;
   for (const sig of ['SIGTERM', 'SIGINT'] as const) {
     process.on(sig, () => {

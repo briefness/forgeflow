@@ -34,6 +34,14 @@ const emit = defineEmits<{
 
 const searchQuery = ref('');
 
+function handleMacWindowDrag(e: MouseEvent) {
+  if (e.button !== 0 || typeof document === 'undefined' || document.documentElement.dataset.ffDesktop !== 'macos') return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('button, input, a, select, textarea, [role="button"]')) return;
+  const bridge = (window as unknown as { webkit?: { messageHandlers?: { forgeflow?: { postMessage: (msg: unknown) => void } } } }).webkit?.messageHandlers?.forgeflow;
+  bridge?.postMessage({ type: 'window_drag' });
+}
+
 const filteredProjects = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   return q
@@ -51,7 +59,7 @@ const filteredProjects = computed(() => {
   </Transition>
 
   <aside class="fixed inset-y-0 left-0 z-50 lg:static w-[264px] max-w-[82vw] lg:w-[236px] 2xl:w-[252px] shrink-0 h-full bg-[var(--bg-surface)] ff-hairline-r flex flex-col transition-transform duration-200 ease-out" :class="mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'">
-    <div class="shrink-0 px-3 pt-3 pb-2.5 space-y-2 ff-hairline-b">
+    <div class="shrink-0 px-3 pt-3 pb-2.5 space-y-2 ff-hairline-b ff-macos-sidebar-top ff-macos-drag-strip" @mousedown="handleMacWindowDrag">
       <div class="flex items-center justify-between gap-2 px-0.5">
         <button type="button" class="flex items-center gap-2 min-w-0 text-left ff-press" @click="emit('goHome'); emit('update:mobileOpen', false)">
           <span class="h-6 w-6 rounded-md ff-btn-primary grid place-items-center shrink-0" aria-hidden="true">

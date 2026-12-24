@@ -24,7 +24,10 @@
     "start": "node dist/server/server/index.js",
     "start:dev": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "desktop:build:swift": "swift build --package-path macos/ForgeFlowDesktop",
+    "desktop:dev": "pnpm build:web && pnpm build:server && swift run --package-path macos/ForgeFlowDesktop",
+    "desktop:bundle": "bash scripts/build-macos-app.sh --bundle-node"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
