@@ -175,9 +175,9 @@ We welcome contributions! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and o
 
 ## License & Commercial Licensing
 
-ForgeFlow is dual-licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** and a separate **Commercial License** (Copyright © 2026 `briefness`):
+ForgeFlow is dual-licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (verbatim official text, see [NOTICE](./NOTICE)) and a separate **[Commercial License](./COMMERCIAL-LICENSE.md)** (Copyright © 2026 `briefness`):
 
-- **Personal Learning & Non-Commercial Use (Free)**: You may freely view, run, study, and modify ForgeFlow strictly for personal learning, research, and non-commercial purposes under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/).
-- **Secondary Development & Commercial Use (Prior Written Authorization Required)**: Secondary development and commercial use — including commercial SaaS, paid products, outsourcing/client delivery, or internal for-profit enterprise deployment, **whether distributed as open source or closed source** — are permitted **only after obtaining prior written Commercial License authorization** from the copyright holder:
+- **Personal Learning & Non-Commercial Use (Free)**: You may freely view, run, study, and modify ForgeFlow strictly for personal learning, research, and non-commercial purposes under [PolyForm Noncommercial 1.0.0](./LICENSE).
+- **Secondary Development & Commercial Use (Prior Written Authorization Required)**: Secondary development and commercial use — including commercial SaaS, paid products, outsourcing/client delivery, or internal for-profit enterprise deployment, **whether distributed as open source or closed source** — are permitted **only after obtaining prior written Commercial License authorization**. See **[COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md)** for full details:
   - GitHub: [@briefness](https://github.com/briefness)
   - Inquiries: Open a commercial licensing inquiry via [GitHub Issues](https://github.com/briefness/forgeflow/issues) or contact the author directly.

@@ -1,45 +1,131 @@
-ForgeFlow License Notice (Dual-Licensed: PolyForm Noncommercial 1.0.0 + Commercial License)
-Copyright (c) 2026 briefness (https://github.com/briefness/forgeflow)
+# PolyForm Noncommercial License 1.0.0
 
-========================================================================
-1. Default Free License — PolyForm Noncommercial License 1.0.0
-========================================================================
-Unless you hold a separate written Commercial License from the copyright
-holder (briefness), your use, reproduction, and modification of ForgeFlow
-are governed by the PolyForm Noncommercial License 1.0.0:
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
 
-  Official license text:
-  https://polyformproject.org/licenses/noncommercial/1.0.0/
+## Acceptance
 
-Key Summary (for convenience; official text above governs):
-- Personal Learning & Noncommercial Use: You may freely view, run, study,
-  and modify this software strictly for personal learning, research,
-  education, and other noncommercial purposes.
-- No Unlicensed Commercial Use: You may NOT use this software or any
-  derivative work for commercial purposes — including commercial SaaS,
-  paid products, outsourcing/client delivery, or internal for-profit
-  business operations — whether distributed as open source or closed source.
-- Notices: Retain this license notice and copyright attribution in all
-  copies and permitted distributions.
-- No Warranty: The software is provided "as is", without warranty of any kind.
+In order to get any license under these terms, you must agree
+to them as both strict obligations and conditions to all
+your licenses.
 
-========================================================================
-2. Secondary Development & Commercial Use (Written Authorization Required)
-========================================================================
-Secondary development and commercialization of ForgeFlow ARE permitted
-after obtaining a separate prior written Commercial License from the
-copyright holder:
+## Copyright License
 
-  Copyright Holder: briefness
-  GitHub: https://github.com/briefness
-  Repository: https://github.com/briefness/forgeflow
-  Inquiries: Open a licensing inquiry via GitHub Issues or contact the
-  author directly.
+The licensor grants you a copyright license for the
+software to do everything you might do with the software
+that would otherwise infringe the licensor's copyright
+in it for any permitted purpose.  However, you may
+only distribute the software according to [Distribution
+License](#distribution-license) and make changes or new works
+based on the software according to [Changes and New Works
+License](#changes-and-new-works-license).
 
-========================================================================
-中文说明（摘要，以官方 PolyForm Noncommercial 1.0.0 原文及书面授权为准）
-========================================================================
-本项目采用 PolyForm Noncommercial License 1.0.0 与商业授权双轨模式：
-- 允许个人学习、研究与非商业用途免费使用、阅读与修改；
-- 允许进行二次开发与商业化运营，但前提是必须事先获得版权方（briefness）
-  的书面商业授权（无论是否将修改后的代码开源，均适用此要求）。
+## Distribution License
+
+The licensor grants you an additional copyright license
+to distribute copies of the software.  Your license
+to distribute covers distributing the software with
+changes and new works permitted by [Changes and New Works
+License](#changes-and-new-works-license).
+
+## Notices
+
+You must ensure that anyone who gets a copy of any part of
+the software from you also gets a copy of these terms or the
+URL for them above, as well as copies of any plain-text lines
+beginning with `Required Notice:` that the licensor provided
+with the software.  For example:
+
+> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+
+## Changes and New Works License
+
+The licensor grants you an additional copyright license to
+make changes and new works based on the software for any
+permitted purpose.
+
+## Patent License
+
+The licensor grants you a patent license for the software that
+covers patent claims the licensor can license, or becomes able
+to license, that you would infringe by using the software.
+
+## Noncommercial Purposes
+
+Any noncommercial purpose is a permitted purpose.
+
+## Personal Uses
+
+Personal use for research, experiment, and testing for
+the benefit of public knowledge, personal study, private
+entertainment, hobby projects, amateur pursuits, or religious
+observance, without any anticipated commercial application,
+is use for a permitted purpose.
+
+## Noncommercial Organizations
+
+Use by any charitable organization, educational institution,
+public research organization, public safety or health
+organization, environmental protection organization,
+or government institution is use for a permitted purpose
+regardless of the source of funding or obligations resulting
+from the funding.
+
+## Fair Use
+
+You may have "fair use" rights for the software under the
+law. These terms do not limit them.
+
+## No Other Rights
+
+These terms do not allow you to sublicense or transfer any of
+your licenses to anyone else, or prevent the licensor from
+granting licenses to anyone else.  These terms do not imply
+any other licenses.
+
+## Patent Defense
+
+If you make any written claim that the software infringes or
+contributes to infringement of any patent, your patent license
+for the software granted under these terms ends immediately. If
+your company makes such a claim, your patent license ends
+immediately for work on behalf of your company.
+
+## Violations
+
+The first time you are notified in writing that you have
+violated any of these terms, or done anything with the software
+not covered by your licenses, your licenses can nonetheless
+continue if you come into full compliance with these terms,
+and take practical steps to correct past violations, within
+32 days of receiving notice.  Otherwise, all your licenses
+end immediately.
+
+## No Liability
+
+***As far as the law allows, the software comes as is, without
+any warranty or condition, and the licensor will not be liable
+to you for any damages arising out of these terms or the use
+or nature of the software, under any kind of legal claim.***
+
+## Definitions
+
+The **licensor** is the individual or entity offering these
+terms, and the **software** is the software the licensor makes
+available under these terms.
+
+**You** refers to the individual or entity agreeing to these
+terms.
+
+**Your company** is any legal entity, sole proprietorship,
+or other kind of organization that you work for, plus all
+organizations that have control over, are under the control of,
+or are under common control with that organization.  **Control**
+means ownership of substantially all the assets of an entity,
+or the power to direct its management and policies by vote,
+contract, or otherwise.  Control can be direct or indirect.
+
+**Your licenses** are all the licenses granted to you for the
+software under these terms.
+
+**Use** means anything you do with the software requiring one
+of your licenses.

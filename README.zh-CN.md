@@ -175,9 +175,9 @@ pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
 
 ## 许可协议与商业授权
 
-本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)** 与 **商业授权（Commercial License）** 双轨许可模式（Copyright © 2026 `briefness`）：
+本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（根目录为官方英文原文，请同时保留 [NOTICE](./NOTICE)）与 **[商业授权（Commercial License）](./COMMERCIAL-LICENSE.md)** 双轨许可模式（Copyright © 2026 `briefness`）：
 
-- **个人学习与非商业使用（免费）**：你可以依据 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/) 免费阅读、运行、学习与修改本项目代码，但**仅限个人学习、研究与非商业用途**。
-- **二次开发与商业化（须事先取得书面授权）**：本项目**允许二次开发与商业化**，但无论是否将修改后的代码开源，任何商业用途（包括但不限于商业 SaaS 运营、收费产品、外包/客户项目交付、盈利性企业内部业务部署及品牌定制），**都必须事先联系作者取得正式书面商业授权**：
+- **个人学习与非商业使用（免费）**：你可以依据 [PolyForm Noncommercial 1.0.0](./LICENSE) 免费阅读、运行、学习与修改本项目代码，但**仅限个人学习、研究与非商业用途**。
+- **二次开发与商业化（须事先取得书面授权）**：本项目**允许二次开发与商业化**，但无论是否将修改后的代码开源，任何商业用途（包括但不限于商业 SaaS 运营、收费产品、外包/客户项目交付、盈利性企业内部业务部署及品牌定制），**都必须事先联系作者取得正式书面商业授权**，详见 **[COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md)**：
   - GitHub 主页：[@briefness](https://github.com/briefness)
   - 授权咨询：可通过 [GitHub Issues](https://github.com/briefness/forgeflow/issues) 留言或直接联系作者。
