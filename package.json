@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
-    "@types/node": "^22.13.4",
+    "@types/node": "^26.6.12",
     "@types/pixelmatch": "^7.1.0",
     "@types/pngjs": "^6.0.5",
     "@vitejs/plugin-vue": "^5.2.1",
