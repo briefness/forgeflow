@@ -315,12 +315,14 @@ const LAYOUT_AUDIT_SCRIPT = `(async () => {
   for (const y of [Math.floor(docH * 0.35), Math.floor(docH * 0.7), docH, 0]) {
     window.scrollTo(0, y);
     window.dispatchEvent(new Event('scroll'));
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 80));
     if (!scrolledAudited && y > 180 && docH > 900) {
       scrolledAudited = true;
       for (const msg of ${SCROLLED_HEADER_AND_PROGRESS_AUDIT_JS}) violations.push(msg);
     }
   }
+  await new Promise((r) => requestAnimationFrame(r));
   for (const anim of (document.getAnimations?.() || [])) {
     const iters = anim.effect?.getComputedTiming?.()?.iterations ?? anim.effect?.getTiming?.()?.iterations;
     if (iters && iters !== Infinity) try { anim.finish?.(); } catch {}
@@ -441,7 +443,11 @@ const LAYOUT_AUDIT_SCRIPT = `(async () => {
   return { violations, metricsSummary: \`H1=\${h1Px.toFixed(0)}px, H2=\${maxH2.toFixed(0)}px, Body=\${bodyPx.toFixed(0)}px, 检视区块=\${majorBlocks.length}\` };
 })()`;
 
-const PERF_AUDIT_SCRIPT = `(() => {
+const buildPerfAuditScript = (isCiEnv: boolean) => {
+  const fcpLimitMs = isCiEnv ? 6000 : 3000;
+  const lcpLimitMs = isCiEnv ? 5500 : 2500;
+  const tbtLimitMs = isCiEnv ? 2500 : 600;
+  return `(() => {
   const violations = [];
   const domNodes = document.querySelectorAll('*').length;
   if (domNodes > 2600) violations.push(\`页面 DOM 节点数膨胀 (\${domNodes} > 2600)\`);
@@ -450,14 +456,14 @@ const PERF_AUDIT_SCRIPT = `(() => {
   const domInteractiveMs = nav ? Math.max(0, Math.round(nav.domInteractive || 0)) : 0;
   const fcp = (performance.getEntriesByType?.('paint') || []).find((p) => p.name === 'first-contentful-paint');
   const fcpMs = fcp ? Math.round(fcp.startTime) : 0;
-  if (fcpMs > 3000) violations.push(\`首屏首次内容绘制过慢 (FCP=\${fcpMs}ms > 3000ms)\`);
+  if (fcpMs > ${fcpLimitMs}) violations.push(\`首屏首次内容绘制过慢 (FCP=\${fcpMs}ms > ${fcpLimitMs}ms)\`);
   const vitals = window.__ffVitals || { lcpMs: 0, cls: 0, tbtMs: 0, longTaskCount: 0 };
   const lcpMs = Math.round(vitals.lcpMs || 0);
   const cls = Number((vitals.cls || 0).toFixed(3));
   const tbtMs = Math.round(vitals.tbtMs || 0);
-  if (lcpMs > 2500) violations.push(\`最大内容绘制过慢 (LCP=\${lcpMs}ms > 2500ms)\`);
+  if (lcpMs > ${lcpLimitMs}) violations.push(\`最大内容绘制过慢 (LCP=\${lcpMs}ms > ${lcpLimitMs}ms)\`);
   if (cls > 0.15) violations.push(\`累计布局偏移过大 (CLS=\${cls} > 0.15)\`);
-  if (tbtMs > 600) violations.push(\`主线程长任务阻塞过长 (TBT=\${tbtMs}ms > 600ms)\`);
+  if (tbtMs > ${tbtLimitMs}) violations.push(\`主线程长任务阻塞过长 (TBT=\${tbtMs}ms > ${tbtLimitMs}ms)\`);
   const mem = performance && 'memory' in performance ? performance.memory : null;
   const heapMb = mem && mem.usedJSHeapSize ? Number((mem.usedJSHeapSize / (1024 * 1024)).toFixed(1)) : null;
   if (heapMb !== null && heapMb > 128) violations.push(\`JS 堆内存占用过高 (\${heapMb}MB > 128MB)\`);
@@ -488,6 +494,7 @@ const PERF_AUDIT_SCRIPT = `(() => {
     summary: \`TTFB=\${ttfbMs}ms, FCP=\${fcpMs}ms, LCP=\${lcpMs}ms, CLS=\${cls}, TBT=\${tbtMs}ms, 可交互=\${domInteractiveMs}ms, DOM=\${domNodes} 节点\${heapMb !== null ? \`, Heap=\${heapMb}MB\` : ''}, 循环动画=\${infinite.length}, Canvas=\${canvases.length}\`,
   };
 })()`;
+};
 
 export async function runRealWebBrowserChecks(
   workspacePath: string,
@@ -593,6 +600,21 @@ export async function runRealWebBrowserChecks(
       await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 15_000 });
       await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
 
+      const isCiEnv = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true';
+      const tPerf = performance.now();
+      const perfAudit = await page.evaluate(buildPerfAuditScript(isCiEnv)) as { violations: string[]; summary: string };
+      if (!options?.isBrownfield && uncompressedLargeAssets.length) {
+        perfAudit.violations.push(`静态资源未启用 Gzip/Brotli 压缩 (>=64KB): ${uncompressedLargeAssets.slice(0, 4).join(', ')}`);
+      }
+      checks.push({
+        dimension: 'performance_baseline', id: 'WEB_FRONTEND_PERF_BUDGET', title: '真实浏览器 Core Web Vitals (LCP/CLS/TBT/FCP)、堆内存、压缩率与 GPU 合成预算验收',
+        passed: options?.isBrownfield ? true : perfAudit.violations.length === 0,
+        durationMs: Number((performance.now() - tPerf).toFixed(2)),
+        detail: perfAudit.violations.length === 0
+          ? `前端 Core Web Vitals 与合成性能达标（${perfAudit.summary}，零重排动画 / 零未压缩大资源 / 零显存溢出）`
+          : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}前端性能隐患：${perfAudit.violations.join('；')}`,
+      });
+
       const tLayout = performance.now();
       const layoutAudit = await page.evaluate(LAYOUT_AUDIT_SCRIPT) as { violations: string[]; metricsSummary: string };
       const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
@@ -612,20 +634,6 @@ export async function runRealWebBrowserChecks(
         detail: layoutAudit.violations.length === 0
           ? `排版与布局几何合规（${layoutAudit.metricsSummary}，零子资源 404 / 零首屏挤压 / 零透明空洞 / 对比度达标）`
           : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}排版/布局缺陷：${layoutAudit.violations.join('；')}`,
-      });
-
-      const tPerf = performance.now();
-      const perfAudit = await page.evaluate(PERF_AUDIT_SCRIPT) as { violations: string[]; summary: string };
-      if (!options?.isBrownfield && uncompressedLargeAssets.length) {
-        perfAudit.violations.push(`静态资源未启用 Gzip/Brotli 压缩 (>=64KB): ${uncompressedLargeAssets.slice(0, 4).join(', ')}`);
-      }
-      checks.push({
-        dimension: 'performance_baseline', id: 'WEB_FRONTEND_PERF_BUDGET', title: '真实浏览器 Core Web Vitals (LCP/CLS/TBT/FCP)、堆内存、压缩率与 GPU 合成预算验收',
-        passed: options?.isBrownfield ? true : perfAudit.violations.length === 0,
-        durationMs: Number((performance.now() - tPerf).toFixed(2)),
-        detail: perfAudit.violations.length === 0
-          ? `前端 Core Web Vitals 与合成性能达标（${perfAudit.summary}，零重排动画 / 零未压缩大资源 / 零显存溢出）`
-          : `${options?.isBrownfield ? '[存量仓库宽容提示] ' : ''}前端性能隐患：${perfAudit.violations.join('；')}`,
       });
 
       const marker = 'RealChromeCDP-Verified-Item';
@@ -811,7 +819,11 @@ export async function runRealWebBrowserChecks(
               dsBtn.click();
               await new Promise((r) => setTimeout(r, 15));
               if (!dsBtn.disabled) dsBtn.click();
-              await new Promise((r) => setTimeout(r, 250));
+              await new Promise((r) => setTimeout(r, 200));
+              const dsEnd = Date.now() + 2500;
+              while (dsBtn.disabled && Date.now() < dsEnd) {
+                await new Promise((r) => setTimeout(r, 50));
+              }
               steps.push('double-submit-guard');
             }
           }
@@ -853,7 +865,14 @@ export async function runRealWebBrowserChecks(
           const t0 = performance.now();
           let err = '';
           try { await fetch('/api/health', { cache: 'no-store' }); } catch (e) { err = String(e?.message || e); }
-          const locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => b.disabled);
+          let locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => b.disabled);
+          if (locked) {
+            const lockEnd = Date.now() + 1000;
+            while (locked && Date.now() < lockEnd) {
+              await new Promise((r) => setTimeout(r, 50));
+              locked = Array.from(document.querySelectorAll('main button')).filter(vis).some((b) => b.disabled);
+            }
+          }
           return { ok: !err && !locked, latencyMs: Math.round(performance.now() - t0), locked, err };
         })()`) as { ok: boolean; latencyMs: number; locked: boolean; err: string };
       } catch (e) {

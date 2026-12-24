@@ -393,13 +393,12 @@ export function resolveAestheticTraitSelection(input: AestheticTraitSelectionInp
   const firstScreenRule = '3-Second Rule: The single highest-priority Primary Action CTA MUST remain above the fold at highest visual weight — NEVER pushed out of the initial viewport by 3D stages or oversized hero art.';
 
   const promptBlock = [
-    `**PLATFORM ADAPTER (${platformAdapter.label})**: dialog=\`${platformAdapter.preferredDialogStyle}\` | body=\`${platformAdapter.baseBodyPx}\` | maxTransition=\`${platformAdapter.maxTransitionMs}ms\` | webgl3d=\`${platformAdapter.allowWebgl3d}\` | parallax=\`${platformAdapter.allowScrollParallax}\` | hover=\`${platformAdapter.allowHoverPatterns}\`. Required: ${platformAdapter.mandatoryNativePatterns.join('; ')}.`,
-    `**TRUST & DENSITY ROUTING**: trustTier=\`${trustTier}\` | usageMode=\`${usageMode}\`.`,
-    `**ATOMIC TRAIT QUOTA (strictly ${activeTraits.length}/3, zero extra stack-ups)**: ${activeTraits.map((t) => `\`${t.id}\` (${t.cssHint})`).join('; ')}.`,
-    bannedTraitIds.length ? `**EXCLUDED/MUTUALLY-EXCLUSIVE TRAITS (DO NOT USE)**: ${bannedTraitIds.map((id) => `\`${id}\``).join(', ')}.` : '',
-    `**ZONE DEMOTION**: ${zoneDemotion.facadeRule} ${zoneDemotion.workbenchRule}`,
-    `**${firstScreenRule}**`,
-  ].filter(Boolean).join(' ');
+    `**PLATFORM ADAPTER (${platformAdapter.label})**: dialog=\`${platformAdapter.preferredDialogStyle}\`, body=\`${platformAdapter.baseBodyPx}\`, maxMs=\`${platformAdapter.maxTransitionMs}\`, 3d=\`${platformAdapter.allowWebgl3d}\`, parallax=\`${platformAdapter.allowScrollParallax}\`, hover=\`${platformAdapter.allowHoverPatterns}\`; patterns: ${platformAdapter.mandatoryNativePatterns.slice(0, 3).join('; ')}.`,
+    `**TRUST/MODE**: \`${trustTier}\`/\`${usageMode}\`.`,
+    `**ATOMIC TRAIT QUOTA (${activeTraits.length}/3 max)**: ${activeTraits.map((t) => `\`${t.id}\``).join(', ')}${bannedTraitIds.length ? ` | BANNED: ${bannedTraitIds.map((id) => `\`${id}\``).join(', ')}` : ''}.`,
+    `**ZONE DEMOTION**: ${!platformAdapter.allowMarketingHero ? `Direct native ${platformAdapter.platform} entry (no hero bloat); ${platformAdapter.preferredDialogStyle}, <=${platformAdapter.maxTransitionMs}ms.` : `Facade <=${trustTier === 'high-trust' || usageMode === 'workbench' ? '30%' : '70%'} style; Workbench tokens+tabular-nums ONLY (0 bg-img, 0 entrance anim, <=200ms).`}`,
+    '**3-Second Rule**: Primary CTA stays above fold at top visual weight.',
+  ].join(' ');
 
   return {
     trustTier,

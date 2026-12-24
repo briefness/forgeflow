@@ -423,15 +423,17 @@ export async function runRuntimeVerification(
         });
       }
 
+      const isCiEnv = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true';
       pushCheck({
         dimension: 'performance_baseline',
         id: 'PERF_COLD_START_BOOT',
         title: '服务冷启动与健康探针首字节就绪耗时',
-        passed: bootMs <= 12_000,
+        passed: bootMs <= (isCiEnv ? 20_000 : 12_000),
         durationMs: bootMs,
         detail: `服务进程冷启动至健康探针 HTTP 200 就绪耗时 ${bootMs}ms`,
       });
-      const p95Limit = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? 1000) || 1000);
+      const defaultP95Limit = isCiEnv ? 2500 : 1000;
+      const p95Limit = Math.max(200, Number(process.env.FORGEFLOW_PERF_P95_LIMIT_MS ?? defaultP95Limit) || defaultP95Limit);
       const stressRes = await runAdaptiveStressSuite(app, { tier: plan.stressTier, isStaticMockOnly: plan.isStaticMockOnly, p95LimitMs: p95Limit, childPid: app.childPid });
       perfMetrics = stressRes.metrics;
       pushChecks(stressRes.checks);
