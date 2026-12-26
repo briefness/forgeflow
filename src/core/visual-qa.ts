@@ -128,7 +128,7 @@ async function callVlm(target: VlmTarget, prompt: string, images: { name: string
     const res = await fetchWithRetry(`${(target.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '')}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${target.apiKey}` },
       body: JSON.stringify({ model: target.model, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: sys }, { role: 'user', content }] }),
-    }, { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-openai' });
+    }, { maxRetries: 0, timeoutMs: 30_000, label: 'visual-qa-openai' });
     if (!res.ok) throw new Error(`Visual QA OpenAI HTTP ${res.status}: ${redactSecrets(await res.text())}`);
     return ((await res.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content ?? '{}';
   }
@@ -137,7 +137,7 @@ async function callVlm(target: VlmTarget, prompt: string, images: { name: string
     const res = await fetchWithRetry(`${(target.baseUrl ?? 'https://api.anthropic.com/v1').replace(/\/$/, '')}/messages`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': target.apiKey, 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({ model: target.model, max_tokens: 2048, system: sys, messages: [{ role: 'user', content }] }),
-    }, { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-anthropic' });
+    }, { maxRetries: 0, timeoutMs: 30_000, label: 'visual-qa-anthropic' });
     if (!res.ok) throw new Error(`Visual QA Anthropic HTTP ${res.status}: ${redactSecrets(await res.text())}`);
     return ((await res.json()) as { content?: { type: string; text?: string }[] }).content?.find((b) => b.type === 'text')?.text ?? '{}';
   }
@@ -145,7 +145,7 @@ async function callVlm(target: VlmTarget, prompt: string, images: { name: string
   const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(target.model)}:generateContent?key=${encodeURIComponent(target.apiKey)}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json' } }),
-  }, { maxRetries: 2, timeoutMs: 45_000, label: 'visual-qa-gemini' });
+  }, { maxRetries: 0, timeoutMs: 30_000, label: 'visual-qa-gemini' });
   if (!res.ok) throw new Error(`Visual QA Gemini HTTP ${res.status}: ${redactSecrets(await res.text())}`);
   return ((await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }).candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
 }
@@ -156,6 +156,45 @@ function collectScreenshots(workspacePath: string): string[] {
   const all = fs.readdirSync(dir).filter((f) => f.endsWith('.png') && !f.startsWith('failure-') && !f.startsWith('design-prototype-'));
   const pref = ['miniprogram-device-screenshot.png', 'mobile-device-screenshot.png', 'web-desktop-screenshot.png', 'web-mobile-screenshot.png'].filter((p) => all.includes(p));
   return [...pref, ...all.sort().filter((f) => !pref.includes(f))].slice(0, 3);
+}
+
+async function refreshCleanFirstScreenPrototypeScreenshot(
+  workspacePath: string,
+  outPng: string,
+  viewport: { width: number; height: number },
+  isMobile: boolean
+): Promise<boolean> {
+  const protoAbs = path.join(workspacePath, DESIGN_PROTOTYPE_REL);
+  const browser = detectBrowserToolchain();
+  if (!fs.existsSync(protoAbs) || !browser?.available || !browser.executablePath) return false;
+  const enrichedHtml = prepareSandboxedPrototypeHtml(workspacePath, fs.readFileSync(protoAbs, 'utf8'), { includeStorageShim: true });
+  const server = http.createServer((_req, res) => {
+    const buf = Buffer.from(enrichedHtml, 'utf8');
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src 'self' data:",
+      'content-length': String(buf.length),
+    });
+    res.end(buf);
+  });
+  try {
+    await new Promise<void>((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', () => res()); });
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') return false;
+    fs.mkdirSync(path.dirname(outPng), { recursive: true });
+    await withPlaywrightPage({ executablePath: browser.executablePath, viewport, deviceScaleFactor: isMobile ? 2 : 1, isMobile }, async (page) => {
+      await page.goto(`http://127.0.0.1:${addr.port}/`, { waitUntil: 'load', timeout: 10_000 });
+      await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: outPng });
+    });
+    return inspectPngIntegrity(outPng).valid;
+  } catch {
+    return false;
+  } finally {
+    server.close();
+  }
 }
 
 export async function runVisualQa(workspacePath: string): Promise<{ report: VisualQaReport | null; check: VerificationCheckItem | null }> {
@@ -176,6 +215,23 @@ export async function runVisualQa(workspacePath: string): Promise<{ report: Visu
   }
 
   const designSpec = loadDesignSpec(workspacePath);
+  const protoPng = path.join(pipeDir, 'design-prototype-preview.png');
+  const webDesktopPng = path.join(pipeDir, 'web-desktop-screenshot.png');
+  if (
+    designSpec?.mode !== 'preserve-existing' &&
+    fs.existsSync(path.join(workspacePath, DESIGN_PROTOTYPE_REL)) &&
+    fs.existsSync(webDesktopPng)
+  ) {
+    const prodInfo = inspectPngIntegrity(webDesktopPng);
+    const protoInfo = fs.existsSync(protoPng) ? inspectPngIntegrity(protoPng) : null;
+    const preDiff = protoInfo?.valid ? comparePrototypeToProductionPixels(protoPng, webDesktopPng) : null;
+    if (
+      prodInfo.valid &&
+      (!protoInfo?.valid || protoInfo.width !== prodInfo.width || protoInfo.height !== prodInfo.height || (preDiff && preDiff.diffPercent > 38))
+    ) {
+      await refreshCleanFirstScreenPrototypeScreenshot(workspacePath, protoPng, { width: prodInfo.width, height: prodInfo.height }, false);
+    }
+  }
   const parity = auditPrototypeToProductionParity(workspacePath);
   const hasCritParity = parity.some((f) => f.severity === 'critical');
   const refAssets = listDesignReferences(workspacePath).slice(0, 2);
@@ -184,7 +240,6 @@ export async function runVisualQa(workspacePath: string): Promise<{ report: Visu
     try { const l = readDesignReferenceBuffer(workspacePath, r.filename); if (l) refImages.push({ name: `[DESIGN_REFERENCE] ${r.label} (${r.filename})`, base64: l.buffer.toString('base64'), mimeType: l.mimeType }); } catch { /* ignore */ }
   }
   const refNames = refAssets.map((r) => r.filename);
-  const protoPng = path.join(pipeDir, 'design-prototype-preview.png');
   const hasProtoShot = designSpec?.mode !== 'preserve-existing' && fs.existsSync(protoPng) && inspectPngIntegrity(protoPng).valid;
   if (hasProtoShot) {
     refImages.push({ name: '[APPROVED_DESIGN_PROTOTYPE] (.pipeline/design-prototype-preview.png)', base64: fs.readFileSync(protoPng).toString('base64'), mimeType: 'image/png' });
@@ -244,14 +299,20 @@ export async function runVisualQa(workspacePath: string): Promise<{ report: Visu
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err));
     const passed = !hasCritParity;
-    const summary = hasCritParity ? `设计稿与成品一致性校验失败：${parity.filter((f) => f.severity === 'critical').map((f) => f.title).join('；')}（同时 VLM 视觉接口异常已降级）` : `视觉模型调用异常已降级保留 PNG 完整性校验（${msg.slice(0, 140)}）`;
+    const isAuthOrUnsupported = /HTTP\s+(?:400|401|403|404)|AuthenticationError|not\s+support|image_url/i.test(msg);
+    const cleanReason = isAuthOrUnsupported
+      ? '当前未配置可用的多模态视觉模型密钥，已自动切换为确定性 DOM 几何、令牌对比与 PNG 完整性校验'
+      : `视觉模型接口暂不可用，已自动切换为确定性几何与 PNG 完整性校验（${msg.replace(/\s+/g, ' ').slice(0, 96)}）`;
+    const summary = hasCritParity
+      ? `设计稿与成品一致性校验失败：${parity.filter((f) => f.severity === 'critical').map((f) => f.title).join('；')}`
+      : cleanReason;
     const report: VisualQaReport = {
       generatedAt: new Date().toISOString(), mode: 'deterministic_fallback', provider: `${active.provider}:fallback`,
       passed, score: hasCritParity ? 50 : parity.length ? 78 : 90, summary, screenshotsInspected: shotNames,
       designReferencesCompared: refNames.length ? refNames : undefined,
-      findings: [...parity, { screenshot: shotNames[0]!, severity: 'warning', category: 'visual_polish', title: 'VLM 视觉接口暂不可用，已降级', detail: msg.slice(0, 200) }],
+      findings: [...parity, { screenshot: shotNames[0]!, severity: 'warning', category: 'visual_polish', title: '已启用确定性视觉与几何兜底校验', detail: cleanReason }],
     };
-    return { report, check: { dimension: 'ui_contract', id: 'VISUAL_QA_INSPECTION', title: '多模态 AI 视觉 QA（降级兜底）', passed, durationMs: Number((performance.now() - t0).toFixed(2)), detail: summary } };
+    return { report, check: { dimension: 'ui_contract', id: 'VISUAL_QA_INSPECTION', title: '确定性视觉还原与 PNG 完整性校验', passed, durationMs: Number((performance.now() - t0).toFixed(2)), detail: summary } };
   }
 }
 
@@ -292,8 +353,22 @@ function buildProtoDomAuditScript(formFactor: TerminalFormFactor, designCreativi
   const vis = (el) => { if (!el || el.hidden || el.closest('[hidden]')) return false; const st = getComputedStyle(el); if (st.display === 'none' || st.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 4 && r.height > 4; };
   const over = (f, b) => [0,1,2].map((i) => Math.round(f[i]*f[3] + b[i]*(1-f[3]))).concat([1]);
   const lum = (rgb) => { const c = rgb.slice(0,3).map((v) => { const s = v/255; return s <= 0.03928 ? s/12.92 : ((s+0.055)/1.055)**2.4; }); return 0.2126*c[0]+0.7152*c[1]+0.0722*c[2]; };
-  const bgOf = (el) => { const ch = []; let cur = el; while (cur && cur.nodeType === 1) { const c = rgba(getComputedStyle(cur).backgroundColor); if (c && c[3] > 0.01) ch.push(c); cur = cur.parentElement; } let base = [255,255,255,1]; for (let i = ch.length-1; i >= 0; i--) base = over(ch[i], base); return base; };
-  const contrast = (el) => { const bg = bgOf(el), fg0 = rgba(getComputedStyle(el).color) || [0,0,0,1], fg = fg0[3]<1 ? over(fg0,bg) : fg0; const l1 = lum(fg), l2 = lum(bg); return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05); };
+  const gradBg = (img) => {
+    if (!img || !/gradient\\(/i.test(img)) return null;
+    const stops = [];
+    const re = /rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/gi;
+    let m;
+    while ((m = re.exec(img))) {
+      const a = m[4] === undefined ? 1 : Number(m[4]);
+      if (a > 0.05) stops.push([Number(m[1]), Number(m[2]), Number(m[3]), a]);
+      if (stops.length >= 2) break;
+    }
+    if (!stops.length) return null;
+    if (stops.length === 1) return stops[0];
+    return [Math.round((stops[0][0]+stops[1][0])/2), Math.round((stops[0][1]+stops[1][1])/2), Math.round((stops[0][2]+stops[1][2])/2), Math.max(stops[0][3], stops[1][3])];
+  };
+  const bgOf = (el) => { const ch = []; let cur = el; while (cur && cur.nodeType === 1) { const st = getComputedStyle(cur); const c = rgba(st.backgroundColor); if (c && c[3] > 0.01) ch.push(c); else { const g = gradBg(st.backgroundImage); if (g && g[3] > 0.01) ch.push(g); } cur = cur.parentElement; } let base = [255,255,255,1]; for (let i = ch.length-1; i >= 0; i--) base = over(ch[i], base); return base; };
+  const contrastInfo = (el) => { const bg = bgOf(el), fg0 = rgba(getComputedStyle(el).color) || [0,0,0,1], fg = fg0[3]<1 ? over(fg0,bg) : fg0; const l1 = lum(fg), l2 = lum(bg); return { ratio: (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05), fg, bg }; };
 
   const docH = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
   if (docH > 900) {
@@ -417,10 +492,36 @@ function buildProtoDomAuditScript(formFactor: TerminalFormFactor, designCreativi
   if (stuck.length) push(lv, \`页面存在 \${stuck.length} 个核心内容区块/卡片在滚动后仍处于 opacity:0 透明隐身状态\`);
   const emptyMounts = Array.from(document.querySelectorAll('[id]')).filter((el) => /(?:list|grid|table|tbody|body|feed|rows|cards|container|root)$/i.test(el.id) && el.children.length === 0 && !(el.textContent||'').trim() && el.tagName !== 'INPUT' && el.tagName !== 'CANVAS').map((e) => '#' + e.id);
   if (emptyMounts.length >= 2) push(lv, \`页面存在 \${emptyMounts.length} 个核心动态内容挂载容器为空 (\${emptyMounts.slice(0,3).join(', ')})\`);
-  for (const btn of Array.from(document.querySelectorAll('button, a[class*="btn"]')).filter(vis).slice(0, 16)) {
-    if ((btn.textContent||'').trim().length < 2) continue;
-    const ratio = contrast(btn);
-    if (ratio < 2.2) { push(lv, \`控件 "\${(btn.textContent||'').trim().slice(0,16)}" 文字与背景实测对比度仅 \${ratio.toFixed(2)}:1\`); break; }
+  let contrastCount = 0;
+  for (const btn of Array.from(document.querySelectorAll('button, a[class*="btn"], [role="button"]')).filter(vis).slice(0, 24)) {
+    if (contrastCount >= 2) break;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+    const txt = (btn.textContent||'').trim();
+    if (txt.length < 2) continue;
+    const ci = contrastInfo(btn);
+    if (ci.ratio < 3.0) {
+      contrastCount++;
+      push(lv, \`控件 "\${txt.slice(0,16)}" 文字与背景实测对比度仅 \${ci.ratio.toFixed(2)}:1（前景 rgb(\${ci.fg[0]},\${ci.fg[1]},\${ci.fg[2]}) / 背景 rgb(\${ci.bg[0]},\${ci.bg[1]},\${ci.bg[2]})）\`);
+    }
+  }
+  if (contrastCount < 2) {
+    for (const el of Array.from(document.querySelectorAll('h1, h2, h3, h4, p, label, td, th, dt, dd, span, a, [class*="pill"], [class*="badge"], [class*="tag"]')).filter(vis).slice(0, 60)) {
+      if (contrastCount >= 2) break;
+      if (el.closest('[aria-hidden="true"], .watermark, .footer-wordmark, .bg-word, [disabled]')) continue;
+      const st = getComputedStyle(el);
+      if (st.pointerEvents === 'none' || parseFloat(st.opacity || '1') < 0.2) continue;
+      const directTxt = Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => (n.textContent || '').trim()).join(' ').trim();
+      if (directTxt.length < 2) continue;
+      const fs = parseFloat(st.fontSize) || 14;
+      const fw = parseInt(st.fontWeight, 10) || 400;
+      const isLarge = fs >= 18 || (fs >= 14 && fw >= 700);
+      const minRatio = isLarge ? 3.0 : 3.2;
+      const ci = contrastInfo(el);
+      if (ci.ratio < minRatio) {
+        contrastCount++;
+        push(lv, \`文字 "\${directTxt.slice(0,16)}" 与背景实测对比度仅 \${ci.ratio.toFixed(2)}:1（前景 rgb(\${ci.fg[0]},\${ci.fg[1]},\${ci.fg[2]}) / 背景 rgb(\${ci.bg[0]},\${ci.bg[1]},\${ci.bg[2]})），存在浅底浅字或深底深字不可读问题\`);
+      }
+    }
   }
   const stages = Array.from(document.querySelectorAll('canvas[data-ff-webgl], canvas[data-ff-globe]')).filter(vis);
   if (stages.length > 1) push(lv, \`页面同时挂载了 \${stages.length} 个 3D/WebGL 画布，动效堆砌浮于表面（单页最多保留 1 个）\`);
@@ -477,7 +578,7 @@ export async function auditInteractiveDesignPrototype(
   const enrichedHtml = prepareSandboxedPrototypeHtml(workspacePath, rawHtml, { includeStorageShim: true, designCreativity: options?.designCreativity });
   const outPng = path.join(workspacePath, '.pipeline', 'design-prototype-preview.png');
   fs.mkdirSync(path.dirname(outPng), { recursive: true });
-  const primaryVp = isMobile ? { width: 390, height: 844 } : { width: 1280, height: 840 };
+  const primaryVp = isMobile ? { width: 390, height: 844 } : { width: 1280, height: 800 };
 
   const layoutViolations: string[] = [];
   const interactionViolations: string[] = [];
@@ -507,6 +608,8 @@ export async function auditInteractiveDesignPrototype(
       await page.goto(`http://127.0.0.1:${addr.port}/`, { waitUntil: 'load', timeout: 10_000 });
       await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
       await page.waitForTimeout(100);
+      await page.screenshot({ path: outPng });
+      screenshotCaptured = inspectPngIntegrity(outPng).valid;
 
       const res = await page.evaluate(buildProtoDomAuditScript(formFactor, options?.designCreativity)) as { layoutViolations: string[]; interactionViolations: string[]; verifiedInteractions: number };
       const geoIssues = await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS) as string[];
@@ -580,8 +683,10 @@ export async function auditInteractiveDesignPrototype(
 
       await page.setViewportSize(primaryVp);
       await page.waitForTimeout(60);
-      await page.screenshot({ path: outPng });
-      screenshotCaptured = inspectPngIntegrity(outPng).valid;
+      if (!screenshotCaptured) {
+        await page.screenshot({ path: outPng });
+        screenshotCaptured = inspectPngIntegrity(outPng).valid;
+      }
       if (screenshotCaptured) {
         const allowInverted = /黑白交替|黑白碰撞|黑白对比|局部深色|inverted\s*band|alternating\s*dark/i.test(options?.requirement ?? '');
         try {

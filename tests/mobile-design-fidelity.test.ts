@@ -10,6 +10,8 @@ import {
 } from '../src/core/design/mobile-prototype-promotion.js';
 import { extractApprovedPrototypeContract } from '../src/core/design/prototype-sandbox.js';
 import { LivePreviewManager } from '../src/core/preview-manager.js';
+import { mobileExpoProfile } from '../src/core/profiles/mobile-expo.js';
+import { runSupplyChainScaAudit } from '../src/core/qa/ast-and-sca-audit.js';
 import { auditPrototypeToProductionParity } from '../src/core/qa/pixel-parity.js';
 import { compileExpoRnWorkspaceToHtml } from '../src/core/qa/rn-web-compiler.js';
 
@@ -162,5 +164,46 @@ describe('mobile deterministic prototype promotion & fidelity gates', () => {
     );
     const goodFindings = auditPrototypeToProductionParity(goodWs, { forceCheck: true });
     expect(goodFindings.filter((f) => f.severity === 'critical')).toHaveLength(0);
+  });
+
+  it('extracts light-mode ink/muted/line/up/down aliases and passes SCA on mobileExpoProfile scaffold', () => {
+    const lightTokens = `:root {
+      --ff-color-bg: #eef1f6;
+      --ff-color-surface: #ffffff;
+      --ff-color-ink: #0d1220;
+      --ff-color-muted: #6b7488;
+      --ff-color-line: rgba(16, 24, 44, 0.09);
+      --ff-color-primary: #3b46c8;
+      --ff-color-on-primary: #ffffff;
+      --ff-color-up: #0a9d6c;
+      --ff-color-down: #d6455c;
+    }`;
+    const ds = extractPrototypeDesignSystemFromStrings('<!doctype html><html><body></body></html>', lightTokens);
+    expect(ds.colors.bg).toBe('#eef1f6');
+    expect(ds.colors.text).toBe('#0d1220');
+    expect(ds.colors.textMuted).toBe('#6b7488');
+    expect(ds.colors.border).toBe('rgba(16, 24, 44, 0.09)');
+    expect(ds.colors.primary).toBe('#3b46c8');
+    expect(ds.colors.onPrimary).toBe('#ffffff');
+    expect(ds.colors.positive).toBe('#0a9d6c');
+    expect(ds.colors.negative).toBe('#d6455c');
+
+    // Without explicit --ff-color-ink/--ff-color-on-primary, polarity-safe fallbacks kick in for light bg
+    const lightMinimal = extractPrototypeDesignSystemFromStrings(
+      '<!doctype html><html><body></body></html>',
+      ':root { --ff-color-bg: #f5f2ec; --ff-color-primary: #d8efe3; }'
+    );
+    expect(lightMinimal.colors.text).toBe('#0d1220');
+    expect(lightMinimal.colors.onPrimary).toBe('#090d16');
+
+    const expoWs = makeTmp('ff-expo-sca-');
+    const files = mobileExpoProfile.scaffold(expoWs, {
+      projectName: 'CrystalEx',
+      slug: 'crystalex',
+      requirement: '移动端交易 App',
+    });
+    expect(files).toContain('app/package.json');
+    expect(files).toContain('app/package-lock.json');
+    expect(runSupplyChainScaAudit(expoWs).passed).toBe(true);
   });
 });

@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS items (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_status_created ON items (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
 CREATE TABLE IF NOT EXISTS audit_logs (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,

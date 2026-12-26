@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
-import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
+import { collectReachableBackendGraph, type BootedTargetApp, type VerificationCheckItem } from '../runtime-verifier.js';
 import type { TargetType } from '../types.js';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'data', '.pipeline', 'tests', 'test', '__tests__', 'coverage']);
@@ -157,9 +157,10 @@ export async function runDataTierSecurityPack(
         return { passed: true, detail: '静态或离线模式，跳过运行时 JSON 攻击探测' };
       }
       const issues: string[] = [];
+      const postPath = app.writeProbePath ?? app.collectionPath;
 
       // Always verify prototype pollution survival
-      const pollRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+      const pollRes = await safeProbe(`${app.baseUrl}${postPath}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{"title":"probe","__proto__":{"pollutedAdmin":true},"constructor":{"prototype":{"pollutedAdmin":true}}}',
@@ -173,7 +174,9 @@ export async function runDataTierSecurityPack(
         issues.push(`原型链污染探测后健康状态异常或属性泄露 (HTTP ${healthRes.status})`);
       }
 
-      const hasSanitizer = /parseAndSanitizeJsonBody/.test(beAll);
+      const activeBeFiles = app.entryRel ? collectReachableBackendGraph(ws, app.entryRel) : [];
+      const callerPool = (activeBeFiles.length > 0 ? activeBeFiles : beFiles).filter((f) => !f.rel.endsWith('data-security.mjs'));
+      const hasSanitizer = /\bparseAndSanitizeJsonBody\s*\(/.test(callerPool.map((f) => f.content).join('\n'));
       if (hasSanitizer && !app.isCustomCommand) {
         const attacks: Array<[string, string]> = [
           ['28 层 JSON 嵌套炸弹', buildDeepJsonBomb(28)],
@@ -181,7 +184,7 @@ export async function runDataTierSecurityPack(
           ['600 键 HashDoS 洪泛', buildKeyFloodJson(600)],
         ];
         for (const [label, body] of attacks) {
-          const res = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+          const res = await safeProbe(`${app.baseUrl}${postPath}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body,

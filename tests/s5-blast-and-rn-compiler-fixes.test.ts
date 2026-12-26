@@ -10,11 +10,17 @@ import {
   RepairLoopGuard,
 } from '../src/core/anti-loop.js';
 import { buildRecursiveTypecheckScript } from '../src/core/profiles/engineering-charter.js';
-import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
+import { buildStagePrompt, deriveUxExpansionForRequirement } from '../src/core/runners/cli-runner.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { execFileSync } from 'node:child_process';
+import { runAcceptanceScenarios, validateAcceptanceScenariosContent } from '../src/core/acceptance-runner.js';
 import { buildCodeReviewReport } from '../src/core/code-reviewer.js';
+import { extractPrototypeDesignSystemFromStrings, promoteDesignPrototypeToExpoRn } from '../src/core/design/mobile-prototype-promotion.js';
 import { runMobileChecks } from '../src/core/mobile-verifier.js';
+import { selectTargetFiles } from '../src/core/mutation-tester.js';
+import { inspectS4MobileClientReadiness } from '../src/core/orchestration/stage-s4-heal.js';
+import { inspectPreLockTestContracts } from '../src/core/orchestration/test-contract-validators.js';
+import { evaluateWorkspaceQuality } from '../src/core/quality-gate.js';
 import { LivePreviewManager } from '../src/core/preview-manager.js';
 import { runFullStackSecurityPack } from '../src/core/qa/fullstack-security-pack.js';
 import { runMaestroFlowsWithTrace } from '../src/core/qa/maestro-flow-engine.js';
@@ -726,5 +732,250 @@ describe('S5 Blast-Radius, RN-Web Compiler, Code Review & Keep-Alive Fixes', () 
       'miniprogram/adapters/broken.ts': 'export function broken(x: string): string { return (((; }\n',
     });
     expect(() => execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: badTsWs, stdio: 'pipe' })).toThrow();
+
+    // 5b. buildRecursiveTypecheckScript also checks app/**/*.ts so mobile-expo catches SyntaxErrors in L1_STATIC
+    const badMobileAppTsWs = mkWorkspace({
+      'scripts/typecheck.mjs': buildRecursiveTypecheckScript(['backend/src']),
+      'app/src/data/api-client.ts': 'export const bad = raw.a ?? raw.b === null || raw.b === undefined;\n',
+    });
+    expect(() => execFileSync(process.execPath, ['scripts/typecheck.mjs'], { cwd: badMobileAppTsWs, stdio: 'pipe' })).toThrow();
+  });
+
+  it('compiles TS class fields, optional constructor params, and React class ErrorBoundaries cleanly in RN-Web compiler and isolates broken orphan modules', () => {
+    const classTsx = `
+      import React, { Component, type ErrorInfo, type ReactNode } from 'react';
+      import { Text, View } from 'react-native';
+      import Svg, { Path } from 'react-native-svg';
+
+      export class ApiError extends Error {
+        status: number;
+        code: string;
+        requestId?: string;
+        fieldErrors?: { field: string; message: string }[];
+        constructor(status: number, code: string, message: string, requestId?: string, fieldErrors?: { field: string; message: string }[]) {
+          super(message);
+          this.status = status;
+          this.code = code;
+          this.requestId = requestId;
+          this.fieldErrors = fieldErrors;
+        }
+      }
+
+      class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+        state = { hasError: false };
+        static getDerivedStateFromError() { return { hasError: true }; }
+        componentDidCatch(_e: Error, _info: ErrorInfo) {}
+        render() { return this.state.hasError ? <Text>Error</Text> : this.props.children; }
+      }
+
+      export default function App() {
+        return (
+          <ErrorBoundary>
+            <View>
+              <Svg width={24} height={24} viewBox="0 0 24 24"><Path d="M3 17l5-6" /></Svg>
+              <Text>BTC交易平台</Text>
+            </View>
+          </ErrorBoundary>
+        );
+      }
+    `;
+    const cjs = transpileTsxModuleToCommonJs(classTsx);
+    expect(() => new Function('exports', '__require', '__h', '__frag', cjs)).not.toThrow();
+
+    // Even if an unimported orphan file in app/src/ has invalid JS operator precedence, the compiled HTML bundle parses cleanly
+    const ws = mkWorkspace({
+      'app/App.tsx': classTsx,
+      'app/src/data/orphan-broken.ts': 'export const x = a ?? b === null || b === undefined ? null : 1;\n',
+    });
+    const html = compileExpoRnWorkspaceToHtml(ws, { projectName: 'BTC交易平台', injectTwinScript: false });
+    const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1] ?? '');
+    expect(scripts.length).toBeGreaterThanOrEqual(1);
+    for (const s of scripts) {
+      expect(() => new Function(s)).not.toThrow();
+    }
+  });
+
+  it('extracts inline <svg> tab icons, strips hidden tab badges, maps warm-ink tokens, and aligns Maestro scaffold flows to promoted tabs', () => {
+    const tokensCss = `:root {
+      --ff-color-bg: #f4efe6;
+      --ff-surface-1: #fbf8f2;
+      --ff-surface-2: #f1ebe0;
+      --ff-ink-1: #211d18;
+      --ff-ink-2: #57503f;
+      --ff-ink-3: #8a8172;
+      --ff-color-primary: #c84b31;
+      --ff-color-fav: #d99a2b;
+      --ff-up: #c84b31;
+      --ff-down: #2d5a43;
+      --ff-r-card: 16px;
+      --ff-r-control: 12px;
+      --ff-color-badge-btc-1: #e89b3c;
+    }`;
+    const protoHtml = `<!doctype html><html><body>
+      <svg class="brandmark" viewBox="0 0 40 40"><rect x="1" y="1" width="38" height="38" rx="12"/></svg>
+      <nav class="tabbar">
+        <button class="tab" data-tab="markets"><svg viewBox="0 0 24 24"><path d="M3 17l5-6"/></svg>行情</button>
+        <button class="tab" data-tab="orders"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18"/></svg>订单<span class="tab-dot" hidden>1</span></button>
+      </nav>
+    </body></html>`;
+
+    const ds = extractPrototypeDesignSystemFromStrings(protoHtml, tokensCss, 'mobile-cross');
+    expect(ds.colors.text).toBe('#211d18');
+    expect(ds.colors.textMuted).toBe('#57503f');
+    expect(ds.colors.accent).toBe('#d99a2b');
+    expect(ds.colors.positive).toBe('#c84b31');
+    expect(ds.colors.negative).toBe('#2d5a43');
+    expect(ds.radius.card).toBe(16);
+    expect(ds.coinColors.BTC).toBe('#e89b3c');
+    expect(ds.tabs).toEqual([
+      { id: 'markets', label: '行情', iconId: 'tab-markets' },
+      { id: 'orders', label: '订单', iconId: 'tab-orders' },
+    ]);
+    expect(ds.symbols.map((s) => s.id)).toEqual(expect.arrayContaining(['tab-markets', 'tab-orders', 'brandmark']));
+
+    const ws = mkWorkspace({});
+    getProfileById('mobile-expo')!.scaffold(ws, {
+      projectName: 'BTC交易平台',
+      slug: 'btc-demo',
+      requirement: '移动端 BTC 交易平台',
+      stackPreferences: null,
+    });
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.pipeline/design-tokens.css'), tokensCss, 'utf8');
+    fs.writeFileSync(path.join(ws, '.pipeline/design-prototype.html'), protoHtml, 'utf8');
+
+    const promoted = promoteDesignPrototypeToExpoRn(ws, { overwriteAppEntry: true });
+    expect(promoted.promoted).toBe(true);
+    expect(promoted.symbolCount).toBeGreaterThanOrEqual(3);
+    const smoke = fs.readFileSync(path.join(ws, '.maestro/smoke-flow.yaml'), 'utf8');
+    const offline = fs.readFileSync(path.join(ws, '.maestro/offline-resilience.yaml'), 'utf8');
+    expect(smoke).toContain('id: "tab-orders"');
+    expect(smoke).not.toContain('record-input');
+    expect(offline).toContain('id: "tab-orders"');
+    expect(offline).not.toContain('record-input');
+
+    // Scaffolded runtime-guard supports intent-scoped Idempotency-Key across retries
+    const guardSrc = fs.readFileSync(path.join(ws, 'app/src/security/runtime-guard.ts'), 'utf8');
+    expect(guardSrc).toContain('export function createIdempotencyKey()');
+    expect(guardSrc).toContain('buildMutationSecurityHeaders(idempotencyKey?: string)');
+  });
+
+  it('blocks PlaceholderScreen tabs, stale scaffold locks, monolith-forcing App.tsx regexes, and anonymous protected-route scenario deadlocks', async () => {
+    const ws = mkWorkspace({
+      'app/app.json': JSON.stringify({
+        expo: {
+          name: 'BTC交易平台',
+          slug: 'btc-app',
+          version: '1.0.0',
+          platforms: ['ios', 'android'],
+          ios: { bundleIdentifier: 'com.forgeflow.btcapp' },
+          android: { package: 'com.forgeflow.btcapp' },
+        },
+      }),
+      'app/eas.json': JSON.stringify({ build: { preview: {}, production: {} } }),
+      '.pipeline/02-spec.md': '# Spec\n- AC-1: GET /api/v1/markets\n- AC-2: POST /api/v1/orders\n',
+      '.pipeline/schema.sql': 'CREATE TABLE fin_orders (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);\n',
+      '.pipeline/design-prototype.html': '<html><body><nav class="tabbar"><button data-tab="markets">行情</button><button data-tab="orders">订单</button></nav></body></html>',
+      'app/App.tsx': [
+        "import React from 'react';",
+        "import { View, Text } from 'react-native';",
+        "import { RecordCard } from './src/components/RecordCard';",
+        'function PlaceholderScreen({ title }: { title: string }) { return <View><Text>{title}</Text></View>; }',
+        ...Array.from({ length: 100 }, (_, i) => `// line ${i}`),
+        'export default function App() { return <PlaceholderScreen title="订单" />; }',
+      ].join('\n'),
+      '.maestro/smoke-flow.yaml': 'appId: com.forgeflow.btcapp\n---\n- launchApp\n- tapOn:\n    id: "record-input"\n- inputText: "Maestro Smoke Check"\n',
+      '.pipeline/acceptance-scenarios.json': JSON.stringify({
+        version: 1,
+        scenarios: [
+          {
+            id: 'anon-order',
+            title: 'Orders',
+            kind: 'api',
+            steps: [{ action: 'api_assert', method: 'POST', path: '/api/v1/orders', expectStatus: 201, expectJsonContains: { requestId: true } }],
+          },
+        ],
+      }),
+      'tests/acceptance.test.mjs': `
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const app = fs.readFileSync('app/App.tsx', 'utf8');
+        assert.match(app, /testID="retry-btn"/);
+        assert.match(app, /FlatList/);
+        assert.match(app, /error-banner/);
+      `,
+    });
+
+    const qual = evaluateWorkspaceQuality(ws, 'mobile');
+    expect(qual.blockers.some((b) => b.rule === 'NO_PLACEHOLDER_SCREEN')).toBe(true);
+
+    const s4Issues = await inspectS4MobileClientReadiness(ws);
+    expect(s4Issues.some((e) => e.includes('NO_PLACEHOLDER_SCREEN'))).toBe(true);
+
+    const preLockErrs = inspectPreLockTestContracts(ws, [
+      '.maestro/smoke-flow.yaml',
+      '.pipeline/acceptance-scenarios.json',
+      'tests/acceptance.test.mjs',
+    ]);
+    expect(preLockErrs.some((e) => e.includes('STALE_SCAFFOLD_TEST_LOCK'))).toBe(true);
+    expect(preLockErrs.some((e) => e.includes('ANON_PROTECTED_ROUTE_TEST_DEADLOCK'))).toBe(true);
+    expect(preLockErrs.some((e) => e.includes('MONOLITH_FORCING_UI_TEST'))).toBe(true);
+
+    const scenErrs = validateAcceptanceScenariosContent(fs.readFileSync(path.join(ws, '.pipeline/acceptance-scenarios.json'), 'utf8'));
+    expect(scenErrs.some((e) => e.includes('requestId') && e.includes('布尔值 true'))).toBe(true);
+
+    // Financial/trading UX expansion requires public first-screen browsing + Bearer auth on private routes
+    const ux = deriveUxExpansionForRequirement('移动端 BTC 交易平台', 'mobile');
+    expect(ux.restrainedNonGoals.some((g) => g.includes('Bearer Token') && g.includes('401'))).toBe(true);
+  });
+
+  it('supports recursive array-contains subset matching in expectJsonContains and selects top-level backend domain modules for mutation testing', async () => {
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url?.startsWith('/api/v1/markets')) {
+        res.end(JSON.stringify({
+          items: [
+            { symbol: 'BTC-USDT', baseAsset: 'BTC', quoteAsset: 'USDT', lastPrice: '67250.00', positive: true },
+            { symbol: 'SOL-USDT', baseAsset: 'SOL', quoteAsset: 'USDT', lastPrice: '172.84', positive: false },
+          ],
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const ws = mkWorkspace({
+        '.pipeline/acceptance-scenarios.json': JSON.stringify({
+          version: 1,
+          scenarios: [
+            {
+              id: 'markets-subset',
+              title: 'Array subset check',
+              kind: 'api',
+              steps: [
+                {
+                  action: 'api_assert',
+                  method: 'GET',
+                  path: '/api/v1/markets',
+                  expectStatus: 200,
+                  expectJsonContains: { items: [{ symbol: 'BTC-USDT', positive: true }] },
+                },
+              ],
+            },
+          ],
+        }),
+        'backend/src/api.mjs': "import { listOrders } from './financial-domain.mjs'; export function createMobileApiServer() { return listOrders; }\n",
+        'backend/src/store.mjs': 'export function listRecords() { return []; }\n',
+        'backend/src/financial-domain.mjs': 'export function listOrders(limit) { if (!limit) return []; return [limit]; }\n',
+        'tests/acceptance.test.mjs': "import { createMobileApiServer } from '../backend/src/api.mjs'; createMobileApiServer();\n",
+      });
+      const res = await runAcceptanceScenarios(ws, `http://127.0.0.1:${port}`);
+      expect(res.results[0]?.passed).toBe(true);
+      expect(selectTargetFiles(ws)).toEqual(['backend/src/financial-domain.mjs']);
+    } finally {
+      srv.close();
+    }
   });
 });

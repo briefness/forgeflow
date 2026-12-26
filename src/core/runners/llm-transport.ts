@@ -69,6 +69,23 @@ export function inferVendorLabel(provider: LlmProtocol, baseUrl: string): string
   );
 }
 
+export function resolveTokenPricingPerMillion(params: {
+  protocol: LlmProtocol;
+  baseUrl: string;
+  model: string;
+}): [inRatePerM: number, outRatePerM: number] {
+  if (params.protocol === 'ollama') return [0, 0];
+  const sig = `${params.baseUrl} ${params.model}`.toLowerCase();
+  const isDomesticCn =
+    /volces\.com|volcengine|deepseek|dashscope|aliyuncs|bigmodel|moonshot|ark-|doubao|qwen|glm-|kimi|minimax|baichuan|siliconflow|hunyuan/.test(
+      sig
+    );
+  if (isDomesticCn) return [0.35, 1.4];
+  if (params.protocol === 'anthropic') return [3, 15];
+  if (params.protocol === 'gemini') return [1.25, 10];
+  return [1.25, 5];
+}
+
 export function addUsage(a: AgentUsageMetrics, b: AgentUsageMetrics): AgentUsageMetrics {
   return {
     inputTokens: a.inputTokens + b.inputTokens,
@@ -255,44 +272,69 @@ function cleanReasoningSentence(raw: string): string | null {
     .replace(/\*\*/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (clean.length < 10 || /^(?:```|<<<|<<<<<<<|=======|>>>>>>>|\{|\[|\}|\]|\/\/|\/\*)/.test(clean)) return null;
-  if (clean.length < 52 && /^(?:we\s+need(?:\s+need)?|i\s+need|i\s+will|let'?s)\s+(?:to\s+)?(?:output|produce|write|generate|draft|audit|review)\b/i.test(clean) && !/\/|\.[A-Za-z0-9]/.test(clean)) return null;
+  if (clean.length < 14 || /^(?:```|<<<|<<<<<<<|=======|>>>>>>>|\{|\[|\}|\]|\/\/|\/\*)/.test(clean)) return null;
+  if (clean.length < 64 && /^(?:we\s+need(?:\s+need)?|i\s+need|i\s+will|i'?ll|i'?m\s+(?:also|now|still|currently)|let'?s|next,?\s+i'?ll|possible\s+approaches|the\s+exact\s+trigger)\b/i.test(clean) && !/\/|\.[A-Za-z0-9]/.test(clean)) return null;
   if (/^(?:import|export|const|let|var|function|return|CREATE\s+TABLE|INSERT\s+INTO|SELECT\s+)\b/i.test(clean)) return null;
   if (/^<(?:seed:tool_call|tool_call|function|parameter|div|span|main|html|head|body|script|style)\b/i.test(clean)) return null;
-  return trimAtNaturalBoundary(clean, 260);
+  return trimAtNaturalBoundary(clean, 240);
 }
 
 export class LiveStreamLogBuffer {
   private lastThoughtMs = 0;
+  private lastReasoningHeartbeatMs = 0;
+  private reasoningBytes = 0;
+  private genericThoughtCount = 0;
   private carry = '';
   private inThink = false;
   private win = '';
   private activeFile: string | null = null;
+  private activeMode: 'file' | 'patch' | 'json' = 'file';
   private activeFileLines = 0;
   private lastProgressLines = 0;
+  private activeFileBytes = 0;
+  private lastProgressBytes = 0;
   private loggedSummary = false;
   private loggedRc = false;
   private readonly thoughts = new Set<string>();
   private readonly thoughtFiles = new Set<string>();
   private readonly files = new Set<string>();
+  private readonly allowRootCause: boolean;
 
-  constructor(private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void) {}
+  constructor(
+    private readonly onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void,
+    options?: { allowRootCause?: boolean }
+  ) {
+    this.allowRootCause = options?.allowRootCause ?? true;
+  }
 
   private emitThought(raw: string, force = false): void {
-    if (!this.onLog) return;
+    if (!this.onLog || this.files.size > 0) return;
     const c = cleanReasoningSentence(raw);
     if (!c || this.thoughts.has(c)) return;
     const now = Date.now();
     const fm = c.match(/\b(?:src|public|tests|migrations|app|backend|\.pipeline)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+\b/)?.[0];
-    if (!force && this.thoughts.size > 0 && !(fm && !this.thoughtFiles.has(fm)) && now - this.lastThoughtMs < 2200) return;
+    const isNewFileMention = Boolean(fm && !this.thoughtFiles.has(fm));
+    if (!force && this.thoughts.size > 0 && !isNewFileMention) {
+      if (this.genericThoughtCount >= 6) {
+        if (now - this.lastReasoningHeartbeatMs >= 15_000) {
+          this.lastReasoningHeartbeatMs = now;
+          this.onLog(`⏳ 模型正在深度推演代码方案（已推演 ${(this.reasoningBytes / 1024).toFixed(1)} KB），即将输出文件改动…\n`, 'stdout');
+        }
+        return;
+      }
+      if (now - this.lastThoughtMs < 8000) return;
+    }
     this.thoughts.add(c);
     if (fm) this.thoughtFiles.add(fm);
+    else this.genericThoughtCount += 1;
     this.lastThoughtMs = now;
+    this.lastReasoningHeartbeatMs = now;
     this.onLog(`💭 思考：${redactSecrets(c)}\n`, 'stdout');
   }
 
   pushReasoning(text: string): void {
     if (!text || !this.onLog) return;
+    this.reasoningBytes += Buffer.byteLength(text, 'utf8');
     this.carry += text;
     const re = /[\r\n]+|[。！？!?]+|\.\s+(?=[A-Z\u4e00-\u9fa5])/;
     for (let m = re.exec(this.carry); m; m = re.exec(this.carry)) {
@@ -339,6 +381,9 @@ export class LiveStreamLogBuffer {
     }
     const isValidSummaryField = (v: string) =>
       v.length >= 2 && !/^(?:<<<|<<<<<<<|---|none|n\/a|null|nil|无|暂无|not\s+applicable)\b/i.test(v);
+    const isValidRootCauseField = (v: string) =>
+      isValidSummaryField(v) &&
+      !/^(?:initial\s+implementation|first\s+pass|greenfield\b|no\s+(?:failure|error|bug)\b|初次实现|首次生成)/i.test(v);
     if (!this.loggedSummary) {
       const s =
         this.win.match(/(?:^|\n)[ \t]*SUMMARY:[ \t]*([^\r\n]+)\r?\n/i)?.[1]?.trim() ??
@@ -348,45 +393,80 @@ export class LiveStreamLogBuffer {
         this.onLog?.(`📋 方案摘要：${redactSecrets(s).slice(0, 220)}\n`, 'stdout');
       }
     }
-    if (!this.loggedRc) {
+    if (this.allowRootCause && !this.loggedRc) {
       const rc = this.win.match(/(?:^|\n)[ \t]*ROOT_CAUSE:[ \t]*([^\r\n]+)\r?\n/i)?.[1]?.trim();
-      if (rc && isValidSummaryField(rc)) {
+      if (rc && isValidRootCauseField(rc)) {
         this.loggedRc = true;
         this.onLog?.(`🔍 根因诊断：${redactSecrets(rc).slice(0, 220)}\n`, 'stdout');
       }
     }
-    const logFile = (fp: string, icon: string, verb: string, trackLines = false) => {
-      if (fp && !this.files.has(fp)) {
+    const logFile = (fp: string, icon: string, verb: string, trackMode?: 'file' | 'patch' | 'json') => {
+      if (!fp) return;
+      if (!this.files.has(fp)) {
         this.files.add(fp);
-        if (trackLines) {
+        if (trackMode) {
           this.activeFile = fp;
+          this.activeMode = trackMode;
           this.activeFileLines = 0;
           this.lastProgressLines = 0;
+          this.activeFileBytes = 0;
+          this.lastProgressBytes = 0;
         }
         this.onLog?.(`${icon} ${verb}：${fp}\n`, 'stdout');
+      } else if (trackMode === 'patch') {
+        this.activeFile = fp;
+        this.activeMode = 'patch';
       }
     };
     for (const m of this.win.matchAll(/<<<\s*FILE\b[:\s]*([^\r\n>]+?)\s*>>>/gi)) {
-      logFile((m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim(), '📄', '正在编写文件', true);
+      logFile((m[1] ?? '').trim().replace(/^[`"']+|[`"']+$/g, '').trim(), '📄', '正在编写文件', 'file');
     }
     for (const m of this.win.matchAll(/(?:^|\r?\n)[ \t]*(?:FILE:\s*)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`?[ \t]*\r?\n<<<<<<< SEARCH/g)) {
-      logFile((m[1] ?? '').trim(), '✎', '正在生成增量补丁');
+      logFile((m[1] ?? '').trim(), '✎', '正在生成增量补丁', 'patch');
     }
     for (const m of this.win.matchAll(/"path"\s*:\s*"([^"\r\n]+)"/g)) {
-      logFile((m[1] ?? '').trim(), '📄', '正在编写文件');
+      logFile((m[1] ?? '').trim(), '📄', '正在编写文件', 'json');
     }
     if (this.activeFile) {
-      const endIdx = text.search(/<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>/i);
-      const bodyChunk = endIdx >= 0 ? text.slice(0, endIdx) : text;
-      const nlCount = (bodyChunk.match(/\n/g) ?? []).length;
-      if (nlCount > 0) {
+      if (this.activeMode === 'patch') {
+        const nlCount = (text.match(/\n/g) ?? []).length;
+        const chunkBytes = Buffer.byteLength(text, 'utf8');
         this.activeFileLines += nlCount;
+        this.activeFileBytes += chunkBytes;
+        if (this.activeFileLines - this.lastProgressLines >= 120) {
+          this.lastProgressLines = this.activeFileLines;
+          this.lastProgressBytes = this.activeFileBytes;
+          this.onLog?.(`✎ 补丁进度：${this.activeFile}（已生成 ${this.activeFileLines} 行）\n`, 'stdout');
+        } else if (this.activeFileBytes - this.lastProgressBytes >= 8192) {
+          this.lastProgressLines = this.activeFileLines;
+          this.lastProgressBytes = this.activeFileBytes;
+          this.onLog?.(`✎ 补丁进度：${this.activeFile}（已生成 ${this.activeFileLines} 行 · ${(this.activeFileBytes / 1024).toFixed(1)} KB）\n`, 'stdout');
+        }
+      } else if (this.activeMode === 'json') {
+        const chunkBytes = Buffer.byteLength(text, 'utf8');
+        this.activeFileBytes += chunkBytes;
+        if (this.activeFileBytes - this.lastProgressBytes >= 8192) {
+          this.lastProgressBytes = this.activeFileBytes;
+          this.onLog?.(`📄 编写进度：${this.activeFile}（已生成 ${(this.activeFileBytes / 1024).toFixed(1)} KB）\n`, 'stdout');
+        }
+      } else {
+        const endIdx = text.search(/<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>/i);
+        const bodyChunk = endIdx >= 0 ? text.slice(0, endIdx) : text;
+        const nlCount = (bodyChunk.match(/\n/g) ?? []).length;
+        const chunkBytes = Buffer.byteLength(bodyChunk, 'utf8');
+        this.activeFileLines += nlCount;
+        this.activeFileBytes += chunkBytes;
         if (this.activeFileLines - this.lastProgressLines >= 150) {
           this.lastProgressLines = this.activeFileLines;
+          this.lastProgressBytes = this.activeFileBytes;
           this.onLog?.(`📄 编写进度：${this.activeFile}（已生成 ${this.activeFileLines} 行）\n`, 'stdout');
+        } else if (this.activeFileBytes - this.lastProgressBytes >= 8192) {
+          this.lastProgressLines = this.activeFileLines;
+          this.lastProgressBytes = this.activeFileBytes;
+          this.onLog?.(`📄 编写进度：${this.activeFile}（已生成 ${this.activeFileLines} 行 · ${(this.activeFileBytes / 1024).toFixed(1)} KB）\n`, 'stdout');
         }
+        if (endIdx >= 0) this.activeFile = null;
       }
-      if (endIdx >= 0) this.activeFile = null;
     }
   }
 

@@ -82,8 +82,13 @@ function resolvePlaceholderValue(key: string, vars: Record<string, string>, step
     const stepId = key.slice(0, dot);
     const rest = key.slice(dot + 1);
     if (Object.hasOwn(stepResponses, stepId)) {
-      const val = readPath(stepResponses[stepId], rest);
+      const resp = stepResponses[stepId];
+      const val = readPath(resp, rest);
       if (val !== undefined && val !== null) return val;
+      if (rest.startsWith('data.') || rest.startsWith('body.')) {
+        const unwrapped = readPath(resp, rest.slice(5));
+        if (unwrapped !== undefined && unwrapped !== null) return unwrapped;
+      }
     }
   }
   return undefined;
@@ -348,14 +353,26 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
   return false;
 }
 
+function matchesSubsetValue(actVal: unknown, expVal: unknown): boolean {
+  if (Array.isArray(expVal)) {
+    if (!Array.isArray(actVal)) return false;
+    if (expVal.length === 0) return actVal.length === 0;
+    return expVal.every((expItem) => actVal.some((actItem) => matchesSubsetValue(actItem, expItem)));
+  }
+  if (expVal && typeof expVal === 'object') {
+    return assertSubset(actVal, expVal as Record<string, unknown>) === null;
+  }
+  return Object.is(actVal, expVal);
+}
+
 function assertSubset(actual: unknown, expected: Record<string, unknown>, prefix = ''): string | null {
   if (!actual || typeof actual !== 'object') return `期望返回 JSON 对象，但收到 ${typeof actual}`;
   for (const [k, exp] of Object.entries(expected)) {
     const field = prefix ? `${prefix}.${k}` : k;
     const act = k.includes('.') ? readPath(actual, k) : (actual as Record<string, unknown>)[k];
     if (Array.isArray(exp)) {
-      if (!Array.isArray(act) || !deepEqualJson(act, exp)) {
-        return `字段 ${field} 断言失败：期望 ${JSON.stringify(exp)}，实际 ${JSON.stringify(act)}`;
+      if (!Array.isArray(act) || !matchesSubsetValue(act, exp)) {
+        return `字段 ${field} 断言失败：期望包含 ${JSON.stringify(exp)}，实际 ${JSON.stringify(act)}`;
       }
     } else if (exp && typeof exp === 'object') {
       const err = assertSubset(act, exp as Record<string, unknown>, field);
@@ -367,18 +384,34 @@ function assertSubset(actual: unknown, expected: Record<string, unknown>, prefix
   return null;
 }
 
+function normalizeSetViewportStep(raw: Record<string, unknown>): { width: number; height: number } {
+  const nested = (raw.viewport && typeof raw.viewport === 'object' ? raw.viewport : raw.size && typeof raw.size === 'object' ? raw.size : null) as Record<string, unknown> | null;
+  const width = raw.width !== undefined ? Number(raw.width) : Number(nested?.width);
+  const height = raw.height !== undefined ? Number(raw.height) : Number(nested?.height);
+  return { width, height };
+}
+
+function normalizeGotoPath(raw: Record<string, unknown>): string {
+  if (typeof raw.path === 'string' && raw.path.trim()) return raw.path;
+  if (typeof raw.url === 'string' && raw.url.trim()) return raw.url;
+  return '';
+}
+
 function describeStep(step: AcceptanceStep, vars: Record<string, string>, stepResponses?: Record<string, unknown>): string {
   const raw = step as unknown as Record<string, unknown>;
   if (typeof raw.note === 'string' && raw.note.trim()) return interp(raw.note, vars, stepResponses);
   switch (step.action) {
-    case 'goto': return `跳转到 ${interp(step.path, vars, stepResponses)}`;
+    case 'goto': return `跳转到 ${interp(normalizeGotoPath(raw), vars, stepResponses)}`;
     case 'fill': return `输入 ${normalizeStepSelector(raw) || '(missing)'} = "${interp(step.value, vars, stepResponses).slice(0, 40)}"`;
     case 'select': case 'select_option': return `选择 ${normalizeStepSelector(raw) || '(missing)'} = "${interp(step.value, vars, stepResponses)}"`;
     case 'click': return `点击 ${normalizeStepSelector(raw, true) || '(missing)'}`;
     case 'wait_for': return `等待 ${normalizeStepSelector(raw)}${step.text ? ` 文本「${interp(step.text, vars, stepResponses)}」` : ''}`.trim();
     case 'wait': return `等待 ${step.ms ?? step.timeoutMs ?? 200}ms`;
     case 'reload': return '强制刷新页面验证持久化';
-    case 'set_viewport': return `切换视口至 ${step.width}×${step.height}`;
+    case 'set_viewport': {
+      const vp = normalizeSetViewportStep(raw);
+      return `切换视口至 ${vp.width}×${vp.height}`;
+    }
     case 'press': return `按键 ${interp(step.key, vars, stepResponses)}${normalizeStepSelector(raw) ? ` (${normalizeStepSelector(raw)})` : ''}`;
     case 'hover': return `悬停 ${normalizeStepSelector(raw, true) || '(missing)'}`;
     case 'focus': return `聚焦 ${normalizeStepSelector(raw, true) || '(missing)'}`;
@@ -405,9 +438,13 @@ function describeStep(step: AcceptanceStep, vars: Record<string, string>, stepRe
 export function validateAcceptanceScenariosFile(workspacePath: string): string[] {
   const scenPath = path.join(workspacePath, ACCEPTANCE_SCENARIOS_FILE);
   if (!fs.existsSync(scenPath)) return [];
-  const errors: string[] = [];
   let raw: string;
   try { raw = fs.readFileSync(scenPath, 'utf8'); } catch { return []; }
+  return validateAcceptanceScenariosContent(raw);
+}
+
+export function validateAcceptanceScenariosContent(raw: string): string[] {
+  const errors: string[] = [];
 
   if (/"body"\s*:\s*\{[^{}]*"__proto__"\s*:/.test(raw)) {
     errors.push(
@@ -461,7 +498,7 @@ export function validateAcceptanceScenariosFile(workspacePath: string): string[]
       const hasStr = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
       switch (action) {
         case 'goto':
-          if (!hasStr(step.path)) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: goto 缺少非空 path`);
+          if (!hasStr(normalizeGotoPath(step))) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: goto 缺少非空 path`);
           break;
         case 'fill':
         case 'select':
@@ -481,11 +518,13 @@ export function validateAcceptanceScenariosFile(workspacePath: string): string[]
         case 'uncheck':
           if (!hasStr(normalizeStepSelector(step))) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: ${action} 缺少非空 selector/testID`);
           break;
-        case 'set_viewport':
-          if (!Number.isFinite(Number(step.width)) || Number(step.width) <= 0 || !Number.isFinite(Number(step.height)) || Number(step.height) <= 0) {
+        case 'set_viewport': {
+          const vp = normalizeSetViewportStep(step);
+          if (!Number.isFinite(vp.width) || vp.width <= 0 || !Number.isFinite(vp.height) || vp.height <= 0) {
             errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: set_viewport 需要正数 width 和 height`);
           }
           break;
+        }
         case 'press':
           if (!hasStr(step.key)) errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: press 缺少非空 key`);
           break;
@@ -496,6 +535,21 @@ export function validateAcceptanceScenariosFile(workspacePath: string): string[]
           }
           if (step.replay !== undefined) {
             errors.push(`[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: 不支持的顶层 DSL 字段 "replay"，请拆分为独立的 api_assert 步骤`);
+          }
+          if (norm.expectJsonContains) {
+            const checkWildcardBool = (obj: Record<string, unknown>, pfx = '') => {
+              for (const [ek, ev] of Object.entries(obj)) {
+                const fk = pfx ? `${pfx}.${ek}` : ek;
+                if (ev === true && /(?:^|\.)(?:id|requestId|orderId|userId|traceId|cursor|nextCursor|token|accessToken|hash|entryHash|createdAt|updatedAt)$/i.test(fk)) {
+                  errors.push(
+                    `[ACCEPTANCE_SCENARIO_SCHEMA_ERROR] ${loc}: expectJsonContains 中字符串标识字段 "${fk}" 不能填写布尔值 true（expectJsonContains 执行精确值/子集匹配而非存在性判断；若需校验字段存在请使用 expectTextContains: "\\"${ek.split('.').pop()}\\":\\"" 或 saveJsonPath）`
+                  );
+                } else if (ev && typeof ev === 'object' && !Array.isArray(ev)) {
+                  checkWildcardBool(ev as Record<string, unknown>, fk);
+                }
+              }
+            };
+            checkWildcardBool(norm.expectJsonContains);
           }
           if (step.repeat !== undefined) {
             const rv = Number(step.repeat);
@@ -571,7 +625,17 @@ export function loadAcceptanceScenarios(workspacePath: string): AcceptanceScenar
   if (!fs.existsSync(p)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<AcceptanceScenarioSuite>;
-    return Array.isArray(parsed.scenarios) && parsed.scenarios.length ? { version: 1, scenarios: parsed.scenarios } : null;
+    if (!Array.isArray(parsed.scenarios) || !parsed.scenarios.length) return null;
+    const scenarios = parsed.scenarios.map((s) => {
+      const rec = s as unknown as Record<string, unknown>;
+      const fallbackTitle =
+        (typeof s.title === 'string' && s.title.trim()) ||
+        (typeof rec.name === 'string' && rec.name.trim()) ||
+        (typeof rec.description === 'string' && rec.description.trim()) ||
+        s.id;
+      return { ...s, title: fallbackTitle };
+    });
+    return { version: 1, scenarios };
   } catch { return null; }
 }
 
@@ -835,14 +899,16 @@ async function runBrowserScenario(
         };
         switch (step.action) {
           case 'goto': {
-            if (typeof step.path !== 'string' || !step.path.trim()) throw new Error('goto 缺少有效的 path');
-            await page.goto(resolveStagingUrl(interp(step.path, vars), baseUrl), { waitUntil: 'load', timeout: 12_000 });
+            const gotoPath = normalizeGotoPath(rawStep);
+            if (!gotoPath) throw new Error('goto 缺少有效的 path');
+            await page.goto(resolveStagingUrl(interp(gotoPath, vars), baseUrl), { waitUntil: 'load', timeout: 12_000 });
             break;
           }
           case 'reload': await page.goto(resolveStagingUrl(page.url(), baseUrl), { waitUntil: 'load', timeout: 12_000 }); break;
           case 'set_viewport': {
-            const vw = Math.min(2560, Math.max(280, Number(step.width)));
-            const vh = Math.min(2000, Math.max(400, Number(step.height)));
+            const vp = normalizeSetViewportStep(rawStep);
+            const vw = Math.min(2560, Math.max(280, vp.width));
+            const vh = Math.min(2000, Math.max(400, vp.height));
             if (!Number.isFinite(vw) || !Number.isFinite(vh)) throw new Error('set_viewport 缺少合法的 width/height 数值');
             await page.setViewportSize({ width: vw, height: vh });
             await page.waitForTimeout(80);
@@ -1041,7 +1107,7 @@ export async function runAcceptanceScenarios(
   const checks: VerificationCheckItem[] = results.map((r) => {
     const failed = r.steps.find((st) => !st.passed);
     return {
-      dimension: 'ui_contract', id: `SCENARIO_${sanitize(r.id).toUpperCase()}`, title: `业务验收剧本：${r.title}`, passed: r.passed, durationMs: r.durationMs,
+      dimension: 'ui_contract', id: `SCENARIO_${sanitize(r.id).toUpperCase()}`, title: `业务验收剧本：${r.title || r.id}`, passed: r.passed, durationMs: r.durationMs,
       detail: r.passed
         ? `全部 ${r.steps.length} 步真实${r.kind === 'browser' ? '浏览器点击/跳转/持久化' : '业务接口规则'}验收通过${r.screenshots.length ? `（留存 ${r.screenshots.length} 张节点截图）` : ''}`
         : `第 ${failed?.index ?? '?'} 步失败（${failed?.summary ?? ''}）：${failed?.error ?? '未知错误'}${r.forensics?.currentUrl ? ` · URL=${r.forensics.currentUrl}` : ''}${r.forensics?.failureScreenshot ? ` · 现场截图=${r.forensics.failureScreenshot}` : ''}${r.forensics?.tracePath ? ` · Trace=${r.forensics.tracePath}` : ''}`,

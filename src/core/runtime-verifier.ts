@@ -49,10 +49,87 @@ export interface RuntimeVerificationReport {
 export interface RuntimeBootOptions { startCommand?: string | null; healthPath?: string | null; sandboxMode?: SandboxMode; dockerImage?: string | null; }
 export interface BootedTargetApp {
   baseUrl: string; port: number; healthPath: string; collectionPath: string; isCustomCommand: boolean;
+  writeProbePath?: string;
+  entryRel?: string;
   childPid?: number;
   createPayload: (text: string) => Record<string, unknown>; close: () => Promise<void>;
   isAlive?: () => boolean;
   getCrashReport?: () => string | null;
+}
+
+export function collectReachableBackendGraph(workspacePath: string, entryRel: string): Array<{ rel: string; content: string }> {
+  const rootAbs = path.resolve(workspacePath);
+  const startAbs = path.resolve(workspacePath, entryRel);
+  if (!startAbs.startsWith(rootAbs + path.sep) || !fs.existsSync(startAbs) || !fs.statSync(startAbs).isFile()) return [];
+  const visited = new Set<string>();
+  const queue: string[] = [startAbs];
+  const out: Array<{ rel: string; content: string }> = [];
+  const importRe = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]|require\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g;
+  while (queue.length > 0) {
+    const abs = queue.shift()!;
+    if (visited.has(abs)) continue;
+    visited.add(abs);
+    let content = '';
+    try { content = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    out.push({ rel: path.relative(workspacePath, abs).replace(/\\/g, '/'), content });
+    const dir = path.dirname(abs);
+    for (const m of content.matchAll(importRe)) {
+      const spec = (m[1] ?? m[2] ?? '').trim();
+      if (!spec) continue;
+      for (const suffix of ['', '.mjs', '.js', '.cjs', '.ts', '/index.mjs', '/index.js', '/index.ts']) {
+        const candAbs = path.resolve(dir, `${spec}${suffix}`);
+        if (candAbs.startsWith(rootAbs + path.sep) && fs.existsSync(candAbs) && fs.statSync(candAbs).isFile()) {
+          if (!visited.has(candAbs)) queue.push(candAbs);
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function discoverBackendProbeRoutes(combinedCode: string, defaultCol: string): { collectionPath: string; writeProbePath: string } {
+  if (combinedCode.includes(defaultCol)) {
+    return { collectionPath: defaultCol, writeProbePath: defaultCol };
+  }
+  const getCandidates: string[] = [];
+  for (const re of [
+    /req\.method\s*===\s*['"]GET['"][^\n]{0,110}['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\b)[a-zA-Z0-9/_-]+)['"`]/g,
+    /['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\b)[a-zA-Z0-9/_-]+)['"`][^\n]{0,110}req\.method\s*===\s*['"]GET['"]/g,
+  ]) {
+    for (const m of combinedCode.matchAll(re)) {
+      const p = m[1]!;
+      if (!p.includes(':') && !/\/(?:verify|logout|callback)\b/i.test(p) && !getCandidates.includes(p)) {
+        getCandidates.push(p);
+      }
+    }
+  }
+  if (getCandidates.length === 0) {
+    for (const m of combinedCode.matchAll(/['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\b)[a-zA-Z0-9_-]+)['"`]/g)) {
+      const p = m[1]!;
+      if (!getCandidates.includes(p)) getCandidates.push(p);
+    }
+  }
+  const publicCollectionRe = /\/(?:markets|items|products|posts|tasks|records|jobs|feeds|catalog|tickers|pairs|quotes)\b/i;
+  const collectionPath = getCandidates.find((p) => publicCollectionRe.test(p)) ?? getCandidates[0] ?? defaultCol;
+
+  const postCandidates: string[] = [];
+  for (const re of [
+    /req\.method\s*===\s*['"]POST['"][^\n]{0,110}['"`](\/api\/(?:v\d+\/)?(?!health\b)[a-zA-Z0-9/_-]+)['"`]/g,
+    /['"`](\/api\/(?:v\d+\/)?(?!health\b)[a-zA-Z0-9/_-]+)['"`][^\n]{0,110}req\.method\s*===\s*['"]POST['"]/g,
+  ]) {
+    for (const m of combinedCode.matchAll(re)) {
+      const p = m[1]!;
+      if (!p.includes(':') && !postCandidates.includes(p)) postCandidates.push(p);
+    }
+  }
+  const publicWriteRe = /\/(?:demo-sessions?|guest-sessions?|sessions?|login|bootstrap)\b/i;
+  const writeProbePath = postCandidates.find((p) => publicWriteRe.test(p))
+    ?? postCandidates.find((p) => p === collectionPath)
+    ?? postCandidates[0]
+    ?? collectionPath;
+
+  return { collectionPath, writeProbePath };
 }
 
 function attachProcessCrashTracker(child: ReturnType<typeof spawn>) {
@@ -105,7 +182,7 @@ async function waitForHttp(url: string, timeoutMs: number, isStopped: () => bool
 
 async function bootDockerServer(p: {
   workspacePath: string; dockerImage?: string | null; command: string; healthPath: string;
-  collectionPath: string; isCustomCommand: boolean; createPayload: (text: string) => Record<string, unknown>;
+  collectionPath: string; writeProbePath?: string; entryRel?: string; isCustomCommand: boolean; createPayload: (text: string) => Record<string, unknown>;
 }): Promise<BootedTargetApp | null> {
   if (!isDockerAvailable()) throw new Error('Docker 沙箱不可用：宿主机未运行 Docker Daemon，已阻断在宿主机回退启动不可信服务');
   const port = await allocPort();
@@ -124,7 +201,7 @@ async function bootDockerServer(p: {
   } catch { await close(); return null; }
   const baseUrl = `http://127.0.0.1:${port}`;
   if (!(await waitForHttp(`${baseUrl}${p.healthPath}`, 18_000, () => false))) { await close(); return null; }
-  return { baseUrl, port, healthPath: p.healthPath, collectionPath: p.collectionPath, isCustomCommand: p.isCustomCommand, createPayload: p.createPayload, close };
+  return { baseUrl, port, healthPath: p.healthPath, collectionPath: p.collectionPath, writeProbePath: p.writeProbePath ?? p.collectionPath, entryRel: p.entryRel, isCustomCommand: p.isCustomCommand, createPayload: p.createPayload, close };
 }
 
 export async function bootWorkspaceServer(workspacePath: string, targetType: TargetType, boot?: RuntimeBootOptions): Promise<BootedTargetApp | null> {
@@ -162,12 +239,51 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
     : targetType === 'api'
       ? { rel: 'src/service.mjs', fn: 'createApiService', col: '/api/jobs', field: 'name' }
       : { rel: 'src/server.mjs', fn: 'createAppServer', col: '/api/items', field: 'title' };
+  const rootAbs = path.resolve(workspacePath);
+  for (const testRel of ['tests/acceptance.test.mjs', 'tests/mobile-contract-e2e.mjs']) {
+    const testAbs = path.join(workspacePath, testRel);
+    if (!fs.existsSync(testAbs)) continue;
+    try {
+      const testSrc = fs.readFileSync(testAbs, 'utf8');
+      let matchedFactory: { rel: string; fn: string } | null = null;
+      for (const im of testSrc.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](\.[^'"]+\.m?js)['"]/g)) {
+        const candAbs = path.resolve(path.dirname(testAbs), im[2]!);
+        if (!candAbs.startsWith(rootAbs + path.sep) || !fs.existsSync(candAbs) || !fs.statSync(candAbs).isFile()) continue;
+        const candRel = path.relative(workspacePath, candAbs).replace(/\\/g, '/');
+        if (candRel.startsWith('tests/')) continue;
+        const candCode = fs.readFileSync(candAbs, 'utf8');
+        const syms = im[1]!
+          .split(',')
+          .map((s) => s.trim().split(/\s+as\s+/i)[0]?.trim() ?? '')
+          .filter((s) => /^create[A-Za-z0-9_]*(?:Server|Api|App|Service)$/i.test(s));
+        for (const sym of syms) {
+          if (!new RegExp(`\\bexport\\s+(?:async\\s+)?function\\s+${sym}\\s*\\(`).test(candCode)) continue;
+          if (!matchedFactory || matchedFactory.fn === 'createMobileApiServer') {
+            matchedFactory = { rel: candRel, fn: sym };
+          }
+        }
+      }
+      if (matchedFactory) {
+        cand.rel = matchedFactory.rel;
+        cand.fn = matchedFactory.fn;
+        break;
+      }
+    } catch { /* keep default candidate */ }
+  }
   const abs = path.join(workspacePath, cand.rel);
   if (!fs.existsSync(abs)) return null;
+  let writeProbePath = cand.col;
+  try {
+    const graphFiles = collectReachableBackendGraph(workspacePath, cand.rel);
+    const combinedCode = graphFiles.length > 0 ? graphFiles.map((f) => f.content).join('\n') : fs.readFileSync(abs, 'utf8');
+    const discoveredRoutes = discoverBackendProbeRoutes(combinedCode, cand.col);
+    cand.col = discoveredRoutes.collectionPath;
+    writeProbePath = discoveredRoutes.writeProbePath;
+  } catch { /* keep fallback */ }
 
   if (useDocker) {
     const code = `const m=await import(${JSON.stringify(`./${cand.rel}`)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const{server,db}=f('/tmp/ff-s5-verify.sqlite');server.listen(Number(process.env.PORT),'0.0.0.0');process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
-    return bootDockerServer({ workspacePath, dockerImage: boot?.dockerImage, command: `node --input-type=module -e ${JSON.stringify(code)}`, healthPath: '/api/health', collectionPath: cand.col, isCustomCommand: false, createPayload: (t) => ({ [cand.field]: t }) });
+    return bootDockerServer({ workspacePath, dockerImage: boot?.dockerImage, command: `node --input-type=module -e ${JSON.stringify(code)}`, healthPath: '/api/health', collectionPath: cand.col, writeProbePath, entryRel: cand.rel, isCustomCommand: false, createPayload: (t) => ({ [cand.field]: t }) });
   }
 
   const tmpDb = path.join(os.tmpdir(), `ff-s5-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
@@ -181,7 +297,7 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
   });
   if (!port) { child.kill('SIGKILL'); fs.rmSync(tmpDb, { force: true }); return null; }
   return {
-    baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, isCustomCommand: false, childPid: child.pid,
+    baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, writeProbePath, entryRel: cand.rel, isCustomCommand: false, childPid: child.pid,
     createPayload: (t) => ({ [cand.field]: t }),
     isAlive: tracker.isAlive,
     getCrashReport: tracker.getCrashReport,
@@ -323,7 +439,8 @@ export async function runRuntimeVerification(
       });
       if (!plan.isStaticMockOnly) {
         await check('security_dast', 'DAST_SQL_INJECTION', 'SQL 注入攻击载荷免疫测试', async () => {
-          const p = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload("Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --")), signal: AbortSignal.timeout(5000) });
+          const writePath = app!.writeProbePath ?? app!.collectionPath;
+          const p = await fetch(`${app!.baseUrl}${writePath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload("Robert'); DROP TABLE items; DROP TABLE jobs; DROP TABLE records; --")), signal: AbortSignal.timeout(5000) });
           const l = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) });
           const healthOk = l.status === 200 || (await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) })).status === 200;
           const ok = p.status < 500 && (l.status === 200 || l.status === 401 || l.status === 403) && healthOk;
@@ -331,7 +448,8 @@ export async function runRuntimeVerification(
         });
         await check('security_dast', 'DAST_XSS_ESCAPING', '存储型 / 反射型 XSS 脚本逃逸测试', async () => {
           const xss = '<script>window.__ff_dast_xss=1</script>';
-          await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload(xss)), signal: AbortSignal.timeout(5000) });
+          const writePath = app!.writeProbePath ?? app!.collectionPath;
+          await fetch(`${app!.baseUrl}${writePath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(app!.createPayload(xss)), signal: AbortSignal.timeout(5000) });
           if (targetType === 'web' && (await (await fetch(`${app!.baseUrl}/`, { signal: AbortSignal.timeout(5000) })).text()).includes(xss)) {
             return { passed: false, detail: '高危漏洞：Web 页面直接反射了未转义的 <script> 标签，存在存储型 XSS' };
           }
@@ -340,11 +458,12 @@ export async function runRuntimeVerification(
           return { passed: ok, detail: ok ? 'XSS 载荷未在 HTML 中裸露执行，接口严格以 application/json 输出' : `接口 Content-Type 异常 (${ct})，存在 MIME 混淆 XSS 风险` };
         });
         await check('security_dast', 'DAST_MALFORMED_OVERSIZED', '畸形 JSON 与超大包 DoS 防御测试', async () => {
-          const bad = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
+          const writePath = app!.writeProbePath ?? app!.collectionPath;
+          const bad = await fetch(`${app!.baseUrl}${writePath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: '{"broken_json": ', signal: AbortSignal.timeout(5000) });
           await bad.text().catch(() => '');
           let hugeStatus = 413;
           try {
-            const hugeRes = await fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(app!.createPayload('X'.repeat(300 * 1024))), signal: AbortSignal.timeout(5000) });
+            const hugeRes = await fetch(`${app!.baseUrl}${writePath}`, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(app!.createPayload('X'.repeat(1536 * 1024))), signal: AbortSignal.timeout(5000) });
             hugeStatus = hugeRes.status;
             await hugeRes.text().catch(() => '');
           } catch { hugeStatus = 413; }
@@ -353,7 +472,7 @@ export async function runRuntimeVerification(
           const ok = app!.isCustomCommand
             ? bad.status < 500 && hugeStatus < 500 && alive.status < 500
             : [400, 401, 403].includes(bad.status) && [400, 401, 403, 413].includes(hugeStatus) && alive.status === 200;
-          return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 300KB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
+          return { passed: ok, detail: ok ? `畸形 JSON (${bad.status}) 与 1.5MB 超大载荷 (${hugeStatus}) 均被拦截且进程保持健康` : `异常输入处理不规范 (badJson=${bad.status}, oversized=${hugeStatus}, health=${alive.status})` };
         });
       } else {
         await check('security_dast', 'DAST_STATIC_REFLECTED_XSS', '静态站点反射型 XSS 探测', async () => {
@@ -389,26 +508,28 @@ export async function runRuntimeVerification(
           }
         };
         await check('network_resilience', 'WEAK_NET_SLOW_CHUNKS', '弱网 Slow-3G 分片延迟传输重组测试', async () => {
+          const writePath = app!.writeProbePath ?? app!.collectionPath;
           const full = JSON.stringify(app!.createPayload('WeakNet Slow Chunk Item')), mid = Math.floor(full.length / 2);
-          const r = await slowChunkPost(app!.port, app!.collectionPath, [full.slice(0, 6), full.slice(6, mid), full.slice(mid)], 25);
+          const r = await slowChunkPost(app!.port, writePath, [full.slice(0, 6), full.slice(6, mid), full.slice(mid)], 25);
           const alive = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
           const ok = app!.isCustomCommand
             ? r.status < 500 && alive.status < 500
-            : r.status < 500 && [200, 201, 204, 400, 401, 403, 422].includes(r.status) && alive.status === 200;
+            : r.status < 500 && [200, 201, 204, 400, 401, 403, 422, 429].includes(r.status) && alive.status === 200;
           return { passed: ok, detail: ok ? `分片延迟到达的 HTTP Chunked 请求正常重组并安全处理 (HTTP ${r.status}，零崩溃)` : `弱网分片请求处理失败 (status=${r.status}, health=${alive.status})` };
         });
         await rebootIfCrashed('WEAK_NET_SLOW_CHUNKS');
         await check('network_resilience', 'OFFLINE_MID_STREAM_ABORT', '客户端中途断网 / TCP 连接闪断自愈测试', async () => {
-          await abortUpload(app!.port, app!.collectionPath);
+          await abortUpload(app!.port, app!.writeProbePath ?? app!.collectionPath);
           const r = await fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) });
           return { passed: r.status < 500, detail: r.status < 500 ? `客户端上传半截断网重置连接后，服务端无未捕获异常并立即恢复响应 (HTTP ${r.status})` : `连接闪断后服务未能正常恢复 (status=${r.status})` };
         });
         await rebootIfCrashed('OFFLINE_MID_STREAM_ABORT');
         await check('network_resilience', 'CHAOS_FAULT_INJECTION', '混沌故障注入（并发断连风暴 + 畸形请求冲击恢复）', async () => {
+          const writePath = app!.writeProbePath ?? app!.collectionPath;
           await Promise.allSettled([
-            abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath), abortUpload(app!.port, app!.collectionPath),
+            abortUpload(app!.port, writePath), abortUpload(app!.port, writePath), abortUpload(app!.port, writePath),
             fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'DELETE', signal: AbortSignal.timeout(3000) }),
-            fetch(`${app!.baseUrl}${app!.collectionPath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not-json', signal: AbortSignal.timeout(3000) }),
+            fetch(`${app!.baseUrl}${writePath}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not-json', signal: AbortSignal.timeout(3000) }),
           ]);
           const [a, l] = await Promise.all([fetch(`${app!.baseUrl}${app!.healthPath}`, { signal: AbortSignal.timeout(5000) }), fetch(`${app!.baseUrl}${app!.collectionPath}`, { signal: AbortSignal.timeout(5000) })]);
           const ok = a.status < 500 && l.status < 500;

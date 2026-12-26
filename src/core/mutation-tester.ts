@@ -26,7 +26,8 @@ const FRONTEND_DOMAIN_DIRS = [
   'public/domain', 'public/state', 'public/adapters',
   'app/src/domain', 'miniprogram/domain', 'miniprogram/services',
 ];
-const PLUMBING_FILE_RE = /^(?:cache|resilience|seed|data-security|server|logger|config|env|db|ids|errors|constants|types)\.[a-z]+$/i;
+const PLUMBING_FILE_RE = /^(?:cache|resilience|seed|data-security|hardware-crypto|server|logger|config|env|db|ids|errors|constants|types)\.[a-z]+$/i;
+const SCAFFOLD_ENTRYPOINT_BASENAME_RE = /^(?:api|store|server|app|index|main)\.[a-z]+$/i;
 const EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.tsx', '.jsx', '.py', '.go']);
 const SKIP_FILES = new Set([
   'public/motion-kit.js', 'public/ui-kit.js', 'public/webgl-stage.js',
@@ -127,6 +128,26 @@ function walkDomainFiles(ws: string, dirs: readonly string[], maxDepth = 2): str
   return found.sort();
 }
 
+function walkTopLevelBackendDomainFiles(ws: string): string[] {
+  const classicSet = new Set(CLASSIC_LOGIC_FILES);
+  const fallbackSet = new Set(FALLBACK_SCAFFOLD_FILES);
+  const found: string[] = [];
+  for (const relDir of ['src', 'backend/src']) {
+    const absDir = path.join(ws, relDir);
+    if (!fs.existsSync(absDir)) continue;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(absDir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isFile() || e.name.startsWith('.')) continue;
+      if (PLUMBING_FILE_RE.test(e.name) || SCAFFOLD_ENTRYPOINT_BASENAME_RE.test(e.name)) continue;
+      const rel = `${relDir}/${e.name}`;
+      if (classicSet.has(rel) || fallbackSet.has(rel) || !isMutatable(rel)) continue;
+      found.push(rel);
+    }
+  }
+  return found.sort();
+}
+
 export function selectTargetFiles(ws: string, changed?: string[] | null): string[] {
   const reachable = collectTestReachableFiles(ws);
   const preferReachable = (list: string[]): string[] => {
@@ -140,7 +161,7 @@ export function selectTargetFiles(ws: string, changed?: string[] | null): string
     if (hits.length) return preferReachable(hits).slice(0, 3);
   }
 
-  const backendModular = walkDomainFiles(ws, BACKEND_DOMAIN_DIRS, 2);
+  const backendModular = [...new Set([...walkDomainFiles(ws, BACKEND_DOMAIN_DIRS, 2), ...walkTopLevelBackendDomainFiles(ws)])];
   const classic = CLASSIC_LOGIC_FILES.filter((r) => fs.existsSync(path.join(ws, r)));
   const fe = walkDomainFiles(ws, FRONTEND_DOMAIN_DIRS, 2);
 

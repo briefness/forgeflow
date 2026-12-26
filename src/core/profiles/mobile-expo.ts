@@ -16,6 +16,32 @@ import { buildGlobe3dJs, buildMotionKitCss, buildMotionKitJs, buildWebglStageJs 
 import { buildUiKitCss, buildUiKitJs } from './ui-kit-template.js';
 import type { ScaffoldContext, StackProfile } from './types.js';
 
+export function buildExpoPackageLockJson(appPkg: {
+  name: string;
+  version: string;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+}): string {
+  const packages: Record<string, Record<string, unknown>> = {
+    '': {
+      name: appPkg.name,
+      version: appPkg.version,
+      ...(appPkg.dependencies ? { dependencies: appPkg.dependencies } : {}),
+      ...(appPkg.devDependencies ? { devDependencies: appPkg.devDependencies } : {}),
+    },
+  };
+  const addEntries = (deps: Record<string, string> | undefined, dev: boolean) => {
+    if (!deps) return;
+    for (const [dep, spec] of Object.entries(deps)) {
+      const version = String(spec).trim().replace(/^[~^]/, '');
+      packages[`node_modules/${dep}`] = dev ? { version, dev: true } : { version };
+    }
+  };
+  addEntries(appPkg.dependencies, false);
+  addEntries(appPkg.devDependencies, true);
+  return `${JSON.stringify({ name: appPkg.name, version: appPkg.version, lockfileVersion: 3, requires: true, packages }, null, 2)}\n`;
+}
+
 export const mobileExpoProfile: StackProfile = {
   id: 'mobile-expo',
   name: '移动 App (Expo) + 后端数据库',
@@ -43,6 +69,33 @@ export const mobileExpoProfile: StackProfile = {
   scaffold(workspacePath: string, ctx: ScaffoldContext): string[] {
     const bundleId = `com.forgeflow.${ctx.slug.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
     const fwPlan = resolveFrameworkPlan({ requirement: ctx.requirement, targetType: 'mobile', preferences: ctx.stackPreferences });
+    const appPkg = {
+      name: `${ctx.slug}-app`,
+      version: '1.0.0',
+      private: true,
+      main: 'index.js',
+      scripts: {
+        start: 'expo start',
+        android: 'expo run:android',
+        ios: 'expo run:ios',
+        typecheck: 'tsc --noEmit',
+        build: 'expo export --platform all --output-dir dist',
+      },
+      dependencies: {
+        expo: '52.0.0',
+        'expo-secure-store': '14.0.0',
+        'expo-status-bar': '2.0.0',
+        react: '18.3.1',
+        'react-native': '0.76.5',
+        'react-native-safe-area-context': '4.12.0',
+        'react-native-svg': '15.8.0',
+      },
+      devDependencies: {
+        '@babel/core': '7.25.2',
+        '@types/react': '18.3.12',
+        typescript: '5.6.3',
+      },
+    };
     return writeScaffoldFiles(workspacePath, {
       ...(fwPlan.hardwareCrypto.tier !== 'standard'
         ? { 'backend/src/hardware-crypto.mjs': buildHardwareCryptoServerModule(fwPlan.hardwareCrypto) }
@@ -53,6 +106,8 @@ export const mobileExpoProfile: StackProfile = {
         scripts: { migrate: this.commands.migrate, typecheck: this.commands.typecheck, test: this.commands.test, e2e: this.commands.e2e, build: this.commands.build },
       }, null, 2)}\n`,
       'scripts/typecheck.mjs': buildRecursiveTypecheckScript(['backend/src', 'backend/scripts', 'scripts', 'tests']),
+      'app/package.json': `${JSON.stringify(appPkg, null, 2)}\n`,
+      'app/package-lock.json': buildExpoPackageLockJson(appPkg),
       'app/index.js': `import { registerRootComponent } from 'expo';\nimport App from './App';\nregisterRootComponent(App);\n`,
       'app/tsconfig.json': `${JSON.stringify({ extends: 'expo/tsconfig.base', compilerOptions: { strict: true } }, null, 2)}\n`,
       'app/ios/PrivacyInfo.xcprivacy': `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n  <key>NSPrivacyTracking</key>\n  <false/>\n  <key>NSPrivacyTrackingDomains</key>\n  <array/>\n  <key>NSPrivacyCollectedDataTypes</key>\n  <array/>\n  <key>NSPrivacyAccessedAPITypes</key>\n  <array>\n    <dict>\n      <key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>\n      <key>NSPrivacyAccessedAPITypeReasons</key>\n      <array><string>CA92.1</string></array>\n    </dict>\n    <dict>\n      <key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>\n      <key>NSPrivacyAccessedAPITypeReasons</key>\n      <array><string>C617.1</string></array>\n    </dict>\n  </array>\n</dict>\n</plist>\n`,
@@ -116,7 +171,11 @@ function nextSecureNonce(): string {
 export function assertSecureTransportUrl(rawUrl: string): string {
   const clean = rawUrl.trim();
   const isLoopback = /^http:\\/\\/(?:127\\.0\\.0\\.1|localhost)(?::\\d+)?(?:\\/|$)/i.test(clean);
-  if (!clean.startsWith('https://') && !isLoopback) {
+  const isRelativeOnSafeWebOrigin =
+    (clean === '' || clean.startsWith('/')) &&
+    typeof location !== 'undefined' &&
+    (location.protocol === 'https:' || /^(?:127\\.0\\.0\\.1|localhost)$/i.test(location.hostname));
+  if (!clean.startsWith('https://') && !isLoopback && !isRelativeOnSafeWebOrigin) {
     throw new Error('INSECURE_TRANSPORT: production mobile requests require HTTPS');
   }
   return clean;
@@ -131,13 +190,17 @@ export function assessRuntimeIntegrity(): RuntimeIntegrityReport {
   return { ok: reasons.length === 0, reasons };
 }
 
-export function buildMutationSecurityHeaders(): Record<string, string> {
-  const nonce = nextSecureNonce();
+export function createIdempotencyKey(): string {
+  return nextSecureNonce();
+}
+
+export function buildMutationSecurityHeaders(idempotencyKey?: string): Record<string, string> {
+  const reqNonce = nextSecureNonce();
   return {
-    'x-request-id': nonce,
+    'x-request-id': reqNonce,
     'x-timestamp': String(Date.now()),
-    'x-nonce': nonce,
-    'idempotency-key': nonce,
+    'x-nonce': reqNonce,
+    'idempotency-key': idempotencyKey && idempotencyKey.trim() ? idempotencyKey.trim() : reqNonce,
   };
 }
 `,
@@ -155,7 +218,7 @@ export function buildMutationSecurityHeaders(): Record<string, string> {
         },
       }, null, 2)}\n`,
       'app/src/state.ts': `import { useCallback, useEffect, useRef, useState } from 'react';
-import { buildMutationSecurityHeaders } from './security/runtime-guard';
+import { buildMutationSecurityHeaders, createIdempotencyKey } from './security/runtime-guard';
 export interface RecordItem { id: string; title: string; status: string; }
 export type SyncPhase = 'idle' | 'loading' | 'ready' | 'empty' | 'submitting' | 'error';
 const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
@@ -165,6 +228,7 @@ export function useRecordsStore() {
   const [records, setRecords] = useState<RecordItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const inflightRef = useRef<Promise<void> | null>(null);
+  const pendingMutationRef = useRef<{ draft: string; key: string } | null>(null);
 
   const refresh = useCallback(async (force = false) => {
     if (inflightRef.current && !force) return inflightRef.current;
@@ -190,10 +254,20 @@ export function useRecordsStore() {
     if (phase === 'submitting') return false;
     const clean = rawDraft.trim();
     if (!clean) { setErrorMsg('请输入有效记录内容'); setPhase('error'); return false; }
+    if (!pendingMutationRef.current || pendingMutationRef.current.draft !== clean) {
+      pendingMutationRef.current = { draft: clean, key: createIdempotencyKey() };
+    }
+    const idemKey = pendingMutationRef.current.key;
     setPhase('submitting'); setErrorMsg(null);
     try {
-      const res = await fetch(\`\${API_BASE}/api/records\`, { method: 'POST', headers: { 'content-type': 'application/json', ...buildMutationSecurityHeaders() }, body: JSON.stringify({ title: clean }), signal: AbortSignal.timeout(8000) });
-      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? \`提交失败 (\${res.status})\`);
+      const res = await fetch(\`\${API_BASE}/api/records\`, { method: 'POST', headers: { 'content-type': 'application/json', ...buildMutationSecurityHeaders(idemKey) }, body: JSON.stringify({ title: clean }), signal: AbortSignal.timeout(8000) });
+      if (!res.ok) {
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          pendingMutationRef.current = null;
+        }
+        throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? \`提交失败 (\${res.status})\`);
+      }
+      pendingMutationRef.current = null;
       await refresh(true);
       return true;
     } catch (err) {
@@ -270,7 +344,7 @@ const styles = StyleSheet.create({
 `,
       '.maestro/smoke-flow.yaml': `appId: ${bundleId}\n---\n- launchApp\n- assertVisible: "${ctx.projectName}"\n- tapOn:\n    id: "record-input"\n- inputText: "Maestro Smoke Check"\n- tapOn:\n    id: "submit-btn"\n- assertVisible: "Maestro Smoke Check"\n`,
       '.maestro/offline-resilience.yaml': `appId: ${bundleId}\n---\n- launchApp\n- setAirplaneMode: enabled\n- tapOn:\n    id: "record-input"\n- inputText: "Offline Resilience Entry"\n- tapOn:\n    id: "submit-btn"\n- assertVisible:\n    id: "error-banner"\n- setAirplaneMode: disabled\n- tapOn:\n    id: "retry-btn"\n- assertVisible: "${ctx.projectName}"\n`,
-      'backend/migrations/001_init.sql': `CREATE TABLE IF NOT EXISTS records (\n  id TEXT PRIMARY KEY,\n  title TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'synced',\n  created_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_records_status_created ON records (status, created_at DESC);\n`,
+      'backend/migrations/001_init.sql': `CREATE TABLE IF NOT EXISTS records (\n  id TEXT PRIMARY KEY,\n  title TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'synced',\n  created_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_records_status_created ON records (status, created_at DESC);\nCREATE INDEX IF NOT EXISTS idx_records_created_at ON records (created_at DESC);\n`,
       'backend/scripts/migrate.mjs': buildMigrateScript('../..', 'data/mobile-backend.sqlite', 'backend/migrations/001_init.sql', 'mobile-migrate'),
       'backend/src/cache.mjs': buildBoundedCacheModule(),
       'backend/src/resilience.mjs': buildResilienceAndObservabilityModule(),

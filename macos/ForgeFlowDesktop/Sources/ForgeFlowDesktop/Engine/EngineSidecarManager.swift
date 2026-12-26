@@ -44,6 +44,7 @@ final class EngineSidecarManager: ObservableObject {
         lastRollbackMessage = nil
 
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        reapOrphanSidecarIfPresent()
 
         guard let nodeURL = Self.resolveNodeBinary() else {
             let msg = DesktopL10n.t(
@@ -141,6 +142,7 @@ final class EngineSidecarManager: ObservableObject {
         env["PORT"] = "0"
         env["FORGEFLOW_DESKTOP_TOKEN"] = desktopToken
         env["FORGEFLOW_DATA_DIR"] = dataDir.path
+        env["FORGEFLOW_PARENT_PID"] = String(getpid())
         if isOverlay {
             env["FORGEFLOW_ROOT_DIR"] = engineRoot.path
         } else {
@@ -195,6 +197,7 @@ final class EngineSidecarManager: ObservableObject {
 
         self.process = proc
         try proc.run()
+        writeSidecarPidFile(childPid: proc.processIdentifier)
 
         // Isolate child into its own process group so shutdown cleans up spawned sandboxes cleanly
         _ = setpgid(proc.processIdentifier, proc.processIdentifier)
@@ -217,19 +220,63 @@ final class EngineSidecarManager: ObservableObject {
 
     func shutdown() {
         isShuttingDown = true
+        defer { removeSidecarPidFile() }
         guard let proc = process, proc.isRunning else { return }
         let pid = proc.processIdentifier
         // Send SIGTERM to the entire process group first
         kill(-pid, SIGTERM)
+        kill(pid, SIGTERM)
         let deadline = Date().addingTimeInterval(2.5)
         while proc.isRunning && Date() < deadline {
             usleep(40_000)
         }
         if proc.isRunning {
             kill(-pid, SIGKILL)
+            kill(pid, SIGKILL)
         }
         process = nil
         isReady = false
+    }
+
+    private var sidecarPidFileURL: URL {
+        dataDir.appendingPathComponent("engine-sidecar.pid")
+    }
+
+    private func writeSidecarPidFile(childPid: Int32) {
+        let content = "\(childPid):\(getpid())\n"
+        try? content.write(to: sidecarPidFileURL, atomically: true, encoding: .utf8)
+    }
+
+    private func removeSidecarPidFile() {
+        try? FileManager.default.removeItem(at: sidecarPidFileURL)
+    }
+
+    private func reapOrphanSidecarIfPresent() {
+        guard let raw = try? String(contentsOf: sidecarPidFileURL, encoding: .utf8) else { return }
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard let childPid = parts.first.flatMap({ Int32($0) }), childPid > 1 else {
+            removeSidecarPidFile()
+            return
+        }
+        let oldParentPid = parts.count > 1 ? Int32(parts[1]) : nil
+        let parentAlive: Bool = {
+            guard let ppid = oldParentPid, ppid > 1, ppid != getpid() else { return false }
+            return kill(ppid, 0) == 0
+        }()
+        guard !parentAlive else { return }
+        if kill(childPid, 0) == 0 {
+            _ = kill(-childPid, SIGTERM)
+            _ = kill(childPid, SIGTERM)
+            let deadline = Date().addingTimeInterval(2.0)
+            while kill(childPid, 0) == 0 && Date() < deadline {
+                usleep(40_000)
+            }
+            if kill(childPid, 0) == 0 {
+                _ = kill(-childPid, SIGKILL)
+                _ = kill(childPid, SIGKILL)
+            }
+        }
+        removeSidecarPidFile()
     }
 
     private func consumeStdout(_ chunk: String) {

@@ -104,7 +104,11 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     return (preferredRunnerId.value && preferredRunnerId.value !== curId && list.find((r) => r.id === preferredRunnerId.value && r.kind !== 'builtin' && r.available))
       || list.find((r) => r.kind !== 'builtin' && r.available && r.id !== curId) || null;
   });
-  const pendingGate = computed(() => runDetail.value?.gates.find((g) => g.status === 'pending') ?? null);
+  const pendingGate = computed(() =>
+    runDetail.value?.run.status === 'waiting_gate'
+      ? ([...runDetail.value.gates].reverse().find((g) => g.status === 'pending') ?? null)
+      : null
+  );
   const canResume = computed(() => ['interrupted', 'failed', 'cancelled'].includes(runDetail.value?.run.status ?? ''));
   const canCancel = computed(() => ['running', 'queued'].includes(runDetail.value?.run.status ?? ''));
   const isAppCodeBuiltForPreview = computed(() => Boolean(runDetail.value && (runDetail.value.run.iterationNo > 1 || runDetail.value.stages.some((s) => s.stageId === 'S4_BUILD_HEAL' && s.status === 'completed'))));

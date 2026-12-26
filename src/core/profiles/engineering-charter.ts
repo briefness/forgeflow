@@ -267,6 +267,7 @@ function walk(dir, opts = {}) {
 
 for (const rel of SCAN_DIRS) walk(path.resolve(process.cwd(), rel));
 walk(path.resolve(process.cwd(), 'miniprogram'), { tsOnly: true });
+walk(path.resolve(process.cwd(), 'app'), { tsOnly: true });
 for (const file of targets) execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 for (const file of tsTargets) {
   const source = fs.readFileSync(file, 'utf8');

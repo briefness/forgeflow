@@ -9,6 +9,7 @@ import {
 } from '../src/core/design/prototype-sandbox.js';
 import { inspectPrototypeStaticIntegrity } from '../src/core/design/static-integrity.js';
 import { OVERLAP_AND_CLIP_AUDIT_JS } from '../src/core/qa/dom-geometry-checks.js';
+import { auditInteractiveDesignPrototype } from '../src/core/visual-qa.js';
 import { detectBrowserToolchain } from '../src/core/web-browser-verifier.js';
 import { createForgeFlowServer } from '../src/server/index.js';
 
@@ -210,6 +211,140 @@ describe('Mobile & Mini-Program Bottom TabBar anchoring & virtual device chrome 
       expect(dlHtml).toContain('ff-mobile-layout-guards');
     } finally {
       await app.gracefulShutdown('TEST');
+    }
+  });
+
+  it('auto-aliases polarity-safe cream-white text and --ff-on-accent tokens in sandboxed prototypes', async () => {
+    const ws = makeTmpDir('ff-contrast-alias-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.pipeline/stack.json'), JSON.stringify({ targetType: 'mobile', frontendFramework: 'expo-rn' }));
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-tokens.css'),
+      `:root {
+        --ff-color-bg: #f6f2ea;
+        --ff-color-ink: #1a1815;
+        --ff-color-primary: #3b46c8;
+        --ff-color-on-primary: #ffffff;
+      }`,
+      'utf8',
+    );
+    const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+  body { margin: 0; background: var(--ff-color-bg); color: var(--ff-color-ink); }
+  .grad-buy { background: linear-gradient(180deg, #4a55e0, #343fc0); color: var(--ff-on-accent); padding: 12px 20px; border: 0; }
+</style></head>
+<body data-ff-terminal="mobile-cross">
+  <button class="ff-btn" id="creamBtn">普通按钮</button>
+  <button class="grad-buy" id="buyBtn">买入 BUY</button>
+</body></html>`;
+    const prepared = prepareSandboxedPrototypeHtml(ws, html, { hostedInDeviceFrame: true });
+    expect(prepared).toContain('--ff-color-text: #1a1815;');
+    expect(prepared).toContain('--ff-on-accent: var(--ff-color-on-primary, #ffffff);');
+
+    const tc = detectBrowserToolchain(true);
+    expect(tc.available && tc.executablePath).toBeTruthy();
+    const browser = await chromium.launch({ headless: true, executablePath: tc.executablePath! });
+    try {
+      const page = await browser.newPage({ viewport: { width: 393, height: 844 } });
+      await page.setContent(prepared);
+      const ratios = await page.evaluate(() => {
+        const parse = (s: string) => {
+          const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = (rgb: number[]) => {
+          const c = rgb.map((v) => { const n = v / 255; return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+        };
+        const ratio = (a: number[], b: number[]) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+        const creamBtn = document.getElementById('creamBtn')!;
+        const buyBtn = document.getElementById('buyBtn')!;
+        return {
+          cream: ratio(parse(getComputedStyle(creamBtn).color), parse(getComputedStyle(creamBtn).backgroundColor)),
+          buy: ratio(parse(getComputedStyle(buyBtn).color), [65, 74, 208]),
+        };
+      });
+      expect(ratios.cream).toBeGreaterThanOrEqual(4.5);
+      expect(ratios.buy).toBeGreaterThanOrEqual(4.5);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('catches cream-white + white text and dark-gradient + black text in headless prototype audit', async () => {
+    const ws = makeTmpDir('ff-contrast-audit-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/design-prototype.html'),
+      `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+  body { margin: 0; background: #f6f3eb; font-family: system-ui, sans-serif; padding: 20px; }
+  .bad-btn { background: linear-gradient(180deg, #4a55e0, #343fc0); color: #0d1220; border: 0; padding: 12px 20px; border-radius: 10px; font-size: 15px; font-weight: 700; }
+  .bad-cream { color: #ffffff; font-size: 18px; margin-top: 20px; }
+</style></head>
+<body>
+  <button class="bad-btn">买入 BUY</button>
+  <h2 class="bad-cream">米白底白字标题</h2>
+</body></html>`,
+      'utf8',
+    );
+    const audit = await auditInteractiveDesignPrototype(ws, { terminalFormFactor: 'web' });
+    expect(audit.layoutViolations.some((v) => v.includes('买入 BUY') && v.includes('对比度'))).toBe(true);
+    expect(audit.layoutViolations.some((v) => v.includes('米白底白字标题') && v.includes('对比度'))).toBe(true);
+  });
+
+  it('catches and auto-heals mobile closed bottom-sheet overflow leaking below TabBar at 393px', async () => {
+    const leakHtml = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eef1f6; color: #0d1220; font-family: system-ui, sans-serif; }
+  .ff-shell { width: 100%; max-width: 393px; min-height: 100dvh; position: relative; overflow: visible; display: flex; flex-direction: column; background: #eef1f6; }
+  @media (min-width: 430px) { .ff-shell { height: 844px; overflow: hidden; } }
+  .ff-scroll { flex: 1; overflow-y: auto; padding: 16px; }
+  .ff-tabbar { position: relative; z-index: 40; flex: none; height: 64px; display: grid; grid-template-columns: repeat(4, 1fr); background: #fff; border-top: 1px solid #d5dbe6; }
+  .ff-tab { border: 0; background: transparent; color: #3a4256; height: 48px; }
+  .ff-sheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 61; height: 320px; background: #fff; transform: translateY(102%); }
+</style></head>
+<body data-ff-terminal="mobile-cross">
+  <div class="ff-shell">
+    <main class="ff-scroll"><h1>晶链 Ex</h1><p>行情列表</p></main>
+    <nav class="ff-tabbar" role="tablist">
+      <button class="ff-tab" role="tab">行情</button>
+      <button class="ff-tab" role="tab">交易</button>
+      <button class="ff-tab" role="tab">订单</button>
+      <button class="ff-tab" role="tab">资产</button>
+    </nav>
+    <div class="ff-sheet" id="cancelSheet" role="dialog" data-ff-spring-sheet><h3>撤单确认</h3></div>
+  </div>
+</body></html>`;
+
+    const staticCheck = inspectPrototypeStaticIntegrity(leakHtml, null, { isMobile: true, formFactor: 'mobile-cross' });
+    expect(staticCheck.violations.some((v) => v.includes('MOBILE_SHELL_OVERFLOW_LEAK'))).toBe(true);
+
+    const ws = makeTmpDir('ff-sheet-leak-');
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.pipeline/stack.json'), JSON.stringify({ targetType: 'mobile', frontendFramework: 'expo-rn' }));
+
+    const tc = detectBrowserToolchain(true);
+    expect(tc.available && tc.executablePath).toBeTruthy();
+    const browser = await chromium.launch({ headless: true, executablePath: tc.executablePath! });
+    try {
+      const page = await browser.newPage({ viewport: { width: 393, height: 844 } });
+
+      // Raw HTML fails below-TabBar leak check
+      await page.setContent(leakHtml);
+      const rawIssues = (await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS)) as string[];
+      expect(rawIssues.some((i) => i.includes('TabBar') && i.includes('外溢'))).toBe(true);
+
+      // Sandboxed device-frame HTML locks shell height + overflow:hidden and eliminates leak completely
+      const healed = prepareSandboxedPrototypeHtml(ws, leakHtml, { hostedInDeviceFrame: true });
+      await page.setContent(healed);
+      const healedIssues = (await page.evaluate(OVERLAP_AND_CLIP_AUDIT_JS)) as string[];
+      expect(healedIssues.filter((i) => i.includes('TabBar') || i.includes('外溢'))).toEqual([]);
+      const scrollH = await page.evaluate(() => document.documentElement.scrollHeight);
+      expect(scrollH).toBeLessThanOrEqual(844);
+    } finally {
+      await browser.close();
     }
   });
 });

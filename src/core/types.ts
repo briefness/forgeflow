@@ -332,6 +332,9 @@ export interface StageRunRecord {
   summary: string | null;
   commitSha: string | null;
   artifactFiles: string[];
+  inputTokens?: number;
+  outputTokens?: number;
+  estimatedCostUsd?: number;
   startedAt: string | null;
   finishedAt: string | null;
 }

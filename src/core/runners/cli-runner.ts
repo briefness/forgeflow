@@ -14,6 +14,7 @@ import { buildProjectAgentsCharter } from '../profiles/engineering-charter.js';
 import { resolveFrameworkPlan } from '../profiles/framework-catalog.js';
 import { assessRequirementForks } from '../profiles/requirement-forks.js';
 import { buildRepoMap } from '../repo-map.js';
+import { resolveWorkspaceAuthBoundary } from '../orchestration/test-contract-validators.js';
 import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
 import { describeObjective } from './api-runner.js';
 
@@ -31,7 +32,7 @@ const CONTEXT_SKIPPED_PIPELINE_FILES = new Set([
   '.pipeline/design-prototype-lock.json',
   '.pipeline/test-lock.json', '.pipeline/quality-scorecard.json', '.pipeline/quality-report.json',
   '.pipeline/code-review.json', '.pipeline/verification-report.json', '.pipeline/brownfield-baseline.json',
-  '.pipeline/s4-progress.json', '.pipeline/stack.json',
+  '.pipeline/s4-progress.json', '.pipeline/s5-eval-cache.json', '.pipeline/stack.json',
 ]);
 const DOC_STAGE_PRIORITY = [
   '.pipeline/lessons-learned.md', '.pipeline/human-feedback.md', '.pipeline/changelog-requests.md',
@@ -210,7 +211,7 @@ function clipDesignPrototypePreservingBody(html: string, maxChars: number): stri
 export function buildWorkspaceContextSnapshot(
   workspacePath: string,
   maxChars = 160_000,
-  opts?: { stageId?: StageId; role?: AgentRole; targetFiles?: string[]; excludeFiles?: ReadonlySet<string> }
+  opts?: { stageId?: StageId; role?: AgentRole; targetFiles?: string[]; excludeFiles?: ReadonlySet<string>; perFileMaxChars?: number }
 ): string {
   const isCode = opts?.stageId === 'S4_BUILD_HEAL' || opts?.stageId === 'S5_STAGE_VERIFY' || opts?.role === 'fullstack-coder' || opts?.role === 'repair-engineer' || opts?.role === 'code-reviewer';
   const allFiles: string[] = [];
@@ -251,7 +252,8 @@ export function buildWorkspaceContextSnapshot(
     if (used >= maxChars - 256) break;
     let raw: string;
     try { raw = redactSecrets(fs.readFileSync(path.join(workspacePath, rel), 'utf8')); } catch { continue; }
-    const limit = rel === '.pipeline/design-prototype.html' ? 54_000 : isCode && /^(src|public|backend|frontend|app)\//.test(rel) ? 24_000 : 14_000;
+    const defaultFileLimit = rel === '.pipeline/design-prototype.html' ? 54_000 : isCode && /^(src|public|backend|frontend|app)\//.test(rel) ? 24_000 : 14_000;
+    const limit = opts?.perFileMaxChars ? Math.min(defaultFileLimit, opts.perFileMaxChars) : defaultFileLimit;
     const clipped = rel === '.pipeline/design-prototype.html'
       ? clipDesignPrototypePreservingBody(raw, limit)
       : (raw.length > limit ? `${raw.slice(0, limit)}\n/* ... truncated (${raw.length - limit} chars) ... */` : raw);
@@ -284,7 +286,13 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
   const hasApprovedProto = fs.existsSync(protoAbs);
   const isUiTarget = ctx.profile.targetType === 'web' || ctx.profile.targetType === 'mobile';
   const protoContract = hasApprovedProto && isUiTarget
-    ? extractApprovedPrototypeContract(readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 120_000), { terminalFormFactor: stackPlan.terminalFormFactor })
+    ? extractApprovedPrototypeContract(
+        readOptional(ctx.workspacePath, '.pipeline/design-prototype.html', 120_000),
+        {
+          terminalFormFactor: stackPlan.terminalFormFactor,
+          rawTokensCss: readOptional(ctx.workspacePath, '.pipeline/design-tokens.css', 24_000),
+        },
+      )
     : '';
   const isStaticMock = stackPlan.backend.id === 'static-mock';
 
@@ -312,6 +320,7 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
     return [
       'ROLE: Lead Creative Art Director & Motion Choreographer (S2 Visual Prototype Pass).',
       'GOAL: Produce an agency-grade, standalone interactive HTML prototype in `.pipeline/design-prototype.html` and design tokens in `.pipeline/design-tokens.css` & `DESIGN.md`.',
+      'LOSSLESS SIZE & SAFETY DISCIPLINE (ZERO VISUAL LOSS): Target ~28-40 KB (single-pass, zero continuation) while keeping 100% of visual richness, layout polish, typography, SVG icons, and key flows. Write all static screens, tabs, cards, hero visuals, and bottom sheets DECLARATIVELY in static HTML inside `<body>` (fast first paint, zero XSS, compact tokens) — DO NOT leave `<body>` empty and rebuild static UI via verbose `document.createElement` boilerplate! Keep `<script>` lean (<= 10 KB): wire tab switching, sheet/modal open-close, filter/state updates, and small dynamic row updates via `textContent` / `classList` / a tiny `h(tag, cls, text)` helper; NEVER use `.innerHTML`. Keep normal multi-line formatting (do not minify into single long lines).',
       brief.promptBlock,
       replica,
       `Motion & Performance Guide [${motionGuide.tier}]: ${motionGuide.directive}`,
@@ -321,6 +330,20 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
 
   if (ctx.role === 'code-reviewer') {
     return buildAdversarialReviewPrompt(ctx.workspacePath);
+  }
+
+  if (ctx.role === 'repair-engineer') {
+    const locked = ctx.repairContext?.lockedTestFiles ?? [];
+    const sliceScope = ctx.slice ? `ACTIVE SLICE CONTEXT: ${ctx.slice.id} (${ctx.slice.scope}) — ${ctx.slice.title}` : '';
+    return [
+      'ROLE: Principal Self-Heal Repair Engineer (repair-engineer).',
+      sliceScope,
+      locked.length ? `LOCKED TEST FILES (DO NOT EDIT): ${locked.join(', ')}` : 'NEVER edit locked acceptance tests or `.pipeline/acceptance-scenarios.json`.',
+      protoContract,
+      `STRICT SURGICAL REPAIR SCOPE: Fix ONLY the failing check reported in REPAIR ATTEMPT (${ctx.repairContext?.gateLayer ?? 'active gate'}) with minimal file edits. NEVER pre-implement future slices from .pipeline/03-tasks.json or scaffold unrelated feature directories during a repair turn.`,
+      'LOCKED-TEST CONTRADICTION PROTOCOL: If a locked test/scenario/Maestro file directly contradicts a zero-trust security gate (e.g. locked test calls `/orders` or `/wallet` anonymously expecting 2xx while `AUTH_LIVE_IDOR_AND_ANON_PROBE` mandates 401) or has a broken test assertion (e.g. `expectJsonContains: { requestId: true }` vs string `requestId`), NEVER add test-mode/NODE_ENV/loopback auth-bypass backdoors — stop immediately with 0 file edits and reply `SUMMARY: LOCKED_TEST_CONFLICT — <concise conflict>` and `ROOT_CAUSE: <locked file & conflicting rule>` so Independent QA Arbitration repairs the locked test!',
+      'MANDATORY 4-Step Root-Cause Protocol: (1) Trace upstream origin rather than masking downstream symptoms; (2) Align SQL/domain/route/UI contracts at the source; (3) NEVER add `@ts-ignore`, empty `catch {}`, `setTimeout` sleep hacks, `PlaceholderScreen`, or `// TODO`, and NEVER bypass failing tests by monkey-patching `JSON.stringify`/globals or adding `--import`/`--require` preload hooks to `package.json`; (4) Keep minimal blast radius, preserve 1:1 `.pipeline/design-prototype.html` parity & read-only built-in kit files, verify fixes using the EXACT failing gate command below verbatim, and include `ROOT_CAUSE: <one-line upstream cause & fix>`.',
+    ].filter(Boolean).join('\n');
   }
 
   const ux = deriveUxExpansionForRequirement(ctx.requirement, ctx.profile.targetType);
@@ -334,48 +357,63 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
         `Suggested UX Completions:\n- ${ux.uxCompletions.join('\n- ')}`,
         `Restrained Non-Goals:\n- ${ux.restrainedNonGoals.join('\n- ')}`,
       ].join('\n');
-    case 'S2_ARCH_DB':
+    case 'S2_ARCH_DB': {
+      const hasArtDirectedDesign =
+        hasApprovedProto &&
+        fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-tokens.css')) &&
+        fs.existsSync(path.join(ctx.workspacePath, 'DESIGN.md'));
+      const prdForS2 = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 24_000);
+      const prdDeclaresNoLoginGuestDemo =
+        /(?:不设登录(?:拦截)?墙|不设置强制登录墙|无需注册即可[^\n。]{0,28}(?:下单|交易|操作|使用)|默认使用本地演示主体\s*`?guest[-_]?demo`?)/i.test(prdForS2);
       return [
         `ROLE: Solution Architect (${ctx.role}).`,
         stackPlan.promptBlock,
-        'Produce `.pipeline/02-spec.md` (include business invariants, 4-state UI flows for empty/loading/error/offline, and Given/When/Then `AC-1..N`), `.pipeline/schema.sql`, `DESIGN.md`, and `.pipeline/design-tokens.css`.',
+        hasArtDirectedDesign
+          ? 'Produce ONLY `.pipeline/02-spec.md` (include business invariants, 4-state UI flows for empty/loading/error/offline, and Given/When/Then `AC-1..N`) and `.pipeline/schema.sql`. DO NOT rewrite or overwrite `DESIGN.md`, `.pipeline/design-tokens.css`, or `.pipeline/design-prototype.html` — they are already authored and locked by the Creative Director.'
+          : 'Produce `.pipeline/02-spec.md` (include business invariants, 4-state UI flows for empty/loading/error/offline, and Given/When/Then `AC-1..N`), `.pipeline/schema.sql`, `DESIGN.md`, and `.pipeline/design-tokens.css`.',
         protoContract,
         'IMMUTABLE PLATFORM KITS (BLACK-BOX BOUNDARY): `public/ui-kit.js`, `public/ui-kit.css`, `public/motion-kit.js`, `public/motion-kit.css`, `public/webgl-stage.js`, and `public/globe-3d.js` are pre-built READ-ONLY platform runtimes that S4 CANNOT modify. Treat them as black-box capabilities — NEVER prescribe internal source-code edits or white-box regex requirements inside those read-only kit files in `.pipeline/02-spec.md`.',
-        isStaticMock ? 'Static/Mock Showcase Priority: keep data layer purely client-side (`public/adapters/mock-*-repository.js`), zero DB/backend boilerplate.' : 'Enforce parameterized SQL, WAL mode, strict CSP, and clean domain/repository layering.',
+        isStaticMock
+          ? 'Static/Mock Showcase Priority: keep data layer purely client-side (`public/adapters/mock-*-repository.js`), zero DB/backend boilerplate.'
+          : prdDeclaresNoLoginGuestDemo
+            ? 'Enforce parameterized SQL, WAL mode, strict CSP, and clean domain/repository layering. GUEST-DEMO SINGLE-PRINCIPAL CONSISTENCY: `.pipeline/01-prd.md` specifies a zero-login-wall local `guest-demo` principal — keep `.pipeline/02-spec.md` 100% unambiguous on whether routes execute directly under the implicit `guest-demo` principal (loopback-only, `user_id`-scoped SQL, `404` on foreign resource IDs) OR via an explicit `POST /api/v1/auth/demo-session` token, and NEVER mix contradictory anonymous `200` and anonymous `401` requirements on the same endpoint.'
+            : 'Enforce parameterized SQL, WAL mode, strict CSP, and clean domain/repository layering. ZERO-TRUST AUTH BOUNDARY FOR PRIVATE ROUTES: Public discovery routes (e.g. `/api/health`, `/api/v1/markets`) may be guest-readable without a login wall, but ANY user-scoped or financial route matching `/me`, `/profile`, `/account`, `/admin`, `/private`, `/wallet`, `/orders`, `/portfolio`, or `/transactions` MUST require `Authorization: Bearer <token>` (returning `401` when unauthenticated and `403`/`404` across distinct user tokens to prevent IDOR) — even in zero-friction demo apps (expose `POST /api/v1/auth/demo-session` or `POST /api/v1/auth/register` issuing real per-user signed tokens so first-screen market browsing stays instant while private endpoints remain 100% authenticated!).',
       ].filter(Boolean).join('\n');
-    case 'S3_TASKS_TESTS':
+    }
+    case 'S3_TASKS_TESTS': {
+      const s3AuthBoundary = resolveWorkspaceAuthBoundary(ctx.workspacePath);
+      const s3AuthRule = s3AuthBoundary.isGuestDemoSinglePrincipal
+        ? 'GUEST-DEMO AUTH CONSISTENCY RULE: `.pipeline/01-prd.md` & `.pipeline/02-spec.md` specify a zero-login-wall `guest-demo` principal with NO `/auth/*` endpoints — keep ALL test files (`tests/acceptance.test.mjs`, `tests/mobile-contract-e2e.mjs`, `.pipeline/acceptance-scenarios.json`) 100% consistent (NEVER assert HTTP `401` on header-less `guest-demo` calls in one test while asserting HTTP `200`/`201` without headers on the same route in another test; test `404` on foreign resource IDs).'
+        : 'PRIVATE ROUTE AUTH RULE: Any test or scenario calling `/me`, `/profile`, `/account`, `/admin`, `/private`, `/wallet`, `/orders`, `/portfolio`, or `/transactions` MUST obtain a `Bearer` token first (and assert `401` on unauthenticated probes) consistently across ALL test files (`tests/acceptance.test.mjs`, `tests/mobile-contract-e2e.mjs`, and `.pipeline/acceptance-scenarios.json`).';
       return [
-        `ROLE: QA & Delivery Engineer (${ctx.role}).`,
+        'ROLE: QA & Delivery Engineer (' + ctx.role + ').',
+        'STRICT SEPARATION OF DUTIES: Create/edit ONLY `.pipeline/03-tasks.json`, `.pipeline/acceptance-scenarios.json`, `tests/**`, and `.maestro/**` — NEVER write or modify production application files under `src/`, `backend/`, `app/`, `public/`, or `migrations/` (production implementation belongs exclusively to S4 `fullstack-coder`).',
         'Write `.pipeline/03-tasks.json` using the EXACT JSON schema `{ "tasks": [{ "id": "SLICE-1", "title": "...", "scope": "database|backend|frontend|mobile|integration", "description": "...", "acceptanceCriteria": ["AC-1: ..."], "testFiles": ["tests/acceptance.test.mjs"] }] }` — group into 1 to 3 cohesive vertical slices max rather than over-fragmenting into 5+ micro-slices.',
-        'Create executable `tests/acceptance.test.mjs` covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`) and update `.pipeline/acceptance-scenarios.json` with browser & `api_assert` scenarios (supported `api_assert` fields: `id`, `method`, `path`, `query`, `headers`, `body`/`rawBody`/`rawBodyGenerator: { jsonPaddingBytes }`, `repeat`, `uniqueIdempotencyKeyPerAttempt`, `expectStatus`/`expectStatusIn`/`expectContainsStatus`, `expectJsonContains`, `expectHeaders`, `expectTextContains`, `saveJsonPath: { from, as }`, or referencing an earlier step id via `{{priorStepId.data.id}}`; for mobile/responsive hamburger-menu browser scenarios declare `"viewport": { "width": 390, "height": 844, "isMobile": true }` or `set_viewport`; NEVER invent unsupported keys like `replay`, `everyOrderHasStatus`, or undefined `{{...}}` variables, and NEVER omit status matchers inside `expect`; browser `selector` supports `#id`, `testid=...`, `text=...`). Do NOT write brittle self-referential meta-tests inside `tests/acceptance.test.mjs` that assert raw quote styles (such as `includes(\'"AC-1:\')`) or inspect `.pipeline/03-tasks.json` / `tests/acceptance.test.mjs` source text (ForgeFlow\'s Quality Gate already verifies AC traceability & `03-tasks.json` automatically). Focus tests strictly on application database, domain, API, security, and UI behavior.',
+        'Create executable `tests/acceptance.test.mjs` covering all AC items (explicitly include each `AC-*` ID in test titles/comments, e.g. `test("AC-2: ...", ...)`) and update `.pipeline/acceptance-scenarios.json` with browser & `api_assert` scenarios (EXACT `.pipeline/acceptance-scenarios.json` SCHEMA: `{ "version": 1, "scenarios": [{ "id": "AC-1-health", "title": "...", "kind": "api", "steps": [{ "action": "api_assert", "method": "GET", "path": "/api/health", "expectStatus": 200, "expectJsonContains": { "ok": true } }] }] }` — for web browser scenarios use `"kind": "browser"` with actions `goto`/`fill`/`click`/`assert_visible`/`assert_text`/`screenshot` and `{ "action": "set_viewport", "width": 390, "height": 844 }`; for mobile-expo / native mobile apps prefer `"kind": "api"` scenarios here and verify native screens via `.maestro/*.yaml`). (Supported `api_assert` fields: `id`, `method`, `path`, `query`, `headers`, `body`/`rawBody`/`rawBodyGenerator: { jsonPaddingBytes }`, `repeat`, `uniqueIdempotencyKeyPerAttempt`, `expectStatus`/`expectStatusIn`/`expectContainsStatus`, `expectJsonContains`, `expectHeaders`, `expectTextContains`, `saveJsonPath: { from, as }`, or referencing an earlier step id via `{{priorStepId.data.id}}`; for mobile/responsive hamburger-menu browser scenarios declare `"viewport": { "width": 390, "height": 844, "isMobile": true }` or `{ "action": "set_viewport", "width": 390, "height": 844 }`; NEVER invent unsupported keys like `replay`, `everyOrderHasStatus`, or undefined `{{...}}` variables, and NEVER omit status matchers inside `expect`; browser `selector` supports `#id`, `testid=...`, `text=...`). Do NOT write brittle self-referential meta-tests inside `tests/acceptance.test.mjs` that assert raw quote styles (such as `includes(\'"AC-1:\')`) or inspect `.pipeline/03-tasks.json` / `tests/acceptance.test.mjs` source text (ForgeFlow\'s Quality Gate already verifies AC traceability & `03-tasks.json` automatically). Focus tests strictly on application database, domain, API, security, and UI behavior.',
         hasApprovedProto && isUiTarget
           ? ctx.profile.targetType === 'mobile'
-            ? 'CRITICAL MOBILE/MINI-PROGRAM SINGLE-SOURCE UI ALIGNMENT: Anchor acceptance assertions to the real mobile client (`app/App.tsx` / `app/src/**` reusing `app/src/design/tokens.ts` + `PrototypeIcons.tsx`, or `pages/**/*.wxml` + `styles/design-tokens.wxss`). DO NOT demand duplicate Web DOM classes inside `public/index.html`.'
+            ? `CRITICAL MOBILE/MINI-PROGRAM SINGLE-SOURCE UI ALIGNMENT: Anchor acceptance assertions to the real mobile client (\`app/App.tsx\` / \`app/src/**\` reusing \`app/src/design/tokens.ts\` + \`PrototypeIcons.tsx\`, or \`pages/**/*.wxml\` + \`styles/design-tokens.wxss\`). DO NOT demand duplicate Web DOM classes inside \`public/index.html\`. MODULAR RN TEST RULE: NEVER write white-box regex assertions against \`readFileSync("app/App.tsx")\` alone (e.g. asserting \`retry-btn\` or \`FlatList\` in \`app/App.tsx\` specifically), because S4/S5 splits \`app/\` into modular \`< 550\`-line files under \`app/src/**\` — always scan all \`.ts\`/\`.tsx\` files under \`app/\` recursively! BESPOKE DOMAIN SCAFFOLD REPLACEMENT: When \`.pipeline/02-spec.md\` defines real domain routes/tables (not a generic \`records\` demo), update \`.maestro/smoke-flow.yaml\`, \`.maestro/offline-resilience.yaml\`, \`tests/mobile-contract-e2e.mjs\`, and \`.pipeline/acceptance-scenarios.json\` to test the REAL domain APIs and promoted tab screens (\`tab-<id>\`) — NEVER lock \`testid=record-input\` or \`/api/records\` onto a non-records product! ${s3AuthRule}`
             : 'CRITICAL DOM ALIGNMENT: `public/index.html` and `public/styles.css` were seeded 1:1 from the approved `.pipeline/design-prototype.html`. Anchor EVERY browser selector (`#id`, `[data-testid]`, links, buttons, sections) in `.pipeline/acceptance-scenarios.json` to existing elements in `public/index.html`.'
-          : '',
+          : s3AuthRule,
         protoContract,
         isStaticMock
           ? 'Static/Mock Frontend Scope: keep `tests/acceptance.test.mjs` focused on frontend domain/mock logic and HTTP static/health serving instead of demanding heavy SQLite/Outbox backend pipelines.'
           : '',
         'IMMUTABLE BUILT-IN KIT FILES & TEST HYGIENE: `public/motion-kit.js`, `public/motion-kit.css`, `public/ui-kit.js`, `public/ui-kit.css`, `public/webgl-stage.js`, `public/globe-3d.js` are read-only platform kits (DOM-only/canvas-managed); NEVER call `read()` / `readFileSync()` / `readFile()` on those kit files, NEVER write source-text regex assertions against kit internals, and NEVER assert internal DPR/devicePixelRatio constants or modify kit internals — only test project/business files, HTML script tags, or HTTP serving. For path-traversal security checks in `.pipeline/acceptance-scenarios.json`, test encoded `/%2e%2e/src/server.mjs` and accept 400 or 404. For TypeScript syntax checks in `scripts/typecheck.mjs`, use `stripTypeScriptTypes` from `node:module` (mode: `strip`) instead of naive word-boundary regexes like `/\\bnamespace\\b/` that falsely match ordinary variable/parameter names such as `namespace: string`. For prototype-pollution HTTP tests, ALWAYS send raw JSON strings (e.g. `rawBody: \'{"__proto__":{"admin":true}}\'`) — NEVER write `{ __proto__: ... }` or `{ "__proto__": ... }` inside a JS object literal because ECMAScript treats it as a prototype setter and `JSON.stringify` drops the key.',
       ].filter(Boolean).join('\n');
+    }
     case 'S4_BUILD_HEAL': {
-      if (ctx.role === 'repair-engineer') {
-        const locked = ctx.repairContext?.lockedTestFiles ?? [];
-        const sliceScope = ctx.slice ? `ACTIVE SLICE CONTEXT: ${ctx.slice.id} (${ctx.slice.scope}) — ${ctx.slice.title}` : '';
-        return [
-          'ROLE: Principal Self-Heal Repair Engineer (repair-engineer).',
-          sliceScope,
-          locked.length ? `LOCKED TEST FILES (DO NOT EDIT): ${locked.join(', ')}` : 'NEVER edit locked acceptance tests or `.pipeline/acceptance-scenarios.json`.',
-          protoContract,
-          `STRICT SURGICAL REPAIR SCOPE: Fix ONLY the failing check reported in REPAIR ATTEMPT (${ctx.repairContext?.gateLayer ?? 'active gate'}) with minimal file edits. NEVER pre-implement future slices from .pipeline/03-tasks.json or scaffold unrelated feature directories during a repair turn.`,
-          'MANDATORY 4-Step Root-Cause Protocol: (1) Trace upstream origin rather than masking downstream symptoms; (2) Align SQL/domain/route/UI contracts at the source; (3) NEVER add `@ts-ignore`, empty `catch {}`, `setTimeout` sleep hacks, or `// TODO`, and NEVER bypass failing tests by monkey-patching `JSON.stringify`/globals or adding `--import`/`--require` preload hooks to `package.json`; (4) Keep minimal blast radius, preserve 1:1 `.pipeline/design-prototype.html` parity & read-only built-in kit files, verify fixes using the EXACT failing gate command below verbatim, and include `ROOT_CAUSE: <one-line upstream cause & fix>`.',
-        ].filter(Boolean).join('\n');
-      }
       const acList = Array.isArray(ctx.slice?.acceptanceCriteria) ? ctx.slice.acceptanceCriteria : [];
+      const sliceScopeLower = (ctx.slice?.scope ?? '').toLowerCase();
+      const clientSlicePriority = sliceScopeLower === 'mobile'
+        ? 'CLIENT SLICE PRIORITY: Your primary deliverable for this `mobile` slice is implementing the real mobile client screens & state under `app/` (`app/App.tsx` + modular `app/src/**` screens replacing any default `RecordCard` / `useRecordsStore` scaffold and aligning all Maestro `testID`s) — verify compilation via `run_check({ kind: "typecheck" })` rather than spending your turn budget rewriting unrelated backend modules.'
+        : sliceScopeLower === 'frontend'
+          ? 'CLIENT SLICE PRIORITY: Your primary deliverable for this `frontend` slice is implementing the real client UI & data bindings under `public/` / `frontend/` — verify via `run_check({ kind: "typecheck" })` rather than spending your turn budget rewriting unrelated backend modules.'
+          : '';
       const parts = [
         `ROLE: Fullstack Engineer (${ctx.role}).`,
         ctx.slice ? `ACTIVE SLICE: ${ctx.slice.id} (${ctx.slice.scope}) — ${ctx.slice.title}\nDescription: ${ctx.slice.description}\nAC: ${acList.join('; ')}\nSLICE DISCIPLINE: Focus strictly on deliverables required for ${ctx.slice.id} (${ctx.slice.scope}) and leave modules belonging exclusively to later slices in \`.pipeline/03-tasks.json\` for their dedicated slice turns.` : 'Implement full runnable application passing all tests and quality gates.',
+        clientSlicePriority,
         isStaticMock ? 'Static/Mock Showcase Priority: implement deterministic mock adapters in `public/adapters/mock-*-repository.js` and keep server lightweight/static.' : '',
       ];
       if (hasApprovedProto && isUiTarget) {
@@ -390,9 +428,26 @@ function buildRoleDirective(ctx: AgentTaskContext, stackPlan: ReturnType<typeof 
       }
       return parts.filter(Boolean).join('\n\n');
     }
-    case 'S5_STAGE_VERIFY':
-      return `ROLE: Verification & Self-Heal Engineer (${ctx.role}). Fix all failing checks, runtime/visual/security defects without relaxing or modifying locked tests, and write \`.pipeline/04-verify.md\` summarizing staging verification and release readiness.`;
+    case 'S5_STAGE_VERIFY': {
+      if (ctx.role === 'release-verifier') {
+        return 'ROLE: Release Verification Reporter (release-verifier). REPORT-ONLY SUMMARY PASS. All quality, security, code-review, and runtime gates have ALREADY PASSED. DO NOT create, edit, or refactor ANY application source or test files! Output ONLY `.pipeline/04-verify.md` (<= 100 lines) summarizing staging verification results and release readiness using SUMMARY: ... and <<<FILE: .pipeline/04-verify.md>>>...<<<END_FILE>>>.';
+      }
+      const s5Parts = [
+        `ROLE: Verification & Self-Heal Engineer (${ctx.role}). Fix all failing checks, runtime/visual/security defects surgically on application code without relaxing or modifying locked tests.`,
+      ];
+      if (hasApprovedProto && isUiTarget) {
+        s5Parts.push(
+          ctx.profile.targetType === 'mobile'
+            ? `Approved Mobile Visual Shell Freeze: Preserve \`DESIGN_TOKENS\`, \`<PrototypeIcon>\`, and \`<PrototypeSparkline>\` inside \`app/\`.\n${protoContract}`
+            : `Approved Visual Shell Freeze: Preserve the exact visual shell, tokens, layout, and 3D stage mode promoted in \`public/\`.\n${protoContract}`
+        );
+      }
+      return s5Parts.filter(Boolean).join('\n\n');
+    }
     default:
+      if (ctx.role === 'release-verifier') {
+        return 'ROLE: Production Release Reporter (release-verifier). REPORT-ONLY SUMMARY PASS. DO NOT create, edit, or refactor ANY application source or test files! Output ONLY `.pipeline/05-production.md` (<= 90 lines) summarizing build, healthcheck, rollback tag, and production readiness.';
+      }
       return `ROLE: Release & Operations Engineer (${ctx.role}). Ensure build, healthcheck, rollback manifest, and release docs are verified, and write \`.pipeline/05-production.md\`.`;
   }
 }
@@ -421,13 +476,66 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
     const prd = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 2400);
     const rawFeedback = ctx.humanFeedback?.trim() || readOptional(ctx.workspacePath, '.pipeline/human-feedback.md', 1000);
     const feedback = rawFeedback ? rawFeedback.slice(-1000) : '';
-    return [
+    const finalBudget = 'FINAL OUTPUT BUDGET (LOSSLESS — ZERO VISUAL LOSS, SINGLE-PASS): Keep `DESIGN.md` <= 50 lines, `.pipeline/design-tokens.css` <= 80 lines (`:root` vars only), and `.pipeline/design-prototype.html` between 24–38 KB (normal multi-line formatting; NEVER pack CSS/JS onto 500-char single lines; author static screens/tabs/cards/sheets declaratively in HTML inside `<body>`; keep `<script>` <= 8 KB for interactions without implementing full backend business logic for every PRD AC). Close every file block with `<<<END_FILE>>>`.';
+    const body = [
       `PROJECT: ${ctx.projectName} (${ctx.slug}) | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
       `REQUIREMENT: ${ctx.requirement}`,
       roleDirective,
       prd ? `PRD EXCERPT:\n${prd}` : '',
       feedback ? `CURRENT HUMAN FEEDBACK (follow latest only, ignore superseded drafts):\n${feedback}` : '',
-    ].filter(Boolean).join('\n\n').slice(0, 16_000);
+    ].filter(Boolean).join('\n\n');
+    const maxBody = Math.max(0, 16_000 - finalBudget.length - 2);
+    return `${body.slice(0, maxBody)}\n\n${finalBudget}`;
+  }
+
+  if (ctx.role === 'qa-engineer' && ctx.humanFeedback?.includes('[INDEPENDENT QA TEST ARBITRATION')) {
+    const prdExcerpt = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 4500);
+    const specExcerpt = readOptional(ctx.workspacePath, '.pipeline/02-spec.md', 12_000);
+    let lockedSnapshot = '';
+    const lockRaw = readOptional(ctx.workspacePath, '.pipeline/test-lock.json', 8000);
+    if (lockRaw) {
+      try {
+        const parsedLock = JSON.parse(lockRaw) as { files?: Record<string, string> };
+        const lockedPaths = Object.keys(parsedLock.files ?? {});
+        lockedSnapshot = lockedPaths
+          .map((rel) => {
+            const content = readOptional(ctx.workspacePath, rel, 18_000);
+            return content ? `--- LOCKED TEST FILE: ${rel} ---\n${content}\n--- END FILE ---` : '';
+          })
+          .filter(Boolean)
+          .join('\n\n');
+      } catch { /* ignore */ }
+    }
+    return [
+      `PROJECT: ${ctx.projectName} (${ctx.slug}) | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
+      'ROLE: Independent QA Test Arbitrator (qa-engineer — SURGICAL LOCKED-TEST REPAIR ONLY).',
+      'CRITICAL EFFICIENCY RULE: All locked test files are ALREADY preloaded below. DO NOT browse unrelated application screens (`app/src/presentation/**`, `public/**`) or regenerate `.pipeline/03-tasks.json`. Verify the reported conflict against `.pipeline/01-prd.md` & `.pipeline/02-spec.md`, apply the minimal surgical edit to the offending locked test/scenario/Maestro file(s) only, and finish immediately.',
+      ctx.humanFeedback,
+      prdExcerpt ? `--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prdExcerpt}` : '',
+      specExcerpt ? `--- SPEC EXCERPT (.pipeline/02-spec.md) ---\n${specExcerpt}` : '',
+      lockedSnapshot,
+    ].filter(Boolean).join('\n\n');
+  }
+
+  if (ctx.role === 'release-verifier' && (ctx.stageId === 'S5_STAGE_VERIFY' || ctx.stageId === 'S6_DEPLOY_VERIFY')) {
+    const qualityReport = readOptional(ctx.workspacePath, '.pipeline/quality-report.json', 3500);
+    const verifyReport = readOptional(ctx.workspacePath, '.pipeline/verification-report.json', 4500);
+    const codeReview = readOptional(ctx.workspacePath, '.pipeline/code-review.json', 3000);
+    const prdExcerpt = readOptional(ctx.workspacePath, '.pipeline/01-prd.md', 1500);
+    const changelogExcerpt = ctx.stageId === 'S6_DEPLOY_VERIFY' ? readOptional(ctx.workspacePath, 'CHANGELOG.md', 1000) : '';
+    const targetFile = ctx.stageId === 'S5_STAGE_VERIFY' ? '.pipeline/04-verify.md' : '.pipeline/05-production.md';
+    return [
+      `PROJECT: ${ctx.projectName} (${ctx.slug}) | Stage: ${ctx.stageId} | Iter #${ctx.iterationNo} | Target: ${ctx.profile.targetType}`,
+      `REQUIREMENT EXCERPT:\n${ctx.requirement.slice(0, 1200)}`,
+      roleDirective,
+      `STRICT OUTPUT SCOPE: Emit ONLY \`${targetFile}\`. Any other file edits will be ignored.`,
+      prdExcerpt ? `PRD EXCERPT:\n${prdExcerpt}` : '',
+      qualityReport ? `QUALITY REPORT (.pipeline/quality-report.json):\n${qualityReport}` : '',
+      verifyReport ? `VERIFICATION REPORT (.pipeline/verification-report.json):\n${verifyReport}` : '',
+      codeReview ? `CODE REVIEW REPORT (.pipeline/code-review.json):\n${codeReview}` : '',
+      changelogExcerpt ? `CHANGELOG EXCERPT:\n${changelogExcerpt}` : '',
+      ctx.humanFeedback ? `HUMAN FEEDBACK:\n${ctx.humanFeedback.slice(0, 800)}` : '',
+    ].filter(Boolean).join('\n\n');
   }
 
   const brownfield = loadBrownfieldBaseline(ctx.workspacePath);
@@ -440,18 +548,41 @@ export function buildStagePrompt(ctx: AgentTaskContext, opts?: { includeWorkspac
         ctx.repairContext.gateCommand ? `EXACT FAILING GATE COMMAND (MUST RE-RUN VERBATIM TO VERIFY — DO NOT substitute npm run test or alter test runners): ${ctx.repairContext.gateCommand}` : '',
         ctx.repairContext.strategyInstruction ?? '',
         ctx.repairContext.maxFilesBudget ? `SURGICAL BLAST-RADIUS BUDGET: Touch ONLY files directly needed for these failures (budget <= ${ctx.repairContext.maxFilesBudget} files / <= ${ctx.repairContext.maxLinesBudget ?? 800} changed lines).` : '',
+        'SURGICAL DIFF DISCIPLINE: Prefer minimal Aider SEARCH/REPLACE patch blocks over full-file rewrites; NEVER bloat any single file past 500 lines (extract a focused helper module if a file approaches 500 lines).',
         extractFocusedFailureLog(ctx.repairContext.errorOutput, 4000),
         diagnoseCausalFaultContext(ctx.workspacePath, ctx.repairContext.gateLayer, ctx.repairContext.errorOutput),
         ctx.repairContext.previousAttemptsDigest ? `PREVIOUS ATTEMPTS:\n${ctx.repairContext.previousAttemptsDigest}` : '',
       ].filter(Boolean).join('\n')
     : '';
+  const isPrototypePromotedOnDisk =
+    fs.existsSync(path.join(ctx.workspacePath, 'public/index.html')) ||
+    fs.existsSync(path.join(ctx.workspacePath, 'app/src/design/tokens.ts')) ||
+    fs.existsSync(path.join(ctx.workspacePath, 'styles/design-tokens.wxss'));
+  const excludePrototypeFromSnapshot =
+    ctx.role === 'solution-architect' ||
+    opts?.includeWorkspaceSnapshot === 'compact' ||
+    (opts?.includeWorkspaceSnapshot === true &&
+      (ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL') &&
+      isPrototypePromotedOnDisk);
+  const excludeFiles = excludePrototypeFromSnapshot ? new Set(['.pipeline/design-prototype.html']) : undefined;
   const compactTargetFiles = ctx.stageId === 'S3_TASKS_TESTS'
-    ? ['package.json', '.pipeline/02-spec.md', 'DESIGN.md', 'public/index.html', '.pipeline/acceptance-scenarios.json', '.pipeline/03-tasks.json']
-    : ['package.json', '.pipeline/03-tasks.json', '.pipeline/02-spec.md', '.pipeline/acceptance-scenarios.json', 'public/index.html'];
+    ? [
+        'package.json', '.pipeline/02-spec.md', '.pipeline/schema.sql', 'DESIGN.md', 'public/index.html',
+        'src/server.mjs', 'src/domain.mjs',
+        'backend/src/api.mjs', 'backend/src/store.mjs', 'backend/migrations/001_init.sql',
+        'app/App.tsx', 'app/src/state.ts', 'app/src/design/tokens.ts',
+        'tests/mobile-contract-e2e.mjs', '.pipeline/acceptance-scenarios.json', '.pipeline/03-tasks.json',
+      ]
+    : [
+        'package.json', '.pipeline/03-tasks.json', '.pipeline/02-spec.md', '.pipeline/schema.sql',
+        '.pipeline/acceptance-scenarios.json', 'public/index.html',
+        'src/server.mjs', 'backend/src/api.mjs', 'backend/src/store.mjs',
+        'app/App.tsx', 'app/src/design/tokens.ts',
+      ];
   const snapshot = opts?.includeWorkspaceSnapshot === 'compact'
-    ? buildWorkspaceContextSnapshot(ctx.workspacePath, 42_000, { stageId: ctx.stageId, role: ctx.role, targetFiles: compactTargetFiles })
+    ? buildWorkspaceContextSnapshot(ctx.workspacePath, 36_000, { stageId: ctx.stageId, role: ctx.role, targetFiles: compactTargetFiles, excludeFiles, perFileMaxChars: 10_000 })
     : opts?.includeWorkspaceSnapshot
-      ? buildWorkspaceContextSnapshot(ctx.workspacePath, 160_000, { stageId: ctx.stageId, role: ctx.role })
+      ? buildWorkspaceContextSnapshot(ctx.workspacePath, 160_000, { stageId: ctx.stageId, role: ctx.role, excludeFiles })
       : '';
 
   return [
@@ -512,8 +643,14 @@ export function deriveUxExpansionForRequirement(requirement: string, targetType:
             ];
 
   const restrainedNonGoals: string[] = [];
-  if (!/登录|注册|账号|鉴权|权限|角色|多租户|sso|oauth|login|signup|auth|rbac/.test(lower)) {
-    restrainedNonGoals.push('默认免登录打开即用（不擅自增加注册/登录拦截墙阻挡首屏核心体验）');
+  const hasExplicitAuthReq = /登录|注册|账号|鉴权|权限|角色|多租户|sso|oauth|login|signup|auth|rbac/.test(lower);
+  const hasPrivateAssetOrOrderDomain = /交易|下单|委托|订单|钱包|资产|账本|支付|转账|提现|充值|理财|证券|合约|后台|管理端|exchange|trading|wallet|ledger|portfolio|payment|checkout|admin/.test(lower);
+  if (!hasExplicitAuthReq) {
+    if (hasPrivateAssetOrOrderDomain) {
+      restrainedNonGoals.push('首屏公共行情/目录免登录直接浏览（不设首屏强制注册拦截墙），但订单/钱包/资产/账本等私有接口必须强制 Bearer Token 鉴权（匿名请求返回 401、跨用户防 IDOR），可通过一键演示会话签发接口自动获取隔离 Token');
+    } else {
+      restrainedNonGoals.push('默认免登录打开即用（不擅自增加注册/登录拦截墙阻挡首屏核心体验）');
+    }
   }
   if (!/微信支付|支付宝|真实支付|收银|网关|stripe|paypal|payment gateway/.test(lower)) {
     restrainedNonGoals.push('不擅自接入第三方真实资金支付网关（仅保留轻量业务状态闭环）');

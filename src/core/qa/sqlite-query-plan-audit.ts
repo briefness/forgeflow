@@ -57,7 +57,19 @@ function isSimplePkLookup(whereClause: string): boolean {
 export function auditSqliteQueryPlans(ws: string): VerificationCheckItem {
   const t0 = performance.now();
   const sqlDocs = collectWorkspaceSqlDocs(ws);
-  if (!sqlDocs.length) {
+  const codeFiles: string[] = [];
+  for (const root of ['src', 'backend', 'server']) {
+    walkCodeFiles(path.join(ws, root), codeFiles);
+  }
+  const inlineDdlChunks: string[] = [];
+  for (const abs of codeFiles) {
+    let raw = '';
+    try { raw = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    for (const m of raw.matchAll(/CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-zA-Z0-9_"`]+[\s\S]{1,1800}?;/gi)) {
+      if (!m[0].includes('${')) inlineDdlChunks.push(m[0]);
+    }
+  }
+  if (!sqlDocs.length && !inlineDdlChunks.length) {
     return {
       dimension: 'performance_baseline',
       id: 'PERF_SQLITE_QUERY_PLAN_INDEXES',
@@ -71,8 +83,9 @@ export function auditSqliteQueryPlans(ws: string): VerificationCheckItem {
   const db = new DatabaseSync(':memory:');
   try {
     let loadedStmts = 0;
-    for (const doc of sqlDocs) {
-      for (const stmt of splitSqlStatements(doc.sql)) {
+    const allSqlSources = [...sqlDocs.map((d) => d.sql), ...inlineDdlChunks];
+    for (const sqlText of allSqlSources) {
+      for (const stmt of splitSqlStatements(sqlText)) {
         if (!/^CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\b/i.test(stmt)) continue;
         try {
           db.exec(stmt);
@@ -92,10 +105,6 @@ export function auditSqliteQueryPlans(ws: string): VerificationCheckItem {
         detail: 'Schema 为非 SQLite 方言或无可加载表结构，跳过 SQLite 查询计划审计',
       };
     }
-
-    const codeFiles: string[] = [];
-    walkCodeFiles(path.join(ws, 'src'), codeFiles);
-    walkCodeFiles(path.join(ws, 'backend/src'), codeFiles);
 
     const seenQueries = new Set<string>();
     const issues: string[] = [];

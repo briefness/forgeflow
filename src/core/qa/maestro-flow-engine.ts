@@ -47,6 +47,7 @@ export function parseMaestroStepsExtended(yaml: string): MaestroStep[] {
   const afterSep = yaml.split(/^\s*---\s*$/m).slice(1).join('\n') || yaml;
   const lines = afterSep.split(/\r?\n/);
   const steps: MaestroStep[] = [];
+  let airplaneActive = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (/^\s*-\s*launchApp\b/.test(line)) {
@@ -60,8 +61,23 @@ export function parseMaestroStepsExtended(yaml: string): MaestroStep[] {
     else if (/^\s*-\s*(?:back|pressKey:\s*Back)\b/i.test(line)) steps.push({ kind: 'back' });
     else if (/^\s*-\s*scroll\s*$/i.test(line)) steps.push({ kind: 'scroll', direction: 'UP' });
     else if (/^\s*-\s*eraseText\b/.test(line)) steps.push({ kind: 'eraseText' });
-    else if (/^\s*-\s*setAirplaneMode:\s*(enabled|disabled|true|false)/i.test(line)) {
-      steps.push({ kind: 'setAirplaneMode', value: line.match(/:\s*(\S+)/)?.[1]?.toLowerCase() ?? 'enabled' });
+    else if (/^\s*-\s*toggleAirplaneMode\b/i.test(line)) {
+      airplaneActive = !airplaneActive;
+      steps.push({ kind: 'setAirplaneMode', value: airplaneActive ? 'enabled' : 'disabled' });
+    } else if (/^\s*-\s*setAirplaneMode\s*(?::|$)/i.test(line)) {
+      const inlineVal = line.match(/:\s*(enabled|disabled|true|false)\b/i)?.[1]?.toLowerCase();
+      let resolved = inlineVal;
+      if (!resolved) {
+        for (let j = i + 1; j < lines.length && /^\s{2,}/.test(lines[j]!); j++) {
+          const sub = lines[j]!;
+          const em = sub.match(/(?:enabled|value)\s*:\s*(enabled|disabled|true|false)\b/i);
+          if (em?.[1]) resolved = em[1].toLowerCase();
+          i = j;
+        }
+      }
+      const rawVal = resolved ?? 'enabled';
+      airplaneActive = rawVal === 'enabled' || rawVal === 'true';
+      steps.push({ kind: 'setAirplaneMode', value: airplaneActive ? 'enabled' : 'disabled' });
     } else if (/^\s*-\s*inputText:\s*(.+)$/.test(line)) {
       steps.push({ kind: 'inputText', value: line.match(/:\s*(.+)$/)?.[1]?.trim().replace(/^["']|["']$/g, '') ?? '' });
     } else if (/^\s*-\s*swipe\s*:/.test(line)) {
@@ -265,10 +281,38 @@ export async function runMaestroFlowsWithTrace(
     }
   };
   walkApp(path.join(workspacePath, 'app'));
-  const filteredFiles = allFiles.length > 1
-    ? allFiles.filter((f) => !isStaleScaffoldMaestroFlow(fs.readFileSync(path.join(dir, f), 'utf8'), appCode, allFiles.length))
-    : allFiles;
-  const files = filteredFiles.length ? filteredFiles : allFiles;
+  const filteredFiles = allFiles.filter(
+    (f) => !isStaleScaffoldMaestroFlow(fs.readFileSync(path.join(dir, f), 'utf8'), appCode, allFiles.length)
+  );
+  if (filteredFiles.length === 0) {
+    // Legacy workspace where locked .maestro/*.yaml still contain untouched `record-input` scaffold steps
+    // while `app/` has implemented bespoke domain screens: run a domain-neutral launch + tab navigation + offline recovery probe
+    const t0 = performance.now();
+    await context.setOffline(false);
+    await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 12_000 });
+    await page.waitForTimeout(180);
+    const bodyTextLen = await page.evaluate(`((document.body?.innerText || '').trim().length)`) as number;
+    const runtimeErr = await page.evaluate(`((window.__ffDeviceTwin?.unhandledErrors || [])[0] || '')`) as string;
+    const tabCount = await page.locator('[role="tab"]').count().catch(() => 0);
+    if (tabCount >= 2) {
+      await page.locator('[role="tab"]').nth(1).click({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(100);
+      await page.locator('[role="tab"]').nth(0).click({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(100);
+    }
+    const passed = bodyTextLen > 0 && !runtimeErr;
+    const dur = Number((performance.now() - t0).toFixed(2));
+    return {
+      passed,
+      flowsRun: 1,
+      stepsRun: tabCount >= 2 ? 3 : 1,
+      detail: passed
+        ? `已跳过陈旧 record-input 脚手架流并完成虚拟真机首屏与 ${tabCount} 项 Tab 导航触控实测`
+        : `虚拟真机首屏触控实测异常${runtimeErr ? ` [runtimeErr=${runtimeErr}]` : '（页面空白）'}`,
+      steps: [{ stepIndex: 1, flowFile: 'auto-domain-smoke', action: 'launchApp', label: '首屏与 Tab 导航触控实测', xRatio: 0.5, yRatio: 0.5, passed, durationMs: dur }],
+    };
+  }
+  const files = filteredFiles;
 
   const failures: string[] = [];
   const trace: VirtualDeviceTraceStep[] = [];

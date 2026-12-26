@@ -41,7 +41,8 @@ pnpm build:server
 echo "[forgeflow-mac] 2/5 Building native Swift macOS shell (Release)..."
 swift build -c release --package-path "$REPO_ROOT/macos/ForgeFlowDesktop"
 
-APP_DIR="$REPO_ROOT/dist/macos/ForgeFlow.app"
+FINAL_APP_DIR="$REPO_ROOT/dist/macos/ForgeFlow.app"
+APP_DIR="$REPO_ROOT/dist/macos/.ForgeFlow.app.staging.$$"
 BIN_SRC="$REPO_ROOT/macos/ForgeFlowDesktop/.build/release/ForgeFlowDesktop"
 ENGINE_DIR="$APP_DIR/Contents/Resources/engine"
 rm -rf "$APP_DIR"
@@ -118,6 +119,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>${UPDATE_PUBKEY}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppTransportSecurity</key>
@@ -128,6 +131,24 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Live-safe atomic swap: preserve the running sidecar's live directory inode if ForgeFlow.app is currently open,
+# and hot-sync dist/web into it so refreshing the window immediately loads updated Web assets without interruption.
+if [[ -d "$FINAL_APP_DIR" ]]; then
+  if [[ -d "$FINAL_APP_DIR/Contents/Resources/engine/dist/web" ]]; then
+    rm -rf "$FINAL_APP_DIR/Contents/Resources/engine/dist/web"
+    cp -R "$REPO_ROOT/dist/web" "$FINAL_APP_DIR/Contents/Resources/engine/dist/web"
+  fi
+  PREV_DIR="$REPO_ROOT/dist/macos/.ForgeFlow.app.prev"
+  if [[ -d "$PREV_DIR" ]] && ! lsof +D "$PREV_DIR" >/dev/null 2>&1; then
+    rm -rf "$PREV_DIR"
+  elif [[ -d "$PREV_DIR" ]]; then
+    mv "$PREV_DIR" "$REPO_ROOT/dist/macos/.ForgeFlow.app.prev.$(date +%s)"
+  fi
+  mv "$FINAL_APP_DIR" "$PREV_DIR"
+fi
+mv "$APP_DIR" "$FINAL_APP_DIR"
+APP_DIR="$FINAL_APP_DIR"
 
 if [[ "$MAKE_ZIP" == "true" ]]; then
   ZIP_PATH="$REPO_ROOT/dist/macos/ForgeFlow-v${APP_VERSION}-macos-arm64.zip"

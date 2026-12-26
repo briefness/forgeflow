@@ -52,6 +52,39 @@ export function buildSmartEscalationOptions(
         },
       ];
     }
+    const hasPreservedBaseline = /已保留该推进基线|已保留推进基线|preserved.*baseline/i.test(text);
+    if (hasPreservedBaseline) {
+      return [
+        {
+          id: 'override-continue',
+          label: '保留推进基线，放宽限制并继续校验',
+          labelEn: 'Keep baseline, relax guard & continue',
+          description: '本次改动已消除前序门禁报错且未破坏测试锁，保留该基线并直接衔接后续校验',
+          descriptionEn: 'This change cleared the prior gate without breaking locked tests; keep the baseline and continue verification.',
+          action: 'approve',
+          note: '人工确认保留当前推进基线，放宽本轮爆炸半径限制并继续推进',
+          recommended: true,
+        },
+        {
+          id: 'pivot-arch',
+          label: '放弃基线，强制换路重新实现',
+          labelEn: 'Discard baseline & pivot',
+          description: '放弃当前推进基线，对照规格换用更简架构重新实现并跑通门禁',
+          descriptionEn: 'Discard the preserved baseline and re-implement a simpler contract-aligned approach.',
+          action: 'changes_requested',
+          note: '[ARCHITECTURAL_PIVOT] 回退此前修补思路，对照 .pipeline/02-spec.md 换用更简架构重新实现并跑通全部门禁',
+        },
+        {
+          id: 'rewind-s3-check',
+          label: '回退 S3 核对并修订锁定测试',
+          labelEn: 'Rewind to S3 to review tests',
+          description: '排查锁定验收测试是否与规格/契约存在隐性冲突，修订后重进 S4',
+          descriptionEn: 'Verify locked tests against the spec and revise mismatched assertions before S4.',
+          action: 'changes_requested',
+          note: '[REWIND_S3] 检查并修订锁定验收测试断言与契约对齐后重新进入 S4',
+        },
+      ];
+    }
     return [
       {
         id: 'pivot-arch',

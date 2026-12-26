@@ -140,6 +140,9 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   recoverInterruptedRuns(): RunRecord[] {
+    if (this.hasAnotherLiveEngineLease()) {
+      return [];
+    }
     const stale = this.db.listStaleRunningRuns();
     for (const run of stale) {
       if (this.activeExecutions.has(run.id)) continue;
@@ -151,10 +154,60 @@ export class PipelineOrchestrator extends EventEmitter {
     }
     for (const project of this.db.listProjects()) {
       for (const run of this.db.listRunsForProject(project.id, 20)) {
-        if (run.status !== 'completed') this.reconcileRunLimitsWithProject(run, project, 'ceiling_sync');
+        if (run.status !== 'completed') {
+          const synced = this.reconcileRunLimitsWithProject(run, project, 'ceiling_sync');
+          this.reconcileOrphanPendingGates(synced);
+        } else {
+          this.reconcileOrphanPendingGates(run);
+        }
       }
     }
     return stale;
+  }
+
+  private reconcileOrphanPendingGates(run: RunRecord): GateRecord[] {
+    const gates = this.db.listGates(run.id);
+    const pending = gates.filter((g) => g.status === 'pending');
+    if (pending.length === 0) return gates;
+
+    if (run.status !== 'waiting_gate') {
+      for (const g of pending) {
+        this.db.resolveGate(g.id, 'rejected', '运行状态已推进或变更，自动归档历史残留卡点', 'orchestrator');
+      }
+      return this.db.listGates(run.id);
+    }
+
+    if (pending.length === 1) return gates;
+
+    let keep = pending[pending.length - 1]!;
+    for (let i = pending.length - 1; i >= 0; i--) {
+      if (pending[i]!.stageId === run.currentStage) {
+        keep = pending[i]!;
+        break;
+      }
+    }
+    for (const g of pending) {
+      if (g.id !== keep.id) {
+        this.db.resolveGate(g.id, 'rejected', '已被最新阶段卡点取代，自动归档历史并发残留卡点', 'orchestrator');
+      }
+    }
+    return this.db.listGates(run.id);
+  }
+
+  private hasAnotherLiveEngineLease(): boolean {
+    try {
+      const leaseFile = path.join(this.db.getDataDir(), 'engine-lease.json');
+      if (!fs.existsSync(leaseFile)) return false;
+      const parsed = JSON.parse(fs.readFileSync(leaseFile, 'utf8')) as { pid?: number; updatedAt?: number };
+      const ownerPid = Number(parsed?.pid ?? 0);
+      const updatedAt = Number(parsed?.updatedAt ?? 0);
+      if (!Number.isInteger(ownerPid) || ownerPid <= 1 || ownerPid === process.pid) return false;
+      if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > 20_000) return false;
+      process.kill(ownerPid, 0);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // --- Project CRUD ---
@@ -337,6 +390,7 @@ export class PipelineOrchestrator extends EventEmitter {
       status: 'queued', errorMessage: null, finishedAt: null,
       ...(project ? { maxBudgetUsd: Math.max(run.maxBudgetUsd, project.maxBudgetUsd), maxRepairAttempts: project.maxRepairAttempts } : {}),
     });
+    this.reconcileOrphanPendingGates(this.db.getRun(runId)!);
     this.db.updateProject(run.projectId, { status: 'queued', latestRunId: runId });
     this.recordAudit(run, 'run_resumed', run.currentStage, actor, `从断点阶段 ${run.currentStage} 恢复执行`, {});
     this.emitStream('run_updated', run.projectId, runId, { status: 'queued', currentStage: run.currentStage });
@@ -353,6 +407,7 @@ export class PipelineOrchestrator extends EventEmitter {
     const msg = reason?.trim() || '用户手动中止运行', finishedAt = new Date().toISOString();
     this.markActiveRunningStages(run, 'blocked', msg);
     this.db.updateRun(runId, { status: 'cancelled', errorMessage: msg, finishedAt });
+    this.reconcileOrphanPendingGates(this.db.getRun(runId)!);
     this.db.updateProject(run.projectId, { status: 'cancelled', updatedAt: finishedAt });
     this.recordAudit(run, 'run_cancelled', run.currentStage, actor, msg, {});
     this.emitStream('run_updated', run.projectId, runId, { status: 'cancelled', errorMessage: msg });
@@ -371,6 +426,15 @@ export class PipelineOrchestrator extends EventEmitter {
     const cleanNote = note?.trim() || null;
     const targetStatus = action === 'approve' ? 'approved' : action === 'changes_requested' ? 'changes_requested' : 'rejected';
     const updatedGate = this.db.resolveGate(gateId, targetStatus, cleanNote, actor)!;
+    for (const other of this.db.listGates(run.id)) {
+      if (other.status === 'pending' && other.id !== gateId) {
+        this.db.resolveGate(other.id, 'rejected', '已随当前卡点决策一并归档历史残留卡点', 'orchestrator');
+      }
+    }
+    if (this.activeExecutions.has(run.id)) {
+      this.queue.removeQueued(run.id);
+      this.abortControllers.get(run.id)?.abort();
+    }
     void this.previewManager?.stopPreview(run.id);
     this.recordAudit(syncedRun, 'gate_resolved', gate.stageId, actor, `人工卡点「${gate.title}」决策：${targetStatus}${cleanNote ? ` — 批注：${cleanNote}` : ''}`, { gateId, action, note: cleanNote });
     if (gate.gateKey === 'GATE_1_SPEC' && (action === 'approve' || action === 'changes_requested')) {
@@ -381,7 +445,21 @@ export class PipelineOrchestrator extends EventEmitter {
         mergeTasteRulesIntoProfile(this.db, extracted, this.db.getDataDir());
       } catch { /* non-fatal taste memory */ }
     }
-    this.appendLiveLog(syncedRun, gate.stageId, 'system:pipeline', 'stdout', `▶ 人工卡点「${gate.title}」已${action === 'approve' ? '确认放行，继续推进后续阶段' : action === 'changes_requested' ? '提交修订意见，回退重新生成' : '终止运行'}${cleanNote ? `（批注：${cleanNote}）` : ''}\n`, project.workspacePath);
+    const stageName = (sid: StageId) => PIPELINE_STAGES.find((s) => s.id === sid)?.label ?? sid;
+    const wantsS3Rewind = action === 'changes_requested'
+      && (gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY')
+      && (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER')
+      && (Boolean(gate.description && /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|锁定(?:验收)?(?:测试|剧本)|变异测试|MUTATION_TEST_EFFECTIVENESS|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(gate.description))
+        || Boolean(cleanNote && /\[REWIND_S3\]|回退\s*s3|(?:修正|修订|重写)[^\n]{0,28}(?:测试|剧本)|测试锁|锁定(?:验收)?(?:测试|剧本)|变异测试|MUTATION_TEST_EFFECTIVENESS|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)));
+    const plannedRewindStage: StageId = gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : wantsS3Rewind ? 'S3_TASKS_TESTS' : gate.stageId;
+    const actionLabel = action === 'approve'
+      ? '确认放行，继续推进后续阶段'
+      : action === 'changes_requested'
+        ? (plannedRewindStage !== gate.stageId
+          ? `提交修订意见，正在回退至「${stageName(plannedRewindStage)}」重新校准并续跑`
+          : '提交修订意见，在当前阶段重新生成')
+        : '终止运行';
+    this.appendLiveLog(syncedRun, gate.stageId, 'system:pipeline', 'stdout', `▶ 人工卡点「${gate.title}」已${actionLabel}${cleanNote ? `（批注：${cleanNote}）` : ''}\n`, project.workspacePath);
     this.emitStream('gate_resolved', run.projectId, run.id, { gate: updatedGate });
 
     if (action === 'reject') {
@@ -397,11 +475,7 @@ export class PipelineOrchestrator extends EventEmitter {
       fs.appendFileSync(fbPath, `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`, 'utf8');
       if (cleanNote) { try { recordProjectLesson(project.workspacePath, { category: 'gate_feedback', title: `人工卡点退回规范 (${gate.gateKey})`, rule: cleanNote, source: actor }); } catch { /* non-fatal */ } }
 
-      const wantsS3Rewind = (gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY')
-        && (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER')
-        && (Boolean(gate.description && /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|锁定测试|变异测试|MUTATION_TEST_EFFECTIVENESS|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(gate.description))
-          || Boolean(cleanNote && /回退\s*s3|修正.*测试|重写.*测试|测试锁|锁定测试|变异测试|MUTATION_TEST_EFFECTIVENESS|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)));
-      const rewindStage: StageId = gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : wantsS3Rewind ? 'S3_TASKS_TESTS' : gate.stageId;
+      const rewindStage: StageId = plannedRewindStage;
       if (rewindStage === 'S4_BUILD_HEAL' || rewindStage === 'S3_TASKS_TESTS') clearS4Progress(project.workspacePath);
       this.db.updateRun(run.id, { status: 'queued', currentStage: rewindStage, errorMessage: null });
       this.db.updateProject(run.projectId, { status: 'queued' });
@@ -439,7 +513,11 @@ export class PipelineOrchestrator extends EventEmitter {
       }
     } else {
       const resumeSame = ['GATE_CIRCUIT_BREAKER', 'GATE_LOOP_GUARD', 'GATE_FREEZE_WINDOW', 'GATE_DESTRUCTIVE_SQL'].includes(gate.gateKey);
-      nextStage = resumeSame ? gate.stageId : this.getNextStage(gate.stageId);
+      const gateOrder = PIPELINE_STAGES.findIndex((s) => s.id === gate.stageId);
+      const runOrder = PIPELINE_STAGES.findIndex((s) => s.id === syncedRun.currentStage);
+      nextStage = resumeSame
+        ? (runOrder > gateOrder && gateOrder >= 0 ? syncedRun.currentStage : gate.stageId)
+        : this.getNextStage(gate.stageId);
     }
 
     if (!nextStage) {
@@ -474,8 +552,10 @@ export class PipelineOrchestrator extends EventEmitter {
     const codeReviewReport = readJsonFileSafe<CodeReviewReport>(ws, '.pipeline/code-review.json');
     const verificationReport = readJsonFileSafe<RuntimeVerificationReport>(ws, '.pipeline/verification-report.json');
 
-    const gates = this.db.listGates(runId);
-    const pendingGate = gates.find((g) => g.status === 'pending') ?? null;
+    const gates = this.reconcileOrphanPendingGates(run);
+    const pendingGate = run.status === 'waiting_gate'
+      ? ([...gates].reverse().find((g) => g.status === 'pending') ?? null)
+      : null;
     const screenshots = this.wsStore.listScreenshots(ws);
     return {
       project, run, runs: this.db.listRunsForProject(project.id), stages,
@@ -557,6 +637,7 @@ export class PipelineOrchestrator extends EventEmitter {
       const { run, project } = this.requireRunAndProject(runId);
       await ensureGitRepoAsync(project.workspacePath);
       this.db.updateRun(runId, { currentStage: stageMeta.id, status: 'running' });
+      this.reconcileOrphanPendingGates(this.db.getRun(runId)!);
       this.db.updateProject(project.id, { status: 'running' });
       this.emitStream('run_updated', project.id, runId, { status: 'running', currentStage: stageMeta.id });
       const stageStartMs = Date.now(), stageStartIso = new Date(stageStartMs).toISOString();
@@ -653,7 +734,10 @@ export class PipelineOrchestrator extends EventEmitter {
     });
     this.wsStore.invalidateWorkspaceView(liveProject.workspacePath);
     if (res.rawOutput && runner.info.kind === 'builtin') this.appendLiveLog(run, ctx.stageId, `${activeRunnerId}:${ctx.role}`, 'stdout', `${res.summary}\n`, liveProject.workspacePath);
-    if (res.usage) this.db.addRunUsage(run.id, { inputTokens: res.usage.inputTokens, outputTokens: res.usage.outputTokens, estimatedCostUsd: res.usage.estimatedCostUsd, durationMs: 0 });
+    if (res.usage) {
+      this.db.addRunUsage(run.id, { inputTokens: res.usage.inputTokens, outputTokens: res.usage.outputTokens, estimatedCostUsd: res.usage.estimatedCostUsd, durationMs: 0 });
+      this.db.addStageRunUsage(run.id, ctx.stageId, res.usage);
+    }
     return res;
   }
 
@@ -708,6 +792,11 @@ export class PipelineOrchestrator extends EventEmitter {
   }
 
   private pauseAtGate(run: RunRecord, stageId: StageId, gateKey: string, title: string, description: string): void {
+    for (const prev of this.db.listGates(run.id)) {
+      if (prev.status === 'pending') {
+        this.db.resolveGate(prev.id, 'rejected', '已被新卡点取代，自动归档历史残留卡点', 'orchestrator');
+      }
+    }
     const gate: GateRecord = { id: crypto.randomUUID(), runId: run.id, stageId, gateKey, title, description: redactSecrets(description), status: 'pending', reviewerNote: null, resolvedBy: null, createdAt: new Date().toISOString(), resolvedAt: null };
     this.db.insertGate(gate);
     this.db.updateRun(run.id, { status: 'waiting_gate', currentStage: stageId });

@@ -42,6 +42,8 @@ const expandedIds = ref<Set<string>>(new Set());
 const seenAutoIds = new Set<string>();
 const seenErrorIds = new Set<string>();
 const thoughtToggleMap = ref<Record<string, boolean>>({});
+const contextReadToggleMap = ref<Record<string, boolean>>({});
+const terminalToggleMap = ref<Record<string, boolean>>({});
 const feedScrollRef = ref<HTMLElement | null>(null);
 const feedContentRef = ref<HTMLElement | null>(null);
 const { pinned: autoFollowPinned, hasUnread, notifyContentChanged, jumpToBottom } = useStickyAutoScroll(feedScrollRef, feedContentRef);
@@ -56,10 +58,22 @@ function setStageFilter(stage: StageId | 'ALL') {
   emit('update:stageFilter', stage);
 }
 
-const isRealError = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
-  parsed.checks.some((c) => !c.passed)
-  || Boolean(parsed.rootCause)
-  || (sec.stream === 'stderr' && (parsed.terminalLines.length > 0 || !parsed.hasStructured));
+const isSelfCheckCategory = (cat?: string) => cat === '自检命令' || cat === 'Self-Check';
+
+const isCompletedAgentStep = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
+  Boolean(parsed.engineMeta && parsed.completion)
+  && !sec.source.startsWith('verifier:')
+  && !sec.source.startsWith('cmd:')
+  && !sec.source.startsWith('system:');
+
+const isRealError = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) => {
+  const completedAgent = isCompletedAgentStep(sec, parsed);
+  const hasAuthoritativeFailedCheck = parsed.checks.some(
+    (c) => !c.passed && (!completedAgent || !isSelfCheckCategory(c.category))
+  );
+  return hasAuthoritativeFailedCheck
+    || (!parsed.completion && sec.stream === 'stderr' && (parsed.terminalLines.length > 0 || !parsed.hasStructured));
+};
 
 const hasSoftWarning = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
   !isRealError(sec, parsed)
@@ -67,18 +81,30 @@ const hasSoftWarning = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
   && !parsed.completion;
 
 const hasIssue = (sec: LiveLogSectionItem, parsed: ParsedActivityLog) =>
-  isRealError(sec, parsed) || sec.source.includes('repair-engineer');
+  isRealError(sec, parsed) || Boolean(parsed.rootCause) || sec.source.includes('repair-engineer');
 
 const parsedSections = computed(() =>
   props.sections.map((sec, idx) => {
     const parsed = parseActivityLog(sec.text);
     const isLatestRunning = props.canCancel && idx === props.sections.length - 1;
-    const changedCount = parsed.fileChanges.filter((f) => f.kind !== 'read' && f.kind !== 'skipped').length;
-    const failedChecksCount = parsed.checks.filter((c) => !c.passed).length;
+    const completedAgent = !isLatestRunning && isCompletedAgentStep(sec, parsed);
+    const mutatedFiles = parsed.fileChanges.filter((f) => f.kind !== 'read' && f.kind !== 'skipped');
+    const contextFiles = parsed.fileChanges.filter((f) => f.kind === 'read' || f.kind === 'skipped');
+    const changedCount = mutatedFiles.length;
+    const effectiveChecks = completedAgent
+      ? parsed.checks.filter((c) => c.passed || !isSelfCheckCategory(c.category))
+      : parsed.checks;
+    const failedChecksCount = effectiveChecks.filter((c) => !c.passed).length;
+    const passedChecksCount = effectiveChecks.filter((c) => c.passed).length;
+    const totalEffectiveChecks = effectiveChecks.length;
     const realError = isRealError(sec, parsed);
     const softWarning = hasSoftWarning(sec, parsed);
     const isIssue = hasIssue(sec, parsed);
-    return { sec, parsed, isLatestRunning, changedCount, failedChecksCount, realError, softWarning, isIssue };
+    return {
+      sec, parsed, mutatedFiles, contextFiles, isLatestRunning,
+      changedCount, failedChecksCount, passedChecksCount, totalEffectiveChecks,
+      realError, softWarning, isIssue,
+    };
   })
 );
 
@@ -88,7 +114,7 @@ const stageChips = computed(() => {
     const prev = counts.get(item.sec.stageId) ?? { count: 0, hasFail: false, isRunning: false };
     counts.set(item.sec.stageId, {
       count: prev.count + 1,
-      hasFail: prev.hasFail || item.realError || item.failedChecksCount > 0,
+      hasFail: prev.hasFail || item.realError,
       isRunning: prev.isRunning || (props.canCancel && item.isLatestRunning),
     });
   }
@@ -133,6 +159,8 @@ watch(() => props.runId, () => {
   seenAutoIds.clear();
   seenErrorIds.clear();
   thoughtToggleMap.value = {};
+  contextReadToggleMap.value = {};
+  terminalToggleMap.value = {};
   onlyIssues.value = false;
   localStageFilter.value = 'ALL';
   emit('update:stageFilter', 'ALL');
@@ -191,8 +219,16 @@ function toggleSection(id: string) {
   expandedIds.value = next;
 }
 function collapseAll() { expandedIds.value = new Set(); }
-const isThoughtsExpanded = (id: string, isLatestRunning: boolean) => thoughtToggleMap.value[id] ?? isLatestRunning;
-const toggleThoughts = (id: string, isLatestRunning: boolean) => { thoughtToggleMap.value = { ...thoughtToggleMap.value, [id]: !isThoughtsExpanded(id, isLatestRunning) }; };
+// Keep internal AI thoughts collapsed into a single live status ticker by default (click to expand details).
+const isThoughtsExpanded = (id: string) => Boolean(thoughtToggleMap.value[id]);
+const toggleThoughts = (id: string) => { thoughtToggleMap.value = { ...thoughtToggleMap.value, [id]: !isThoughtsExpanded(id) }; };
+const isContextExpanded = (id: string) => Boolean(contextReadToggleMap.value[id]);
+const toggleContext = (id: string) => { contextReadToggleMap.value = { ...contextReadToggleMap.value, [id]: !isContextExpanded(id) }; };
+const isTerminalExpanded = (id: string, realError: boolean, softWarning: boolean) =>
+  terminalToggleMap.value[id] ?? (realError || softWarning);
+const toggleTerminal = (id: string, realError: boolean, softWarning: boolean) => {
+  terminalToggleMap.value = { ...terminalToggleMap.value, [id]: !isTerminalExpanded(id, realError, softWarning) };
+};
 const isActivelyThinking = (parsed: ParsedActivityLog, isLatestRunning: boolean) =>
   isLatestRunning && !parsed.fileChanges.some((f) => f.kind === 'writing' || f.kind === 'created' || f.kind === 'modified' || f.kind === 'patched');
 
@@ -270,7 +306,7 @@ function fileBadgeClass(kind: FileChangeKind): string {
           {{ sections.length ? t('当前筛选条件下没有匹配的步骤记录。', 'No steps match the current filter.') : t('暂无执行记录。启动流水线或提交增量迭代后，AI 思考过程、文件修改记录与自动化校验结果将按步骤实时呈现在此。', 'No execution logs yet. Start a run to stream AI reasoning, file edits, and verification results step by step.') }}
         </div>
         <div v-else ref="feedContentRef" class="max-w-4xl mx-auto space-y-3">
-          <article v-for="({ sec, parsed, isLatestRunning, changedCount, failedChecksCount, realError, softWarning }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
+          <article v-for="({ sec, parsed, mutatedFiles, contextFiles, isLatestRunning, changedCount, failedChecksCount, passedChecksCount, totalEffectiveChecks, realError, softWarning }) in filteredSections" :key="sec.id" class="rounded-xl surface-subtle overflow-hidden">
             <button type="button" class="w-full px-3.5 py-2.5 flex items-start justify-between gap-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" @click="toggleSection(sec.id)">
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -279,7 +315,7 @@ function fileBadgeClass(kind: FileChangeKind): string {
                   <span class="font-medium text-[var(--text-primary)]">{{ formatSourceLabel(sec.source) }}</span>
                   <span v-if="changedCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ changedCount }} {{ t('个文件变更', 'files changed') }}</span>
                   <span v-if="failedChecksCount > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-rose-500/12 text-rose-700 dark:text-rose-300 tabular-nums">{{ failedChecksCount }} {{ t('项未通过', 'failed') }}</span>
-                  <span v-else-if="parsed.checks.length > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ parsed.checks.length }}/{{ parsed.checks.length }} {{ t('通过', 'passed') }}</span>
+                  <span v-else-if="totalEffectiveChecks > 0" class="text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ passedChecksCount }}/{{ totalEffectiveChecks }} {{ t('通过', 'passed') }}</span>
                   <span v-if="isLatestRunning" class="text-[11px] text-blue-600 dark:text-blue-400 tabular-nums">{{ t('运行中', 'Running') }} · {{ liveElapsedLabel }}</span>
                 </div>
                 <div v-if="!isExpanded(sec.id)" class="text-[12px] text-[var(--text-muted)] truncate pl-3.5">{{ summarizeParsedActivity(parsed, isLatestRunning) }}</div>
@@ -301,14 +337,19 @@ function fileBadgeClass(kind: FileChangeKind): string {
                 <div v-if="parsed.rootCause" class="rounded-lg px-2.5 py-1.5 bg-amber-500/[0.08] border border-amber-500/20 text-[12px] text-amber-800 dark:text-amber-200 leading-relaxed"><span class="font-medium">{{ t('根因定位：', 'Root Cause: ') }}</span>{{ parsed.rootCause }}</div>
               </div>
 
+              <div v-if="isLatestRunning && parsed.progressHeartbeat && !mutatedFiles.length" class="rounded-lg px-2.5 py-1.5 bg-blue-500/[0.06] border border-blue-500/15 text-[11.5px] text-blue-700 dark:text-blue-300 flex items-center gap-2">
+                <span class="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse shrink-0"></span>
+                <span class="truncate">{{ parsed.progressHeartbeat }}</span>
+              </div>
+
               <ul v-if="parsed.milestones.length" class="space-y-1 text-[12px]">
                 <li v-for="(ms, mIdx) in parsed.milestones" :key="mIdx" class="px-2.5 py-1.5 rounded-lg bg-black/[0.02] dark:bg-white/[0.025] text-[var(--text-primary)]/90 leading-relaxed">{{ ms }}</li>
               </ul>
 
-              <div v-if="parsed.fileChanges.length" class="space-y-1.5">
-                <div class="text-[11px] font-medium text-[var(--text-muted)] flex items-center justify-between"><span>{{ t('文件读写与修改过程', 'File Activity & Diffs') }}</span><span class="tabular-nums">{{ parsed.fileChanges.length }} {{ t('项', 'items') }}</span></div>
+              <div v-if="mutatedFiles.length" class="space-y-1.5">
+                <div class="text-[11px] font-medium text-[var(--text-muted)] flex items-center justify-between"><span>{{ t('产出与修改文件', 'Deliverables & Modified Files') }}</span><span class="tabular-nums">{{ mutatedFiles.length }} {{ t('个文件', 'files') }}</span></div>
                 <div class="rounded-lg border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
-                  <button v-for="f in parsed.fileChanges" :key="f.path" type="button" class="group w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-black/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" :title="t(`点击在「预览与源码」中查看 ${f.path}`, `Open ${f.path} in Preview & Code`)" @click="emit('openFile', f.path)">
+                  <button v-for="f in mutatedFiles" :key="f.path" type="button" class="group w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-black/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer" :title="t(`点击在「预览与源码」中查看 ${f.path}`, `Open ${f.path} in Preview & Code`)" @click="emit('openFile', f.path)">
                     <div class="flex items-center gap-2 min-w-0">
                       <span class="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-medium" :class="fileBadgeClass(f.kind)"><span v-if="f.kind === 'writing'" class="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse"></span>{{ fileBadgeLabel(f.kind) }}</span>
                       <span class="font-mono text-[11.5px] text-[var(--text-primary)] truncate">{{ f.path }}</span>
@@ -325,23 +366,48 @@ function fileBadgeClass(kind: FileChangeKind): string {
               <LiveLogCheckList v-if="parsed.checks.length" :checks="parsed.checks" />
 
               <div v-if="parsed.thoughts.length" class="rounded-lg border border-black/[0.05] dark:border-white/[0.07] bg-black/[0.016] dark:bg-white/[0.018] overflow-hidden">
-                <button type="button" class="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer" :aria-expanded="isThoughtsExpanded(sec.id, isLatestRunning)" @click="toggleThoughts(sec.id, isLatestRunning)">
+                <button type="button" class="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer" :aria-expanded="isThoughtsExpanded(sec.id)" @click="toggleThoughts(sec.id)">
                   <div class="flex items-center gap-2 min-w-0 flex-1">
                     <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'bg-blue-500 animate-pulse' : 'bg-[var(--text-muted)]/45'"></span>
-                    <span class="text-[11.5px] shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'">{{ isActivelyThinking(parsed, isLatestRunning) ? t('思考中', 'Thinking') : t('已思考', 'Thought') }}</span>
-                    <Transition v-if="!isThoughtsExpanded(sec.id, isLatestRunning) && isActivelyThinking(parsed, isLatestRunning)" name="ff-ticker" mode="out-in">
+                    <span class="text-[11.5px] shrink-0" :class="isActivelyThinking(parsed, isLatestRunning) ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'">{{ isActivelyThinking(parsed, isLatestRunning) ? t('思考中', 'Thinking') : t('思考摘要', 'Reasoning') }}</span>
+                    <Transition v-if="!isThoughtsExpanded(sec.id) && isActivelyThinking(parsed, isLatestRunning)" name="ff-ticker" mode="out-in">
                       <span :key="parsed.thoughts[parsed.thoughts.length - 1]" class="text-[11.5px] text-[var(--text-muted)] truncate min-w-0 flex-1">{{ parsed.thoughts[parsed.thoughts.length - 1] }}</span>
                     </Transition>
-                    <span v-else-if="!isThoughtsExpanded(sec.id, isLatestRunning)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ parsed.thoughts.length }} {{ t('步推演', 'steps') }}</span>
+                    <span v-else-if="!isThoughtsExpanded(sec.id)" class="text-[11px] text-[var(--text-muted)]/80 tabular-nums truncate">· {{ t(`已完成 ${parsed.thoughts.length} 步推演（默认折叠）`, `${parsed.thoughts.length} steps (collapsed)`) }}</span>
                   </div>
-                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id, isLatestRunning) ? t('收起 ▴', 'Hide ▴') : isActivelyThinking(parsed, isLatestRunning) ? `${parsed.thoughts.length} ▾` : t('查看 ▾', 'Show ▾') }}</span>
+                  <span class="text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">{{ isThoughtsExpanded(sec.id) ? t('收起 ▴', 'Hide ▴') : t('展开明细 ▾', 'Details ▾') }}</span>
                 </button>
-                <ol v-if="isThoughtsExpanded(sec.id, isLatestRunning)" data-ff-auto-box class="px-3 pb-2.5 pt-0.5 space-y-1.5 max-h-[260px] overflow-y-auto scroller">
+                <ol v-if="isThoughtsExpanded(sec.id)" data-ff-auto-box class="px-3 pb-2.5 pt-0.5 space-y-1.5 max-h-[240px] overflow-y-auto scroller">
                   <li v-for="(thought, tIdx) in parsed.thoughts" :key="tIdx" class="pl-3 border-l-2 border-blue-500/25 text-[12px] leading-relaxed text-[var(--text-primary)]/80 break-words">{{ thought }}</li>
                 </ol>
               </div>
 
-              <div v-if="parsed.inspections.length" class="flex flex-wrap gap-1.5"><span v-for="(item, idx) in parsed.inspections" :key="idx" class="inline-flex items-center px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.06] text-[11px] text-[var(--text-muted)]">{{ item }}</span></div>
+              <div v-if="contextFiles.length || parsed.inspections.length" class="rounded-lg border border-black/[0.04] dark:border-white/[0.06] bg-black/[0.012] dark:bg-white/[0.015] overflow-hidden">
+                <button type="button" class="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer" @click="toggleContext(sec.id)">
+                  <span class="truncate">
+                    {{
+                      contextFiles.length && parsed.inspections.length
+                        ? t(`已查阅 ${contextFiles.length} 个上下文文件 · ${parsed.inspections.length} 次目录/代码检索`, `Inspected ${contextFiles.length} context files · ${parsed.inspections.length} searches`)
+                        : contextFiles.length
+                          ? t(`已查阅 ${contextFiles.length} 个上下文文件`, `Inspected ${contextFiles.length} context files`)
+                          : t(`已执行 ${parsed.inspections.length} 次目录/代码检索`, `Ran ${parsed.inspections.length} directory/code searches`)
+                    }}
+                  </span>
+                  <span class="shrink-0 text-[10.5px]">{{ isContextExpanded(sec.id) ? t('收起 ▴', 'Hide ▴') : t('查看 ▾', 'Show ▾') }}</span>
+                </button>
+                <div v-if="isContextExpanded(sec.id)" class="px-3 pb-2.5 pt-1 space-y-2 border-t border-black/[0.04] dark:border-white/[0.06]">
+                  <div v-if="contextFiles.length" class="flex flex-wrap gap-1.5">
+                    <button v-for="f in contextFiles" :key="f.path" type="button" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-[11px] font-mono text-[var(--text-muted)] cursor-pointer" @click="emit('openFile', f.path)">
+                      <span>{{ fileBadgeLabel(f.kind) }}</span>
+                      <span class="text-[var(--text-primary)]/85">{{ f.path }}</span>
+                    </button>
+                  </div>
+                  <div v-if="parsed.inspections.length" class="flex flex-wrap gap-1.5">
+                    <span v-for="(item, idx) in parsed.inspections" :key="idx" class="inline-flex items-center px-2 py-0.5 rounded-md bg-black/[0.035] dark:bg-white/[0.05] text-[10.5px] text-[var(--text-muted)]">{{ item }}</span>
+                  </div>
+                </div>
+              </div>
+
               <ul v-if="parsed.notices.length" class="space-y-1.5">
                 <li v-for="(notice, idx) in parsed.notices" :key="idx" class="rounded-lg px-2.5 py-1.5 bg-sky-500/[0.06] border border-sky-500/15 text-[12px] text-sky-900 dark:text-sky-200 leading-relaxed flex items-start gap-2">
                   <span class="mt-1.5 h-1.5 w-1.5 rounded-full bg-sky-500 shrink-0"></span>
@@ -355,8 +421,12 @@ function fileBadgeClass(kind: FileChangeKind): string {
                 </li>
               </ul>
 
-              <div v-if="parsed.terminalLines.length" class="rounded-lg bg-zinc-950 text-zinc-200 font-mono text-[11.5px] overflow-hidden">
-                <pre data-ff-auto-box class="p-3 m-0 leading-relaxed whitespace-pre-wrap break-words max-h-[220px] overflow-auto scroller scroller-dark" :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-zinc-200'">{{ parsed.terminalLines.join('\n') }}</pre>
+              <div v-if="parsed.terminalLines.length" class="rounded-lg border border-black/[0.06] dark:border-white/[0.08] overflow-hidden">
+                <button v-if="!realError && !softWarning" type="button" class="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[11px] bg-black/[0.02] dark:bg-white/[0.025] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer" @click="toggleTerminal(sec.id, realError, softWarning)">
+                  <span class="truncate">{{ summarizeParsedActivity(parsed, false) }}</span>
+                  <span class="shrink-0 text-[10.5px]">{{ isTerminalExpanded(sec.id, realError, softWarning) ? t('收起终端输出 ▴', 'Hide output ▴') : t('终端原文 ▾', 'Raw output ▾') }}</span>
+                </button>
+                <pre v-if="isTerminalExpanded(sec.id, realError, softWarning)" data-ff-auto-box class="p-3 m-0 bg-zinc-950 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words max-h-[220px] overflow-auto scroller scroller-dark" :class="sec.stream === 'stderr' ? 'text-amber-300' : 'text-zinc-200'">{{ parsed.terminalLines.join('\n') }}</pre>
               </div>
 
               <div v-if="isLatestRunning && (!parsed.thoughts.length || !isActivelyThinking(parsed, isLatestRunning))" class="pt-2 border-t border-black/[0.05] dark:border-white/[0.07] text-[11.5px] text-blue-600 dark:text-blue-400 flex items-center justify-between gap-2">

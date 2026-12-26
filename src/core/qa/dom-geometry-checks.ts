@@ -497,6 +497,35 @@ export const OVERLAP_AND_CLIP_AUDIT_JS = `(() => {
         add(\`移动端底部导航栏 (TabBar) 未紧贴视口最底部（底边悬空 \${Math.round(gapBelow)}px），请使用 position: fixed; bottom: 0 或全高 Flex 布局（display:flex; flex-direction:column; min-height:100dvh + main { flex:1 0 auto } + margin-top:auto）确保无论内容长短均始终居底\`);
         break;
       }
+      // 10b. Detect below-TabBar overflow or leaked closed bottom sheets
+      const barPos = getComputedStyle(bar).position;
+      const docH = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
+      if (barPos !== 'fixed' && barPos !== 'sticky' && docH > br.bottom + 24) {
+        add(\`移动端底部导航栏 (TabBar) 下方仍有内容或关闭态抽屉外溢（文档高度 \${Math.round(docH)}px > 导航底边 \${Math.round(br.bottom)}px），请给外层壳 .ff-shell 设置 height: 100dvh; overflow: hidden 并让内部 main 独立滚动\`);
+        break;
+      }
+      const sheets = Array.from(document.querySelectorAll('.ff-sheet, .sheet, .bottom-sheet, [role="dialog"], [data-ff-spring-sheet]'));
+      for (const sh of sheets) {
+        if (sh.classList.contains('open') || sh.classList.contains('is-open') || sh.hasAttribute('open')) continue;
+        if (!isShown(sh)) continue;
+        const sr = sh.getBoundingClientRect();
+        if (sr.top >= br.bottom - 4 && sr.height >= 24) {
+          let clipped = false;
+          let anc = sh.parentElement;
+          while (anc && anc !== document.documentElement) {
+            const ast = getComputedStyle(anc);
+            if (ast.overflow === 'hidden' || ast.overflowY === 'hidden' || ast.overflow === 'clip' || ast.overflowY === 'clip') {
+              clipped = true;
+              break;
+            }
+            anc = anc.parentElement;
+          }
+          if (!clipped) {
+            add(\`移动端底部导航栏 (TabBar) 下方检测到未裁切的关闭态抽屉/弹窗外溢（起始 y=\${Math.round(sr.top)}px），请给外层壳 .ff-shell 设置 height: 100dvh; overflow: hidden 并让内部 main 独立滚动\`);
+            break;
+          }
+        }
+      }
     }
   }
   return issues;

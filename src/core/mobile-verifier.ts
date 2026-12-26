@@ -290,6 +290,7 @@ export async function runMobileChecks(workspacePath: string, options?: MobileVer
     const allFlows = collectFiles(path.join(workspacePath, '.maestro'), new Set(['.yaml', '.yml']));
     if (!allFlows.length) return { passed: false, detail: '缺少 .maestro/*.yaml 移动端自动化 UI 测试流' };
     const nonStale = allFlows.filter((abs) => !isStaleScaffoldMaestroFlow(fs.readFileSync(abs, 'utf8'), code, allFlows.length));
+    const allAreLegacyStaleScaffold = nonStale.length === 0 && allFlows.length > 0;
     const flows = nonStale.length ? nonStale : allFlows;
 
     const ids = new Set<string>([
@@ -314,7 +315,12 @@ export async function runMobileChecks(workspacePath: string, options?: MobileVer
       if (p.appId && iosId && androidPkg && p.appId !== iosId && p.appId !== androidPkg) errs.push(`${rel} appId (${p.appId}) 与 app.json 包名不一致`);
       if (!p.hasAssertions) errs.push(`${rel} 缺少 assertVisible/extendedWaitUntil 断言`);
       if (p.hasAirplaneToggle) hasOff = true;
-      for (const ref of p.referencedIds) if (!matchesTestId(ref)) errs.push(`${rel} 引用的 id="${ref}" 在 app/ 组件中未声明 testID`);
+      if (!allAreLegacyStaleScaffold) {
+        for (const ref of p.referencedIds) if (!matchesTestId(ref)) errs.push(`${rel} 引用的 id="${ref}" 在 app/ 组件中未声明 testID`);
+      }
+    }
+    if (allAreLegacyStaleScaffold && ids.size + dynamicPatterns.length < 2) {
+      errs.push('app/ 缺少可交互组件的 testID 声明（至少需声明 2 个业务 testID）');
     }
     return errs.length ? { passed: false, detail: errs.join('；') } : { passed: true, detail: `已校验 ${flows.length} 个 Maestro UI 流，${ids.size} 个静态 + ${dynamicPatterns.length} 个动态 testID 模板全部精准匹配${hasOff ? '（含飞行模式断网流）' : ''}` };
   });

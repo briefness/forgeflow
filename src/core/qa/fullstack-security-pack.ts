@@ -199,7 +199,8 @@ export async function runFullStackSecurityPack(
       const body404 = await probe404.text();
       if (STACK_LEAK_RE.test(body404)) issues.push('异常路由响应体泄露了服务端调用堆栈信息');
       if (!opts.isStaticMockOnly) {
-        const badRes = await probeFetch(`${app.baseUrl}${app.collectionPath}`, {
+        const postProbePath = app.writeProbePath ?? app.collectionPath;
+        const badRes = await probeFetch(`${app.baseUrl}${postProbePath}`, {
           method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: '{"__proto__":{"polluted":true}',
         }, '畸形 JSON 原型污染探测');
         const badBody = await badRes.text();

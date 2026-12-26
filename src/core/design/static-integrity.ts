@@ -153,10 +153,18 @@ export function inspectPrototypeStaticIntegrity(
 
   const bgHex = combinedCss.match(/--ff-color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
   const surfaceHex = combinedCss.match(/--ff-color-surface\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
-  const textHex = combinedCss.match(/--ff-color-text\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
-  const textMutedHex = combinedCss.match(/--ff-color-text-muted\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
-  const primaryHex = combinedCss.match(/--ff-color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
-  const onPrimaryHex = combinedCss.match(/--ff-color-on-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  const textHex =
+    combinedCss.match(/--ff-color-text\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combinedCss.match(/--(?:ff-)?color-ink\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  const textMutedHex =
+    combinedCss.match(/--ff-color-text-muted\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combinedCss.match(/--ff-color-muted\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  const primaryHex =
+    combinedCss.match(/--ff-color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combinedCss.match(/--ff-accent-1\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
+  const onPrimaryHex =
+    combinedCss.match(/--ff-color-on-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combinedCss.match(/--ff-(?:color-)?on-accent\s*:\s*(#[0-9a-f]{3,6})/i)?.[1];
   violations.push(...evaluateTokenColorHarmony({
     bg: bgHex, surface: surfaceHex, text: textHex, textMuted: textMutedHex, primary: primaryHex, onPrimary: onPrimaryHex,
   }));
@@ -237,6 +245,21 @@ export function inspectPrototypeStaticIntegrity(
       || /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|nav\[role=["']tablist["']\])[^{}]*\{[^}]*\bmargin-top\s*:\s*auto\b/i.test(combinedCss);
     if (!hasFlexColShell || !hasMainFlexGrow) {
       violations.push('[MOBILE_FLOATING_TABBAR] 检测到移动端底部 TabBar 仅使用 position: sticky; bottom: 0 但外层容器缺少全高 Flex 撑底布局，在短内容或空状态页面会导致 TabBar 随内容上浮悬空；请改用 position: fixed; left: 0; right: 0; bottom: 0（并给 main 预留底部安全间距），或为外层壳设置 display: flex; flex-direction: column; min-height: 100dvh 且 main { flex: 1 0 auto } + TabBar { margin-top: auto }');
+    }
+  }
+
+  const isMobileFormFactor = Boolean(
+    opts?.isMobile ||
+      (opts?.formFactor && ['miniprogram', 'mobile-cross', 'hybrid-mobile', 'native-ios', 'native-android'].includes(opts.formFactor))
+  );
+  if (isMobileFormFactor) {
+    const cssWithoutMedia = combinedCss.replace(/@media\s*[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/gi, '');
+    const hasOffscreenSheet =
+      /(?:\.(?:ff-sheet|bottom-sheet|sheet)\b|\[data-ff-spring-sheet\])[^{}]*\{[^}]*translateY\s*\(\s*(?:10[0-9]|1[1-9]\d|[2-9]\d\d)%[^}]*\}/i.test(combinedCss) ||
+      (/\bdata-ff-spring-sheet\b/i.test(markup) && /translateY\s*\(\s*(?:10[0-9]|1[1-9]\d|[2-9]\d\d)%/i.test(combinedCss));
+    const hasShellOverflowVisible = /\.(?:ff-shell|phone-shell|app-shell)\b[^{}]*\{[^}]*\boverflow\s*:\s*visible\b[^}]*\}/i.test(cssWithoutMedia);
+    if (hasOffscreenSheet && hasShellOverflowVisible) {
+      violations.push('[MOBILE_SHELL_OVERFLOW_LEAK] 检测到移动端主壳 (.ff-shell) 设置了 overflow: visible 但包含 translateY(100%+) 底部抽屉，在 393px 真机视口下关闭态抽屉会直接外溢显示在底部 TabBar 下方；请将主壳改为 height: 100dvh; overflow: hidden 并让内部 main 独立滚动 (overflow-y: auto)');
     }
   }
 

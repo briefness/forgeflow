@@ -337,11 +337,26 @@ export function auditPrototypeToProductionParity(
   };
   const protoScriptClasses = extractJsClasses(protoScriptText);
   const prodJsClasses = extractJsClasses(customJs);
-  const ignoreUtil = new Set(['ff-btn', 'ff-btn-primary', 'ff-btn-outline', 'ff-btn-ghost', 'ff-card', 'ff-input', 'ff-select', 'ff-kbd', 'row-watch', 'market-row', 'positive', 'negative', 'flat', 'neutral', 'error', 'success', 'loading', 'empty', 'ready']);
+  const activeProtoRuntimeText = ['prototype-runtime.js', 'prototype-module.js']
+    .filter((n) => prodHtml.includes(n) || customJs.includes(n))
+    .map((n) => {
+      const p = path.join(workspacePath, 'public', n);
+      return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+    })
+    .join('\n');
+  const ignoreUtil = new Set([
+    'ff-btn', 'ff-btn-primary', 'ff-btn-outline', 'ff-btn-ghost', 'ff-card', 'ff-input', 'ff-select', 'ff-kbd',
+    'row-watch', 'market-row', 'positive', 'negative', 'flat', 'neutral', 'error', 'success', 'loading', 'empty', 'ready',
+    'show', 'hide', 'open', 'close', 'closed', 'active', 'selected', 'disabled', 'visible', 'hidden',
+    'toast-in', 'toast-out', 'fade-in', 'fade-out', 'spin', 'up', 'down', 'is-on', 'is-off',
+  ]);
   const unstyledJsClasses = [...prodJsClasses].filter((c) => !prodDefinedClasses.has(c) && !ignoreUtil.has(c));
   const protoStyledDynamicClasses = [...protoScriptClasses].filter((c) => protoDefinedClasses.has(c) && !ignoreUtil.has(c));
   const abandonedProtoClasses = protoStyledDynamicClasses.filter(
-    (c) => !new RegExp(`\\b${c}\\b`).test(prodHtml) && !new RegExp(`\\b${c}\\b`).test(customJs)
+    (c) =>
+      !new RegExp(`\\b${c}\\b`).test(prodHtml) &&
+      !new RegExp(`\\b${c}\\b`).test(customJs) &&
+      !new RegExp(`\\b${c}\\b`).test(activeProtoRuntimeText)
   );
   if (unstyledJsClasses.length >= 1 && abandonedProtoClasses.length >= 1 && customJs.length > 0) {
     push('critical', 'design_mismatch',

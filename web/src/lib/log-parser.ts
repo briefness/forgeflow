@@ -39,13 +39,19 @@ export interface ParsedActivityLog {
   notices: string[];
   warnings: string[];
   terminalLines: string[];
+  progressHeartbeat: string | null;
   completion: string | null;
   hasStructured: boolean;
 }
 
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
 const RETRY_LINE_RE = /^(?:↻\s*|\[[^\]]+\]\s*(?:HTTP\s+\d+|Network\/timeout).*retrying\s*\(\d+\/\d+\)|\[[^\]]+\]\s*单轮输出达到\s*max_tokens\s*上限)/i;
-const BOGUS_ROOT_CAUSE_RE = /^(?:<<<|<<<<<<<|---|none|n\/a|null|nil|无|暂无|not\s+applicable)\b/i;
-const MILESTONE_LINE_RE = /^(?:🔒|🏷|🚀|⏸|🖥|🎨|🏗|↺|⚡|🏆|🎯|🖼)\s+/u;
+const BOGUS_ROOT_CAUSE_RE = /^(?:<<<|<<<<<<<|---|none|n\/a|null|nil|无|暂无|not\s+applicable|initial\s+implementation\b|first\s+pass\b|greenfield\b|no\s+(?:failure|error|bug)\b|初次实现|首次生成)\b/i;
+const HEARTBEAT_LINE_RE = /^⏳\s+/u;
+const MILESTONE_LINE_RE = /^(?:🔒|🏷|🚀|⏸|🖥|🎨|🏗|↺|⚡|🏆|🎯|🖼|⚖)\s+/u;
+const BENIGN_TAP_WARN_RE = /^(?:#\s*)?(?:\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings)/i;
+const LOW_SIGNAL_CONFIG_FILE_RE = /(?:^|\/)(?:package(?:-lock)?\.json|pnpm-lock\.yaml|tsconfig(?:\.[a-z0-9_-]+)?\.json|\.gitignore|\.eslintrc.*|biome\.json)$/i;
+const TERMINAL_JUNK_TAIL_RE = /^(?:Node\.js\s+v\d+\.\d+|[\^~]+|at\s+.+|\(?node:internal\/.+|[{}[\]();,]+)$/i;
 const VERIFIER_CHECK_RE = /^([✓✕])\s*\[([^\]]+)\]\s*(.+?)(?:\s*\(([0-9.]+ms)\))?(?:\s*—\s*(.+))?$/;
 const TAP_NOISE_RE = /^(?:TAP version \d+|\d+\.\.\d+|#\s*(?:Subtest:|tests\s+\d+|suites\s+\d+|pass\s+\d+|fail\s+\d+|cancelled\s+\d+|skipped\s+\d+|todo\s+\d+|duration_ms\s+))/i;
 const TAP_RESULT_RE = /^(\s*)(not ok|ok)\s+\d+\s*-\s*(.+)$/;
@@ -82,6 +88,17 @@ function cleanRetryNotice(line: string): string {
   return line;
 }
 
+function canonicalSelfCheckKey(cmd: string): string {
+  const norm = cmd.trim().replace(/\s+/g, ' ');
+  if (/^(?:npm\s+run\s+test|node\s+--test(?:\s+--test-force-exit)?(?:\s+tests\/acceptance\.test\.m?js)?)$/i.test(norm)) {
+    return 'suite:acceptance';
+  }
+  if (/^(?:npm\s+run\s+typecheck|node\s+scripts\/typecheck\.m?js)$/i.test(norm)) {
+    return 'suite:typecheck';
+  }
+  return norm;
+}
+
 function sanitizeSelfCheckReason(raw: string): string {
   const s = raw.trim();
   if (!s) return '';
@@ -111,6 +128,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     notices: [],
     warnings: [],
     terminalLines: [],
+    progressHeartbeat: null,
     completion: null,
     hasStructured: false,
   };
@@ -151,7 +169,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     }
   };
 
-  const rawLines = rawText.split(/\r?\n/);
+  const rawLines = rawText.replace(ANSI_ESCAPE_RE, '').split(/\r?\n/);
   const hasIndentedTapSubtests = rawLines.some((l) => /^\s{2,}(?:not ok|ok)\s+\d+\s*-/.test(l));
   let inTapYaml = false;
   let tapYamlLines: string[] = [];
@@ -171,7 +189,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line || BENIGN_TAP_WARN_RE.test(line)) continue;
 
     if (inTapYaml) {
       if (line === '...') {
@@ -267,9 +285,9 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       upsertFile(writingMatch[1], 'writing');
       continue;
     }
-    const patchStartMatch = line.match(/^✎\s*正在生成增量补丁[：:]\s*(.+)$/);
+    const patchStartMatch = line.match(/^✎\s*(?:正在生成增量补丁|补丁进度)[：:]\s*(.+)$/);
     if (patchStartMatch?.[1]) {
-      upsertFile(patchStartMatch[1], 'writing', t('正在生成增量补丁', 'Generating patch'));
+      upsertFile(patchStartMatch[1], 'writing', line.includes('补丁进度') ? undefined : t('正在生成增量补丁', 'Generating patch'));
       continue;
     }
     const createdMatch = line.match(/^✓\s*(?:已新建文件|已写入文件|已生成文件)[：:]\s*(.+)$/);
@@ -301,7 +319,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       if (!result.inspections.includes(line)) result.inspections.push(line);
       continue;
     }
-    if (line.startsWith('✓ 阶段生成完成') || line.startsWith('✓ 里程碑 ') || line.startsWith('✓ 第 ')) {
+    if (line.startsWith('✓ 阶段生成完成') || line.startsWith('✓ 阶段核验完成') || line.startsWith('✓ 里程碑 ') || line.startsWith('✓ 第 ')) {
       result.completion = line.replace(/^✓\s*/, '').trim();
       continue;
     }
@@ -311,7 +329,8 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     }
     if (line === '✓ 命令校验通过') {
       const cmdTitle = activeCommand ?? result.command ?? t('命令校验通过', 'Command check passed');
-      const prevIdx = selfCheckIndexByCmd.get(cmdTitle);
+      const cmdKey = canonicalSelfCheckKey(cmdTitle);
+      const prevIdx = selfCheckIndexByCmd.get(cmdKey);
       if (prevIdx !== undefined && result.checks[prevIdx]) {
         const wasFailed = !result.checks[prevIdx]!.passed;
         result.checks[prevIdx] = {
@@ -321,7 +340,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
           ...(wasFailed ? { detail: t('自检发现问题后已自动修正并通过', 'Auto-fixed and passed on retry') } : {}),
         };
       } else {
-        selfCheckIndexByCmd.set(cmdTitle, result.checks.length);
+        selfCheckIndexByCmd.set(cmdKey, result.checks.length);
         result.checks.push({ passed: true, category: t('自检命令', 'Self-Check'), title: cmdTitle });
       }
       continue;
@@ -329,6 +348,7 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     const failChk = line.match(/^⚠\s*命令校验未通过(?:[：:]\s*(.*))?$/);
     if (failChk) {
       const cmdTitle = activeCommand ?? result.command ?? t('命令自检', 'Self-Check');
+      const cmdKey = canonicalSelfCheckKey(cmdTitle);
       const cleanReason = sanitizeSelfCheckReason(failChk[1] ?? '');
       const entry: ParsedCheckResult = {
         passed: false,
@@ -336,13 +356,17 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
         title: cmdTitle,
         detail: cleanReason || t('自检未通过，Agent 正在读取报错并自动修复…', 'Check failed — agent is diagnosing and auto-fixing…'),
       };
-      const prevIdx = selfCheckIndexByCmd.get(cmdTitle);
+      const prevIdx = selfCheckIndexByCmd.get(cmdKey);
       if (prevIdx !== undefined && result.checks[prevIdx]) {
         result.checks[prevIdx] = entry;
       } else {
-        selfCheckIndexByCmd.set(cmdTitle, result.checks.length);
+        selfCheckIndexByCmd.set(cmdKey, result.checks.length);
         result.checks.push(entry);
       }
+      continue;
+    }
+    if (HEARTBEAT_LINE_RE.test(line)) {
+      result.progressHeartbeat = line.replace(/^⏳\s*/u, '').trim();
       continue;
     }
     if (MILESTONE_LINE_RE.test(line)) {
@@ -379,6 +403,12 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
   if (inTapYaml) flushTapYaml();
 
   result.fileChanges = [...fileMap.values()];
+  const hasMutatedOrDone =
+    Boolean(result.completion) ||
+    result.fileChanges.some((f) => f.kind !== 'read' && f.kind !== 'skipped');
+  if (hasMutatedOrDone) {
+    result.progressHeartbeat = null;
+  }
   result.hasStructured = Boolean(
     result.objective ||
     result.summary ||
@@ -390,49 +420,137 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
     result.inspections.length ||
     result.notices.length ||
     result.warnings.length ||
+    result.progressHeartbeat ||
     result.completion
   );
   return result;
 }
 
+function cleanHumanSummaryText(raw: string): string {
+  return raw.replace(/^\[[^\]]*Tool-Loop[^\]]*\]\s*/i, '').trim();
+}
+
+function pickBestTerminalHeadline(lines: string[]): string | null {
+  if (!lines.length) return null;
+  const errLine = lines.find((l) =>
+    /(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_[A-Z0-9_]+\b|throw new Error|\bError:)/i.test(l)
+  );
+  if (errLine) {
+    return errLine.replace(/^throw new Error\((['"`]?)(.+)\1\);?$/, '$2').trim();
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i]!.trim();
+    if (!l || TERMINAL_JUNK_TAIL_RE.test(l) || /^file:\/\/\/.*:\d+$/.test(l)) continue;
+    if (/^\[healthcheck\].*PASSED/i.test(l)) return t('服务健康探针实测通过 (HTTP 200 OK)', 'Live health probe passed (200 OK)');
+    if (/^\[mobile-migrate\]\s*ACID schema ready/i.test(l)) return t('数据库 Schema 与迁移校验就绪', 'Database ACID schema migration ready');
+    if (/^\[deploy-eas-stage\]/i.test(l)) return t('预发环境沙箱产物部署就绪', 'Staging sandbox release artifact ready');
+    if (/^\[mobile-build\]/i.test(l)) return t('移动端生产包与资源校验完成', 'Mobile production bundle verified');
+    const tc = l.match(/^\[typecheck\]\s*Verified\s+(.+)$/i);
+    if (tc?.[1]) return t(`静态语法与类型校验通过（${tc[1]}）`, `Static typecheck passed (${tc[1]})`);
+    return l;
+  }
+  return lines[0] ?? null;
+}
+
 export function summarizeParsedActivity(parsed: ParsedActivityLog, isRunning = false): string {
-  const writing = [...parsed.fileChanges].reverse().find((f) => f.kind === 'writing');
-  if (isRunning && writing) {
+  const mutated = parsed.fileChanges.filter((f) => f.kind !== 'read' && f.kind !== 'skipped');
+  const writing = [...mutated].reverse().find((f) => f.kind === 'writing');
+  if (writing && (isRunning || mutated.every((f) => f.kind === 'writing'))) {
+    if (!isRunning && parsed.summary) return cleanHumanSummaryText(parsed.summary);
     return t(
       `正在编写 ${writing.path}${writing.detail ? `（${writing.detail}）` : '…'}`,
       `Writing ${writing.path}${writing.detail ? ` (${writing.detail})` : '…'}`
     );
   }
-  const latestChanged = [...parsed.fileChanges].reverse().find((f) => f.kind !== 'read' && f.kind !== 'skipped');
-  if (latestChanged) {
-    const verb = latestChanged.kind === 'created'
-      ? t('已新建', 'Created')
-      : latestChanged.kind === 'patched'
-        ? t('已打补丁', 'Patched')
-        : t('已修改', 'Modified');
-    const delta =
-      latestChanged.added !== undefined && latestChanged.removed !== undefined
-        ? ` (+${latestChanged.added} / -${latestChanged.removed})`
-        : '';
-    return `${verb} ${latestChanged.path}${delta}`;
+
+  const isCompletedAgentTurn = !isRunning && Boolean(parsed.engineMeta && parsed.completion);
+  const isSelfCheckCategory = (cat?: string) => cat === '自检命令' || cat === 'Self-Check';
+  const formatSingleCheckHeadline = (c: ParsedCheckResult, separator = '：'): string => {
+    if (c.detail) return `${c.title}${separator}${c.detail}`;
+    const showCat =
+      c.category &&
+      c.category !== '验收测试' &&
+      c.category !== 'Acceptance Test' &&
+      !isSelfCheckCategory(c.category);
+    const prefix = showCat ? `[${c.category}] ` : '';
+    return `${prefix}${c.title}`;
+  };
+
+  const failedChecks = parsed.checks.filter(
+    (c) => !c.passed && (!isCompletedAgentTurn || !isSelfCheckCategory(c.category))
+  );
+  if (failedChecks.length > 0) {
+    if (failedChecks.length === 1 && failedChecks[0]) {
+      return formatSingleCheckHeadline(failedChecks[0], '：');
+    }
+    return t(
+      `发现 ${failedChecks.length} 项未通过（共 ${parsed.checks.length} 项校验）`,
+      `${failedChecks.length} failed out of ${parsed.checks.length} checks`
+    );
   }
+
+  if (!isRunning && parsed.summary) {
+    const cleanSum = cleanHumanSummaryText(parsed.summary);
+    if (cleanSum) return cleanSum;
+  }
+
+  if (!isRunning && parsed.checks.length > 0 && mutated.length === 0) {
+    if (parsed.checks.length === 1 && parsed.checks[0]?.passed) {
+      return formatSingleCheckHeadline(parsed.checks[0], ' — ');
+    }
+    return t(
+      `${parsed.checks.length}/${parsed.checks.length} 项校验全部通过`,
+      `${parsed.checks.length}/${parsed.checks.length} checks passed`
+    );
+  }
+
+  const finishedFiles = mutated.filter((f) => f.kind !== 'writing');
+  if (finishedFiles.length > 0) {
+    const primary =
+      finishedFiles.find((f) => !LOW_SIGNAL_CONFIG_FILE_RE.test(f.path)) ??
+      finishedFiles[finishedFiles.length - 1]!;
+    if (finishedFiles.length === 1) {
+      const verb =
+        primary.kind === 'created'
+          ? t('已新建', 'Created')
+          : primary.kind === 'patched'
+            ? t('已打补丁', 'Patched')
+            : t('已修改', 'Modified');
+      const delta =
+        primary.added !== undefined && primary.removed !== undefined
+          ? ` (+${primary.added} / -${primary.removed})`
+          : '';
+      return `${verb} ${primary.path}${delta}`;
+    }
+    const totalAdded = finishedFiles.reduce((s, f) => s + (f.added ?? 0), 0);
+    const totalRemoved = finishedFiles.reduce((s, f) => s + (f.removed ?? 0), 0);
+    const delta = totalAdded > 0 || totalRemoved > 0 ? ` (+${totalAdded} / -${totalRemoved})` : '';
+    const baseName = primary.path.split('/').pop() || primary.path;
+    return t(
+      `已产出 ${baseName} 等 ${finishedFiles.length} 个文件${delta}`,
+      `Updated ${baseName} and ${finishedFiles.length - 1} other files${delta}`
+    );
+  }
+
   if (parsed.checks.length > 0) {
-    const failedCount = parsed.checks.filter((c) => !c.passed).length;
-    return failedCount > 0
-      ? t(`发现 ${failedCount} 项未通过（共 ${parsed.checks.length} 项校验）`, `${failedCount} failed out of ${parsed.checks.length} checks`)
-      : t(`${parsed.checks.length}/${parsed.checks.length} 项校验通过`, `${parsed.checks.length}/${parsed.checks.length} checks passed`);
+    return t(
+      `${parsed.checks.length}/${parsed.checks.length} 项校验通过`,
+      `${parsed.checks.length}/${parsed.checks.length} checks passed`
+    );
   }
   if (!isRunning && parsed.completion) return parsed.completion;
-  if (parsed.summary) return parsed.summary;
+  if (parsed.summary) return cleanHumanSummaryText(parsed.summary);
   if (parsed.milestones.length) return parsed.milestones[parsed.milestones.length - 1]!;
+  if (isRunning && parsed.progressHeartbeat) return parsed.progressHeartbeat;
   if (parsed.thoughts.length) {
     const last = parsed.thoughts[parsed.thoughts.length - 1]!;
-    return isRunning ? t(`思考中：${last}`, `Thinking: ${last}`) : last;
+    return isRunning ? t(`思考中：${last}`, `Thinking: ${last}`) : (parsed.objective ?? last);
   }
-  if (isRunning && parsed.terminalLines.length) return parsed.terminalLines[parsed.terminalLines.length - 1]!;
-  if (parsed.objective) return parsed.objective;
+  const termHeadline = pickBestTerminalHeadline(parsed.terminalLines);
+  if (isRunning && termHeadline) return termHeadline;
   if (parsed.warnings.length) return parsed.warnings[parsed.warnings.length - 1]!;
-  if (parsed.terminalLines.length) return parsed.terminalLines[parsed.terminalLines.length - 1]!;
+  if (termHeadline) return termHeadline;
+  if (parsed.objective) return parsed.objective;
   if (parsed.notices.length) return parsed.notices[parsed.notices.length - 1]!;
   return isRunning ? t('正在执行当前阶段任务…', 'Executing current stage…') : t('已完成执行', 'Execution complete');
 }

@@ -188,7 +188,12 @@ export async function runMobileAndHybridVerification(
   appBaseUrl: string | null,
   opts: { plan: ResolvedVerificationPlan; mobile?: MobileVerificationOptions; projectName?: string; requirement?: string }
 ): Promise<VerificationCheckItem[]> {
-  const fw = opts.plan.frontendFramework;
+  const hasExpoOnDisk =
+    !fs.existsSync(path.join(ws, 'pubspec.yaml')) &&
+    (fs.existsSync(path.join(ws, 'app/App.tsx')) || fs.existsSync(path.join(ws, 'app/app.json')));
+  const fw = opts.plan.frontendFramework === 'flutter-mobile' && hasExpoOnDisk
+    ? 'expo-rn'
+    : opts.plan.frontendFramework;
   const isHybrid = opts.plan.activePackIds.includes('terminal-hybrid-app') || fw === 'capacitor-hybrid'
     || ['capacitor.config.ts', 'capacitor.config.js', 'capacitor.config.json'].some((r) => fs.existsSync(path.join(ws, r)));
   const rnAsyncTargets = [

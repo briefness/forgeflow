@@ -29,6 +29,7 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'data', '.pipeline
 const DECLARATIVE_UI_EXTS = new Set(['.tsx', '.jsx', '.vue']);
 const CODE_BLOCKERS: [string, RegExp, string][] = [
   ['NO_PLACEHOLDER_TODO', /\/\/\s*(?:TODO|FIXME|XXX|HACK)\b|throw\s+new\s+Error\s*\(\s*['"`]not implemented/i, '检测到未完成占位符（TODO / FIXME / not implemented），禁止交付半成品代码'],
+  ['NO_PLACEHOLDER_SCREEN', /\b(?:function|const)\s+Placeholder(?:Screen|Tab|View|Page)\b|<Placeholder(?:Screen|Tab|View|Page)\b/, '检测到未落地的占位页面组件（PlaceholderScreen / PlaceholderTab），所有主导航 Tab 与业务视图必须接入真实交互与数据流'],
   ['NO_SKIPPED_TESTS', /\b(?:test|it|describe)\.(?:skip|only)\s*\(/, '检测到跳过的测试用例（.skip / .only），禁止规避验收门禁'],
   ['NO_SWALLOWED_ERRORS', /catch\s*(?:\([^)]*\))?\s*\{\s*\}/, '检测到空 catch {} 静默吞错，必须显式处理或向上抛出错误'],
   ['NO_TS_SUPPRESSION', /@ts-(?:ignore|nocheck|expect-error)\b|eslint-disable(?:-next-line|-line)?\b/, '检测到 @ts-ignore / @ts-nocheck / @ts-expect-error / eslint-disable 静态检查屏蔽指令，禁止掩盖类型或 lint 缺陷'],
@@ -331,7 +332,8 @@ export function detectCircularAndLayerViolations(
   return issues;
 }
 
-function checkAcTraceability(ws: string, allFiles: string[], isBrownfield: boolean) {
+export function checkAcTraceability(ws: string, allFiles?: string[], isBrownfield = false) {
+  const effectiveFiles = allFiles ?? collectFiles(ws);
   const specPath = path.join(ws, '.pipeline/02-spec.md');
   if (!fs.existsSync(specPath)) {
     return { specAcIds: [] as string[], coveredAcIds: [] as string[], missingAcIds: [] as string[], hasMissingSpecAcs: false, issues: [] as QualityIssue[] };
@@ -350,7 +352,7 @@ function checkAcTraceability(ws: string, allFiles: string[], isBrownfield: boole
     return { specAcIds, coveredAcIds: [] as string[], missingAcIds: [] as string[], hasMissingSpecAcs: !isBrownfield, issues };
   }
 
-  const testFiles = allFiles.filter((f) => TEST_FILE_RE.test(path.relative(ws, f).replace(/\\/g, '/')));
+  const testFiles = effectiveFiles.filter((f) => TEST_FILE_RE.test(path.relative(ws, f).replace(/\\/g, '/')));
   const scenPath = path.join(ws, '.pipeline/acceptance-scenarios.json');
   const verText = [...testFiles.map((f) => fs.readFileSync(f, 'utf8')), fs.existsSync(scenPath) ? fs.readFileSync(scenPath, 'utf8') : ''].join('\n');
 

@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  AgentRunner, AgentTaskContext, AgentTaskResult, AgentUsageMetrics,
+  AgentRole, AgentRunner, AgentTaskContext, AgentTaskResult, AgentUsageMetrics,
   RunnerConfigSummary, RunnerInfo, RunnerRuntimeConfig,
 } from './types.js';
+import type { StageId } from '../types.js';
 import { buildStagePrompt } from './cli-runner.js';
 import { runToolUseCodingLoop } from './tool-agent-loop.js';
 import { extractFocusedFailureLog } from '../anti-loop.js';
@@ -23,7 +24,30 @@ import {
   extractLockedConstraintNoOpReport, hasUnclosedFencedFileBlock, parseStructuredJson, validateFileWriteIntegrity,
   type StructuredFileResponse,
 } from './output-parser.js';
-import { callLlmProvider, testProviderConnection, type LlmConnectivityTestResult } from './provider-clients.js';
+import {
+  callLlmProvider, testProviderConnection,
+  type LlmConnectivityTestResult, type ReasoningEffortLevel,
+} from './provider-clients.js';
+
+export function selectReasoningEffortForTask(params: {
+  role: string;
+  stageId: string;
+  isFastAutoFix?: boolean;
+  baseUrl: string;
+}): ReasoningEffortLevel {
+  if (params.isFastAutoFix || params.role === 'creative-director' || params.role === 'release-verifier') {
+    return 'none';
+  }
+  if (
+    !params.baseUrl.toLowerCase().includes('volces.com') &&
+    (params.stageId === 'S3_TASKS_TESTS' ||
+      params.stageId === 'S4_BUILD_HEAL' ||
+      (params.stageId === 'S5_STAGE_VERIFY' && (params.role === 'repair-engineer' || params.role === 'qa-engineer')))
+  ) {
+    return 'medium';
+  }
+  return 'low';
+}
 
 export {
   buildAnthropicMessagesUrl, fetchWithRetry, hasUnclosedFencedFileBlock, isAnthropicProtocolUrl,
@@ -55,8 +79,8 @@ const SYSTEM_PROMPT = [
   'CRITICAL RUNTIME CONSTRAINT: Stateless direct-API mode with NO external tool runtime. NEVER emit <seed:tool_call>, <tool_call>, <function>, file_view, bash, or empty <<<FILE>>> blocks.',
   'All relevant workspace source files, locked acceptance tests, and specifications are ALREADY included inline below.',
   'Output deliverables verbatim using zero-escape fenced file blocks:',
-  'SUMMARY: <concise summary>',
-  'ROOT_CAUSE: <optional one-line root cause when repairing>',
+  'SUMMARY: <concise summary strictly in Simplified Chinese (简体中文，严禁输出英文摘要)>',
+  'ROOT_CAUSE: <OMIT completely unless repairing a failed gate; when repairing, write one-line root cause strictly in Simplified Chinese>',
   '<<<FILE: relative/path/to/file.ext>>>',
   '<complete raw file content — NO placeholders, NO triple backticks, NO <<<<<<< SEARCH inside <<<FILE>>> blocks>',
   '<<<END_FILE>>>',
@@ -79,6 +103,44 @@ function computeLineDelta(prev: string, next: string): { added: number; removed:
   return { added, removed };
 }
 
+export function isRoleWritePathAllowed(params: {
+  role: AgentRole;
+  stageId: StageId;
+  relPath: string;
+  allowedWritePaths?: readonly string[];
+}): { allowed: boolean; reason?: string } {
+  const rel = normRel(params.relPath);
+  const lower = rel.toLowerCase();
+  if (params.allowedWritePaths && params.allowedWritePaths.length > 0) {
+    const ok = params.allowedWritePaths.some((p) => normRel(p).toLowerCase() === lower);
+    return ok
+      ? { allowed: true }
+      : { allowed: false, reason: `Only [${params.allowedWritePaths.join(', ')}] may be modified during independent QA test arbitration` };
+  }
+  if (params.role === 'release-verifier') {
+    const reportTarget = params.stageId === 'S5_STAGE_VERIFY' ? '.pipeline/04-verify.md' : params.stageId === 'S6_DEPLOY_VERIFY' ? '.pipeline/05-production.md' : null;
+    if (reportTarget && lower !== reportTarget.toLowerCase()) {
+      return { allowed: false, reason: `release-verifier may only write ${reportTarget}` };
+    }
+  }
+  if (params.role === 'qa-engineer' && params.stageId === 'S3_TASKS_TESTS') {
+    const isAllowedQaArtifact =
+      lower === '.pipeline/03-tasks.json' ||
+      lower === '.pipeline/acceptance-scenarios.json' ||
+      /^\.pipeline\/(?!0[12]-|design-|schema\.sql|test-lock\.json)[a-z0-9._-]+\.(?:json|md|ya?ml)$/i.test(rel) ||
+      /^(?:tests?|__tests__|e2e|cypress|playwright|\.maestro)\//i.test(rel) ||
+      /(?:\.|_)(?:test|spec)\.[a-z0-9]+$/i.test(rel) ||
+      /(?:Tests?\.swift|Test\.kt|_test\.(?:go|py|dart)|^test_.*\.py)$/i.test(rel);
+    if (!isAllowedQaArtifact) {
+      return {
+        allowed: false,
+        reason: `qa-engineer in S3 must ONLY create/edit .pipeline/03-tasks.json, .pipeline/acceptance-scenarios.json, tests/**, or .maestro/** — leave production code (${rel}) to S4 fullstack-coder`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 export function describeObjective(ctx: AgentTaskContext): string {
   if (ctx.role === 'code-reviewer') return '执行独立对抗式代码审查（排查越权、注入、竞态与架构死角）';
   if (ctx.stageId === 'S1_PRD_STACK') return '拆解用户需求、补全交互体验闭环并制定技术栈选型 (.pipeline/01-prd.md)';
@@ -91,13 +153,17 @@ export function describeObjective(ctx: AgentTaskContext): string {
     return '设计模块化分层架构、缓存/幂等契约与索引数据库 DDL (.pipeline/02-spec.md)';
   }
   if (ctx.stageId === 'S3_TASKS_TESTS') return '拆解业务开发切片并编写防篡改锁定验收测试与端到端剧本';
+  if (ctx.role === 'qa-engineer' && (ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S5_STAGE_VERIFY')) {
+    return '执行独立 QA 测试契约仲裁（对齐冻结规格与锁定验收测试断言）';
+  }
   if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
     return ctx.slice
       ? `实现开发切片 [${ctx.slice.id}: ${ctx.slice.title}]${ctx.slice.acceptanceCriteria?.length ? ` · 验收项 ${ctx.slice.acceptanceCriteria.join(', ')}` : ''}`
       : '实现模块化全栈业务代码、状态机与公共前端组件';
   }
-  if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext) {
-    return `执行第 ${ctx.repairContext.attemptNo} 轮自动根因自愈 [门禁 ${ctx.repairContext.gateLayer} · 指纹 ${ctx.repairContext.errorFingerprint}]`;
+  if (ctx.role === 'repair-engineer' && ctx.repairContext) {
+    const label = ctx.repairContext.roundLabel ? ` ${ctx.repairContext.roundLabel}` : `第 ${ctx.repairContext.attemptNo} 轮`;
+    return `执行${label}自动根因自愈 [门禁 ${ctx.repairContext.gateLayer} · 指纹 ${ctx.repairContext.errorFingerprint}]`;
   }
   if (ctx.stageId === 'S5_STAGE_VERIFY') return '汇总质量评分、对抗审查与四维运行时验证报告 (.pipeline/04-verify.md)';
   if (ctx.stageId === 'S6_DEPLOY_VERIFY') return '执行生产健康探针核验并生成正式发布报告 (.pipeline/05-production.md)';
@@ -106,10 +172,22 @@ export function describeObjective(ctx: AgentTaskContext): string {
 
 function collectLockedFileSet(ctx: AgentTaskContext): Set<string> {
   const locked = new Set<string>([...(ctx.lockedTestFiles ?? []), ...(ctx.repairContext?.lockedTestFiles ?? [])]);
+  if (ctx.stageId === 'S2_ARCH_DB' && ctx.role === 'solution-architect') {
+    if (
+      fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-prototype.html')) &&
+      fs.existsSync(path.join(ctx.workspacePath, '.pipeline/design-tokens.css')) &&
+      fs.existsSync(path.join(ctx.workspacePath, 'DESIGN.md'))
+    ) {
+      locked.add('DESIGN.md');
+      locked.add('.pipeline/design-tokens.css');
+      locked.add('.pipeline/design-prototype.html');
+    }
+  }
   if (ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S5_STAGE_VERIFY') {
+    const isAuthorizedQaArbitrator = ctx.role === 'qa-engineer' && Boolean(ctx.allowedWritePaths?.length);
     try {
       const lockAbs = path.join(ctx.workspacePath, '.pipeline/test-lock.json');
-      if (fs.existsSync(lockAbs)) {
+      if (!isAuthorizedQaArbitrator && fs.existsSync(lockAbs)) {
         const parsed = JSON.parse(fs.readFileSync(lockAbs, 'utf8')) as { files?: Record<string, string> };
         for (const lf of Object.keys(parsed.files ?? {})) locked.add(lf);
       }
@@ -168,8 +246,8 @@ export function classifyToolLoopFollowUp(params: {
   if (!params.completed && (params.missingDeliverables?.length ?? 0) > 0 && params.filesWrittenCount > 0) {
     return 'missing_partial';
   }
-  if (params.turnsUsed >= 1 && params.filesWrittenCount === 0 && params.rawOutput.trim()) {
-    return hasStructuredFilePayload(params.rawOutput)
+  if (params.turnsUsed >= 1 && params.filesWrittenCount === 0) {
+    return params.rawOutput.trim() && hasStructuredFilePayload(params.rawOutput)
       ? 'reuse_structured_text'
       : 'fallback_single_shot_no_writes';
   }
@@ -340,7 +418,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       user,
       signal,
       jsonMode: true,
-      reasoningEffort: 'low',
+      reasoningEffort: 'none',
     });
     return text;
   }
@@ -359,7 +437,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       user,
       signal,
       jsonMode: false,
-      reasoningEffort: 'low',
+      reasoningEffort: 'none',
     });
     return text;
   }
@@ -375,10 +453,12 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const effectiveModel = ctx.modelOverride?.trim() || eff.model;
     const isFastAutoFix = Boolean(ctx.modelOverride?.trim() || ctx.runnerOverrideId?.trim());
-    const invoke = (system: string, user: string, opts?: { jsonMode?: boolean; reasoningEffort?: 'low' | 'medium' }) =>
+    const allowRootCause = ctx.role === 'repair-engineer';
+    const invoke = (system: string, user: string, opts?: { jsonMode?: boolean; reasoningEffort?: ReasoningEffortLevel; maxTokensOverride?: number }) =>
       callLlmProvider({
         runnerId: this.config.id, provider: this.config.provider, apiKey, baseUrl: eff.baseUrl, model: effectiveModel,
-        system, user, signal: ctx.signal, onLog: ctx.onLog, ...opts,
+        system, user, signal: ctx.signal, onLog: ctx.onLog, allowRootCause,
+        ...opts,
       });
 
     if (ctx.role === 'code-reviewer') {
@@ -394,23 +474,70 @@ export class DirectApiAgentRunner implements AgentRunner {
       return { summary: `[${this.config.id}] 独立对抗式代码审查完成`, filesWritten: [], rawOutput: redactSecrets(text).slice(0, 8000), usage };
     }
 
-    const userPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: true });
     const vendor = inferVendorLabel(this.config.provider, eff.baseUrl);
-    const reasoningEffort: 'low' | 'medium' =
-      !isFastAutoFix && !eff.baseUrl.toLowerCase().includes('volces.com') && (ctx.stageId === 'S3_TASKS_TESTS' || ctx.stageId === 'S4_BUILD_HEAL')
-        ? 'medium'
-        : 'low';
+    const reasoningEffort = selectReasoningEffortForTask({
+      role: ctx.role,
+      stageId: ctx.stageId,
+      isFastAutoFix,
+      baseUrl: eff.baseUrl,
+    });
     const t0 = Date.now();
-    ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${effectiveModel}（${vendor}${isFastAutoFix ? ' · ⚡ Fast AutoFix' : ''} · 已载入工作区源码与契约 ${(userPrompt.length / 1024).toFixed(1)} KB）\n`, 'stdout');
+
+    const enableToolLoop =
+      process.env.FORGEFLOW_AGENT_TOOL_LOOP !== 'false' &&
+      ['anthropic', 'openai', 'ollama'].includes(this.config.provider) &&
+      (ctx.stageId === 'S4_BUILD_HEAL' ||
+        ctx.stageId === 'S3_TASKS_TESTS' ||
+        (ctx.stageId === 'S5_STAGE_VERIFY' && (ctx.role === 'repair-engineer' || ctx.role === 'qa-engineer'))) &&
+      ['fullstack-coder', 'repair-engineer', 'qa-engineer'].includes(ctx.role);
+
+    let cachedFullUserPrompt: string | null = null;
+    const getFullUserPrompt = () => (cachedFullUserPrompt ??= buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }));
+    const toolUserPrompt = enableToolLoop ? buildStagePrompt(ctx, { includeWorkspaceSnapshot: 'compact' }) : '';
+    const initialContextNote = enableToolLoop
+      ? `已载入核心契约 ${(toolUserPrompt.length / 1024).toFixed(1)} KB（按需工具读取）`
+      : `已载入工作区源码与契约 ${(getFullUserPrompt().length / 1024).toFixed(1)} KB`;
+    ctx.onLog?.(`▶ 任务目标：${describeObjective(ctx)}\n  ↳ 模型引擎：${effectiveModel}（${vendor}${isFastAutoFix ? ' · ⚡ Fast AutoFix' : ''} · ${initialContextNote}）\n`, 'stdout');
 
     const lockedSet = collectLockedFileSet(ctx);
     const lockedLower = new Set([...lockedSet].map((f) => normRel(f).toLowerCase()));
     const isLocked = (p: string) => lockedLower.has(normRel(p).toLowerCase());
+    const checkWriteScope = (p: string) =>
+      isRoleWritePathAllowed({
+        role: ctx.role,
+        stageId: ctx.stageId,
+        relPath: p,
+        allowedWritePaths: ctx.allowedWritePaths,
+      });
+    const hasCustomWriteScope =
+      Boolean(ctx.allowedWritePaths?.length) ||
+      ctx.role === 'release-verifier' ||
+      (ctx.role === 'qa-engineer' && ctx.stageId === 'S3_TASKS_TESTS');
     const filterLocked = (cand: StructuredFileResponse, log: boolean): StructuredFileResponse =>
-      !lockedSet.size ? cand : {
+      !lockedSet.size && !hasCustomWriteScope ? cand : {
         ...cand,
-        files: cand.files.filter((f) => !isLocked(f.path) || (log && ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件修改：${f.path}\n`, 'stdout'), false)),
-        patches: cand.patches.filter((p) => !isLocked(p.path) || (log && ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件补丁：${p.path}\n`, 'stdout'), false)),
+        files: cand.files.filter((f) => {
+          if (!checkWriteScope(f.path).allowed) {
+            if (log) ctx.onLog?.(`ⓘ 已拦截 ${ctx.role} 对跨职责文件的越界修改：${f.path}\n`, 'stdout');
+            return false;
+          }
+          if (isLocked(f.path)) {
+            if (log) ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件修改：${f.path}\n`, 'stdout');
+            return false;
+          }
+          return true;
+        }),
+        patches: cand.patches.filter((p) => {
+          if (!checkWriteScope(p.path).allowed) {
+            if (log) ctx.onLog?.(`ⓘ 已拦截 ${ctx.role} 对跨职责文件的越界补丁：${p.path}\n`, 'stdout');
+            return false;
+          }
+          if (isLocked(p.path)) {
+            if (log) ctx.onLog?.(`⚠ 已自动跳过受保护的锁定验收文件补丁：${p.path}\n`, 'stdout');
+            return false;
+          }
+          return true;
+        }),
       };
 
     let rawText = '';
@@ -421,21 +548,18 @@ export class DirectApiAgentRunner implements AgentRunner {
     let missingAfterToolLoop: string[] = [];
     let reusedToolText = false;
 
-    const enableToolLoop =
-      process.env.FORGEFLOW_AGENT_TOOL_LOOP !== 'false' &&
-      ['anthropic', 'openai', 'ollama'].includes(this.config.provider) &&
-      (ctx.stageId === 'S4_BUILD_HEAL' || ctx.stageId === 'S3_TASKS_TESTS') &&
-      ['fullstack-coder', 'repair-engineer', 'qa-engineer'].includes(ctx.role);
-
     if (enableToolLoop) {
       // Seed compact core specs & DOM anchors (~42KB) so tool-use agents write deliverables in 2-4 turns instead of burning turns reading specs
-      const toolUserPrompt = buildStagePrompt(ctx, { includeWorkspaceSnapshot: 'compact' });
       ctx.onLog?.('🛠 启动多轮 Tool-Use Coding Agent 模式（已预载核心契约，按需读取源码与自检）\n', 'stdout');
       try {
         const tr = await runToolUseCodingLoop({
           protocol: this.config.provider as 'openai' | 'anthropic' | 'ollama', apiKey, baseUrl: eff.baseUrl, model: effectiveModel,
           systemPrompt: '', userPrompt: toolUserPrompt, workspacePath: ctx.workspacePath, lockedFiles: lockedSet, reasoningEffort,
-          maxTurns: process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS ? undefined : (ctx.role === 'fullstack-coder' ? 22 : 14),
+          isWritePathAllowed: checkWriteScope,
+          allowRootCause,
+          maxTurns: process.env.FORGEFLOW_TOOL_LOOP_MAX_TURNS
+            ? undefined
+            : (ctx.role === 'fullstack-coder' ? 22 : ctx.role === 'repair-engineer' ? 24 : 14),
           checkMissingDeliverables: () => inspectMissingStageDeliverables(ctx),
           signal: ctx.signal, onLog: ctx.onLog, label: this.config.id,
         });
@@ -500,14 +624,19 @@ export class DirectApiAgentRunner implements AgentRunner {
     }
 
     if (!reusedToolText) {
+      const repairFallbackRule = ctx.role === 'repair-engineer'
+        ? '\n\n[SURGICAL REPAIR FALLBACK RULE]: Prefer standalone Aider SEARCH/REPLACE blocks (`FILE: path` + `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE`) over full-file `<<<FILE>>>` rewrites on existing files so your diff stays small and well within the blast-radius budget. NEVER import uninstalled third-party npm packages absent from package.json (use Node 22 built-in `node:sqlite` `DatabaseSync`, NEVER `better-sqlite3` or `sqlite3`).'
+        : '';
       const effectiveSinglePrompt = missingAfterToolLoop.length > 0
         ? [
-            buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }),
+            getFullUserPrompt(),
             '',
             `[SYSTEM TARGETED COMPLETION]: Earlier tool turns already wrote [${preWrittenFiles.join(', ')}]. Output ONLY the remaining missing required deliverable file(s) right now using <<<FILE: path>>>...<<<END_FILE>>> blocks: ${missingAfterToolLoop.join(', ')}`,
           ].join('\n')
-        : userPrompt;
-      const r = await invoke(SYSTEM_PROMPT, effectiveSinglePrompt, { reasoningEffort });
+        : `${getFullUserPrompt()}${repairFallbackRule}`;
+      // If tool-use loop already spent turns reasoning/inspecting, disable redundant CoT on the single-shot file-emission pass to avoid multi-minute thinking & token exhaustion
+      const singleShotEffort: ReasoningEffortLevel = preUsage.inputTokens > 0 ? 'none' : reasoningEffort;
+      const r = await invoke(SYSTEM_PROMPT, effectiveSinglePrompt, { reasoningEffort: singleShotEffort });
       rawText = r.text;
       usage = addUsage(preUsage, r.usage);
     }
@@ -558,13 +687,14 @@ export class DirectApiAgentRunner implements AgentRunner {
       ctx.onLog?.(formatAutoCorrectionWarning(rawText, firstErr?.message, { hadLockedFilter: filteredByLockCount > 0 }), 'stderr');
       const requiredMissing = missingAfterToolLoop.length > 0 ? missingAfterToolLoop : inspectMissingStageDeliverables(ctx);
       const corr = [
-        missingAfterToolLoop.length > 0 ? buildStagePrompt(ctx, { includeWorkspaceSnapshot: true }) : userPrompt, '',
+        getFullUserPrompt(), '',
         `[SYSTEM AUTO-CORRECTION]: Previous output could not be applied (${firstErr?.message.slice(0, 180) ?? 'no editable files/patches'}).`,
         requiredMissing.length > 0 ? `Required missing deliverable file(s): ${requiredMissing.join(', ')}.` : '',
         `NO tool runtime exists and empty <<<FILE>>> blocks are invalid.${lockedSet.size ? ` Do NOT output locked files (${[...lockedSet].join(', ')}).` : ''}`,
         'Output complete runnable files right now using SUMMARY: ... and <<<FILE: path>>>...<<<END_FILE>>>.',
       ].filter(Boolean).join('\n');
-      const retry = await invoke(SYSTEM_PROMPT, corr, { reasoningEffort });
+      const corrReasoningEffort: ReasoningEffortLevel = 'none';
+      const retry = await invoke(SYSTEM_PROMPT, corr, { reasoningEffort: corrReasoningEffort });
       rawText = retry.text;
       usage = addUsage(usage, retry.usage);
       let retryFilteredByLock = 0;
@@ -648,10 +778,22 @@ export class DirectApiAgentRunner implements AgentRunner {
       if (!written.includes(normalized)) written.push(normalized);
     }
 
+    const allFilesWritten = [...new Set([...preWrittenFiles, ...written])];
+    const rawSum = parsed.summary?.trim() || '';
+    const hasCjkSummary = /[\u4e00-\u9fff]/.test(rawSum);
+    const cleanFinalSummary = hasCjkSummary
+      ? rawSum
+      : allFilesWritten.length > 0
+        ? `已完成 ${allFilesWritten.slice(0, 3).join(', ')}${allFilesWritten.length > 3 ? ` 等 ${allFilesWritten.length} 个文件` : ''} 的生成与更新`
+        : `[${this.config.id}] 完成 ${describeObjective(ctx)}`;
+    if (!hasCjkSummary && rawSum) {
+      ctx.onLog?.(`📋 方案摘要：${cleanFinalSummary}\n`, 'stdout');
+    }
     ctx.onLog?.(`✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · Token ${usage.inputTokens} in / ${usage.outputTokens} out · $${usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
     return {
-      summary: parsed.summary || `[${this.config.id}] 完成 ${ctx.stageId}`, rootCause: parsed.rootCause,
-      filesWritten: [...new Set([...preWrittenFiles, ...written])], skippedReadonlyFiles: skippedReadonly.length ? skippedReadonly : undefined,
+      summary: cleanFinalSummary,
+      rootCause: allowRootCause ? parsed.rootCause : undefined,
+      filesWritten: allFilesWritten, skippedReadonlyFiles: skippedReadonly.length ? skippedReadonly : undefined,
       rawOutput: redactSecrets(rawText).slice(0, 8000), usage,
     };
   }
@@ -661,8 +803,8 @@ export class DirectApiAgentRunner implements AgentRunner {
     patches: FilePatchOperation[],
     lockedSet: Set<string>,
     written: string[],
-    invoke: (system: string, user: string, opts?: { reasoningEffort?: 'low' | 'medium' }) => Promise<{ text: string; usage: AgentUsageMetrics }>,
-    reasoningEffort: 'low' | 'medium',
+    invoke: (system: string, user: string, opts?: { reasoningEffort?: ReasoningEffortLevel }) => Promise<{ text: string; usage: AgentUsageMetrics }>,
+    reasoningEffort: ReasoningEffortLevel,
     filterLocked: (cand: StructuredFileResponse, log: boolean) => StructuredFileResponse
   ): Promise<{ rawText: string; usage: AgentUsageMetrics; files: { path: string; content: string }[]; summary: string; rootCause?: string } | null> {
     const failed: Array<{
@@ -714,7 +856,7 @@ export class DirectApiAgentRunner implements AgentRunner {
       failedTargets: failed,
     });
 
-    const pr = await invoke(SYSTEM_PROMPT, retryPrompt, { reasoningEffort });
+    const pr = await invoke(SYSTEM_PROMPT, retryPrompt, { reasoningEffort: 'none' });
     let healed: StructuredFileResponse = { summary: '', files: [], patches: [] };
     try {
       healed = filterLocked(parseStructuredJson(pr.text), true);

@@ -8,6 +8,9 @@ import type { StageId, TargetType } from '../types.js';
 const KNOWN_MAESTRO_COMMANDS = new Set([
   'launchApp',
   'tapOn',
+  'longPressOn',
+  'longPress',
+  'doubleTapOn',
   'assertVisible',
   'assertNotVisible',
   'inputText',
@@ -19,6 +22,9 @@ const KNOWN_MAESTRO_COMMANDS = new Set([
   'extendedWaitUntil',
   'clearState',
   'stopApp',
+  'killApp',
+  'setAirplaneMode',
+  'toggleAirplaneMode',
   'openLink',
   'pressKey',
   'hideKeyboard',
@@ -31,6 +37,8 @@ const KNOWN_MAESTRO_COMMANDS = new Set([
   'copyTextFrom',
   'pasteText',
   'setLocation',
+  'travel',
+  'addMedia',
   'startRecording',
   'stopRecording',
 ]);
@@ -253,6 +261,66 @@ export function listMaestroFlowFiles(ws: string): string[] {
   return out.sort();
 }
 
+export interface WorkspaceAuthBoundary {
+  hasUserScopedOwnershipModel: boolean;
+  specOrBackendHasAuthRoutes: boolean;
+  declaresGuestNoLoginDemo: boolean;
+  isGuestDemoSinglePrincipal: boolean;
+}
+
+export function resolveWorkspaceAuthBoundary(ws: string): WorkspaceAuthBoundary {
+  const readOpt = (rel: string, max = 48_000) => {
+    const p = path.join(ws, rel);
+    if (!fs.existsSync(p)) return '';
+    try { return fs.readFileSync(p, 'utf8').slice(0, max); } catch { return ''; }
+  };
+  const prdText = readOpt('.pipeline/01-prd.md', 32_000);
+  const specText = readOpt('.pipeline/02-spec.md', 48_000);
+  const schemaText = [
+    readOpt('.pipeline/schema.sql', 32_000),
+    readOpt('backend/migrations/001_init.sql', 16_000),
+    readOpt('migrations/001_init.sql', 16_000),
+    readOpt('migrations/001.sql', 16_000),
+  ].join('\n');
+
+  let backendCode = '';
+  for (const dirRel of ['backend/src', 'src']) {
+    const dirAbs = path.join(ws, dirRel);
+    if (!fs.existsSync(dirAbs)) continue;
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dirAbs, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries.slice(0, 20)) {
+      if (ent.isFile() && /\.(?:m?js|cjs|ts)$/i.test(ent.name)) {
+        try { backendCode += `\n${fs.readFileSync(path.join(dirAbs, ent.name), 'utf8').slice(0, 20_000)}`; } catch { /* ignore */ }
+      }
+    }
+  }
+
+  const hasAuthContractFile = fs.existsSync(path.join(ws, '.pipeline/auth-contract.json'));
+  const hasUserScopedOwnershipModel =
+    /\b(?:user_id|owner_id|tenant_id|org_id)\b/i.test(schemaText) ||
+    /\bCREATE\s+TABLE\b[^;]*\b(?:users?|fin_users|fin_orders|fin_accounts|wallets?|portfolios?)\b/i.test(schemaText);
+  const authRouteRe = /\/api\/(?:v\d+\/)?(?:auth\/[a-z0-9_-]+|login|register|signin|signup|session|demo-session|token)\b/i;
+  const backendAuthMiddlewareRe =
+    /\b(?:req|request)\.headers(?:\[['"]authorization['"]\]|\.authorization)\b|\b(?:requireAuth|verifyJwt|authenticateRequest|verifyBearerToken)\b/i;
+  const specOrBackendHasAuthRoutes =
+    hasAuthContractFile ||
+    authRouteRe.test(specText) ||
+    authRouteRe.test(backendCode) ||
+    backendAuthMiddlewareRe.test(backendCode);
+  const combinedDoc = `${prdText}\n${specText}`;
+  const declaresGuestNoLoginDemo =
+    /(?:不设登录(?:拦截)?墙|不设置强制登录墙|免登录首屏[^\n。]{0,40}无需注册|无需注册即可[^\n。]{0,28}(?:下单|交易|操作|使用)|默认使用本地演示主体\s*`?guest[-_]?demo`?)/i.test(combinedDoc);
+  const isGuestDemoSinglePrincipal = declaresGuestNoLoginDemo && !specOrBackendHasAuthRoutes;
+
+  return {
+    hasUserScopedOwnershipModel,
+    specOrBackendHasAuthRoutes,
+    declaresGuestNoLoginDemo,
+    isGuestDemoSinglePrincipal,
+  };
+}
+
 export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): string[] {
   const errors: string[] = [];
   const hasMobileApp = fs.existsSync(path.join(ws, 'app/app.json')) || lockedFiles.some((f) => f.startsWith('.maestro/'));
@@ -260,6 +328,21 @@ export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): 
   if (hasMobileApp) {
     for (const mf of listMaestroFlowFiles(ws)) candidateSet.add(mf);
   }
+
+  const readOpt = (rel: string, max = 32_000) => {
+    const p = path.join(ws, rel);
+    if (!fs.existsSync(p)) return '';
+    try { return fs.readFileSync(p, 'utf8').slice(0, max); } catch { return ''; }
+  };
+  const specText = readOpt('.pipeline/02-spec.md', 48_000);
+  const protoHtml = readOpt('.pipeline/design-prototype.html', 64_000);
+  const isBespokeNonRecordsSpec =
+    Boolean(specText) &&
+    /\/api\/v\d+\/(?!records\b)[a-z]/i.test(specText) &&
+    !/\/api\/records\b/i.test(specText) &&
+    !/\brecord-input\b/i.test(protoHtml);
+  const authBoundary = resolveWorkspaceAuthBoundary(ws);
+  const { hasUserScopedOwnershipModel, isGuestDemoSinglePrincipal } = authBoundary;
 
   for (const rel of candidateSet) {
     const abs = path.join(ws, rel);
@@ -273,7 +356,110 @@ export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): 
 
     if (rel.startsWith('.maestro/') && /\.(?:ya?ml)$/i.test(rel)) {
       errors.push(...validateMaestroYamlContent(rel, raw));
+      if (
+        isBespokeNonRecordsSpec &&
+        /\brecord-input\b/.test(raw) &&
+        /(?:Maestro Smoke Check|Offline Resilience Entry)/.test(raw)
+      ) {
+        errors.push(
+          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 规格文档 (.pipeline/02-spec.md) 已定义专属业务领域接口，但 Maestro 流程仍停留在默认脚手架的 id="record-input" 记录演示步骤；加锁后将迫使移动端保留假 RecordCard 页面，请改写为真实业务屏幕与 Tab 导航 (如 id: "tab-...") 断言`
+        );
+      }
       continue;
+    }
+
+    if (rel === '.pipeline/acceptance-scenarios.json') {
+      if (isBespokeNonRecordsSpec && /\btestid=record-input\b|\/api\/records\b/.test(raw)) {
+        errors.push(
+          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 规格文档已定义专属业务接口，但验收剧本仍断言默认脚手架的 testid=record-input 或 /api/records；请改为校验真实业务接口与移动端屏幕元素`
+        );
+      }
+      if (Boolean(protoHtml) && !/\bid=["']item-title["']/i.test(protoHtml) && /#item-title\b|#item-form\b/.test(raw)) {
+        errors.push(
+          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 已锁定的 S2 设计原型 (.pipeline/design-prototype.html) 不包含默认脚手架的 #item-title / #item-form，但验收剧本仍残留通用 items 脚手架选择器；请按设计稿真实 DOM 锚点与 02-spec.md 业务路由重写 acceptance-scenarios.json`
+        );
+      }
+      try {
+        const parsed = JSON.parse(raw) as { scenarios?: Array<{ id?: string; steps?: Array<Record<string, unknown>> }> };
+        let reportedAuthIssue = false;
+        for (const scen of parsed.scenarios ?? []) {
+          if (reportedAuthIssue) break;
+          for (const [idx, st] of (scen.steps ?? []).entries()) {
+            if (st?.action !== 'api_assert') continue;
+            const req = (st.request && typeof st.request === 'object' ? st.request : {}) as Record<string, unknown>;
+            const exp = (st.expect && typeof st.expect === 'object' ? st.expect : {}) as Record<string, unknown>;
+            const p = String(st.path ?? req.path ?? '').trim();
+
+            if (
+              isGuestDemoSinglePrincipal &&
+              /^\/api\/(?:v\d+\/)?(?:auth\/[a-z0-9_-]+|login|register|demo-session)\b/i.test(p)
+            ) {
+              errors.push(
+                `[PHANTOM_AUTH_ENDPOINT_DEADLOCK] ${rel} [${scen.id ?? 'scenario'} #${idx + 1}]: 当前产品规格 (.pipeline/01-prd.md & 02-spec.md) 明确为免登录本地演示主体模式且未定义认证端点 "${p}"，剧本调用不存在的认证路由会导致 404/token 提取失败；请直接按 02-spec.md 实际定义的 REST 端点编写断言`
+              );
+              reportedAuthIssue = true;
+              break;
+            }
+
+            if (!hasUserScopedOwnershipModel || isGuestDemoSinglePrincipal) continue;
+            if (!/^\/api\/(?:v\d+\/)?(?:me|profile|account|admin|private|wallet|orders|portfolio|transactions|ledger)(?:\/|$|\?)/i.test(p)) continue;
+            const statuses = [
+              ...(Array.isArray(st.expectStatus) ? st.expectStatus : typeof st.expectStatus === 'number' ? [st.expectStatus] : []),
+              ...(Array.isArray(st.expectStatusIn) ? st.expectStatusIn : []),
+              ...(Array.isArray(exp.status) ? exp.status : typeof exp.status === 'number' ? [exp.status] : []),
+              ...(Array.isArray(exp.statusIn) ? exp.statusIn : []),
+            ].map(Number);
+            const expects2xx = statuses.length === 0 ? true : statuses.some((code) => code >= 200 && code < 300);
+            const expectsAuthProtected404 =
+              authBoundary.specOrBackendHasAuthRoutes &&
+              statuses.length > 0 &&
+              statuses.every((code) => code === 404);
+            const allows401 = statuses.includes(401) || statuses.includes(403);
+            if ((!expects2xx && !expectsAuthProtected404) || allows401) continue;
+            const hdrs = (st.headers && typeof st.headers === 'object' ? st.headers : req.headers && typeof req.headers === 'object' ? req.headers : {}) as Record<string, unknown>;
+            const hasAuthHdr = Object.keys(hdrs).some((k) => /^(?:authorization|cookie|x-api-key|x-auth-token|x-session-token|x-demo-token)$/i.test(k));
+            if (!hasAuthHdr) {
+              errors.push(
+                `[ANON_PROTECTED_ROUTE_TEST_DEADLOCK] ${rel} [${scen.id ?? 'scenario'} #${idx + 1}]: 受保护私有端点 "${p}" 在无 Authorization 鉴权头下断言了 HTTP ${statuses.length ? statuses.join('/') : '2xx'}（非 401/403），但鉴权中间件会在资源查询前拦截无凭据请求并返回 401/403（且 S5 零信任探针 AUTH_LIVE_IDOR_AND_ANON_PROBE 强制匿名越权返回 401/403）；请先调用登录/注册或演示会话签发接口提取 Bearer Token 并在 headers.Authorization 中携带后再访问私有端点`
+              );
+              reportedAuthIssue = true;
+              break;
+            }
+          }
+        }
+      } catch { /* JSON syntax handled separately */ }
+      continue;
+    }
+
+    if (hasMobileApp && /\.(?:m?js|cjs|tsx?)$/i.test(rel) && /^tests\//i.test(rel)) {
+      const backendApiSrc = `${readOpt('backend/src/api.mjs', 24_000)}\n${readOpt('src/server.mjs', 24_000)}`;
+      if (
+        rel === 'tests/mobile-contract-e2e.mjs' &&
+        isBespokeNonRecordsSpec &&
+        /\/api\/records\b/.test(raw) &&
+        /Mobile Sync Entry/.test(raw) &&
+        Boolean(backendApiSrc.trim()) &&
+        !/\/api\/records\b/.test(backendApiSrc)
+      ) {
+        errors.push(
+          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 后端源码已移除默认 /api/records 脚手架路由并切换至专属业务接口，请同步更新 E2E 契约冒烟脚本校验真实业务接口`
+        );
+      }
+      const noComments = raw
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const hasRecursiveDirWalk = /\breaddirSync\s*\(/.test(noComments);
+      const readsAppEntryOnly =
+        !hasRecursiveDirWalk &&
+        /['"`](?:\.\.\/|\.\/)?app\/App\.tsx['"`]/.test(noComments);
+      if (readsAppEntryOnly) {
+        const uiWidgetMatches = noComments.match(/(?:assert\.match|\.toMatch)\s*\([^,\n]*,\s*\/[^/\n]*(?:testID=|FlatList|retry-btn|error-banner|disabled=\{submitting\}|minHeight:)/g) ?? [];
+        if (uiWidgetMatches.length >= 3) {
+          errors.push(
+            `[MONOLITH_FORCING_UI_TEST] ${rel}: 验收测试仅读取单文件 app/App.tsx 并对其源码执行了 ${uiWidgetMatches.length} 处组件级正则断言（如 testID / FlatList / retry-btn）；当 S4/S5 按 <=550 行规范将屏幕拆分至 app/src/** 子模块后该测试会误报回滚，请改为递归拼接读取 app/ 目录下全部 .ts/.tsx 源码或测试运行时行为`
+          );
+        }
+      }
     }
 
     if (/\.(?:tsx?)$/i.test(rel)) {

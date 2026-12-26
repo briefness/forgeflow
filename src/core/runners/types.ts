@@ -33,10 +33,12 @@ export interface AgentTaskContext {
   visualCritique?: string | null;
   slice?: TaskSlice;
   lockedTestFiles?: string[];
+  allowedWritePaths?: string[];
   signal?: AbortSignal;
   onLog?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   repairContext?: {
     attemptNo: number;
+    roundLabel?: string;
     gateLayer: GateLayer;
     errorFingerprint: string;
     errorOutput: string;

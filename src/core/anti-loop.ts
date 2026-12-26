@@ -11,12 +11,12 @@ export type RepairStrategy = 'targeted_patch' | 'clean_slate_rethink' | 'archite
 
 export interface RepairHistoryEntry {
   attemptNo: number; gateLayer: GateLayer; errorFingerprint: string;
-  errorExcerpt: string; rootCause: string; stateHash: string; verdict: LoopGuardVerdict;
+  errorExcerpt: string; rootCause: string; diffDigest?: string; stateHash: string; verdict: LoopGuardVerdict;
 }
 
 export interface PersistedRepairAttemptSeed {
   attemptNo: number; gateLayer: GateLayer; errorFingerprint: string;
-  errorSummary: string; rootCause: string; loopVerdict: LoopGuardVerdict;
+  errorSummary: string; rootCause: string; gitDiff?: string; loopVerdict: LoopGuardVerdict;
 }
 
 const GATE_RANK: Record<GateLayer, number> = { L1_SECURITY: 1, L1_STATIC: 2, L2_TEST: 3, L3_E2E: 4, L4_DEPLOY: 5 };
@@ -51,6 +51,59 @@ export function extractTouchedFilesFromDiff(gitDiff: string): string[] {
     if (rel) seen.add(rel);
   }
   return [...seen];
+}
+
+export function summarizeDiffForEpisodicMemory(gitDiff?: string | null, maxChars = 220): string {
+  const raw = (gitDiff ?? '').trim();
+  if (!raw || raw === '(no working diff captured)') return '';
+  const files = extractTouchedFilesFromDiff(raw);
+  const codeChanges: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (codeChanges.length >= 4) break;
+    if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+      const sign = line[0]!;
+      const body = line.slice(1).trim();
+      if (!body || body.startsWith('//') || body.startsWith('/*') || body.startsWith('*') || /^[{}();,]+$/.test(body)) continue;
+      codeChanges.push(`${sign} ${body.slice(0, 64)}`);
+    }
+  }
+  const filePart = files.length ? `files=[${files.slice(0, 4).join(', ')}]` : '';
+  const changePart = codeChanges.length ? `changes=(${codeChanges.join(' | ')})` : '';
+  const joined = [filePart, changePart].filter(Boolean).join(' ');
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
+}
+
+function collectWorkspaceSqlCheckInvariants(workspacePath: string): string[] {
+  const candidates: string[] = [];
+  const checkDirs = ['migrations', 'backend/migrations', 'src', 'backend/src'];
+  for (const rel of ['.pipeline/schema.sql']) {
+    if (fs.existsSync(path.join(workspacePath, rel))) candidates.push(rel);
+  }
+  for (const dirRel of checkDirs) {
+    const dirAbs = path.join(workspacePath, dirRel);
+    if (!fs.existsSync(dirAbs)) continue;
+    try {
+      for (const ent of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+        if (ent.isFile() && ent.name.endsWith('.sql')) candidates.push(`${dirRel}/${ent.name}`);
+      }
+    } catch { /* ignore */ }
+  }
+  const out: string[] = [];
+  for (const rel of [...new Set(candidates)].slice(0, 4)) {
+    let sql = '';
+    try { sql = fs.readFileSync(path.join(workspacePath, rel), 'utf8'); } catch { continue; }
+    for (const m of sql.matchAll(/CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z0-9_"`]+)\s*\(([\s\S]*?)\);/gi)) {
+      const tbl = m[1]!.replace(/["`]/g, '');
+      const body = m[2]!;
+      const checks = [...body.matchAll(/([A-Za-z0-9_]+)?[^\n,;]*?\bCHECK\s*\(([^()\n]+(?:\([^()\n]*\)[^()\n]*)*)\)/gi)]
+        .map((cm) => `CHECK (${cm[2]!.replace(/\s+/g, ' ').trim()})`);
+      if (checks.length > 0) {
+        out.push(`  * ${rel} [${tbl}]: ${checks.slice(0, 4).join(', ')}`);
+      }
+      if (out.length >= 10) return out;
+    }
+  }
+  return out;
 }
 
 export function detectBandAidPatchSmells(gitDiff: string): string[] {
@@ -216,6 +269,21 @@ export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: Gat
       if (matched.length) sections.push(`Violated Specification Contracts (.pipeline/02-spec.md):\n${matched.map((l) => `  ${l.trim()}`).join('\n')}`);
     } catch { /* non-fatal */ }
   }
+  if (
+    (gateLayer === 'L2_TEST' || gateLayer === 'L3_E2E') &&
+    /\b500\s*!==\s*20\d\b|\bactual:\s*500\b|\bHTTP\s+500\b/i.test(errorOutput)
+  ) {
+    const sqlChecks = collectWorkspaceSqlCheckInvariants(workspacePath);
+    const hintLines = [
+      '[OPAQUE HTTP 500 FAULT HINT & SQL SCHEMA INVARIANTS]:',
+      '  - The server returned HTTP 500 (production error handlers mask uncaught exceptions such as SQLite CHECK/NOT NULL/FOREIGN KEY constraint violations or BigInt JSON serialization errors).',
+      ...(sqlChecks.length
+        ? ['  - Active SQL CHECK constraints on disk (verify every JS INSERT/UPDATE satisfies these, especially contra/custodian negative balances!):', ...sqlChecks]
+        : []),
+      '  - Fast 1-turn diagnosis: temporarily log `console.error("[DEBUG_TRACE]", err)` in the server catch/errorResponse handler, run `run_check({ kind: "test", filter: "AC-..." })` (runtime stderr & `[DEBUG_TRACE]` are pinned at the top of tool output), fix the true root cause across JS & SQL schema, and remove `[DEBUG_TRACE]`.',
+    ];
+    sections.push(hintLines.join('\n'));
+  }
   return sections.length > 1 ? sections.join('\n\n') : '';
 }
 
@@ -259,6 +327,7 @@ export interface DiffBlastRadiusMetrics {
   createdNewFiles?: number;
   modifiedExistingLines?: number;
   createdNewLines?: number;
+  deletedExistingLines?: number;
   modifiedExistingUnits?: number;
   createdNewUnits?: number;
 }
@@ -290,9 +359,14 @@ export function formatBlastRadiusSummary(blast: DiffBlastRadiusMetrics): string 
 
 export function isBlastRadiusExceeded(
   blast: DiffBlastRadiusMetrics,
-  limits: { maxFiles: number; maxLines: number }
+  limits: { maxFiles: number; maxLines: number; allowModularRefactorSplit?: boolean }
 ): boolean {
-  if (blast.linesChanged > limits.maxLines) return true;
+  const movedLinesCredit =
+    limits.allowModularRefactorSplit && (blast.createdNewFiles ?? 0) > 0
+      ? Math.min(blast.deletedExistingLines ?? 0, blast.createdNewLines ?? 0)
+      : 0;
+  const effectiveLines = Math.max(0, blast.linesChanged - movedLinesCredit);
+  if (effectiveLines > limits.maxLines) return true;
   const existingUnits = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;
   const existingLines = blast.modifiedExistingLines ?? blast.linesChanged;
   const existingOk =
@@ -300,7 +374,7 @@ export function isBlastRadiusExceeded(
     (
       limits.maxFiles >= 8 &&
       existingUnits <= limits.maxFiles + 8 &&
-      blast.linesChanged <= Math.floor(limits.maxLines * 0.85) &&
+      effectiveLines <= Math.floor(limits.maxLines * 0.85) &&
       existingLines / Math.max(1, existingUnits) <= 45
     );
   if (!existingOk) return true;
@@ -322,8 +396,13 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
   const allLines = gitDiff.split('\n');
   if (!allLines.some((line) => line.startsWith('diff --git '))) {
     let linesChanged = 0;
+    let deletedExistingLines = 0;
     for (const line of allLines) {
-      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) linesChanged++;
+      if (line.startsWith('+') && !line.startsWith('+++')) linesChanged++;
+      else if (line.startsWith('-') && !line.startsWith('---')) {
+        linesChanged++;
+        deletedExistingLines++;
+      }
     }
     return {
       filesChanged: 0,
@@ -332,17 +411,18 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
       createdNewFiles: 0,
       modifiedExistingLines: linesChanged,
       createdNewLines: 0,
+      deletedExistingLines,
       modifiedExistingUnits: 0,
       createdNewUnits: 0,
     };
   }
 
-  const blocks: Array<{ relPath: string; isNewFile: boolean; linesChanged: number }> = [];
-  let current: { relPath: string; isNewFile: boolean; linesChanged: number; inHeader: boolean } | null = null;
+  const blocks: Array<{ relPath: string; isNewFile: boolean; linesChanged: number; deletedLines: number }> = [];
+  let current: { relPath: string; isNewFile: boolean; linesChanged: number; deletedLines: number; inHeader: boolean } | null = null;
   const flush = () => {
     if (!current) return;
     if (!isIgnoredBlastArtifactPath(current.relPath)) {
-      blocks.push({ relPath: current.relPath, isNewFile: current.isNewFile, linesChanged: current.linesChanged });
+      blocks.push({ relPath: current.relPath, isNewFile: current.isNewFile, linesChanged: current.linesChanged, deletedLines: current.deletedLines });
     }
     current = null;
   };
@@ -350,7 +430,7 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
   for (const line of allLines) {
     if (line.startsWith('diff --git ')) {
       flush();
-      current = { relPath: parseDiffBlockTargetPath(line), isNewFile: false, linesChanged: 0, inHeader: true };
+      current = { relPath: parseDiffBlockTargetPath(line), isNewFile: false, linesChanged: 0, deletedLines: 0, inHeader: true };
       continue;
     }
     if (!current) continue;
@@ -363,14 +443,21 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
         current.isNewFile = true;
         continue;
       }
-      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+      if (line.startsWith('+') && !line.startsWith('+++')) {
         current.inHeader = false;
         current.linesChanged++;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        current.inHeader = false;
+        current.linesChanged++;
+        current.deletedLines++;
       }
       continue;
     }
-    if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
       current.linesChanged++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      current.linesChanged++;
+      current.deletedLines++;
     }
   }
   flush();
@@ -385,6 +472,7 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
   let createdNewFiles = 0;
   let modifiedExistingLines = 0;
   let createdNewLines = 0;
+  let deletedExistingLines = 0;
   const existingUnits = new Set<string>();
   const newUnits = new Set<string>();
 
@@ -398,6 +486,7 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
     } else {
       modifiedExistingFiles++;
       modifiedExistingLines += b.linesChanged;
+      deletedExistingLines += b.deletedLines;
       existingUnits.add(unitKey);
     }
   }
@@ -409,6 +498,7 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
     createdNewFiles,
     modifiedExistingLines,
     createdNewLines,
+    deletedExistingLines,
     modifiedExistingUnits: existingUnits.size,
     createdNewUnits: newUnits.size,
   };
@@ -468,12 +558,53 @@ export function computeWorkspaceStateHash(workspacePath: string): string {
   } catch { return crypto.randomBytes(8).toString('hex'); }
 }
 
+const MAX_CONSECUTIVE_REVERTS = 3;
+
+export function extractGateFailureMetrics(
+  layer: GateLayer,
+  rawError: string | null | undefined,
+): { failCount: number; passCount: number } | null {
+  if (!rawError || !rawError.trim()) return null;
+  const tapFail = rawError.match(/(?:^|\n)\s*[#ℹ]\s*fail\s+(\d+)\b/i);
+  const tapPass = rawError.match(/(?:^|\n)\s*[#ℹ]\s*pass\s+(\d+)\b/i);
+  if (tapFail?.[1]) {
+    return { failCount: Number(tapFail[1]), passCount: Number(tapPass?.[1] ?? 0) };
+  }
+
+  const vitestSummary = rawError.match(/\bTests?:?\s+(\d+)\s+failed(?:\s*[,|]\s*(\d+)\s+passed)?/i);
+  if (vitestSummary?.[1]) {
+    return { failCount: Number(vitestSummary[1]), passCount: Number(vitestSummary[2] ?? 0) };
+  }
+
+  let notOkCount = 0;
+  let okCount = 0;
+  let ruleIssueCount = 0;
+  for (const line of rawError.split(/\r?\n/)) {
+    const t = line.trim();
+    if (/^not ok\s+\d+\b/.test(t)) notOkCount++;
+    else if (/^ok\s+\d+\b/.test(t)) okCount++;
+    if ((layer === 'L1_STATIC' || layer === 'L1_SECURITY') && (/^\[[A-Z0-9_ -]+\]/.test(t) || /\berror\s+TS\d+:/.test(t))) {
+      ruleIssueCount++;
+    }
+  }
+  if (notOkCount > 0 && notOkCount + okCount >= 2) {
+    return { failCount: notOkCount, passCount: okCount };
+  }
+  if (ruleIssueCount >= 2) {
+    return { failCount: ruleIssueCount, passCount: 0 };
+  }
+  return null;
+}
+
 export class RepairLoopGuard {
   private readonly visitedStates = new Set<string>();
   private readonly errorCounts = new Map<string, number>();
   private readonly history: RepairHistoryEntry[] = [];
   private lastErrorFingerprint: string | null = null;
   private sameLayerStreak = 0;
+  private consecutiveRevertStreak = 0;
+  private bestSameLayerFailCount: number | null = null;
+  private bestSameLayerPassCount: number | null = null;
   private readonly sameLayerFileTouchCounts = new Map<string, number>();
   private readonly maxFilesPerRepair: number;
   private readonly maxLinesPerRepair: number;
@@ -494,12 +625,37 @@ export class RepairLoopGuard {
       this.history.push({
         attemptNo: item.attemptNo, gateLayer: item.gateLayer, errorFingerprint: item.errorFingerprint,
         errorExcerpt: extractSalientErrorExcerpt(`${prefix}${item.errorSummary}`, 320),
-        rootCause: item.rootCause, stateHash: `persisted-${item.attemptNo}`, verdict: item.loopVerdict,
+        rootCause: item.rootCause, diffDigest: summarizeDiffForEpisodicMemory(item.gitDiff),
+        stateHash: `persisted-${item.attemptNo}`, verdict: item.loopVerdict,
       });
       if (!options?.clearTerminalBlockForHumanOverride && item.loopVerdict !== 'revert_band_aid' && item.loopVerdict !== 'revert_regression') {
         this.errorCounts.set(item.errorFingerprint, (this.errorCounts.get(item.errorFingerprint) ?? 0) + 1);
         this.lastErrorFingerprint = item.errorFingerprint;
       }
+      if (item.loopVerdict !== 'revert_band_aid' && item.loopVerdict !== 'revert_regression') {
+        const seededMetrics = extractGateFailureMetrics(item.gateLayer, item.errorSummary);
+        if (seededMetrics) {
+          if (this.bestSameLayerFailCount === null || seededMetrics.failCount < this.bestSameLayerFailCount) {
+            this.bestSameLayerFailCount = seededMetrics.failCount;
+          }
+          if (this.bestSameLayerPassCount === null || seededMetrics.passCount > this.bestSameLayerPassCount) {
+            this.bestSameLayerPassCount = seededMetrics.passCount;
+          }
+        }
+      }
+    }
+    if (options?.clearTerminalBlockForHumanOverride) {
+      this.consecutiveRevertStreak = 0;
+      this.sameLayerStreak = 0;
+      this.sameLayerFileTouchCounts.clear();
+    } else {
+      let trailingReverts = 0;
+      for (let i = persisted.length - 1; i >= 0; i--) {
+        const v = persisted[i]!.loopVerdict;
+        if (v === 'revert_band_aid' || v === 'revert_regression') trailingReverts++;
+        else break;
+      }
+      this.consecutiveRevertStreak = trailingReverts;
     }
   }
 
@@ -507,6 +663,15 @@ export class RepairLoopGuard {
     const fp = normalizeErrorFingerprint(layer, rawError);
     this.lastErrorFingerprint = fp;
     this.errorCounts.set(fp, Math.max(1, this.errorCounts.get(fp) ?? 0));
+    const initMetrics = extractGateFailureMetrics(layer, rawError);
+    if (initMetrics) {
+      if (this.bestSameLayerFailCount === null || initMetrics.failCount < this.bestSameLayerFailCount) {
+        this.bestSameLayerFailCount = initMetrics.failCount;
+      }
+      if (this.bestSameLayerPassCount === null || initMetrics.passCount > this.bestSameLayerPassCount) {
+        this.bestSameLayerPassCount = initMetrics.passCount;
+      }
+    }
     return fp;
   }
 
@@ -515,10 +680,12 @@ export class RepairLoopGuard {
     rootCause: string; gitDiff: string; postStateHash: string; allowModularRefactorSplit?: boolean;
   }): { verdict: LoopGuardVerdict; reason: string; errorFingerprint: string } {
     const diff = p.gitDiff.trim();
+    const diffDigest = summarizeDiffForEpisodicMemory(diff);
     const record = (verdict: LoopGuardVerdict, fp: string, reason: string, excerpt = p.nextError ?? '') => {
       this.history.push({
         attemptNo: p.attemptNo, gateLayer: p.nextLayer ?? p.previousLayer, errorFingerprint: fp,
-        errorExcerpt: extractSalientErrorExcerpt(excerpt, 320), rootCause: p.rootCause, stateHash: p.postStateHash, verdict,
+        errorExcerpt: extractSalientErrorExcerpt(excerpt, 320), rootCause: p.rootCause,
+        ...(diffDigest ? { diffDigest } : {}), stateHash: p.postStateHash, verdict,
       });
       return { verdict, reason, errorFingerprint: fp };
     };
@@ -526,7 +693,7 @@ export class RepairLoopGuard {
     const maxF = p.allowModularRefactorSplit ? Math.max(this.maxFilesPerRepair, 12) : this.maxFilesPerRepair;
     const maxL = p.allowModularRefactorSplit ? Math.max(this.maxLinesPerRepair, 1600) : this.maxLinesPerRepair;
     const blast = measureDiffBlastRadius(diff);
-    if (isBlastRadiusExceeded(blast, { maxFiles: maxF, maxLines: maxL })) {
+    if (isBlastRadiusExceeded(blast, { maxFiles: maxF, maxLines: maxL, allowModularRefactorSplit: p.allowModularRefactorSplit })) {
       const fp = p.nextLayer ? normalizeErrorFingerprint(p.nextLayer, p.nextError ?? '') : 'BLAST_RADIUS';
       return record('stop_blast_radius', fp, `单次修复改动爆炸半径超标（${formatBlastRadiusSummary(blast)}，上限 ${maxF} 文件 / ${maxL} 行），已拦截回滚防止补丁膨胀破坏架构。`);
     }
@@ -535,12 +702,19 @@ export class RepairLoopGuard {
     if (smells.length) {
       const fp = p.nextLayer ? normalizeErrorFingerprint(p.nextLayer, p.nextError ?? '') : 'BAND_AID_REJECTED';
       const detail = smells.join('；');
+      this.consecutiveRevertStreak++;
+      if (this.consecutiveRevertStreak >= MAX_CONSECUTIVE_REVERTS) {
+        return record('stop_stagnation', fp, `连续 ${this.consecutiveRevertStreak} 轮修复补丁均触发自动回滚（创可贴反模式/门禁倒退），未产生有效收敛进展，提前熔断交人工决策。`, `BAND_AID_REJECTED: ${detail}`);
+      }
       return record('revert_band_aid', fp, `拦截治标不治本的创可贴式补丁（${detail}），已自动回滚并强制下一轮从根因契约修复。`, `BAND_AID_REJECTED: ${detail}`);
     }
 
     if (p.nextLayer === null) {
       this.visitedStates.add(p.postStateHash);
       this.sameLayerStreak = 0;
+      this.consecutiveRevertStreak = 0;
+      this.bestSameLayerFailCount = null;
+      this.bestSameLayerPassCount = null;
       this.sameLayerFileTouchCounts.clear();
       return record('continue', 'PASSED', '全部门禁与代码质量检查通过', '');
     }
@@ -554,6 +728,16 @@ export class RepairLoopGuard {
     }
     this.visitedStates.add(p.postStateHash);
 
+    if (GATE_RANK[p.nextLayer] < GATE_RANK[p.previousLayer]) {
+      this.consecutiveRevertStreak++;
+      if (this.consecutiveRevertStreak >= MAX_CONSECUTIVE_REVERTS) {
+        return record('stop_stagnation', fp, `连续 ${this.consecutiveRevertStreak} 轮修复补丁均触发自动回滚（门禁倒退从 ${p.previousLayer} 恶化为 ${p.nextLayer}），未产生有效收敛进展，提前熔断防止无效重试。`);
+      }
+      return record('revert_regression', fp, `修复引发门禁倒退（从 ${p.previousLayer} 恶化为 ${p.nextLayer}），已自动回滚本次错误补丁并注入教训后再试。`);
+    }
+
+    this.consecutiveRevertStreak = 0;
+
     const seen = (this.errorCounts.get(fp) ?? 0) + 1;
     this.errorCounts.set(fp, seen);
     if (fp === this.lastErrorFingerprint || seen >= 2) {
@@ -561,24 +745,43 @@ export class RepairLoopGuard {
     }
     this.lastErrorFingerprint = fp;
 
-    if (GATE_RANK[p.nextLayer] < GATE_RANK[p.previousLayer]) {
-      return record('revert_regression', fp, `修复引发门禁倒退（从 ${p.previousLayer} 恶化为 ${p.nextLayer}），已自动回滚本次错误补丁并注入教训后再试。`);
-    }
-
     if (p.nextLayer === p.previousLayer) {
-      this.sameLayerStreak++;
-      let thrashed: string | null = null;
-      for (const f of extractTouchedFilesFromDiff(diff)) {
-        const c = (this.sameLayerFileTouchCounts.get(f) ?? 0) + 1;
-        this.sameLayerFileTouchCounts.set(f, c);
-        if (c >= 3 && !thrashed) thrashed = f;
+      const curMetrics = extractGateFailureMetrics(p.nextLayer, p.nextError);
+      const madeQuantitativeProgress =
+        curMetrics !== null &&
+        ((this.bestSameLayerFailCount !== null && curMetrics.failCount < this.bestSameLayerFailCount) ||
+          (this.bestSameLayerPassCount !== null &&
+            curMetrics.passCount > this.bestSameLayerPassCount &&
+            (this.bestSameLayerFailCount === null || curMetrics.failCount <= this.bestSameLayerFailCount)));
+      if (curMetrics !== null) {
+        if (this.bestSameLayerFailCount === null || curMetrics.failCount < this.bestSameLayerFailCount) {
+          this.bestSameLayerFailCount = curMetrics.failCount;
+        }
+        if (this.bestSameLayerPassCount === null || curMetrics.passCount > this.bestSameLayerPassCount) {
+          this.bestSameLayerPassCount = curMetrics.passCount;
+        }
       }
-      if (this.sameLayerStreak >= 3 && thrashed) {
-        return record('stop_stagnation', fp, `检测到打地鼠式横向修补停滞（连续 ${this.sameLayerStreak} 轮停留在 ${p.nextLayer} 层反复修改 ${thrashed}，按下葫芦浮起瓢），已提前熔断防止无效叠加补丁。`);
+      if (madeQuantitativeProgress) {
+        this.sameLayerStreak = 0;
+        this.sameLayerFileTouchCounts.clear();
+      } else {
+        this.sameLayerStreak++;
+        let thrashed: string | null = null;
+        for (const f of extractTouchedFilesFromDiff(diff)) {
+          const c = (this.sameLayerFileTouchCounts.get(f) ?? 0) + 1;
+          this.sameLayerFileTouchCounts.set(f, c);
+          if (c >= 3 && !thrashed) thrashed = f;
+        }
+        if (this.sameLayerStreak >= 3 && thrashed) {
+          return record('stop_stagnation', fp, `检测到打地鼠式横向修补停滞（连续 ${this.sameLayerStreak} 轮停留在 ${p.nextLayer} 层反复修改 ${thrashed} 且未降低失败数，按下葫芦浮起瓢），已提前熔断防止无效叠加补丁。`);
+        }
       }
     } else {
       this.sameLayerStreak = 0;
       this.sameLayerFileTouchCounts.clear();
+      const nextMetrics = extractGateFailureMetrics(p.nextLayer, p.nextError);
+      this.bestSameLayerFailCount = nextMetrics?.failCount ?? null;
+      this.bestSameLayerPassCount = nextMetrics?.passCount ?? null;
     }
 
     return record('continue', fp, `错误指纹已推进至新问题 (${fp})，允许进入下一轮修复`);
@@ -590,13 +793,23 @@ export class RepairLoopGuard {
     return !this.history.slice(-3).some((h) => h.verdict !== 'continue');
   }
 
+  allowOneShotDeadEndPivot(duplicateFp: string, cleanRollbackStateHash: string): void {
+    const prev = this.errorCounts.get(duplicateFp) ?? 0;
+    if (prev >= 2) this.errorCounts.set(duplicateFp, 1);
+    else this.errorCounts.delete(duplicateFp);
+    this.lastErrorFingerprint = null;
+    this.visitedStates.add(cleanRollbackStateHash);
+  }
+
   formatEpisodicMemory(): string {
     if (!this.history.length) return '';
     return [
       'PREVIOUS REPAIR ATTEMPTS (DO NOT REPEAT THESE FAILED APPROACHES):',
+      'ANTI-PING-PONG RULE: NEVER toggle a condition back to an earlier failed attempt below! If toggling a check switched error A (e.g. 422) <-> error B (e.g. 500), both fail because of a deeper shared invariant (such as an SQL CHECK constraint or unseeded contra balance) that MUST be resolved together.',
       ...this.history.map((h) => {
         const outcome = h.verdict === 'revert_regression' ? `REVERTED because patch regressed ${h.gateLayer}` : h.verdict === 'revert_band_aid' ? 'REVERTED band-aid anti-pattern' : 'still failed';
-        return `- Attempt #${h.attemptNo} [${h.gateLayer}, fp=${h.errorFingerprint}, verdict=${h.verdict}]: tried "${h.rootCause}" -> ${outcome} (${h.errorExcerpt.slice(0, 260)})`;
+        const diffPart = h.diffDigest ? ` [${h.diffDigest}]` : '';
+        return `- Attempt #${h.attemptNo} [${h.gateLayer}, fp=${h.errorFingerprint}, verdict=${h.verdict}]: tried "${h.rootCause}"${diffPart} -> ${outcome} (${h.errorExcerpt.slice(0, 240)})`;
       }),
     ].join('\n');
   }
@@ -606,10 +819,11 @@ export class RepairLoopGuard {
     const recent = this.history.slice(-5);
     return [
       '[L2 DEAD-END MEMO — FALSIFIED APPROACHES, DO NOT REPEAT]',
-      ...recent.map((h) =>
-        `- #${h.attemptNo} [${h.gateLayer} · fp=${h.errorFingerprint}]: tried "${h.rootCause}" -> failed (${h.errorExcerpt.slice(0, 180)})`
-      ),
-      'The working tree has been reset to the clean slice baseline. Discard the falsified patch paths above and implement a clean, minimal, contract-aligned alternative from .pipeline/02-spec.md.',
+      ...recent.map((h) => {
+        const diffPart = h.diffDigest ? ` [${h.diffDigest}]` : '';
+        return `- #${h.attemptNo} [${h.gateLayer} · fp=${h.errorFingerprint}]: tried "${h.rootCause}"${diffPart} -> failed (${h.errorExcerpt.slice(0, 180)})`;
+      }),
+      'The unverified circling patch was rolled back to the last committed checkpoint. Do NOT toggle back and forth between the two failed edits above — diagnose and fix the shared upstream SQL/domain contract invariant cleanly.',
     ].join('\n');
   }
 }

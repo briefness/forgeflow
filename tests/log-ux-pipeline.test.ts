@@ -3,12 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { extractSalientErrorExcerpt } from '../src/core/anti-loop.js';
+import { loadAcceptanceScenarios, runAcceptanceScenarios } from '../src/core/acceptance-runner.js';
+import { ForgeFlowDB } from '../src/core/db.js';
+import { PipelineOrchestrator } from '../src/core/orchestrator.js';
 import { inspectReadonlyKitTestDeadlocks, stripFailingReadonlyKitAssertions } from '../src/core/orchestration/stage-contracts.js';
 import { WorkspaceLogStore } from '../src/core/orchestration/workspace-logs.js';
 import { buildUiKitJs } from '../src/core/profiles/kits/ui-kit-runtime.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
+import { auditSqliteQueryPlans } from '../src/core/qa/sqlite-query-plan-audit.js';
 import { buildStagePrompt } from '../src/core/runners/cli-runner.js';
 import { LiveStreamLogBuffer } from '../src/core/runners/llm-transport.js';
+import { RunnerRegistry } from '../src/core/runners/registry.js';
 import { clipCommandOutputPreservingHeadAndTail, extractToolCheckFailureReason } from '../src/core/runners/tool-agent-loop.js';
 import type { RunRecord, StageId } from '../src/core/types.js';
 import { parseActivityLog, summarizeParsedActivity } from '../web/src/lib/log-parser.js';
@@ -54,7 +59,7 @@ describe('Pipeline Log UX Optimization', () => {
     expect(parsed.checks).toHaveLength(2);
     expect(parsed.checks[0]).toMatchObject({ passed: true, category: '安全', title: 'HTTP 安全响应头防御检查', duration: '12.4ms' });
     expect(parsed.checks[1]).toMatchObject({ passed: false, category: '安全', title: '目录穿越拦截', detail: '返回 HTTP 200' });
-    expect(summarizeParsedActivity(parsed, false)).toBe('发现 1 项未通过（共 2 项校验）');
+    expect(summarizeParsedActivity(parsed, false)).toBe('目录穿越拦截：返回 HTTP 200');
 
     const tapRaw = [
       '$ node --test tests/acceptance.test.mjs',
@@ -300,5 +305,158 @@ describe('Pipeline Log UX Optimization', () => {
     expect(selfCheck.warnings).toEqual([]);
     expect(selfCheck.checks).toHaveLength(1);
     expect(selfCheck.checks[0]).toMatchObject({ passed: false, category: '自检命令' });
+  });
+
+  it('rewinds S5 GATE_CIRCUIT_BREAKER with [REWIND_S3] note back to S3_TASKS_TESTS, eliminates undefined scenario titles, caps thinking spam, and audits inline SQLite DDL', async () => {
+    // 1. [REWIND_S3] button note rewinds S5 circuit breaker directly to S3_TASKS_TESTS
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-rewind-s3-'));
+    tmpDirs.push(dataDir);
+    const db = new ForgeFlowDB(path.join(dataDir, 'test.sqlite'));
+    const orch = new PipelineOrchestrator(db, new RunnerRegistry(), path.join(dataDir, 'ws'));
+    const proj = orch.createProject({
+      name: 'BTC交易平台',
+      requirement: '移动端 BTC 交易平台',
+      requestedProfileId: 'mobile-expo',
+      runnerId: 'builtin-sandbox',
+    });
+    const runId = 'rewind-s3-run-1';
+    const nowIso = new Date().toISOString();
+    db.insertRun({
+      id: runId,
+      projectId: proj.id,
+      iterationNo: 1,
+      changeRequest: null,
+      triggeredBy: 'admin',
+      status: 'waiting_gate',
+      currentStage: 'S5_STAGE_VERIFY',
+      maxRepairAttempts: 5,
+      maxBudgetUsd: 50,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      durationMs: 0,
+      releaseTag: null,
+      branchName: null,
+      prUrl: null,
+      errorMessage: null,
+      startedAt: nowIso,
+      finishedAt: null,
+    });
+    const gateId = 'gate-s5-cb';
+    db.insertGate({
+      id: gateId,
+      runId,
+      stageId: 'S5_STAGE_VERIFY',
+      gateKey: 'GATE_CIRCUIT_BREAKER',
+      status: 'pending',
+      title: 'S5 验收自愈达到上限熔断 (3 轮)',
+      description: '已执行 3 轮自动修复仍未全部通过，已停止重试转人工审阅：独立对抗式代码审查拦截高危问题',
+      reviewerNote: null,
+      resolvedBy: null,
+      createdAt: nowIso,
+      resolvedAt: null,
+    });
+    // Stub scheduleExecution so we inspect the exact target stage queued by resolveGate
+    let scheduledStage = '';
+    (orch as unknown as { scheduleExecution: (rid: string, st: StageId) => void }).scheduleExecution = (_rid, st) => {
+      scheduledStage = st;
+    };
+    orch.resolveGate(gateId, 'changes_requested', '[REWIND_S3] 检查并修订锁定验收测试断言与契约对齐后重新进入 S4', 'admin');
+    expect(scheduledStage).toBe('S3_TASKS_TESTS');
+    expect(db.getRun(runId)?.currentStage).toBe('S3_TASKS_TESTS');
+    db.close();
+
+    // 2. Acceptance scenarios without `title` fall back to `name` or `id` (never "业务验收剧本：undefined")
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-scen-title-'));
+    tmpDirs.push(ws);
+    fs.mkdirSync(path.join(ws, '.pipeline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.pipeline/acceptance-scenarios.json'),
+      JSON.stringify({
+        version: 1,
+        scenarios: [
+          { id: 'AC-24-health-api', kind: 'api', steps: [{ action: 'api_assert', method: 'GET', path: '/api/health', expectStatus: 200 }] },
+        ],
+      }),
+      'utf8'
+    );
+    const loaded = loadAcceptanceScenarios(ws);
+    expect(loaded?.scenarios[0]?.title).toBe('AC-24-health-api');
+    const failedRun = await runAcceptanceScenarios(ws, 'http://127.0.0.1:9');
+    expect(failedRun.checks[0]?.title).toBe('业务验收剧本：AC-24-health-api');
+    expect(failedRun.checks[0]?.title).not.toContain('undefined');
+
+    // 3. LiveStreamLogBuffer filters trivial filler and caps generic non-file thoughts to <= 6
+    const streamChunks: string[] = [];
+    const buf = new LiveStreamLogBuffer((c) => streamChunks.push(c));
+    buf.pushReasoning("I'm now reviewing the authentication plan.\n");
+    for (let i = 0; i < 25; i++) {
+      buf.pushReasoning(`Evaluating transaction boundary invariant number ${i} across core service handlers.\n`);
+    }
+    buf.flush();
+    const thoughtLines = streamChunks.filter((c) => c.startsWith('💭 思考：'));
+    expect(thoughtLines.length).toBeLessThanOrEqual(6);
+
+    // 4. parseActivityLog routes ⚖ to milestones, collapses repeated ⏳ heartbeats into 1 transient progressHeartbeat (auto-cleared on file write/completion), and humanizes summaries
+    const thinkingOnly = parseActivityLog([
+      '⏳ 模型正在深度推演代码方案（已推演 7.2 KB），即将输出文件改动…',
+      '⏳ 模型正在深度推演代码方案（已推演 12.4 KB），即将输出文件改动…',
+      '⏳ 模型正在深度推演代码方案（已推演 19.5 KB），即将输出文件改动…',
+    ].join('\n'));
+    expect(thinkingOnly.milestones).toEqual([]);
+    expect(thinkingOnly.progressHeartbeat).toContain('19.5 KB');
+
+    const structured = parseActivityLog([
+      '⚖ 检测到锁定验收测试/剧本存在契约或脚手架冲突（2 项），优先启动独立 QA 仲裁修订测试锁（第 1/2 轮）…',
+      '⏳ 模型正在深度推演代码方案（已推演 12.4 KB），即将输出文件改动…',
+      '✎ 补丁进度：backend/src/api.mjs（已生成 120 行）',
+      '✓ 阶段核验完成（现有产物已满足契约且无缺失 · 耗时 4.2s）',
+    ].join('\n'));
+    expect(structured.terminalLines).toEqual([]);
+    expect(structured.milestones).toHaveLength(1);
+    expect(structured.progressHeartbeat).toBeNull();
+    expect(structured.fileChanges[0]).toMatchObject({ path: 'backend/src/api.mjs', kind: 'writing' });
+    expect(structured.completion).toContain('阶段核验完成');
+
+    const multiFileLog = parseActivityLog([
+      '▶ 任务目标：拆解业务开发切片并编写防篡改锁定验收测试',
+      '📖 读取文件：.pipeline/01-prd.md',
+      '📖 读取文件：.pipeline/02-spec.md',
+      '✓ 已新建文件：tests/acceptance.test.mjs（320 行）',
+      '✎ 已修改文件：.pipeline/acceptance-scenarios.json（+80 / -12 行）',
+      '✎ 已修改文件：package.json（+1 / -1 行）',
+    ].join('\n'));
+    const multiHeadline = summarizeParsedActivity(multiFileLog, false);
+    expect(multiHeadline).toContain('acceptance.test.mjs');
+    expect(multiHeadline).toContain('3 个文件');
+    expect(multiHeadline).not.toContain('package.json');
+
+    const cmdCrashLog = parseActivityLog([
+      'file:///workspace/scripts/typecheck.mjs:31',
+      'throw new Error("miniprogram TypeScript must use erasable syntax");',
+      '^',
+      'Node.js v22.19.0',
+    ].join('\n'));
+    expect(summarizeParsedActivity(cmdCrashLog, false)).toContain('miniprogram TypeScript must use erasable syntax');
+    expect(summarizeParsedActivity(cmdCrashLog, false)).not.toContain('Node.js v22.19.0');
+
+    // 5. auditSqliteQueryPlans extracts inline JS/MJS CREATE TABLE DDL and detects missing indexes
+    fs.mkdirSync(path.join(ws, 'backend/src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'backend/src/financial-domain.mjs'),
+      `
+        export function init(db) {
+          db.exec("CREATE TABLE IF NOT EXISTS fin_orders (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, status TEXT NOT NULL);");
+          db.exec("CREATE INDEX IF NOT EXISTS idx_fin_orders_user_status ON fin_orders (user_id, status);");
+        }
+        export function list(db, uid, st) {
+          return db.prepare("SELECT * FROM fin_orders WHERE user_id = ? AND status = ? LIMIT 20").all(uid, st);
+        }
+      `,
+      'utf8'
+    );
+    const planCheck = auditSqliteQueryPlans(ws);
+    expect(planCheck.passed).toBe(true);
+    expect(planCheck.detail).toContain('审计 1 条业务过滤查询');
   });
 });

@@ -16,6 +16,18 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let bundleId = Bundle.main.bundleIdentifier ?? "dev.forgeflow.desktop"
+        let peers = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.processIdentifier != myPid, !app.isTerminated else { return false }
+            if app.bundleIdentifier == bundleId { return true }
+            return app.executableURL?.lastPathComponent == "ForgeFlowDesktop"
+        }
+        if let existing = peers.first {
+            existing.activate(options: [.activateAllWindows])
+            exit(0)
+        }
+
         NSApp.setActivationPolicy(.regular)
         setupMainMenu()
 

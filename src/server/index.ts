@@ -140,6 +140,26 @@ export function createForgeFlowServer(options?: {
   db.pruneOldAuditEvents();
   orchestrator.recoverInterruptedRuns();
 
+  const enableLease = process.env.VITEST !== 'true';
+  const leasePath = path.join(db.getDataDir(), 'engine-lease.json');
+  const writeEngineLease = () => {
+    if (!enableLease) return;
+    try {
+      fs.writeFileSync(leasePath, JSON.stringify({ pid: process.pid, updatedAt: Date.now() }), 'utf8');
+    } catch { /* ignore */ }
+  };
+  const clearEngineLease = () => {
+    if (!enableLease) return;
+    try {
+      if (!fs.existsSync(leasePath)) return;
+      const cur = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as { pid?: number };
+      if (cur?.pid === process.pid) fs.unlinkSync(leasePath);
+    } catch { /* ignore */ }
+  };
+  writeEngineLease();
+  const leaseTimer = enableLease ? setInterval(writeEngineLease, 5_000) : null;
+  leaseTimer?.unref();
+
   const sseClients = new Set<ServerResponse>();
   const onStream = (event: PipelineStreamEvent) => {
     const payload = `event: pipeline\ndata: ${JSON.stringify(event)}\n\n`;
@@ -393,13 +413,16 @@ export function createForgeFlowServer(options?: {
   hardenControlPlaneServerSockets(server);
 
   server.on('close', () => {
-    clearInterval(sseHeartbeat); watchdog.stop(); void previewManager.stopAll(); void closePlaywrightBrowserPool();
+    clearInterval(sseHeartbeat); if (leaseTimer) clearInterval(leaseTimer); clearEngineLease();
+    watchdog.stop(); void previewManager.stopAll(); void closePlaywrightBrowserPool();
     orchestrator.off('stream', onStream);
     for (const c of sseClients) c.end();
     sseClients.clear();
   });
 
   const gracefulShutdown = async (signalName = 'SIGTERM'): Promise<void> => {
+    if (leaseTimer) clearInterval(leaseTimer);
+    clearEngineLease();
     watchdog.stop(); await previewManager.stopAll(); await closePlaywrightBrowserPool(); await orchestrator.shutdown(signalName);
     await new Promise<void>((resolve) => {
       if (!server.listening) return resolve();
@@ -425,12 +448,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log(`[forgeflow] READY ${JSON.stringify({ host, port: actualPort })}`);
   });
   let shuttingDown = false;
+  const triggerShutdown = (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[forgeflow] Received ${sig}, draining runs and closing SQLite cleanly...`);
+    void app.gracefulShutdown(sig).finally(() => process.exit(0));
+  };
   for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-    process.on(sig, () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      console.log(`[forgeflow] Received ${sig}, draining runs and closing SQLite cleanly...`);
-      void app.gracefulShutdown(sig).finally(() => process.exit(0));
-    });
+    process.on(sig, () => triggerShutdown(sig));
+  }
+  const parentPid = Number(process.env.FORGEFLOW_PARENT_PID ?? 0);
+  if (Number.isInteger(parentPid) && parentPid > 1) {
+    const parentWatch = setInterval(() => {
+      try {
+        process.kill(parentPid, 0);
+      } catch {
+        clearInterval(parentWatch);
+        triggerShutdown('PARENT_EXIT');
+      }
+    }, 2_500);
+    parentWatch.unref();
   }
 }

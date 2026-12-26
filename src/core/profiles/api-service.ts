@@ -47,7 +47,7 @@ export const apiServiceProfile: StackProfile = {
       }, null, 2)}\n`,
       'scripts/typecheck.mjs': buildRecursiveTypecheckScript(['src', 'scripts', 'tests']),
       '.env.example': `PORT=4100\nDATABASE_URL=postgres://app:change_me@localhost:5432/${ctx.slug.replace(/-/g, '_')}\nAPI_AUTH_TOKEN=change_me_in_env_local\n`,
-      'migrations/001_init.sql': `CREATE TABLE IF NOT EXISTS jobs (\n  id TEXT PRIMARY KEY,\n  name TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'queued',\n  payload_json TEXT NOT NULL DEFAULT '{}',\n  created_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at DESC);\n`,
+      'migrations/001_init.sql': `CREATE TABLE IF NOT EXISTS jobs (\n  id TEXT PRIMARY KEY,\n  name TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'queued',\n  payload_json TEXT NOT NULL DEFAULT '{}',\n  created_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at DESC);\nCREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs (created_at DESC);\n`,
       'scripts/migrate.mjs': buildMigrateScript('..', 'data/service.sqlite', 'migrations/001_init.sql', 'api-service'),
       'src/cache.mjs': buildBoundedCacheModule(),
       'src/resilience.mjs': buildResilienceAndObservabilityModule(),

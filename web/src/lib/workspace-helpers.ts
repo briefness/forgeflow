@@ -51,7 +51,7 @@ const CMD_SOURCE_LABELS: Readonly<Record<string, BiLabel>> = {
   deploy: { zh: '环境部署执行器', en: 'Deploy Runner' },
 };
 
-const BENIGN_WARN_LINE_RE = /^(?:\(node:\d+\)\s*ExperimentalWarning:\s*SQLite is an experimental feature|\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)|npm warn Unknown env config\b)/i;
+const BENIGN_WARN_LINE_RE = /^(?:#\s*)?(?:\(node:\d+\)\s*ExperimentalWarning:\s*(?:SQLite|stripTypeScriptTypes) is an experimental feature|\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)|npm warn Unknown env config\b)/i;
 
 export function stripBenignRuntimeWarnings(raw: string): string {
   return raw.split(/\r?\n/).filter((l) => !BENIGN_WARN_LINE_RE.test(l.trim())).join('\n');
@@ -87,6 +87,7 @@ export const verdictLabel = (v: string) => bi(VERDICT_LABELS, v, v);
 export const formatTime = (iso?: string | null) => formatLocaleTime(iso);
 export const formatLogSourceLabel = (s: string) => {
   if (s === 'system:pipeline' || s === 'orchestrator:pipeline') return t('流水线进度与里程碑', 'Pipeline Progress & Milestones');
+  if (s === 'qa-arbitrator') return t('独立 QA 测试仲裁官', 'Independent QA Arbitrator');
   if (s === 'verifier:s5') return t('S5 全维度实战验收引擎', 'S5 Full-Stack Verification Engine');
   if (s === 'verifier:s2') return t('S2 设计原型无头浏览器实测', 'S2 Prototype Headless Browser Probe');
   if (s === 'verifier:s4') return t('S4 质量与安全门禁', 'S4 Quality & Security Gate');

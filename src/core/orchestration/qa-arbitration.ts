@@ -174,27 +174,31 @@ export async function tryIndependentQaTestArbitration(
   const feedback = [
     `[INDEPENDENT QA TEST ARBITRATION — ROUND ${round}/${MAX_QA_ARBITRATION_ROUNDS}]`,
     `Downstream ${stageId} detected a contradiction/defect inside the locked test suite itself.`,
-    `Your ONLY responsibility is to verify the conflict against .pipeline/01-prd.md and .pipeline/02-spec.md and fix the genuine test bug (e.g. wrong arithmetic sum, reused one-shot mock, contradictory assertion, or L1_SECURITY issue inside a test file).`,
+    `Your ONLY responsibility is to verify the conflict against .pipeline/01-prd.md, .pipeline/02-spec.md, .pipeline/schema.sql, and .pipeline/design-prototype.html, and fix the genuine test bug.`,
     `ALLOWED FILES TO MODIFY (STRICT): ${lockedTestFiles.join(', ')}`,
-    `STRICT ANTI-CHEAT RULES (enforced deterministically — violations will auto-rollback):`,
+    `STRICT ANTI-CHEAT & REALITY-ALIGNMENT RULES (enforced deterministically — violations will auto-rollback):`,
     `- NEVER edit any business source file outside the locked test list.`,
     `- NEVER delete test(...) / it(...) cases or drop any AC-xx identifier.`,
     `- NEVER add .skip, .todo, skip: true, or assert.ok(true).`,
     `- NEVER gut assertions (keep full test rigor faithful to 02-spec.md).`,
+    `- NEVER assert line-count/function-length limits or internal source regexes on read-only platform kit files (public/ui-kit.*, public/motion-kit.*, public/globe-3d.js, public/webgl-stage.js, public/prototype-runtime.js, public/prototype-module.js) — ALWAYS exclude them when scanning public/.`,
+    `- Gate-1-approved .pipeline/design-prototype.html and .pipeline/schema.sql are AUTHORITATIVE over S1 draft names: before asserting table names, data-nav attributes, CSS classes, or icon markup (<svg> vs data-ff-icon), READ .pipeline/schema.sql and .pipeline/design-prototype.html on disk and match their actual names/markup.`,
+    `- In Node node:assert/strict, use assert.doesNotMatch (NEVER non-existent assert.notMatch), and NEVER call res.json()/res.text() twice on the same fetch Response.`,
     ``,
-    `CONFLICT DIAGNOSIS:\n${redactSecrets(conflictSummary).slice(0, 1200)}`,
+    `CONFLICT DIAGNOSIS:\n${redactSecrets(conflictSummary).slice(0, 1800)}`,
     ``,
     `RECENT GATE FAILURE OUTPUT:\n${redactSecrets(errorOutput).slice(0, 2200)}`,
   ].join('\n');
 
   const qaRes = await host.invokeRunner(project, run, {
     role: 'qa-engineer',
-    stageId: 'S3_TASKS_TESTS',
+    stageId,
     projectName: project.name,
     slug: project.slug,
     requirement: project.requirement,
     profile,
     workspacePath: ws,
+    allowedWritePaths: lockedTestFiles,
     humanFeedback: feedback,
     signal,
   });
@@ -237,11 +241,60 @@ export async function tryIndependentQaTestArbitration(
     return { resolved: false, reason: `独立 QA 仲裁被防作弊护栏驳回：${integrity.reason}` };
   }
 
-  const preErrs = collectPreLockValidationErrors(ws, lockedTestFiles);
+  let preErrs = collectPreLockValidationErrors(ws, lockedTestFiles);
+  if (preErrs.length > 0 && host.runners.get(project.runnerId).info.kind !== 'builtin' && !signal.aborted) {
+    host.appendLiveLog(
+      run, stageId, 'qa-arbitrator', 'stdout',
+      `↻ 独立 QA 仲裁产物存在 ${preErrs.length} 项联动契约缺项，自动执行 1 轮加锁前收口补齐…\n`,
+      ws
+    );
+    const healRes = await host.invokeRunner(project, run, {
+      role: 'qa-engineer',
+      stageId,
+      projectName: project.name,
+      slug: project.slug,
+      requirement: project.requirement,
+      profile,
+      workspacePath: ws,
+      allowedWritePaths: lockedTestFiles,
+      humanFeedback: [
+        `[INDEPENDENT QA TEST ARBITRATION — PRE-LOCK FOLLOW-UP]`,
+        `Your test edits passed anti-cheat integrity checks, but pre-lock validation detected remaining issue(s) across the locked suite:`,
+        ...preErrs.map((e) => `- ${e}`),
+        `ALLOWED FILES TO MODIFY (STRICT): ${lockedTestFiles.join(', ')}`,
+        `Fix ONLY the listed pre-lock issue(s) right now without deleting any test case or AC identifier.`,
+      ].join('\n'),
+      signal,
+    });
+    await host.flushRunLogWrites(run.id);
+    const healNonLocked = healRes.filesWritten
+      .map((f) => f.replace(/\\/g, '/'))
+      .filter((f) => !lockedSet.has(f) && f !== '.pipeline/test-lock.json');
+    if (healNonLocked.length > 0) await restoreFilesFromHeadAsync(ws, healNonLocked);
+    const healDiff = await getWorkingDiffAsync(ws);
+    for (const m of healDiff.matchAll(/^diff --git a\/(.+?) b\/(.+?)$/gm)) {
+      const rel = (m[2] ?? m[1] ?? '').replace(/\\/g, '/');
+      if (rel && !lockedSet.has(rel) && !rel.startsWith('.pipeline/')) {
+        await restoreFilesFromHeadAsync(ws, [rel]);
+      }
+    }
+    const healIntegrity = validateArbitratedTestIntegrity(beforeSnap, inspectLockedTestIntegritySnapshot(ws, lockedTestFiles));
+    if (!healIntegrity.ok) {
+      restoreLockedFilesSnapshot(ws, origFiles);
+      host.appendLiveLog(run, stageId, 'qa-arbitrator', 'stderr', `✕ 独立 QA 仲裁收口补齐违反防作弊护栏，已无损还原：${healIntegrity.reason}\n`, ws);
+      return { resolved: false, reason: `独立 QA 仲裁被防作弊护栏驳回：${healIntegrity.reason}` };
+    }
+    preErrs = collectPreLockValidationErrors(ws, lockedTestFiles);
+  }
   if (preErrs.length > 0) {
     restoreLockedFilesSnapshot(ws, origFiles);
     const detail = preErrs.slice(0, 3).join('；');
     host.appendLiveLog(run, stageId, 'qa-arbitrator', 'stderr', `✕ 独立 QA 仲裁产物未通过锁定前校验，已无损还原：${detail}\n`, ws);
+    host.recordAudit(
+      run, 'locked_test_qa_arbitration_prelock_failed', stageId, 'qa-engineer',
+      `独立 QA 仲裁后的测试未通过锁定前契约校验并已还原：${detail}`,
+      { round, errors: preErrs.slice(0, 6) }
+    );
     return { resolved: false, reason: `独立 QA 仲裁后的测试未通过锁定前校验：${detail}` };
   }
 

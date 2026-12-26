@@ -599,6 +599,9 @@ export async function runRealWebBrowserChecks(
 
       await page.goto(`${baseUrl}/`, { waitUntil: 'load', timeout: 15_000 });
       await page.evaluate(WAIT_FOR_ASYNC_UI_SETTLE_JS).catch(() => {});
+      const pipeDir = path.join(workspacePath, '.pipeline');
+      fs.mkdirSync(pipeDir, { recursive: true });
+      await page.screenshot({ path: path.join(pipeDir, 'web-desktop-screenshot.png') });
 
       const isCiEnv = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true';
       const tPerf = performance.now();
@@ -683,9 +686,9 @@ export async function runRealWebBrowserChecks(
         })(${JSON.stringify(marker)})`) as typeof interactive;
       } catch { /* non-SPA form reload */ }
 
-      const pipeDir = path.join(workspacePath, '.pipeline');
-      fs.mkdirSync(pipeDir, { recursive: true });
-      await page.screenshot({ path: path.join(pipeDir, 'web-desktop-screenshot.png') });
+      if (!fs.existsSync(path.join(pipeDir, 'web-desktop-screenshot.png'))) {
+        await page.screenshot({ path: path.join(pipeDir, 'web-desktop-screenshot.png') });
+      }
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(100);

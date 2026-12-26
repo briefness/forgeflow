@@ -234,7 +234,7 @@ export async function runAdaptiveStressSuite(
       let totalErr = 0, total429 = 0;
       const allLats: number[] = [];
       for (let i = 0; i < 4; i++) {
-        const w = await runWave(app, 80, { allowWrites, targetPath: effectiveReadTarget, timeoutMs: 8000 });
+        const w = await runWave(app, 80, { allowWrites: effectiveAllowWrites, targetPath: effectiveReadTarget, timeoutMs: 8000 });
         totalErr += w.errs5xxOrNet; total429 += w.count429; allLats.push(...w.lats);
       }
       const sorted = allLats.toSorted((a, b) => a - b);

@@ -90,7 +90,10 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS stage_runs (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   stage_id TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, commit_sha TEXT,
-  artifact_files_json TEXT NOT NULL DEFAULT '[]', started_at TEXT, finished_at TEXT,
+  artifact_files_json TEXT NOT NULL DEFAULT '[]',
+  input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  started_at TEXT, finished_at TEXT,
   UNIQUE(run_id, stage_id)
 );
 CREATE TABLE IF NOT EXISTS gates (
@@ -180,6 +183,9 @@ const MIGRATIONS: [string, string, string][] = [
   ['gates', 'resolved_by', 'TEXT'],
   ['repair_attempts', 'error_fingerprint', "TEXT NOT NULL DEFAULT ''"],
   ['repair_attempts', 'loop_verdict', "TEXT NOT NULL DEFAULT 'continue'"],
+  ['stage_runs', 'input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['stage_runs', 'output_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['stage_runs', 'estimated_cost_usd', 'REAL NOT NULL DEFAULT 0'],
 ];
 
 export class ForgeFlowDB {
@@ -439,6 +445,12 @@ export class ForgeFlowDB {
     ).run(s.id, s.runId, s.stageId, s.status, s.summary, s.commitSha, JSON.stringify(s.artifactFiles), s.startedAt, s.finishedAt);
   }
 
+  addStageRunUsage(runId: string, stageId: StageId, d: { inputTokens: number; outputTokens: number; estimatedCostUsd: number }): void {
+    this.db.prepare(
+      'UPDATE stage_runs SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, estimated_cost_usd = ROUND(estimated_cost_usd + ?, 5) WHERE run_id = ? AND stage_id = ?'
+    ).run(d.inputTokens, d.outputTokens, d.estimatedCostUsd, runId, stageId);
+  }
+
   listStageRuns = (runId: string) => this.many('SELECT * FROM stage_runs WHERE run_id = ?', mapStageRunRow, runId);
 
   // ---- Gates ----
@@ -657,6 +669,8 @@ const mapStageRunRow = (r: Row): StageRunRecord => ({
   id: String(r.id), runId: String(r.run_id), stageId: String(r.stage_id) as StageId,
   status: String(r.status) as StageStatus, summary: optStr(r.summary), commitSha: optStr(r.commit_sha),
   artifactFiles: parseJson<string[]>(r.artifact_files_json, []),
+  inputTokens: Number(r.input_tokens ?? 0), outputTokens: Number(r.output_tokens ?? 0),
+  estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
   startedAt: optStr(r.started_at), finishedAt: optStr(r.finished_at),
 });
 

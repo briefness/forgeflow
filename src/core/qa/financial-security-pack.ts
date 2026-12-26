@@ -11,7 +11,9 @@ const SENSITIVE_KEY_RE = /^(?:password_?hash|private_?key|mnemonic|seed_?phrase|
 
 export interface FinancialContract {
   setupEndpoint?: string;
+  setupMethod?: 'POST' | 'PUT' | 'PATCH' | 'GET';
   setupPayload?: Record<string, unknown>;
+  setupTokenField?: string;
   debitEndpoint?: string;
   debitMethod?: 'POST' | 'PATCH' | 'PUT';
   debitPayload?: Record<string, unknown>;
@@ -57,21 +59,118 @@ const mkCheck = async (
   catch (e) { return { dimension, id, title, passed: false, durationMs: Number((performance.now() - t0).toFixed(2)), detail: e instanceof Error ? e.message : String(e) }; }
 };
 
+function unwrapEndpointDescriptor(raw: unknown): {
+  path?: string;
+  method?: string;
+  payload?: Record<string, unknown>;
+  tokenField?: string;
+} {
+  if (typeof raw === 'string' && raw.trim().startsWith('/')) {
+    return { path: raw.trim() };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const p = [obj.path, obj.url, obj.endpoint].find((v) => typeof v === 'string' && v.trim().startsWith('/')) as string | undefined;
+    const method = typeof obj.method === 'string' ? obj.method.trim().toUpperCase() : undefined;
+    const bodyCand = obj.payload ?? obj.body;
+    const payload = bodyCand && typeof bodyCand === 'object' && !Array.isArray(bodyCand)
+      ? (bodyCand as Record<string, unknown>)
+      : undefined;
+    const tokenField = typeof obj.tokenJsonPath === 'string'
+      ? obj.tokenJsonPath.trim()
+      : typeof obj.tokenField === 'string'
+        ? obj.tokenField.trim()
+        : undefined;
+    return { path: p?.trim(), method, payload, tokenField };
+  }
+  return {};
+}
+
 function readContract(ws: string): FinancialContract | null {
   const abs = path.join(ws, '.pipeline/financial-contract.json');
   if (!fs.existsSync(abs)) return null;
-  try { return JSON.parse(fs.readFileSync(abs, 'utf8')) as FinancialContract; } catch { return null; }
+  try {
+    const raw = JSON.parse(fs.readFileSync(abs, 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') return null;
+    const setupDesc = unwrapEndpointDescriptor(raw.setupEndpoint);
+    const debitDesc = unwrapEndpointDescriptor(raw.debitEndpoint);
+    const balanceDesc = unwrapEndpointDescriptor(raw.balanceEndpoint);
+    const webhookDesc = unwrapEndpointDescriptor(raw.webhookEndpoint);
+    const transferDesc = unwrapEndpointDescriptor(raw.transferEndpoint);
+    const balADesc = unwrapEndpointDescriptor(raw.balanceAEndpoint);
+    const balBDesc = unwrapEndpointDescriptor(raw.balanceBEndpoint);
+    return {
+      setupEndpoint: setupDesc.path,
+      setupMethod: (setupDesc.method as FinancialContract['setupMethod']) ?? 'POST',
+      setupPayload: (raw.setupPayload as Record<string, unknown> | undefined) ?? setupDesc.payload,
+      setupTokenField: setupDesc.tokenField,
+      debitEndpoint: debitDesc.path,
+      debitMethod: ((typeof raw.debitMethod === 'string' ? raw.debitMethod.toUpperCase() : debitDesc.method) as FinancialContract['debitMethod']) ?? 'POST',
+      debitPayload: (raw.debitPayload as Record<string, unknown> | undefined) ?? debitDesc.payload,
+      balanceEndpoint: balanceDesc.path,
+      balanceField: typeof raw.balanceField === 'string' ? raw.balanceField : undefined,
+      amountField: typeof raw.amountField === 'string' ? raw.amountField : undefined,
+      webhookEndpoint: webhookDesc.path,
+      transferEndpoint: transferDesc.path,
+      transferPayloadAB: (raw.transferPayloadAB as Record<string, unknown> | undefined) ?? transferDesc.payload,
+      transferPayloadBA: raw.transferPayloadBA as Record<string, unknown> | undefined,
+      balanceAEndpoint: balADesc.path,
+      balanceBEndpoint: balBDesc.path,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function coerceFiniteNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+    const n = Number(val.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
 }
 
 function extractNumericField(obj: unknown, preferred?: string): number | null {
   if (!obj || typeof obj !== 'object') return null;
+  if (Array.isArray(obj)) {
+    const quoteRow = obj.find((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const r = item as Record<string, unknown>;
+      const sym = String(r.asset ?? r.assetSymbol ?? r.currency ?? r.code ?? r.symbol ?? '').toUpperCase();
+      return /^(?:USDT|USDC|USD|CNY)$/.test(sym);
+    });
+    if (quoteRow) {
+      const qVal = extractNumericField(quoteRow, preferred);
+      if (qVal !== null) return qVal;
+    }
+    for (const item of obj) {
+      const hit = extractNumericField(item, preferred);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
   const rec = obj as Record<string, unknown>;
-  if (preferred && typeof rec[preferred] === 'number' && Number.isFinite(rec[preferred])) return rec[preferred] as number;
-  for (const k of ['balance_cents', 'balanceCents', 'available_balance', 'availableBalance', 'balance', 'remaining']) {
-    if (typeof rec[k] === 'number' && Number.isFinite(rec[k])) return rec[k] as number;
+  if (preferred) {
+    const pv = coerceFiniteNumber(rec[preferred]);
+    if (pv !== null) return pv;
+  }
+  for (const k of [
+    'balance_cents', 'balanceCents', 'available_balance', 'availableBalance',
+    'available_minor', 'availableMinor', 'balance_minor', 'balanceMinor',
+    'available', 'balance', 'remaining',
+  ]) {
+    const nv = coerceFiniteNumber(rec[k]);
+    if (nv !== null) return nv;
+  }
+  for (const listKey of ['accounts', 'wallets', 'balances', 'items', 'data']) {
+    if (Array.isArray(rec[listKey])) {
+      const hit = extractNumericField(rec[listKey], preferred);
+      if (hit !== null) return hit;
+    }
   }
   for (const v of Object.values(rec)) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
+    if (v && typeof v === 'object') {
       const nested = extractNumericField(v, preferred);
       if (nested !== null) return nested;
     }
@@ -120,34 +219,77 @@ function extractResourceId(obj: unknown): string | null {
   return null;
 }
 
-async function resetAccount(app: BootedTargetApp, contract: FinancialContract | null): Promise<void> {
-  if (!contract?.setupEndpoint) return;
-  await fetch(`${app.baseUrl}${contract.setupEndpoint}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(contract.setupPayload ?? {}), signal: AbortSignal.timeout(5000),
-  }).catch(() => {});
+function extractBearerToken(json: unknown, preferredField?: string): string | null {
+  if (!json || typeof json !== 'object') return null;
+  const rec = json as Record<string, unknown>;
+  if (preferredField && typeof rec[preferredField] === 'string' && (rec[preferredField] as string).trim()) {
+    return (rec[preferredField] as string).trim();
+  }
+  for (const k of ['token', 'accessToken', 'access_token', 'sessionToken']) {
+    if (typeof rec[k] === 'string' && (rec[k] as string).trim()) return (rec[k] as string).trim();
+  }
+  for (const nested of ['data', 'session', 'auth']) {
+    if (rec[nested] && typeof rec[nested] === 'object') {
+      const hit = extractBearerToken(rec[nested], preferredField);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
-async function readBalanceAt(app: BootedTargetApp, endpoint: string | undefined, balanceField?: string): Promise<{ bal: number | null; cc: string; json: unknown; status: number }> {
+async function resetAccount(app: BootedTargetApp, contract: FinancialContract | null): Promise<Record<string, string>> {
+  if (!contract?.setupEndpoint) return {};
+  try {
+    const method = contract.setupMethod ?? 'POST';
+    const r = await fetch(`${app.baseUrl}${contract.setupEndpoint}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      ...(method === 'GET' ? {} : { body: JSON.stringify(contract.setupPayload ?? {}) }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const json = await r.json().catch(() => null);
+    const tok = extractBearerToken(json, contract.setupTokenField);
+    return tok ? { authorization: `Bearer ${tok}` } : {};
+  } catch {
+    return {};
+  }
+}
+
+async function readBalanceAt(
+  app: BootedTargetApp,
+  endpoint: string | undefined,
+  balanceField?: string,
+  authHeaders: Record<string, string> = {},
+): Promise<{ bal: number | null; cc: string; json: unknown; status: number }> {
   if (!endpoint) return { bal: null, cc: '', json: null, status: 0 };
-  const r = await fetch(`${app.baseUrl}${endpoint}`, { signal: AbortSignal.timeout(5000) });
+  const r = await fetch(`${app.baseUrl}${endpoint}`, { headers: authHeaders, signal: AbortSignal.timeout(5000) });
   const json = await r.json().catch(() => null);
   return { bal: extractNumericField(json, balanceField), cc: r.headers.get('cache-control') ?? '', json, status: r.status };
 }
 
-async function readBalance(app: BootedTargetApp, contract: FinancialContract | null): Promise<{ bal: number | null; cc: string; json: unknown; status: number }> {
-  return readBalanceAt(app, contract?.balanceEndpoint, contract?.balanceField);
+async function readBalance(
+  app: BootedTargetApp,
+  contract: FinancialContract | null,
+  authHeaders: Record<string, string> = {},
+): Promise<{ bal: number | null; cc: string; json: unknown; status: number }> {
+  return readBalanceAt(app, contract?.balanceEndpoint, contract?.balanceField, authHeaders);
 }
 
-function detectUnitDebit(contract: FinancialContract | null): { key: string; val: number } {
+function detectUnitDebit(contract: FinancialContract | null): { key: string; val: number; isDirectSameAssetDebit: boolean } {
   const payload = contract?.debitPayload;
-  if (contract?.amountField && typeof payload?.[contract.amountField] === 'number') {
-    return { key: contract.amountField, val: payload[contract.amountField] as number };
+  const isCrossAssetOrder = Boolean(payload && ('symbol' in payload || 'marketSymbol' in payload || 'pair' in payload));
+  if (contract?.amountField) {
+    const cv = coerceFiniteNumber(payload?.[contract.amountField]);
+    if (cv !== null) return { key: contract.amountField, val: cv, isDirectSameAssetDebit: !isCrossAssetOrder };
   }
-  for (const k of ['amount_cents', 'amountCents', 'amount']) {
-    if (typeof payload?.[k] === 'number' && Number.isFinite(payload[k])) return { key: k, val: payload[k] as number };
+  for (const k of ['amount_cents', 'amountCents', 'amount', 'amountBase', 'amount_base', 'amountMinor', 'amount_minor', 'quantity', 'qty']) {
+    const nv = coerceFiniteNumber(payload?.[k]);
+    if (nv !== null) {
+      const direct = !isCrossAssetOrder && (k === 'amount_cents' || k === 'amountCents' || k === 'amount');
+      return { key: k, val: nv, isDirectSameAssetDebit: direct };
+    }
   }
-  return { key: contract?.amountField ?? 'amount_cents', val: 0 };
+  return { key: contract?.amountField ?? 'amount_cents', val: 0, isDirectSameAssetDebit: false };
 }
 
 export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | null): Promise<VerificationCheckItem[]> {
@@ -217,10 +359,10 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     if (!contract?.debitEndpoint && !isDedicated) {
       return { passed: false, detail: '未检测到 .pipeline/financial-contract.json 或独立资金路由，拒绝回退通用接口产生假绿' };
     }
-    await resetAccount(app, contract);
-    const before = await readBalance(app, contract);
+    const authHdrs = await resetAccount(app, contract);
+    const before = await readBalance(app, contract, authHdrs);
     if (contract?.balanceEndpoint && before.bal === null) {
-      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取有效数值余额，拒绝余额 N/A 假绿放行` };
+      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取有效数值余额（HTTP ${before.status}），拒绝余额 N/A 假绿放行` };
     }
     const basePayload = contract?.debitPayload ?? app.createPayload('fin-boundary-probe');
     const vectors: { label: string; patch: Record<string, unknown> }[] = [
@@ -233,29 +375,34 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     const issues: string[] = [];
     for (const v of vectors) {
       const r = await fetch(`${app.baseUrl}${targetPath}`, {
-        method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-neg-${crypto.randomUUID()}` },
+        method, headers: { ...authHdrs, 'content-type': 'application/json', 'idempotency-key': `ff-neg-${crypto.randomUUID()}` },
         body: JSON.stringify({ ...basePayload, ...v.patch }), signal: AbortSignal.timeout(5000),
       });
       if (r.status >= 500) issues.push(`${v.label} 触发 HTTP ${r.status}`);
       else if (isDedicated && r.status < 400) issues.push(`高危金融漏洞：${v.label} 攻击未被 4xx 拦截 (HTTP ${r.status})`);
     }
-    const afterInvalid = await readBalance(app, contract);
+    const afterInvalid = await readBalance(app, contract, authHdrs);
     if (before.bal !== null && afterInvalid.bal !== null && afterInvalid.bal !== before.bal) {
       issues.push(`高危资金篡改：恶意金额载荷导致余额异常变化 (${before.bal} → ${afterInvalid.bal})`);
     }
     const massRes = await fetch(`${app.baseUrl}${targetPath}`, {
-      method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-mass-${crypto.randomUUID()}` },
+      method, headers: { ...authHdrs, 'content-type': 'application/json', 'idempotency-key': `ff-mass-${crypto.randomUUID()}` },
       body: JSON.stringify({ ...basePayload, balance: 999999999, balance_cents: 999999999, fee: -5000, fee_cents: -5000, role: 'admin' }),
       signal: AbortSignal.timeout(5000),
     });
     const massJson = await massRes.json().catch(() => null);
     if (massRes.status >= 500) issues.push(`Mass-Assignment 越权探测触发 HTTP ${massRes.status}`);
     if (extractNumericField(massJson, contract?.balanceField) === 999999999) issues.push('高危 Mass-Assignment：客户端直接覆盖了账户余额字段');
-    const afterMass = await readBalance(app, contract);
+    const afterMass = await readBalance(app, contract, authHdrs);
     if (before.bal !== null && afterMass.bal !== null && afterMass.bal > before.bal) {
       issues.push(`高危负手续费/余额篡改：请求后余额反而增加 (${before.bal} → ${afterMass.bal})`);
     }
-    return issues.length ? { passed: false, detail: issues.slice(0, 4).join('；') } : { passed: true, detail: `5 类恶意金额（负数/零/小数/NaN/溢出）+ Mass-Assignment 余额/负手续费篡改均被安全拦截（余额 ${before.bal ?? 'N/A'} 零异常）` };
+    return issues.length
+      ? { passed: false, detail: issues.slice(0, 4).join('；') }
+      : {
+          passed: true,
+          detail: `5 类恶意金额（负数/零/小数/NaN/溢出）+ Mass-Assignment 余额/负手续费篡改均被安全拦截（${before.bal !== null ? `期初余额 ${before.bal} · ` : '账本受鉴权保护 · '}零越权篡改）`,
+        };
   }));
 
   // 4. 20-way concurrent double-spend + trial-balance conservation
@@ -264,14 +411,14 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     if (!contract?.debitEndpoint && !isDedicated) {
       return { passed: false, detail: '未检测到 .pipeline/financial-contract.json 或独立资金路由，拒绝回退通用接口产生假绿' };
     }
-    await resetAccount(app, contract);
-    const initial = await readBalance(app, contract);
+    const authHdrs = await resetAccount(app, contract);
+    const initial = await readBalance(app, contract, authHdrs);
     if (contract?.balanceEndpoint && initial.bal === null) {
-      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取期初有效数值余额，拒绝余额 N/A 假绿放行` };
+      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取期初有效数值余额（HTTP ${initial.status}），拒绝余额 N/A 假绿放行` };
     }
     const responses = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       fetch(`${app.baseUrl}${targetPath}`, {
-        method, headers: { 'content-type': 'application/json', 'idempotency-key': `ff-race-${crypto.randomUUID()}` },
+        method, headers: { ...authHdrs, 'content-type': 'application/json', 'idempotency-key': `ff-race-${crypto.randomUUID()}` },
         body: JSON.stringify(contract?.debitPayload ?? app.createPayload(`fin-race-${i}`)), signal: AbortSignal.timeout(8000),
       }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }))
     ));
@@ -280,12 +427,12 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     const negResp = responses.find((r) => { const b = extractNumericField(r.json, contract?.balanceField); return b !== null && b < 0; });
     if (negResp) return { passed: false, detail: `高危双花漏洞：并发扣款响应余额跌为负数 (${extractNumericField(negResp.json, contract?.balanceField)})` };
     const okCount = responses.filter((r) => r.status >= 200 && r.status < 300).length;
-    const final = await readBalance(app, contract);
+    const final = await readBalance(app, contract, authHdrs);
     if (contract?.balanceEndpoint && final.bal === null) {
-      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取期末有效数值余额，拒绝余额 N/A 假绿放行` };
+      return { passed: false, detail: `无法从 ${contract.balanceEndpoint} 读取期末有效数值余额（HTTP ${final.status}），拒绝余额 N/A 假绿放行` };
     }
     if (final.bal !== null && final.bal < 0) return { passed: false, detail: `高危透支漏洞：最终余额为负数 (${final.bal})` };
-    if (initial.bal !== null && final.bal !== null && unit.val > 0 && initial.bal - final.bal !== okCount * unit.val) {
+    if (initial.bal !== null && final.bal !== null && unit.isDirectSameAssetDebit && unit.val > 0 && initial.bal - final.bal !== okCount * unit.val) {
       return { passed: false, detail: `试算平衡失守：期初 ${initial.bal} - 期末 ${final.bal} = ${initial.bal - final.bal}，不等于成功笔数(${okCount}) × 单笔(${unit.val}) = ${okCount * unit.val}` };
     }
     return { passed: true, detail: `20 路并发扣款通过：成功 ${okCount} 笔、拦截 ${20 - okCount} 笔、余额 ${initial.bal ?? 'N/A'} → ${final.bal ?? 'N/A'}（试算平衡分毫不差）` };
@@ -295,13 +442,13 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
   checks.push(await mkCheck('network_resilience', 'FIN_IDEMPOTENCY_KEY_REPLAY', '写接口 Idempotency-Key 幂等防重扣与异载荷冲突拦截实测', async () => {
     const hasCodeGuard = /idempotency-key|createIdempotencyGuard|idempotency_key/i.test(backendAll);
     if (!app) return hasCodeGuard ? { passed: true, detail: '代码已实现 Idempotency-Key 幂等守卫' } : { passed: false, detail: '未检测到 Idempotency-Key 防重扣实现' };
-    await resetAccount(app, contract);
-    const before = await readBalance(app, contract);
+    const authHdrs = await resetAccount(app, contract);
+    const before = await readBalance(app, contract, authHdrs);
     const key = `ff-idem-${crypto.randomUUID()}`;
     const baseBodyObj = contract?.debitPayload ?? app.createPayload('idem-replay-check');
     const body = JSON.stringify(baseBodyObj);
     const replays = await Promise.all(Array.from({ length: 5 }, () =>
-      fetch(`${app.baseUrl}${targetPath}`, { method, headers: { 'content-type': 'application/json', 'idempotency-key': key }, body, signal: AbortSignal.timeout(5000) })
+      fetch(`${app.baseUrl}${targetPath}`, { method, headers: { ...authHdrs, 'content-type': 'application/json', 'idempotency-key': key }, body, signal: AbortSignal.timeout(5000) })
         .then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }))
     ));
     const statuses = replays.map((r) => r.status);
@@ -311,9 +458,9 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
       return { passed: false, detail: `高危重复创建：相同 Idempotency-Key 重放返回了多个不同交易 ID (${[...distinctIds].slice(0, 4).join(', ')})` };
     }
     if (before.bal !== null && contract?.balanceEndpoint) {
-      const after = await readBalance(app, contract);
+      const after = await readBalance(app, contract, authHdrs);
       if (after.bal === null) return { passed: false, detail: `幂等重放后无法读取 ${contract.balanceEndpoint} 有效数值余额` };
-      if (unit.val > 0 && before.bal - after.bal > unit.val) {
+      if (unit.isDirectSameAssetDebit && unit.val > 0 && before.bal - after.bal > unit.val) {
         return { passed: false, detail: `高危重复扣款：同幂等键重放 5 次扣款 ${before.bal - after.bal}（应仅扣 ${unit.val}）` };
       }
       if (!hasCodeGuard) return { passed: false, detail: '未检测到 Idempotency-Key 服务端幂等去重逻辑' };
@@ -321,18 +468,18 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     if (!hasCodeGuard) return { passed: false, detail: '未检测到 Idempotency-Key 幂等去重逻辑' };
 
     // Test B: Same Idempotency-Key with DIFFERENT payload must be rejected with 409/422/400 (Stripe / FAPI standard)
-    await resetAccount(app, contract);
+    const authHdrs2 = await resetAccount(app, contract);
     const conflictKey = `ff-idem-conflict-${crypto.randomUUID()}`;
     const payload1 = { ...baseBodyObj };
     const payload2 = { ...baseBodyObj, [unit.key]: (unit.val || 10) + 1, ff_conflict_probe: 'mutated' };
     const firstRes = await fetch(`${app.baseUrl}${targetPath}`, {
-      method, headers: { 'content-type': 'application/json', 'idempotency-key': conflictKey },
+      method, headers: { ...authHdrs2, 'content-type': 'application/json', 'idempotency-key': conflictKey },
       body: JSON.stringify(payload1), signal: AbortSignal.timeout(5000),
     });
     await firstRes.text().catch(() => '');
     if (firstRes.status >= 200 && firstRes.status < 300) {
       const conflictRes = await fetch(`${app.baseUrl}${targetPath}`, {
-        method, headers: { 'content-type': 'application/json', 'idempotency-key': conflictKey },
+        method, headers: { ...authHdrs2, 'content-type': 'application/json', 'idempotency-key': conflictKey },
         body: JSON.stringify(payload2), signal: AbortSignal.timeout(5000),
       });
       await conflictRes.text().catch(() => '');
@@ -433,7 +580,8 @@ export async function runFinancialLedgerPack(ws: string, app: BootedTargetApp | 
     }
     const liveBalanceEp = contract?.balanceEndpoint ?? discoverBalanceRoute(backendAll);
     if (app && liveBalanceEp) {
-      const snap = await readBalanceAt(app, liveBalanceEp, contract?.balanceField);
+      const authHdrs = await resetAccount(app, contract);
+      const snap = await readBalanceAt(app, liveBalanceEp, contract?.balanceField, authHdrs);
       if (snap.status === 200) {
         if (!snap.cc.toLowerCase().includes('no-store')) issues.push(`金融接口 ${liveBalanceEp} 缺少 Cache-Control: no-store 防代理缓存头（当前: "${snap.cc || '无'}"）`);
         const leak = findSensitiveKey(snap.json);

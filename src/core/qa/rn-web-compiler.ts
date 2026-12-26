@@ -1,11 +1,22 @@
 import fs from 'node:fs';
-import { Module } from 'node:module';
+import { createRequire, stripTypeScriptTypes as rawNodeStripTs } from 'node:module';
 import path from 'node:path';
 import { buildVirtualDeviceTwinInitScript } from './virtual-hardware-bus.js';
 
-const nodeStripTs = (Module as unknown as {
-  stripTypeScriptTypes?: (code: string, opts?: { mode?: 'strip' | 'transform' }) => string;
-}).stripTypeScriptTypes;
+const nodeStripTs: ((code: string, opts?: { mode?: 'strip' | 'transform' }) => string) | undefined =
+  typeof rawNodeStripTs === 'function' ? rawNodeStripTs : undefined;
+
+let cachedTsCompiler: typeof import('typescript') | null | undefined;
+function getTypeScriptCompiler(): typeof import('typescript') | null {
+  if (cachedTsCompiler !== undefined) return cachedTsCompiler;
+  try {
+    const req = createRequire(import.meta.url);
+    cachedTsCompiler = req('typescript') as typeof import('typescript');
+  } catch {
+    cachedTsCompiler = null;
+  }
+  return cachedTsCompiler;
+}
 
 export function hasExpoRnEntry(workspacePath: string): boolean {
   return fs.existsSync(path.join(workspacePath, 'app/App.tsx'))
@@ -75,12 +86,15 @@ function stripTsDeclarationsAndAnnotations(input: string): string {
   }
   s = out;
 
+const RN_WEB_ORIGIN_FALLBACK_EXPR =
+  "(typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol) ? window.location.origin : 'http://127.0.0.1:4000')";
+
   // Strip parameter/function return type annotations on common signatures
   s = s
     .replace(/\(\s*\{\s*([A-Za-z_$][\w$]*)\s*\}\s*:\s*\{[^{}]*\}\s*\)/g, '({ $1 })')
     .replace(/([A-Za-z_$][\w$]*)\s*:\s*(?:string|number|boolean|void|any|unknown|never|null|undefined|RecordItem\[\]|RecordItem|SyncPhase|Promise<[^>]+>|\([^)]*\)\s*=>\s*[^\s,)=]+)(?=\s*[,)=])/g, '$1')
     .replace(/\)\s*:\s*(?:Promise<[^>]+>|JSX\.Element|React\.ReactNode|string|number|boolean|void|any|unknown)\s*(?=\{|=>)/g, ') ')
-    .replace(/\bprocess\.env\.EXPO_PUBLIC_API_URL\s*\?\?\s*['"][^'"]+['"]/g, "''");
+    .replace(/\bprocess\.env\.EXPO_PUBLIC_API_URL\s*\?\?\s*['"][^'"]+['"]/g, RN_WEB_ORIGIN_FALLBACK_EXPR);
   return s;
 }
 
@@ -245,12 +259,40 @@ function cleanNamedImports(raw: string): string {
 }
 
 export function transpileTsxModuleToCommonJs(tsxSource: string): string {
-  const normalized = tsxSource.replace(/\bprocess\.env\.EXPO_PUBLIC_API_URL\s*(?:\?\?|\|\|)\s*['"][^'"]+['"]/g, "''");
+  const originFallback =
+    "(typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol) ? window.location.origin : 'http://127.0.0.1:4000')";
+  const normalized = tsxSource.replace(
+    /\bprocess\.env\.EXPO_PUBLIC_API_URL\s*(?:\?\?|\|\|)\s*['"][^'"]+['"]/g,
+    originFallback
+  );
+  const ts = getTypeScriptCompiler();
+  if (ts) {
+    try {
+      const res = ts.transpileModule(normalized, {
+        fileName: 'module.tsx',
+        compilerOptions: {
+          jsx: ts.JsxEmit.React,
+          jsxFactory: '__h',
+          jsxFragmentFactory: '__frag',
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+          isolatedModules: true,
+        },
+      });
+      if (typeof res.outputText === 'string' && res.outputText.trim().length > 0) {
+        return `const require = __require;\n${res.outputText}`;
+      }
+    } catch {
+      // Fall back to lightweight stripper below if ts.transpileModule unexpectedly fails
+    }
+  }
+
   const jsxFreeCode = transformJsx(normalized);
   let code: string;
   if (nodeStripTs) {
     try {
-      code = nodeStripTs(jsxFreeCode, { mode: 'transform' });
+      code = nodeStripTs(jsxFreeCode, { mode: 'strip' });
     } catch {
       code = stripTsDeclarationsAndAnnotations(jsxFreeCode);
     }
@@ -348,7 +390,14 @@ function collectRnModules(ws: string): Record<string, string> {
       if (e.isDirectory()) walk(abs);
       else if (e.isFile() && /\.(?:tsx?|jsx?)$/.test(e.name)) {
         const key = `./${path.relative(appRoot, abs).replace(/\\/g, '/').replace(/\.(?:tsx?|jsx?)$/, '')}`;
-        mods[key] = transpileTsxModuleToCommonJs(fs.readFileSync(abs, 'utf8'));
+        const compiled = transpileTsxModuleToCommonJs(fs.readFileSync(abs, 'utf8'));
+        try {
+          new Function('exports', '__require', '__h', '__frag', compiled);
+          mods[key] = compiled;
+        } catch (err) {
+          const msg = `${key}: ${err instanceof Error ? err.message : String(err)}`;
+          mods[key] = `throw new SyntaxError(${JSON.stringify(msg)});`;
+        }
       }
     }
   };
@@ -368,7 +417,7 @@ export function compileExpoRnWorkspaceToHtml(
     try {
       const css = fs.readFileSync(tokensPath, 'utf8');
       const bgHit = css.match(/--(?:ff-)?color-bg\s*:\s*([^;}\n]+)/i)?.[1]?.trim();
-      const txHit = css.match(/--(?:ff-)?color-text\s*:\s*([^;}\n]+)/i)?.[1]?.trim();
+      const txHit = css.match(/--(?:ff-color-text|ff-color-ink|ff-ink-1|color-text)\s*:\s*([^;}\n]+)/i)?.[1]?.trim();
       if (bgHit && /^#[0-9a-fA-F]{3,8}$/.test(bgHit)) rootBg = bgHit;
       if (txHit && /^#[0-9a-fA-F]{3,8}$/.test(txHit)) rootText = txHit;
     } catch { /* fallback defaults */ }
@@ -402,6 +451,16 @@ export function compileExpoRnWorkspaceToHtml(
 <body>
   <div id="rn-root"></div>
   <script>
+  var process = window.process || (window.process = {
+    env: {
+      NODE_ENV: 'production',
+      EXPO_PUBLIC_API_URL: (window.location && /^https?:$/i.test(window.location.protocol)) ? window.location.origin : 'http://127.0.0.1:4000'
+    }
+  });
+  if (!process.env) process.env = {};
+  if (!process.env.EXPO_PUBLIC_API_URL) {
+    process.env.EXPO_PUBLIC_API_URL = (window.location && /^https?:$/i.test(window.location.protocol)) ? window.location.origin : 'http://127.0.0.1:4000';
+  }
   (function(){
     var ROOT = document.getElementById('rn-root');
     var NUM_PX = {
@@ -519,7 +578,7 @@ export function compileExpoRnWorkspaceToHtml(
       scheduleRender();
     };
     var ReactMod = {
-      default: null, createElement: __h, Fragment: __frag, Component: Component,
+      __esModule: true, default: null, createElement: __h, Fragment: __frag, Component: Component,
       memo: function(fn){ return fn; },
       forwardRef: function(fn){ return function(p){ return fn(p, (p && p.ref) || null); }; },
       createContext: function(def){
@@ -776,6 +835,7 @@ export function compileExpoRnWorkspaceToHtml(
     var SVG_NS = 'http://www.w3.org/2000/svg';
     function mkSvg(tag){ return host(function(p){ return { _svg: tag, props: p || {} }; }); }
     var RNSvg = {
+      __esModule: true,
       default: null,
       Svg: mkSvg('svg'), G: mkSvg('g'), Path: mkSvg('path'), Polyline: mkSvg('polyline'),
       Polygon: mkSvg('polygon'), Line: mkSvg('line'), Circle: mkSvg('circle'), Rect: mkSvg('rect'),

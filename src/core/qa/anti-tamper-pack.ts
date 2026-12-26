@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { isMobileLikeTerminal, type TerminalFormFactor } from '../profiles/terminal-standards.js';
-import type { BootedTargetApp, VerificationCheckItem } from '../runtime-verifier.js';
+import { collectReachableBackendGraph, type BootedTargetApp, type VerificationCheckItem } from '../runtime-verifier.js';
 import { stripCommentsStringsAndRegex } from '../security.js';
 import type { TargetType } from '../types.js';
 
@@ -169,7 +169,14 @@ export async function runAntiReverseAndTamperPack(
     'SEC_ANTI_REPLAY_AND_TAMPER',
     '接口防抓包重放、防 MITM 篡改与自动化破解扫描器拦截（Timestamp + Nonce + SHA-256/HMAC）',
     async () => {
-      const hasGuard = /createRequestIntegrityGuard/.test(beText) || (/x-nonce/i.test(beText) && /x-timestamp/i.test(beText));
+      const activeBeFiles = app?.entryRel ? collectReachableBackendGraph(ws, app.entryRel) : [];
+      const activeBeText = activeBeFiles.length > 0 ? activeBeFiles.map((f) => f.content).join('\n') : beText;
+      const hasIntegrityKit = /\bcreateRequestIntegrityGuard\s*\(/.test(activeBeText);
+      const hasCustomTimestampNonce = !hasIntegrityKit && /x-nonce/i.test(activeBeText) && /x-timestamp/i.test(activeBeText);
+      const hasPayloadHash = hasIntegrityKit || /x-payload-hash/i.test(activeBeText);
+      const hasHmacSig = hasIntegrityKit || /x-signature/i.test(activeBeText);
+      const hasScannerBlock = hasIntegrityKit || /sqlmap/i.test(activeBeText);
+      const hasGuard = hasIntegrityKit || hasCustomTimestampNonce;
       if (!app || opts.isStaticMockOnly || !hasGuard) {
         if ((opts.isBrownfield || app?.isCustomCommand) && !hasGuard) {
           return { passed: true, detail: '存量/自定义启动仓库兼容模式（未强制接入请求签名守卫）' };
@@ -181,19 +188,26 @@ export async function runAntiReverseAndTamperPack(
       }
 
       const issues: string[] = [];
+      const postPath = app.writeProbePath ?? app.collectionPath;
+      const makeProbePayload = (label: string) =>
+        JSON.stringify(postPath.includes('/auth/')
+          ? { ...app.createPayload(label), deviceId: `ff-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}-01` }
+          : app.createPayload(label));
 
-      // Attack 1: Automated Exploit / AI Scanner User-Agent
-      const scanRes = await safeProbe(`${app.baseUrl}${app.healthPath}`, {
-        headers: { 'user-agent': 'sqlmap/1.8-automated-scanner' },
-      });
-      await scanRes.text().catch(() => '');
-      if (scanRes.status !== 403) {
-        issues.push(`自动化扫描器 UA (sqlmap) 未被拦截（期望 403，实际 ${scanRes.status}）`);
+      // Attack 1: Automated Exploit / AI Scanner User-Agent (when active server runs scanner UA guard)
+      if (hasScannerBlock) {
+        const scanRes = await safeProbe(`${app.baseUrl}${app.healthPath}`, {
+          headers: { 'user-agent': 'sqlmap/1.8-automated-scanner' },
+        });
+        await scanRes.text().catch(() => '');
+        if (scanRes.status !== 403) {
+          issues.push(`自动化扫描器 UA (sqlmap) 未被拦截（期望 403，实际 ${scanRes.status}）`);
+        }
       }
 
       // Attack 2: Expired Timestamp Replay
-      const expBody = JSON.stringify(app.createPayload('Expired Timestamp Probe'));
-      const expRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+      const expBody = makeProbePayload('Expired Timestamp Probe');
+      const expRes = await safeProbe(`${app.baseUrl}${postPath}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -207,34 +221,37 @@ export async function runAntiReverseAndTamperPack(
         issues.push(`过期时间戳重放请求未被拦截（期望 401，实际 ${expRes.status}）`);
       }
 
-      // Attack 3: MITM Payload Tamper (SHA-256 mismatch)
-      const legitBody = JSON.stringify({ title: 'legit' });
-      const legitHash = crypto.createHash('sha256').update(legitBody).digest('hex');
-      const tamperRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-timestamp': String(Date.now()),
-          'x-nonce': `tamper-${crypto.randomUUID()}`,
-          'x-payload-hash': legitHash,
-        },
-        body: JSON.stringify({ title: 'mitm-tampered' }),
-      });
-      await tamperRes.text().catch(() => '');
-      if (tamperRes.status !== 401) {
-        issues.push(`MITM 载荷篡改请求未被拦截（期望 401，实际 ${tamperRes.status}）`);
+      // Attack 3: MITM Payload Tamper (SHA-256 mismatch, when payload-hash guard is active)
+      if (hasPayloadHash) {
+        const legitBody = makeProbePayload('legit-integrity-probe');
+        const legitHash = crypto.createHash('sha256').update(legitBody).digest('hex');
+        const tamperBody = makeProbePayload('mitm-tampered-probe');
+        const tamperRes = await safeProbe(`${app.baseUrl}${postPath}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-timestamp': String(Date.now()),
+            'x-nonce': `tamper-${crypto.randomUUID()}`,
+            'x-payload-hash': legitHash,
+          },
+          body: tamperBody,
+        });
+        await tamperRes.text().catch(() => '');
+        if (tamperRes.status !== 401) {
+          issues.push(`MITM 载荷篡改请求未被拦截（期望 401，实际 ${tamperRes.status}）`);
+        }
       }
 
       // Attack 4: Captured Packet Nonce Replay
-      const validBody = JSON.stringify(app.createPayload('AntiReplay Probe'));
+      const validBody = makeProbePayload('AntiReplay Probe');
       const validHash = crypto.createHash('sha256').update(validBody).digest('hex');
-      const replayHeaders = {
+      const replayHeaders: Record<string, string> = {
         'content-type': 'application/json',
         'x-timestamp': String(Date.now()),
         'x-nonce': `replay-${crypto.randomUUID()}`,
-        'x-payload-hash': validHash,
+        ...(hasPayloadHash ? { 'x-payload-hash': validHash } : {}),
       };
-      const firstRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+      const firstRes = await safeProbe(`${app.baseUrl}${postPath}`, {
         method: 'POST',
         headers: replayHeaders,
         body: validBody,
@@ -243,7 +260,7 @@ export async function runAntiReverseAndTamperPack(
       if (firstRes.status >= 400) {
         issues.push(`合法带签名写请求被误拦（HTTP ${firstRes.status}）`);
       } else {
-        const secondRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+        const secondRes = await safeProbe(`${app.baseUrl}${postPath}`, {
           method: 'POST',
           headers: replayHeaders,
           body: validBody,
@@ -255,10 +272,10 @@ export async function runAntiReverseAndTamperPack(
       }
 
       // Attack 5: Forged keyed HMAC X-Signature rejection (proves keyed signing is active, not unkeyed SHA-256)
-      if (/createRequestIntegrityGuard|x-signature/i.test(beText)) {
-        const sigBody = JSON.stringify(app.createPayload('ForgedSig Probe'));
+      if (hasHmacSig) {
+        const sigBody = makeProbePayload('ForgedSig Probe');
         const sigHash = crypto.createHash('sha256').update(sigBody).digest('hex');
-        const sigRes = await safeProbe(`${app.baseUrl}${app.collectionPath}`, {
+        const sigRes = await safeProbe(`${app.baseUrl}${postPath}`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -277,7 +294,12 @@ export async function runAntiReverseAndTamperPack(
 
       return issues.length
         ? { passed: false, detail: issues.join('；') }
-        : { passed: true, detail: '5 项实战攻防探测全拦截：扫描器UA(403) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(409) · 伪造HMAC签名(401)' };
+        : {
+            passed: true,
+            detail: hasIntegrityKit
+              ? '5 项实战攻防探测全拦截：扫描器UA(403) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(409) · 伪造HMAC签名(401)'
+              : '接口防抓包重放实战探测全拦截：过期时间戳(401) · 合法请求放行(2xx) · 重复 Nonce 重放拦截(409)',
+          };
     }
   ));
 

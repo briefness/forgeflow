@@ -39,6 +39,14 @@ export function hasUnclosedFencedFileBlock(text: string): boolean {
   return open > 0 && open > (text.match(/<<<\s*(?:END[_-\s]?FILE|\/FILE|END)\s*>>>/gi) ?? []).length;
 }
 
+const MONOLITH_CODE_EXTS = new Set([
+  '.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.py', '.go', '.rs', '.dart', '.swift', '.kt', '.java',
+]);
+const MONOLITH_EXEMPT_FILES = new Set([
+  'public/motion-kit.js', 'public/ui-kit.js', 'public/webgl-stage.js', 'public/globe-3d.js',
+  'app/src/design/PrototypeIcons.tsx', 'app/src/design/tokens.ts', 'utils/design-tokens.js',
+]);
+
 export function validateFileWriteIntegrity(
   workspacePath: string,
   relPath: string,
@@ -47,6 +55,17 @@ export function validateFileWriteIntegrity(
   const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   const ext = path.extname(norm).toLowerCase();
   const abs = path.resolve(workspacePath, norm);
+
+  if (MONOLITH_CODE_EXTS.has(ext)) {
+    const cLines = candidateContent.split(/\r?\n/).length;
+    const isTestOrScript = /^(?:tests?|scripts|\.pipeline)\/|\.(?:test|spec)\./i.test(norm);
+    if (!isTestOrScript && !MONOLITH_EXEMPT_FILES.has(norm) && cLines > 550) {
+      const existingLines = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8').split(/\r?\n/).length : 0;
+      if (existingLines <= 550) {
+        return `GOD_FILE_MONOLITH: Refused to write "${norm}" (${cLines} lines exceeds the 550-line single-file limit). Split sub-components, screens, or domain helpers into separate modular files (each <= 450 lines) and import them!`;
+      }
+    }
+  }
 
   if (['.mjs', '.js', '.ts', '.tsx'].includes(ext)) {
     if (!fs.existsSync(abs)) return null;
@@ -78,8 +97,16 @@ export function validateFileWriteIntegrity(
   if (openSt > closeSt) {
     return `TRUNCATED_HTML_FILE: Refused to write "${norm}" with unclosed <style> tag (${openSt} opened vs ${closeSt} closed)`;
   }
-  if (/(?:<!doctype\s+html|<html\b|<body\b)/i.test(candidateContent) && !/<\/(?:html|body)\s*>/i.test(candidateContent)) {
+  const hasHtmlOpen = /(?:<!doctype\s+html|<html\b|<body\b)/i.test(candidateContent);
+  const hasHtmlClose = /<\/(?:html|body)\s*>/i.test(candidateContent);
+  if (hasHtmlOpen && !hasHtmlClose) {
     return `TRUNCATED_HTML_FILE: Refused to write "${norm}" missing closing </body>/</html> tag`;
+  }
+  if (hasHtmlClose && !hasHtmlOpen) {
+    return `TRUNCATED_HTML_FRAGMENT: Refused to write "${norm}" missing opening <!doctype>/<html>/<body> header (detected severed tail fragment)`;
+  }
+  if (norm === '.pipeline/design-prototype.html' && (!hasHtmlOpen || !hasHtmlClose)) {
+    return `TRUNCATED_HTML_FILE: Refused to write "${norm}" without complete <html>...</html> document structure`;
   }
   if (!fs.existsSync(abs)) return null;
   const existing = fs.readFileSync(abs, 'utf8');
@@ -115,8 +142,20 @@ function classifyDeliverable(
     throw new Error(`CORRUPTED_CONFLICT_MARKERS: File block for ${filePath} contains unresolved diff/patch markers`);
   } else {
     const idx = files.findIndex((f) => f.path === filePath);
-    if (idx >= 0) files[idx] = { path: filePath, content: body };
-    else files.push({ path: filePath, content: body });
+    if (idx >= 0) {
+      const ext = path.extname(filePath).toLowerCase();
+      const prev = files[idx]!.content;
+      const isHtmlTailSplice =
+        (ext === '.html' || ext === '.htm') &&
+        /(?:<!doctype\s+html|<html\b)/i.test(prev) &&
+        !/<\/html\s*>/i.test(prev) &&
+        !/(?:<!doctype\s+html|<html\b)/i.test(body);
+      files[idx] = isHtmlTailSplice
+        ? { path: filePath, content: `${prev}${body}` }
+        : { path: filePath, content: body };
+    } else {
+      files.push({ path: filePath, content: body });
+    }
   }
 }
 

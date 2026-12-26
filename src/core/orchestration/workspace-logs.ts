@@ -162,7 +162,11 @@ export class WorkspaceLogStore {
     rawText: string,
     workspacePath?: string
   ): LiveLogEntry | null {
-    const text = redactSecrets(rawText);
+    const stripped = redactSecrets(rawText)
+      .replace(/^\(node:\d+\)\s*ExperimentalWarning:[^\r\n]*\r?\n?/gm, '')
+      .replace(/^\(Use `node --trace-warnings[^\r\n]*\r?\n?/gm, '');
+    if (!stripped.trim() && rawText.includes('ExperimentalWarning:')) return null;
+    const text = stripped || redactSecrets(rawText);
     if (!text) return null;
     const entry: LiveLogEntry = {
       id: crypto.randomUUID(), runId: run.id, stageId, source, stream,

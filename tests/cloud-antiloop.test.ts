@@ -243,6 +243,83 @@ describe('Anti-Loop Engine & Cloud/Team Unattended Controls', () => {
     db.close();
   });
 
+  it('trips stop_stagnation after 3 consecutive revert_regression/revert_band_aid attempts and resets on continue', async () => {
+    const { RepairLoopGuard } = await import('../src/core/anti-loop.js');
+    const guard = new RepairLoopGuard('s0');
+    const initFp = guard.recordInitialFailure('L3_E2E', 'Initial E2E failure');
+
+    // Attempt 1: regression revert (does not clobber lastErrorFingerprint)
+    const r1 = guard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L3_E2E',
+      nextLayer: 'L2_TEST',
+      nextError: 'Temporary regression 1',
+      rootCause: 'Bad patch 1',
+      gitDiff: '+ const a = 1;',
+      postStateHash: 's1',
+    });
+    expect(r1.verdict).toBe('revert_regression');
+
+    // Attempt 2: band-aid revert (streak = 2)
+    const r2 = guard.evaluateAttempt({
+      attemptNo: 2,
+      previousLayer: 'L3_E2E',
+      nextLayer: 'L3_E2E',
+      nextError: 'Still failing',
+      rootCause: 'Band-aid try',
+      gitDiff: '+ // @ts-ignore\n+ const b = 2;',
+      postStateHash: 's2',
+    });
+    expect(r2.verdict).toBe('revert_band_aid');
+
+    // Attempt 3: another regression revert -> trips stop_stagnation (streak = 3)
+    const r3 = guard.evaluateAttempt({
+      attemptNo: 3,
+      previousLayer: 'L3_E2E',
+      nextLayer: 'L2_TEST',
+      nextError: 'Temporary regression 2',
+      rootCause: 'Bad patch 3',
+      gitDiff: '+ const c = 3;',
+      postStateHash: 's3',
+    });
+    expect(r3.verdict).toBe('stop_stagnation');
+
+    // Verify a forward 'continue' resets the streak so 2 more reverts don't trip it
+    const g2 = new RepairLoopGuard('r0');
+    g2.recordInitialFailure('L3_E2E', 'Start failure');
+    expect(g2.evaluateAttempt({
+      attemptNo: 1, previousLayer: 'L3_E2E', nextLayer: 'L2_TEST', nextError: 'Reg 1',
+      rootCause: 'p1', gitDiff: '+ x = 1;', postStateHash: 'r1',
+    }).verdict).toBe('revert_regression');
+    expect(g2.evaluateAttempt({
+      attemptNo: 2, previousLayer: 'L3_E2E', nextLayer: 'L2_TEST', nextError: 'Reg 2',
+      rootCause: 'p2', gitDiff: '+ x = 2;', postStateHash: 'r2',
+    }).verdict).toBe('revert_regression');
+    // Forward progress to a different L3 error resets consecutiveRevertStreak
+    const cont = g2.evaluateAttempt({
+      attemptNo: 3, previousLayer: 'L3_E2E', nextLayer: 'L3_E2E', nextError: 'Brand new E2E error',
+      rootCause: 'p3', gitDiff: '+ x = 3;', postStateHash: 'r3',
+    });
+    expect(cont.verdict).toBe('continue');
+    expect(cont.errorFingerprint).not.toBe(initFp);
+    // Subsequent single regression reverts cleanly (not immediately stopped)
+    expect(g2.evaluateAttempt({
+      attemptNo: 4, previousLayer: 'L3_E2E', nextLayer: 'L2_TEST', nextError: 'Reg 3',
+      rootCause: 'p4', gitDiff: '+ x = 4;', postStateHash: 'r4',
+    }).verdict).toBe('revert_regression');
+
+    // Hydrated trailing reverts also trip stop_stagnation on the next revert
+    const g3 = new RepairLoopGuard('h0');
+    g3.hydrateFromPersistedAttempts([
+      { attemptNo: 1, gateLayer: 'L3_E2E', errorFingerprint: 'fp1', errorSummary: 'rev1', rootCause: 'c1', loopVerdict: 'revert_band_aid' },
+      { attemptNo: 2, gateLayer: 'L3_E2E', errorFingerprint: 'fp1', errorSummary: 'rev2', rootCause: 'c2', loopVerdict: 'revert_regression' },
+    ]);
+    expect(g3.evaluateAttempt({
+      attemptNo: 3, previousLayer: 'L3_E2E', nextLayer: 'L2_TEST', nextError: 'Reg hydrated',
+      rootCause: 'c3', gitDiff: '+ y = 1;', postStateHash: 'h1',
+    }).verdict).toBe('stop_stagnation');
+  });
+
   it('blocks destructive SQL DDL in migrations and rejects inline AI comment bypass by default', () => {
     const dir = makeTempDir('ff-sql-');
     fs.mkdirSync(path.join(dir, 'migrations'), { recursive: true });

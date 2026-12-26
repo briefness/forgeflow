@@ -121,6 +121,41 @@ function stripNegatedClauses(text: string): string {
     .join('\n');
 }
 
+export function detectWorkspaceMobileFramework(workspacePath: string): FrontendFrameworkId | null {
+  if (
+    fs.existsSync(path.join(workspacePath, 'pubspec.yaml')) ||
+    fs.existsSync(path.join(workspacePath, 'lib/main.dart'))
+  ) {
+    return 'flutter-mobile';
+  }
+  const appPkg = readOpt(workspacePath, 'app/package.json', 4000);
+  const rootPkg = readOpt(workspacePath, 'package.json', 4000);
+  const hasExpoOrRnPkg = /"(?:expo|react-native)"\s*:/.test(appPkg) || /"(?:expo|react-native)"\s*:/.test(rootPkg);
+  const hasExpoEntry =
+    fs.existsSync(path.join(workspacePath, 'app/App.tsx')) ||
+    fs.existsSync(path.join(workspacePath, 'app/App.js')) ||
+    fs.existsSync(path.join(workspacePath, 'app/app.json'));
+  if (hasExpoOrRnPkg || hasExpoEntry) {
+    return 'expo-rn';
+  }
+  if (['capacitor.config.ts', 'capacitor.config.js', 'capacitor.config.json'].some((f) => fs.existsSync(path.join(workspacePath, f)))) {
+    return 'capacitor-hybrid';
+  }
+  if (
+    fs.existsSync(path.join(workspacePath, 'Package.swift')) ||
+    (fs.existsSync(workspacePath) && fs.readdirSync(workspacePath).some((n) => n.endsWith('.xcodeproj')))
+  ) {
+    return 'ios-swiftui';
+  }
+  if (
+    fs.existsSync(path.join(workspacePath, 'app/src/main/AndroidManifest.xml')) ||
+    fs.existsSync(path.join(workspacePath, 'app/build.gradle.kts'))
+  ) {
+    return 'android-compose';
+  }
+  return null;
+}
+
 export function resolveVerificationPlan(
   workspacePath: string,
   options?: {
@@ -147,17 +182,31 @@ export function resolveVerificationPlan(
   const userReqText = (options?.requirement ?? '').trim() || prdText;
   const targetType: TargetType = options?.targetType ?? stackJson.targetType ?? 'web';
 
+  const explicitFe = options?.stackPreferences?.frontendFramework && options.stackPreferences.frontendFramework !== 'auto'
+    ? options.stackPreferences.frontendFramework
+    : undefined;
+  const detectedMobileFw = targetType === 'mobile' && !explicitFe
+    ? detectWorkspaceMobileFramework(workspacePath)
+    : null;
   const fwPlan = resolveFrameworkPlan({
     requirement: reqText,
     targetType,
-    preferences: options?.stackPreferences ?? (
-      stackJson.frontendFramework || stackJson.backendFramework
+    preferences: explicitFe
+      ? options?.stackPreferences
+      : detectedMobileFw
         ? {
-            frontendFramework: stackJson.frontendFramework as FrontendFrameworkId | undefined,
-            backendFramework: stackJson.backendFramework as StackPreferences['backendFramework'],
+            ...(options?.stackPreferences ?? {}),
+            frontendFramework: detectedMobileFw,
+            backendFramework: options?.stackPreferences?.backendFramework ?? (stackJson.backendFramework as StackPreferences['backendFramework']),
           }
-        : null
-    ),
+        : options?.stackPreferences ?? (
+            stackJson.frontendFramework || stackJson.backendFramework
+              ? {
+                  frontendFramework: stackJson.frontendFramework as FrontendFrameworkId | undefined,
+                  backendFramework: stackJson.backendFramework as StackPreferences['backendFramework'],
+                }
+              : null
+          ),
   });
 
   const terminalFormFactor = options?.terminalFormFactor ?? inferTerminalFormFactor({

@@ -48,8 +48,9 @@ export function inspectMissingStageDeliverables(params: {
   workspacePath: string;
   profile: StackProfile;
   visualCritique?: string | null;
+  slice?: { id: string; scope?: string } | null;
 }): string[] {
-  const { stageId, role, workspacePath: ws, profile, visualCritique } = params;
+  const { stageId, role, workspacePath: ws, profile, visualCritique, slice } = params;
 
   if (stageId === 'S1_PRD_STACK' && role === 'product-analyst') {
     return fileHasMinContent(ws, '.pipeline/01-prd.md', 40) ? [] : ['.pipeline/01-prd.md'];
@@ -93,7 +94,65 @@ export function inspectMissingStageDeliverables(params: {
       missing.push(expectedTest ?? 'tests/acceptance.test.mjs');
     }
 
+    const scenRel = '.pipeline/acceptance-scenarios.json';
+    const scenAbs = path.join(ws, scenRel);
+    if (!isBrownfield && fs.existsSync(scenAbs)) {
+      try {
+        const scenRaw = fs.readFileSync(scenAbs, 'utf8');
+        const protoHtml = fs.existsSync(path.join(ws, '.pipeline/design-prototype.html'))
+          ? fs.readFileSync(path.join(ws, '.pipeline/design-prototype.html'), 'utf8')
+          : '';
+        const specText = fs.existsSync(path.join(ws, '.pipeline/02-spec.md'))
+          ? fs.readFileSync(path.join(ws, '.pipeline/02-spec.md'), 'utf8')
+          : '';
+        const hasUntouchedWebItemScaffold =
+          /#item-title\b|#item-form\b/.test(scenRaw) &&
+          Boolean(protoHtml) &&
+          !/\bid=["']item-title["']/i.test(protoHtml);
+        const hasUntouchedMobileRecordScaffold =
+          /\btestid=record-input\b|\/api\/records\b/.test(scenRaw) &&
+          Boolean(specText) &&
+          /\/api\/v\d+\/(?!records\b)[a-z]/i.test(specText) &&
+          !/\/api\/records\b/i.test(specText);
+        if (hasUntouchedWebItemScaffold || hasUntouchedMobileRecordScaffold) {
+          missing.push(scenRel);
+        }
+      } catch { /* non-fatal */ }
+    }
+
     return [...new Set(missing)];
+  }
+
+  if (
+    stageId === 'S4_BUILD_HEAL' &&
+    role === 'fullstack-coder' &&
+    profile.targetType === 'mobile' &&
+    (!slice || (slice.scope ?? '').toLowerCase() === 'mobile')
+  ) {
+    const appEntry = path.join(ws, 'app/App.tsx');
+    if (fs.existsSync(appEntry)) {
+      try {
+        const appSrc = fs.readFileSync(appEntry, 'utf8');
+        const usesLegacyRecordScaffold = /\.\/src\/components\/RecordCard\b|\buseRecordsStore\b|\bfunction\s+RecordsScreen\b/.test(appSrc);
+        if (usesLegacyRecordScaffold) {
+          const specText = fs.existsSync(path.join(ws, '.pipeline/02-spec.md'))
+            ? fs.readFileSync(path.join(ws, '.pipeline/02-spec.md'), 'utf8')
+            : '';
+          const isBespokeNonRecordsDomain =
+            /\/api\/v\d+\/(?!records\b)[a-z]/i.test(specText) && !/\/api\/records\b/i.test(specText);
+          const lockedRequiresRecordInput = ['.maestro/smoke-flow.yaml', '.maestro/offline-resilience.yaml', '.pipeline/acceptance-scenarios.json', 'tests/acceptance.test.mjs']
+            .some((rel) => {
+              const abs = path.join(ws, rel);
+              return fs.existsSync(abs) && /\brecord-input\b/.test(fs.readFileSync(abs, 'utf8'));
+            });
+          if (isBespokeNonRecordsDomain && !lockedRequiresRecordInput) {
+            return ['app/App.tsx'];
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
   if (stageId === 'S5_STAGE_VERIFY' && role === 'release-verifier') {
@@ -163,15 +222,35 @@ export function inspectReadonlyKitTestDeadlocks(ws: string, testFiles: string[])
     try { raw = fs.readFileSync(abs, 'utf8'); } catch { continue; }
     const cleaned = stripJsCommentsPreserveLines(raw);
     const hasRegexAssert = /\b(?:assert\.match|assert\.doesNotMatch|\.match\s*\(|\.toMatch\s*\()/.test(cleaned);
-    if (!hasRegexAssert) continue;
-    const matchedKits = new Set<string>();
-    for (const m of cleaned.matchAll(READONLY_KIT_READ_RE)) {
-      if (m[1]) matchedKits.add(m[1]);
+    if (hasRegexAssert) {
+      const matchedKits = new Set<string>();
+      for (const m of cleaned.matchAll(READONLY_KIT_READ_RE)) {
+        if (m[1]) matchedKits.add(m[1]);
+      }
+      if (matchedKits.size > 0) {
+        errors.push(
+          `[READONLY_KIT_DEADLOCK] ${rel}: 验收测试直接读取并白盒正则断言了只读内置底座文件 (${[...matchedKits].join(', ')}) 的内部源码；S4 严禁修改只读底座文件，加锁后会导致死锁，请改为测试项目业务文件或运行时行为`
+        );
+      }
     }
-    if (matchedKits.size > 0) {
-      errors.push(
-        `[READONLY_KIT_DEADLOCK] ${rel}: 验收测试直接读取并白盒正则断言了只读内置底座文件 (${[...matchedKits].join(', ')}) 的内部源码；S4 严禁修改只读底座文件，加锁后会导致死锁，请改为测试项目业务文件或运行时行为`
-      );
+
+    const testHeaderRe = /^(?:test|it)\s*\(\s*(['"`])([^'"`]+)\1\s*,/gm;
+    const headers: { title: string; index: number }[] = [];
+    for (const m of cleaned.matchAll(testHeaderRe)) {
+      if (m[2] && m.index !== undefined) headers.push({ title: m[2], index: m.index });
+    }
+    const blocks = headers.length > 0
+      ? headers.map((h, i) => ({ title: h.title, body: cleaned.slice(h.index, i + 1 < headers.length ? headers[i + 1]!.index : cleaned.length) }))
+      : [{ title: rel, body: cleaned }];
+    for (const blk of blocks) {
+      const scansPublicRoot = /\breaddir(?:Sync)?\b/.test(blk.body) && /['"`]public['"`]/.test(blk.body);
+      const assertsLineLimit = /\blines\.length\s*<=\s*\d+|\.split\(\s*['"]\\n['"]\s*\)\.length\s*<=\s*\d+|hard limit \d+ lines/i.test(blk.body);
+      const excludesReadonlyKits = /globe-3d/.test(blk.body) && /webgl-stage/.test(blk.body) && /ui-kit/.test(blk.body);
+      if (scansPublicRoot && assertsLineLimit && !excludesReadonlyKits) {
+        errors.push(
+          `[READONLY_KIT_DEADLOCK] ${rel}: 用例 "${blk.title}" 遍历 public/ 目录并断言单文件行数/函数长度上限，但未排除只读内置引擎与原型提取文件 (ui-kit.*, motion-kit.*, globe-3d.js, webgl-stage.js, prototype-runtime.js, prototype-module.js)；其中 public/globe-3d.js 超过 550 行且禁止修改，必须在扫描列表中过滤排除这些内置文件`
+        );
+      }
     }
   }
   return errors;
@@ -321,6 +400,16 @@ function stripJsStringLiterals(src: string): string {
 
 export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: string[]): string[] {
   const errors: string[] = [];
+  const anonGetAssertions = new Map<string, { ok2xx?: string; deny401?: string; firstRel?: string }>();
+  const recordAnonGet = (routeRaw: string, code: number, loc: string, rel: string) => {
+    const route = routeRaw.split('?')[0]!.replace(/\/+$/, '') || '/';
+    if (!route.startsWith('/api/')) return;
+    const entry = anonGetAssertions.get(route) ?? { firstRel: rel };
+    if (code >= 200 && code < 300 && !entry.ok2xx) entry.ok2xx = loc;
+    else if ((code === 401 || code === 403) && !entry.deny401) entry.deny401 = loc;
+    anonGetAssertions.set(route, entry);
+  };
+
   for (const rel of testFiles) {
     if (!/\.(?:m?js|cjs)$/i.test(rel)) continue;
     const abs = path.join(ws, rel);
@@ -328,6 +417,56 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
     let raw: string;
     try { raw = fs.readFileSync(abs, 'utf8'); } catch { continue; }
     const cleaned = stripJsCommentsPreserveLines(raw);
+
+    // Track unauthenticated GET status assertions across all locked JS test files to catch cross-file/intra-file 200 vs 401 deadlocks.
+    // Do NOT misclassify a custom `call('GET', ...)` helper as anonymous when that helper injects default auth headers unless `{ anonymous: true }` is passed.
+    const callDefMatch = cleaned.match(
+      /(?:async\s+function\s+call\b|function\s+call\b|(?:const|let|var)\s+call\s*=\s*(?:async\b)?)\s*(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=>|\{)[\s\S]{0,650}/
+    );
+    const callHelperInjectsDefaultAuth = Boolean(
+      callDefMatch &&
+        /\b(?:Authorization|authorization|Bearer|authHeaders|demoAuthHeaders|sessionToken|bearerToken|opts\.anonymous)\b/.test(
+          callDefMatch[0]
+        )
+    );
+    const lines = cleaned.split(/\r?\n/);
+    const varToAnonRoute = new Map<string, { route: string; lineNo: number }>();
+    const extractAnonGetFromExpr = (expr: string): string | null => {
+      const bareFetch = expr.match(/\bfetch\s*\(\s*[`'"]\$\{[^}]+\}(\/api\/[^`'")\s]+)[`'"]\s*\)/);
+      if (bareFetch?.[1]) return bareFetch[1];
+      const explicitAnonCall = expr.match(
+        /\bcall\s*\(\s*['"]GET['"]\s*,\s*[`'"'](\/api\/[^`'")\s]+)[`'"']\s*,\s*\{\s*anonymous\s*:\s*true\s*\}\s*\)/
+      );
+      if (explicitAnonCall?.[1]) return explicitAnonCall[1];
+      if (!callHelperInjectsDefaultAuth) {
+        const bareCall = expr.match(/\bcall\s*\(\s*['"]GET['"]\s*,\s*[`'"'](\/api\/[^`'")\s]+)[`'"']\s*\)/);
+        if (bareCall?.[1]) return bareCall[1];
+      }
+      return null;
+    };
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li]!;
+      const inlineStatus = line.match(/assert\.(?:strict)?[Ee]qual\s*\(\s*\(\s*await\s+(.+?)\s*\)\.status\s*,\s*(200|201|401|403)\b/);
+      if (inlineStatus?.[1]) {
+        const route = extractAnonGetFromExpr(inlineStatus[1]);
+        if (route) recordAnonGet(route, Number(inlineStatus[2]), `${rel}:${li + 1}`, rel);
+      }
+      const assignMatch = line.match(/\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s+(.+?)\s*;?\s*$/);
+      if (assignMatch?.[1] && assignMatch[2]) {
+        const route = extractAnonGetFromExpr(assignMatch[2]);
+        if (route) {
+          varToAnonRoute.set(assignMatch[1], { route, lineNo: li + 1 });
+          continue;
+        }
+      }
+      const statusCheck = line.match(/assert\.(?:strict)?[Ee]qual\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\.status\s*,\s*(200|201|401|403)\b/);
+      if (statusCheck?.[1]) {
+        const tracked = varToAnonRoute.get(statusCheck[1]);
+        if (tracked && li - tracked.lineNo <= 4) {
+          recordAnonGet(tracked.route, Number(statusCheck[2]), `${rel}:${li + 1}`, rel);
+        }
+      }
+    }
 
     // 1. Static quote-style contradiction detector (e.g. `test('AC-18: ...')` asserting `includes('"AC-18:')`)
     const readsSelf = /tests\/acceptance\.test/i.test(cleaned) || cleaned.includes(path.basename(rel));
@@ -355,6 +494,24 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
       );
       continue;
     }
+
+    // 1c. Hallucinated Node assert.notMatch (Node node:assert only provides assert.doesNotMatch)
+    if (/\bassert\.notMatch\s*\(/.test(withoutStrings)) {
+      errors.push(
+        `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 使用了 Node node:assert 不存在的 API "assert.notMatch(...)"（运行时必报 TypeError: assert.notMatch is not a function），请统一改为标准 API "assert.doesNotMatch(...)"。`
+      );
+    }
+
+    const protoAbs = path.join(ws, '.pipeline/design-prototype.html');
+    const protoRaw = fs.existsSync(protoAbs) ? fs.readFileSync(protoAbs, 'utf8') : '';
+    const protoBodyMarkup = protoRaw
+      ? protoRaw.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      : '';
+    const protoHasSvg = Boolean(protoBodyMarkup) && /<svg\b/i.test(protoBodyMarkup);
+    const protoHasDataFfIcon = Boolean(protoBodyMarkup) && /\bdata-ff-icon\s*=/i.test(protoBodyMarkup);
+    const protoNavSet = new Set(
+      [...protoBodyMarkup.matchAll(/\bdata-nav\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1]!).filter(Boolean)
+    );
 
     // 2. Pure-artifact meta-subtest preflight + arithmetic & one-shot mock-reuse deadlock detectors
     const testHeaderRe = /^(?:test|it)\s*\(\s*(['"`])([^'"`]+)\1\s*,/gm;
@@ -404,22 +561,73 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
         }
       }
 
-      const touchesMetaArtifact = body.includes('.pipeline/03-tasks.json') || body.includes('tests/acceptance.test');
-      if (!touchesMetaArtifact || RUNTIME_IMPORT_RE.test(body)) continue;
+      // 2c. Contradictions against Gate-1-approved .pipeline/design-prototype.html static markup
+      if (protoBodyMarkup && body.includes('public/index.html') && !RUNTIME_IMPORT_RE.test(body)) {
+        if (protoHasSvg && /assert\.doesNotMatch\s*\([^,\n]+,\s*\/<svg\b/i.test(body)) {
+          errors.push(
+            `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 断言 public/index.html 不含内联 <svg>，但人工卡点 1 已审批锁定的 .pipeline/design-prototype.html 原生包含 <svg> 矢量图标（且 S5 1:1 视觉还原门禁严禁删改设计稿图标），请对齐设计稿实际图标结构。`
+          );
+        }
+        if (!protoHasDataFfIcon && /assert\.match\s*\([^,\n]+,\s*\/[^/\n]*data-ff-icon=/i.test(body)) {
+          errors.push(
+            `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 强制断言 public/index.html 包含 data-ff-icon 属性，但已审批锁定的 .pipeline/design-prototype.html 使用的是原生 <svg> 而非 data-ff-icon，请按 .pipeline/design-prototype.html 实际 DOM 属性修正测试断言。`
+          );
+        }
+        if (protoNavSet.size >= 2 && /data-nav/.test(body)) {
+          const navLoopMatch = body.match(/for\s*\(\s*const\s+\w+\s+of\s+\[([^\]]+)\]\s*\)[\s\S]{0,180}?data-nav/);
+          if (navLoopMatch?.[1]) {
+            const assertedNavs = [...navLoopMatch[1].matchAll(/['"`]([^'"`]+)['"`]/g)].map((m) => m[1]!);
+            const missingNavs = assertedNavs.filter((n) => !protoNavSet.has(n));
+            if (missingNavs.length > 0) {
+              errors.push(
+                `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 断言了不存在于已锁定设计稿的导航标识 data-nav (${missingNavs.join(', ')})；.pipeline/design-prototype.html 实际锁定导航为 [${[...protoNavSet].join(', ')}]（S5 严禁擅改设计稿导航），请对齐设计稿实际 data-nav 值。`
+              );
+            }
+          }
+        }
+        const clsLoopMatch = body.match(/for\s*\(\s*const\s+\w+\s+of\s+\[([^\]]+)\]\s*\)[\s\S]{0,200}?class=\["'\]\[\^"'\]\*\\\\b/);
+        if (clsLoopMatch?.[1]) {
+          const assertedClasses = [...clsLoopMatch[1].matchAll(/['"`]([^'"`]+)['"`]/g)].map((m) => m[1]!);
+          const missingStaticClasses = assertedClasses.filter(
+            (c) => !new RegExp(`\\bclass=["'][^"']*\\b${escapeRegExp(c)}\\b`).test(protoBodyMarkup)
+          );
+          if (missingStaticClasses.length > 0) {
+            errors.push(
+              `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 用例 "${cur.title}" 在静态 public/index.html 上断言了仅存在于设计稿动态脚本/样式或未定义的类名 (${missingStaticClasses.slice(0, 6).join(', ')})，在 .pipeline/design-prototype.html 静态 HTML 中并不存在这些 class 属性；请仅断言静态 HTML 真实存在的锚点或合并读取 public/prototype-runtime.js 与 public/styles.css。`
+            );
+          }
+        }
+      }
+
+      const readsMutableAppFiles = /['"`](?:\.\.?\/)?(?:src|backend|app|public|migrations|scripts)\//.test(body);
+      const touchesFrozenPipelineArtifact =
+        body.includes('.pipeline/03-tasks.json') ||
+        body.includes('tests/acceptance.test') ||
+        (!readsMutableAppFiles && /\.pipeline\/(?:01-prd\.md|02-spec\.md|schema\.sql|design-prototype\.html|design-tokens\.css)/.test(body));
+      if (!touchesFrozenPipelineArtifact || RUNTIME_IMPORT_RE.test(body)) continue;
       try {
         execFileSync(
           process.execPath,
-          ['--test', '--test-name-pattern', `^${escapeRegExp(cur.title)}$`, abs],
-          { cwd: ws, timeout: 8_000, stdio: 'pipe' }
+          ['--test', '--test-name-pattern', `^${escapeRegExp(cur.title)}$`, path.resolve(ws, rel)],
+          { cwd: path.resolve(ws), timeout: 8_000, stdio: 'pipe' }
         );
       } catch (e: unknown) {
         const stderr = String((e as { stderr?: Buffer | string; stdout?: Buffer | string })?.stderr ?? '');
         const stdout = String((e as { stdout?: Buffer | string })?.stdout ?? '');
-        const excerpt = `${stderr}\n${stdout}`.trim().replace(/\s+/g, ' ').slice(0, 260);
+        const combinedOut = `${stderr}\n${stdout}`;
+        const errLine = combinedOut.match(/^\s*error:\s*(?:\|-\s*\n\s*)?(.+)$/m)?.[1]?.trim();
+        const excerpt = (errLine ? `${errLine} | ${combinedOut}` : combinedOut).trim().replace(/\s+/g, ' ').slice(0, 280);
         errors.push(
-          `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 锁定前预检发现纯元数据自检用例 "${cur.title}" 在当前 S3 产物上已直接失败（S4 无权修改锁定测试，继续加锁必将死锁）: ${excerpt}`
+          `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${rel}: 锁定前预检发现纯规格/元数据静态用例 "${cur.title}" 在当前已审批锁定的 .pipeline 权威产物上已直接失败（S4/S5 无权篡改锁定测试或已冻结规格，请对齐 .pipeline/schema.sql 与 02-spec.md 实际命名）: ${excerpt}`
         );
       }
+    }
+  }
+  for (const [route, info] of anonGetAssertions) {
+    if (info.ok2xx && info.deny401) {
+      errors.push(
+        `[SELF_CONTRADICTORY_TEST_DEADLOCK] ${info.firstRel ?? 'tests'}: 锁定测试对同一无凭据匿名请求 "GET ${route}" 存在自相矛盾的 HTTP 状态码断言（${info.deny401} 断言匿名返回 401/403，而 ${info.ok2xx} 却断言同一匿名请求返回 200，任何后端实现都无法同时满足）；请严格按 .pipeline/01-prd.md 与 02-spec.md 统一全套测试文件的鉴权契约`
+      );
     }
   }
   errors.push(...validateAcceptanceScenariosFile(ws));

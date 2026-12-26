@@ -18,6 +18,7 @@ import {
 import { extractApiRouteSnapshot, extractSchemaSnapshot } from './iteration-drift.js';
 import { resolveAdbBinary } from './mobile-verifier.js';
 import { resolveFrameworkPlan } from './profiles/framework-catalog.js';
+import { buildExpoPackageLockJson } from './profiles/mobile-expo.js';
 import type { TerminalFormFactor } from './profiles/terminal-standards.js';
 import { encodeQrDataUrl } from './qr-svg.js';
 import { isDockerAvailable } from './sandbox.js';
@@ -713,6 +714,26 @@ export function ensureReleaseArtifacts(
         dependencies: { expo: '~52.0.0', 'expo-constants': '~17.0.0', 'expo-secure-store': '~14.0.0', 'expo-status-bar': '~2.0.0', react: '18.3.1', 'react-native': '0.76.5' },
         devDependencies: { '@babel/core': '^7.25.2', '@types/react': '~18.3.12', typescript: '^5.6.3' },
       }, null, 2)}\n`, written);
+    }
+    if (
+      !fs.existsSync(path.join(workspacePath, 'app/package-lock.json')) &&
+      !fs.existsSync(path.join(workspacePath, 'app/pnpm-lock.yaml')) &&
+      !fs.existsSync(path.join(workspacePath, 'app/yarn.lock'))
+    ) {
+      try {
+        const parsedPkg = JSON.parse(fs.readFileSync(path.join(workspacePath, 'app/package.json'), 'utf8')) as {
+          name?: string;
+          version?: string;
+          dependencies?: Record<string, string>;
+          devDependencies?: Record<string, string>;
+        };
+        writeIfSafe(workspacePath, 'app/package-lock.json', buildExpoPackageLockJson({
+          name: parsedPkg.name || `${project.slug}-app`,
+          version: parsedPkg.version || cfg.mobile.version,
+          dependencies: parsedPkg.dependencies,
+          devDependencies: parsedPkg.devDependencies,
+        }), written);
+      } catch { /* keep invalid user package.json untouched for SCA to report */ }
     }
     if (!fs.existsSync(path.join(workspacePath, 'app/index.js'))) {
       writeIfSafe(workspacePath, 'app/index.js', `import { registerRootComponent } from 'expo';\nimport App from './App';\nregisterRootComponent(App);\n`, written);

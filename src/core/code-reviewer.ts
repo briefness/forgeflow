@@ -226,6 +226,10 @@ export function isBlockingReviewFinding(f: CodeReviewFinding): boolean {
 export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const read = (rel: string, max: number) => (fs.existsSync(path.join(workspacePath, rel)) ? redactSecrets(fs.readFileSync(path.join(workspacePath, rel), 'utf8')).slice(0, max) : '');
   const prd = read('.pipeline/01-prd.md', 2500), spec = read('.pipeline/02-spec.md', 6000) || '(no spec file)';
+  const designTokens = read('.pipeline/design-tokens.css', 2500);
+  const tokensSection = designTokens
+    ? `\n--- APPROVED DESIGN TOKENS (.pipeline/design-tokens.css — latest visual palette truth; supersedes any older color hexes in 02-spec.md) ---\n${designTokens}`
+    : '';
   let staticStack = false;
   try {
     const s = JSON.parse(read('.pipeline/stack.json', 2000)) as { backendFramework?: string; backend?: string; databaseChoice?: string };
@@ -242,12 +246,12 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
     ? ['You are an independent, adversarial Senior Frontend & Security Code Reviewer auditing a STATIC / MOCK-DATA WEB SHOWCASE project (do NOT fail or demand SQLite tables/MQ/Idempotency-Key).',
       'P0 MANDATE: Performance and Security are #1 — flag DOM XSS, eval, secrets, CSP breaks, stuck opacity:0 reveals, broken mock state, O(N^2) loops, layout thrashing, or >550L God files.',
       sandboxRule, approvalRule,
-      schema, `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prd || '(none)'}`, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n')
+      schema, `\n--- PRD EXCERPT (.pipeline/01-prd.md) ---\n${prd || '(none)'}`, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, tokensSection, payload].filter(Boolean).join('\n')
     : ['You are an independent, adversarial Senior Principal Architecture, Security & Performance Code Reviewer.',
       'P0 MANDATE: Performance and Security are #1 — audit SQL/cmd injection, DOM XSS, IDOR, SSRF, O(N^2)/N+1 queries, ACID transactions, bounded LRU+TTL+Singleflight caching, timeouts/circuit breakers, modular >550L limits, and observability.',
       'BACKEND 5-REDLINE VETO: (1) Missing Day-1 basics (IDOR/auth bypass, external calls without timeout, N+1 queries, unbounded list queries, err.stack leaks, non-transactional/non-idempotent core writes); (2) Over-engineering (Kafka/MQ/ES/sharding without scale trigger); (3) Half-baked middleware (Redis without TTL, MQ without idempotency/DLQ); (4) Unobservable code (swallowed errors, missing request_id/structured error logs); (5) Non-evolvable single-node in-memory state (in-memory sessions/primary records blocking horizontal scaling).',
       sandboxRule, approvalRule,
-      schema, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, payload].join('\n');
+      schema, `\n--- SPEC (.pipeline/02-spec.md) ---\n${spec}`, tokensSection, payload].filter(Boolean).join('\n');
 }
 
 export function parseAdversarialReviewJson(raw: string): { approved: boolean; summary: string; findings: CodeReviewFinding[] } | null {

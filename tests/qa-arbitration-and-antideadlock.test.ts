@@ -153,7 +153,7 @@ test('AC-99: impossible constant assertion', () => {
           }
           return base.runTask(ctx);
         }
-        if (ctx.stageId === 'S3_TASKS_TESTS' && ctx.role === 'qa-engineer' && ctx.humanFeedback?.includes('INDEPENDENT QA TEST ARBITRATION')) {
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'qa-engineer' && ctx.humanFeedback?.includes('INDEPENDENT QA TEST ARBITRATION')) {
           arbitrationCalls++;
           write(ctx.workspacePath, 'tests/qa-conflict.test.mjs', `
 import assert from 'node:assert/strict';
@@ -221,7 +221,7 @@ test('AC-100: keep me', () => { assert.equal(1, 1); });
             rawOutput: '',
           };
         }
-        if (ctx.stageId === 'S3_TASKS_TESTS' && ctx.role === 'qa-engineer' && ctx.humanFeedback?.includes('INDEPENDENT QA TEST ARBITRATION')) {
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'qa-engineer' && ctx.humanFeedback?.includes('INDEPENDENT QA TEST ARBITRATION')) {
           // Rogue attempt: delete AC-99 instead of fixing it!
           write(ctx.workspacePath, 'tests/qa-conflict.test.mjs', `
 import assert from 'node:assert/strict';

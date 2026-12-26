@@ -127,19 +127,50 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
   const aliasSpecs: [string, RegExp[]][] = [
     ['--ff-color-bg', [/--[a-z0-9-]+-color-bg\s*:\s*([^;}\n]+)/i, /--color-bg\s*:\s*([^;}\n]+)/i, /--bg\s*:\s*(#[0-9a-f]{3,6})/i]],
     ['--ff-color-surface', [/--[a-z0-9-]+-color-surface\s*:\s*([^;}\n]+)/i, /--color-surface\s*:\s*([^;}\n]+)/i, /--surface\s*:\s*(#[0-9a-f]{3,6})/i]],
-    ['--ff-color-text', [/--[a-z0-9-]+-color-text\s*:\s*([^;}\n]+)/i, /--color-text\s*:\s*([^;}\n]+)/i, /--text\s*:\s*(#[0-9a-f]{3,6})/i]],
-    ['--ff-color-text-muted', [/--[a-z0-9-]+-color-text-muted\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-muted\s*:\s*([^;}\n]+)/i]],
-    ['--ff-color-primary', [/--[a-z0-9-]+-color-primary\s*:\s*([^;}\n]+)/i, /--color-primary\s*:\s*([^;}\n]+)/i, /--primary\s*:\s*(#[0-9a-f]{3,6})/i]],
-    ['--ff-color-on-primary', [/--[a-z0-9-]+-color-on-primary\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-text-inverse\s*:\s*([^;}\n]+)/i]],
+    ['--ff-color-text', [
+      /--[a-z0-9-]+-color-text\s*:\s*([^;}\n]+)/i,
+      /--color-text\s*:\s*([^;}\n]+)/i,
+      /--ff-color-ink\s*:\s*([^;}\n]+)/i,
+      /--[a-z0-9-]+-color-ink\s*:\s*([^;}\n]+)/i,
+      /--color-ink\s*:\s*([^;}\n]+)/i,
+      /--ff-ink\s*:\s*(#[0-9a-f]{3,6})/i,
+      /--(?:text|ink)\s*:\s*(#[0-9a-f]{3,6})/i,
+    ]],
+    ['--ff-color-text-muted', [
+      /--[a-z0-9-]+-color-text-muted\s*:\s*([^;}\n]+)/i,
+      /--ff-color-muted\s*:\s*([^;}\n]+)/i,
+      /--[a-z0-9-]+-color-muted\s*:\s*([^;}\n]+)/i,
+      /--color-muted\s*:\s*([^;}\n]+)/i,
+      /--ff-muted\s*:\s*(#[0-9a-f]{3,6})/i,
+      /--muted\s*:\s*(#[0-9a-f]{3,6})/i,
+    ]],
+    ['--ff-color-primary', [/--[a-z0-9-]+-color-primary\s*:\s*([^;}\n]+)/i, /--color-primary\s*:\s*([^;}\n]+)/i, /--ff-accent-1\s*:\s*(#[0-9a-f]{3,6})/i, /--primary\s*:\s*(#[0-9a-f]{3,6})/i]],
+    ['--ff-color-on-primary', [
+      /--[a-z0-9-]+-color-on-primary\s*:\s*([^;}\n]+)/i,
+      /--ff-on-accent\s*:\s*([^;}\n]+)/i,
+      /--ff-color-on-accent\s*:\s*([^;}\n]+)/i,
+      /--[a-z0-9-]+-color-text-inverse\s*:\s*([^;}\n]+)/i,
+      /--on-primary\s*:\s*(#[0-9a-f]{3,6})/i,
+      /--on-accent\s*:\s*(#[0-9a-f]{3,6})/i,
+    ]],
     ['--ff-color-accent', [/--[a-z0-9-]+-color-accent\s*:\s*([^;}\n]+)/i, /--color-accent\s*:\s*([^;}\n]+)/i]],
-    ['--ff-color-border', [/--[a-z0-9-]+-color-border\s*:\s*([^;}\n]+)/i, /--[a-z0-9-]+-color-hairline\s*:\s*([^;}\n]+)/i]],
+    ['--ff-color-border', [
+      /--[a-z0-9-]+-color-border\s*:\s*([^;}\n]+)/i,
+      /--ff-color-line\s*:\s*([^;}\n]+)/i,
+      /--[a-z0-9-]+-color-line\s*:\s*([^;}\n]+)/i,
+      /--color-line\s*:\s*([^;}\n]+)/i,
+      /--ff-line\s*:\s*([^;}\n]+)/i,
+      /--[a-z0-9-]+-color-hairline\s*:\s*([^;}\n]+)/i,
+    ]],
   ];
+  const definedKeys = new Set<string>();
   const aliases: string[] = [];
+  const hasDef = (token: string) => new RegExp(`${token}\\s*:`, 'i').test(combined);
   for (const [target, patterns] of aliasSpecs) {
-    if (new RegExp(`${target}\\s*:`, 'i').test(combined)) continue;
+    if (hasDef(target)) { definedKeys.add(target); continue; }
     for (const re of patterns) {
       const m = combined.match(re);
-      if (m?.[1]) { aliases.push(`${target}: ${m[1].trim()};`); break; }
+      if (m?.[1]) { aliases.push(`${target}: ${m[1].trim()};`); definedKeys.add(target); break; }
     }
   }
   const bgHex =
@@ -147,9 +178,49 @@ function buildBrandTokenAliasCss(tokensCss: string, baseHtml: string): string {
     combined.match(/--bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
     combined.match(/body\s*\{[^}]*background(?:-color)?\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
     null;
+  const primaryHex =
+    combined.match(/--(?:ff-)?color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combined.match(/--ff-accent-1\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    combined.match(/--primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1] ??
+    null;
   const bgLum = relativeLuminance(bgHex);
-  if (bgLum !== null && !/color-scheme\s*:/i.test(combined)) {
-    aliases.push(`color-scheme: ${bgLum < 0.35 ? 'dark' : 'light'};`);
+  const primaryLum = relativeLuminance(primaryHex);
+  const isLightTheme = bgLum !== null && bgLum >= 0.45;
+  const autoOnPrimary = primaryLum !== null ? (primaryLum < 0.42 ? '#ffffff' : '#0d1220') : '#ffffff';
+
+  if (bgLum !== null) {
+    if (!definedKeys.has('--ff-color-text')) {
+      aliases.push(`--ff-color-text: ${isLightTheme ? '#111827' : '#f3f5f8'};`);
+      definedKeys.add('--ff-color-text');
+    }
+    if (!definedKeys.has('--ff-color-text-muted')) {
+      aliases.push(`--ff-color-text-muted: ${isLightTheme ? '#525c70' : '#94a3b8'};`);
+      definedKeys.add('--ff-color-text-muted');
+    }
+    if (!definedKeys.has('--ff-color-surface')) {
+      aliases.push(`--ff-color-surface: ${isLightTheme ? '#ffffff' : '#111318'};`);
+      definedKeys.add('--ff-color-surface');
+    }
+    if (!definedKeys.has('--ff-color-border') && isLightTheme) {
+      aliases.push('--ff-color-border: rgba(15, 23, 42, 0.12);');
+      definedKeys.add('--ff-color-border');
+    }
+    if (!/color-scheme\s*:/i.test(combined)) {
+      aliases.push(`color-scheme: ${bgLum < 0.35 ? 'dark' : 'light'};`);
+    }
+  }
+  if (!definedKeys.has('--ff-color-on-primary') && primaryLum !== null) {
+    aliases.push(`--ff-color-on-primary: ${autoOnPrimary};`);
+    definedKeys.add('--ff-color-on-primary');
+  }
+  if (/var\(\s*--ff-on-accent\s*[,)]/i.test(combined) && !hasDef('--ff-on-accent')) {
+    aliases.push(`--ff-on-accent: var(--ff-color-on-primary, ${autoOnPrimary});`);
+  }
+  if (/var\(\s*--ff-color-on-accent\s*[,)]/i.test(combined) && !hasDef('--ff-color-on-accent')) {
+    aliases.push(`--ff-color-on-accent: var(--ff-color-on-primary, ${autoOnPrimary});`);
+  }
+  if (/var\(\s*--ff-color-ink\s*[,)]/i.test(combined) && !hasDef('--ff-color-ink')) {
+    aliases.push(`--ff-color-ink: var(--ff-color-text, ${isLightTheme ? '#111827' : '#f3f5f8'});`);
   }
   return aliases.length ? `\n<style id="ff-brand-token-aliases">\n@layer ff-kit {\n  :root { ${aliases.join(' ')} }\n}\n</style>` : '';
 }
@@ -208,15 +279,19 @@ export function prepareSandboxedPrototypeHtml(workspacePath: string, rawHtml: st
       : `${headStart}\n${cleanedHtml}`;
 
   const endHeadInjections: string[] = [];
-  if (
-    isMobileProto
-    && /(?:\.(?:tabbar|tab-bar|bottom-nav|bottom-bar)\b|role=["']tablist["'])/i.test(baseHtml)
-    && /\bposition\s*:\s*sticky\b/i.test(baseHtml)
-  ) {
-    endHeadInjections.push(`<style id="ff-mobile-layout-guards">\n.ff-shell, .phone-shell, .app-shell { display: flex; flex-direction: column; min-height: 100dvh; }\n.ff-shell > main, .phone-shell > main, .app-shell > main, body > main { flex: 1 0 auto; }\n.tabbar, .tab-bar, .bottom-nav, .bottom-bar, nav[role="tablist"] { margin-top: auto; flex-shrink: 0; }\n</style>`);
+  const hasMobileTabbar = /(?:\.(?:ff-tabbar|tabbar|tab-bar|bottom-nav|bottom-bar)\b|role=["']tablist["'])/i.test(baseHtml);
+  const hasMobileShell = /\bclass\s*=\s*["'][^"']*\b(?:ff-shell|phone-shell|app-shell)\b/i.test(baseHtml);
+  const hasMobileScrollOrSheet = /\boverflow-y\s*:\s*auto\b|\bdata-ff-spring-sheet\b|\.(?:ff-sheet|bottom-sheet|sheet)\b[^{}]*\{[^}]*translateY\s*\(\s*(?:10[0-9]|1[1-9]\d|[2-9]\d\d)%/i.test(baseHtml);
+  if (isMobileProto && hasMobileTabbar && hasMobileShell && hasMobileScrollOrSheet) {
+    endHeadInjections.push(`<style id="ff-mobile-layout-guards">\nhtml, body { height: 100%; overflow: hidden; }\n.ff-shell, .phone-shell, .app-shell { display: flex; flex-direction: column; height: 100dvh; max-height: 100dvh; position: relative; overflow: hidden; }\n.ff-shell > main, .phone-shell > main, .app-shell > main { flex: 1 1 0%; min-height: 0; overflow-y: auto; }\n.ff-tabbar, .tabbar, .tab-bar, .bottom-nav, .bottom-bar, nav[role="tablist"] { margin-top: auto; flex-shrink: 0; }\n</style>`);
+  } else if (isMobileProto && hasMobileTabbar && /\bposition\s*:\s*sticky\b/i.test(baseHtml)) {
+    endHeadInjections.push(`<style id="ff-mobile-layout-guards">\n.ff-shell, .phone-shell, .app-shell { display: flex; flex-direction: column; min-height: 100dvh; }\n.ff-shell > main, .phone-shell > main, .app-shell > main, body > main { flex: 1 0 auto; }\n.ff-tabbar, .tabbar, .tab-bar, .bottom-nav, .bottom-bar, nav[role="tablist"] { margin-top: auto; flex-shrink: 0; }\n</style>`);
   }
   if (isMobileProto && options?.hostedInDeviceFrame) {
-    endHeadInjections.push(`<style id="ff-device-frame-dedup">\nbody { padding: 0 !important; }\n.ff-shell, .phone-shell, .app-shell { max-width: none !important; min-height: 100dvh !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }\n.status-wrap, .status-bar, .dynamic-island, .home-indicator, .home-ind { display: none !important; }\n.app-nav { top: 0 !important; }\n.mp-capsule { top: 8px !important; }\n</style>`);
+    const shellContainmentCss = hasMobileShell && (hasMobileTabbar || hasMobileScrollOrSheet)
+      ? `\nhtml, body { height: 100% !important; overflow: hidden !important; }\n.ff-shell, .phone-shell, .app-shell { max-width: none !important; height: 100dvh !important; max-height: 100dvh !important; min-height: 100dvh !important; position: relative !important; overflow: hidden !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }\n.ff-shell > main, .phone-shell > main, .app-shell > main { flex: 1 1 0% !important; min-height: 0 !important; overflow-y: auto !important; }`
+      : `\n.ff-shell, .phone-shell, .app-shell { max-width: none !important; min-height: 100dvh !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }`;
+    endHeadInjections.push(`<style id="ff-device-frame-dedup">\nbody { padding: 0 !important; }${shellContainmentCss}\n.status-wrap, .status-bar, .dynamic-island, .home-indicator, .home-ind { display: none !important; }\n.app-nav { top: 0 !important; }\n.mp-capsule { top: 8px !important; }\n</style>`);
   }
   if (endHeadInjections.length) {
     const guardBlock = `\n${endHeadInjections.join('\n')}\n`;
@@ -292,10 +367,13 @@ function extractStyleAndScriptClassContract(rawHtml: string): { dynamicStyledCla
   return { dynamicStyledClasses, feedbackIds: [...feedbackIds] };
 }
 
-export function extractApprovedPrototypeContract(rawHtml: string, opts?: { terminalFormFactor?: string }): string {
+export function extractApprovedPrototypeContract(
+  rawHtml: string,
+  opts?: { terminalFormFactor?: string; rawTokensCss?: string }
+): string {
   const ff = opts?.terminalFormFactor as TerminalFormFactor | undefined;
   if (ff === 'mobile-cross' || ff === 'native-ios' || ff === 'native-android' || ff === 'miniprogram') {
-    return buildMobilePrototypeFidelityContract(rawHtml, ff);
+    return buildMobilePrototypeFidelityContract(rawHtml, ff, opts?.rawTokensCss ?? '');
   }
   const hasWebglCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?(?:webgl|scene)\b/i.test(rawHtml);
   const hasGlobeCanvas = /<canvas\b[^>]*\bdata-(?:ff-)?globe\b/i.test(rawHtml);
@@ -375,7 +453,14 @@ export function promoteDesignPrototypeToPublic(
   const hasUiKit = fs.existsSync(path.join(workspacePath, 'public/ui-kit.css')) ||
     /<select\b|\bdata-ff-(?:icon|accordion|modal-open|drawer-open|close)\b|\bff-(?:btn|card|badge|input|select|table|kpi|empty|kbd|drawer-backdrop|modal-backdrop|toast)\b|ForgeFlowUI/i.test(html);
 
+  const titleText = (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  const h1Text = (html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  const seoTitle = (titleText || h1Text || 'ForgeFlow Web Application').replace(/"/g, '&quot;');
+  const seoDesc = (`${titleText || h1Text || 'ForgeFlow Web Application'}${h1Text && h1Text !== titleText ? ` — ${h1Text}` : ''}`).slice(0, 160).replace(/"/g, '&quot;');
+
   const headLinks = [
+    ...(!/<meta\b[^>]*\bname=["']description["']/i.test(html) ? [`  <meta name="description" content="${seoDesc}">`] : []),
+    ...(!/<meta\b[^>]*\bproperty=["']og:title["']/i.test(html) ? [`  <meta property="og:title" content="${seoTitle}">`] : []),
     ...(hasUiKit && !/href=["']\/ui-kit\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/ui-kit.css">'] : []),
     ...(!/href=["']\/motion-kit\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/motion-kit.css">'] : []),
     ...(!/href=["']\/styles\.css["']/i.test(html) ? ['  <link rel="stylesheet" href="/styles.css">'] : []),

@@ -193,7 +193,9 @@ final class ForgeFlowStore: ObservableObject {
                 || recentlyFinishedRuns.contains(rid)
                 || isFocused
             guard isRelevant else { continue }
-            let pendingGate = detail?.gates?.first(where: { $0.status == "pending" })
+            let pendingGate = run.status == "waiting_gate"
+                ? detail?.gates?.last(where: { $0.status == "pending" })
+                : nil
             out.append(ActiveIslandItem(
                 project: proj,
                 run: run,
@@ -367,30 +369,95 @@ final class ForgeFlowStore: ObservableObject {
         return .info
     }
 
+    private static func containsCJK(_ s: String) -> Bool {
+        for scalar in s.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Condenses raw multi-line runner chunks into human-centric 1-line Dynamic Island updates and drops machine exploration spam.
+    private static func humanizeIslandLogLine(_ rawText: String) -> String? {
+        let lines = rawText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        // Handle 2-line `$ <cmd>\n✓ 命令校验通过` or `$ <cmd>\n⚠ 命令校验未通过：...`
+        if lines.first?.hasPrefix("$ ") == true {
+            let cmd = String(lines[0].dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            if lines.count >= 2 {
+                let second = lines[1]
+                if second == "✓ 命令校验通过" {
+                    return "✓ 校验通过 (\(cmd))"
+                }
+                if second.hasPrefix("⚠ 命令校验未通过") {
+                    return second
+                }
+            }
+            return nil
+        }
+
+        // Handle `▶ 任务目标：...\n  ↳ 模型引擎：...`
+        if let first = lines.first, first.hasPrefix("▶ 任务目标：") {
+            let title = String(first.dropFirst("▶ 任务目标：".count)).trimmingCharacters(in: .whitespaces)
+            return title.isEmpty ? nil : "▶ \(title)"
+        }
+
+        let primary = lines[0]
+        // Drop low-signal read/search/experimental-warning machine noise from the tiny Island view
+        if primary.hasPrefix("📖 读取文件：")
+            || primary.hasPrefix("📂 浏览目录：")
+            || primary.hasPrefix("🔍 搜索代码：")
+            || primary.hasPrefix("(node:")
+            || primary.hasPrefix("# (node:")
+            || primary.hasPrefix("(Use `node --trace-warnings")
+            || primary.hasPrefix("Node.js v") {
+            return nil
+        }
+        if primary.hasPrefix("💭 思考：") || primary.hasPrefix("💭 思考:") {
+            // Only show concise CJK thoughts in Dynamic Island; skip raw English internal CoT monologues
+            let body = primary.replacingOccurrences(of: "💭 思考：", with: "").replacingOccurrences(of: "💭 思考:", with: "")
+            guard containsCJK(body) else { return nil }
+        }
+        return String(primary.prefix(200))
+    }
+
     private func fetchRunLogsIfEmpty(runId: String) async {
         guard logsByRunId[runId]?.isEmpty ?? true else { return }
         guard let resp: [String: AnyCodable] = await requestJSON(path: "/api/runs/\(runId)/logs"),
               let rawLogs = resp["logs"]?.value as? [[String: Any]], !rawLogs.isEmpty else { return }
         var items: [LiveLogItem] = []
         items.reserveCapacity(min(40, rawLogs.count))
-        for entry in rawLogs.suffix(40) {
-            guard let rawText = entry["text"] as? String else { continue }
-            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+        for entry in rawLogs.suffix(60) {
+            guard let rawText = entry["text"] as? String,
+                  let normalized = Self.humanizeIslandLogLine(rawText) else { continue }
             let stage = IslandStageInfo.from(entry["stageId"] as? String).shortCode
             let stream = entry["stream"] as? String ?? "stdout"
-            let normalized = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(220))
-            if let prev = items.last, prev.stageCode == stage && prev.text == normalized {
-                continue
-            }
-            items.append(LiveLogItem(
+            let item = LiveLogItem(
                 id: (entry["id"] as? String) ?? UUID().uuidString,
                 timestamp: (entry["timestamp"] as? String) ?? "",
                 stageCode: stage,
                 text: normalized,
-                tone: classifyLogTone(text: trimmed, stream: stream)
-            ))
+                tone: classifyLogTone(text: normalized, stream: stream)
+            )
+            if let prev = items.last, prev.stageCode == stage {
+                if prev.text == normalized { continue }
+                if prev.text.hasPrefix("⏳") && normalized.hasPrefix("⏳") {
+                    items[items.count - 1] = item
+                    continue
+                }
+                if prev.text.hasPrefix("⏳") && (normalized.hasPrefix("📄") || normalized.hasPrefix("✎") || normalized.hasPrefix("✓")) {
+                    items[items.count - 1] = item
+                    continue
+                }
+            }
+            items.append(item)
         }
+        if items.count > 40 { items.removeFirst(items.count - 40) }
         if !items.isEmpty && (logsByRunId[runId]?.isEmpty ?? true) {
             logsByRunId[runId] = items
         }
@@ -661,17 +728,16 @@ final class ForgeFlowStore: ObservableObject {
         switch env.type {
         case "log_chunk":
             if let entry = env.data?["entry"]?.value as? [String: Any],
-               let rawText = entry["text"] as? String {
-                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, trimmed.count <= 260 else { return }
+               let rawText = entry["text"] as? String,
+               let normalized = Self.humanizeIslandLogLine(rawText) {
                 let stage = IslandStageInfo.from(entry["stageId"] as? String).shortCode
                 let stream = entry["stream"] as? String ?? "stdout"
                 let item = LiveLogItem(
                     id: (entry["id"] as? String) ?? UUID().uuidString,
                     timestamp: (entry["timestamp"] as? String) ?? "",
                     stageCode: stage,
-                    text: trimmed.replacingOccurrences(of: "\n", with: " "),
-                    tone: classifyLogTone(text: trimmed, stream: stream)
+                    text: normalized,
+                    tone: classifyLogTone(text: normalized, stream: stream)
                 )
                 enqueueLog(runId: env.runId, item: item)
             }
@@ -739,8 +805,12 @@ final class ForgeFlowStore: ObservableObject {
             for (rid, batch) in self.pendingLogs {
                 var existing = self.logsByRunId[rid] ?? []
                 for entry in batch {
-                    if let prev = existing.last, prev.stageCode == entry.stageCode && prev.text == entry.text {
-                        continue
+                    if let prev = existing.last, prev.stageCode == entry.stageCode {
+                        if prev.text == entry.text { continue }
+                        if prev.text.hasPrefix("⏳") && (entry.text.hasPrefix("⏳") || entry.text.hasPrefix("📄") || entry.text.hasPrefix("✎") || entry.text.hasPrefix("✓")) {
+                            existing[existing.count - 1] = entry
+                            continue
+                        }
                     }
                     existing.append(entry)
                 }

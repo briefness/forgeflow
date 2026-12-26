@@ -521,12 +521,13 @@ export function buildSafeSubprocessEnv(
   extra?: Record<string, string>,
   options?: { includeHostCredentials?: boolean }
 ): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = {};
+  const clean: NodeJS.ProcessEnv = { NODE_NO_WARNINGS: '1' };
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || PLATFORM_PRIVATE_ENV_KEYS.has(k)) continue;
     if (!options?.includeHostCredentials && HOST_CREDENTIAL_ENV_KEYS.has(k)) continue;
     clean[k] = v;
   }
+  if (!extra || !('NODE_NO_WARNINGS' in extra)) clean.NODE_NO_WARNINGS = '1';
   return extra ? Object.assign(clean, extra) : clean;
 }
 

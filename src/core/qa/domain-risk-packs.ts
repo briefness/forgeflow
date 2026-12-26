@@ -48,13 +48,36 @@ interface AuthContract {
   protectedEndpoints?: string[];
 }
 
+function unwrapAuthPath(v: unknown): string | undefined {
+  if (typeof v === 'string' && v.trim().startsWith('/')) return v.trim();
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    const hit = [o.path, o.url, o.endpoint].find((x) => typeof x === 'string' && x.trim().startsWith('/'));
+    if (typeof hit === 'string') return hit.trim();
+  }
+  return undefined;
+}
+
 export async function runRbacIdorPack(ws: string, app: BootedTargetApp | null): Promise<VerificationCheckItem[]> {
   const sqlText = collectWorkspaceSqlText(ws);
   const backendFiles = collectBackendFiles(ws);
   const backendAll = backendFiles.map((f) => f.content).join('\n');
   let contract: AuthContract | null = null;
   const authPath = path.join(ws, '.pipeline/auth-contract.json');
-  if (fs.existsSync(authPath)) try { contract = JSON.parse(fs.readFileSync(authPath, 'utf8')) as AuthContract; } catch { /* ignore */ }
+  if (fs.existsSync(authPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+      contract = {
+        registerEndpoint: unwrapAuthPath(raw.registerEndpoint),
+        loginEndpoint: unwrapAuthPath(raw.loginEndpoint),
+        createResourceEndpoint: unwrapAuthPath(raw.createResourceEndpoint),
+        resourceBaseEndpoint: unwrapAuthPath(raw.resourceBaseEndpoint),
+        protectedEndpoints: Array.isArray(raw.protectedEndpoints)
+          ? raw.protectedEndpoints.map(unwrapAuthPath).filter((x): x is string => Boolean(x))
+          : undefined,
+      };
+    } catch { /* ignore */ }
+  }
   const checks: VerificationCheckItem[] = [];
 
   checks.push(await mkCheck('security_dast', 'AUTH_OWNERSHIP_AND_GUARD_AUDIT', '多租户 / 多用户 SQL 归属权隔离静态审计', () => {
@@ -76,7 +99,33 @@ export async function runRbacIdorPack(ws: string, app: BootedTargetApp | null): 
 
   checks.push(await mkCheck('security_dast', 'AUTH_LIVE_IDOR_AND_ANON_PROBE', '匿名越权探测与双账号 A/B IDOR 隔离实测', async () => {
     if (!app) return { passed: true, detail: '未启动 HTTP 沙箱服务，已完成静态归属权审计' };
+    const { resolveWorkspaceAuthBoundary } = await import('../orchestration/test-contract-validators.js');
+    const authBoundary = !contract ? resolveWorkspaceAuthBoundary(ws) : null;
     const protectedPaths = contract?.protectedEndpoints ?? discoverAllVersionedRoutes(backendAll, 'me|profile|account|admin|private|wallet|orders|portfolio|transactions');
+
+    if (authBoundary?.isGuestDemoSinglePrincipal) {
+      if (/\.listen\s*\([^)]*['"`]0\.0\.0\.0['"`]/.test(backendAll)) {
+        return { passed: false, detail: '免登录本地演示主体模式严禁监听全网卡 0.0.0.0，必须仅绑定 127.0.0.1 本地回环隔离' };
+      }
+      for (const ep of protectedPaths.slice(0, 6)) {
+        const r = await fetch(`${app.baseUrl}${ep}`, { signal: AbortSignal.timeout(4000) });
+        await r.text().catch(() => '');
+        if (r.status >= 500) {
+          return { passed: false, detail: `演示主体端点 ${ep} 返回服务端异常 HTTP ${r.status}` };
+        }
+        if (/\/(?:orders|transactions|portfolio|wallets?)$/i.test(ep)) {
+          const foreignProbe = await fetch(`${app.baseUrl}${ep}/00000000-0000-4000-8000-ffffffffffff`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          await foreignProbe.text().catch(() => '');
+          if (foreignProbe.status === 200 || foreignProbe.status >= 500) {
+            return { passed: false, detail: `跨主体资源枚举越权风险：非归属资源 ${ep}/00000000-0000-4000-8000-ffffffffffff 返回 HTTP ${foreignProbe.status}` };
+          }
+        }
+      }
+      return { passed: true, detail: '本地单主体 guest-demo 回环隔离、SQL 归属权约束与非归属资源 404/403 边界实测通过' };
+    }
+
     for (const ep of protectedPaths.slice(0, 6)) {
       const r = await fetch(`${app.baseUrl}${ep}`, { signal: AbortSignal.timeout(4000) });
       if (r.status === 200 || r.status >= 500) {
