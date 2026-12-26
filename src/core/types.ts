@@ -441,7 +441,7 @@ export interface CreateProjectInput {
   requirement: string;
   requestedProfileId: string;
   stackPreferences?: StackPreferences | null;
-  runnerId: string;
+  runnerId?: string;
   sandboxMode?: SandboxMode;
   sandboxImage?: string | null;
   customCommands?: ProjectCustomCommands | null;

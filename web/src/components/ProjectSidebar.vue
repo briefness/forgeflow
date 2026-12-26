@@ -34,6 +34,14 @@ const emit = defineEmits<{
 
 const searchQuery = ref('');
 
+function projectTerminalShortTag(proj: ProjectRecord): string {
+  const pid = proj.resolvedProfileId ?? proj.requestedProfileId;
+  if (pid === 'api-service') return 'API';
+  if (/小程序|taro|uniapp|微信/i.test(proj.requirement)) return t('小程序', 'Mini');
+  if (pid === 'mobile-expo' || /移动端|原生移动|ios|android|flutter/i.test(proj.requirement)) return 'App';
+  return 'Web';
+}
+
 function handleMacWindowDrag(e: MouseEvent) {
   if (e.button !== 0 || typeof document === 'undefined' || document.documentElement.dataset.ffDesktop !== 'macos') return;
   const target = e.target as HTMLElement | null;
@@ -116,10 +124,10 @@ const filteredProjects = computed(() => {
                 <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="stageDotClass(proj.status)"></span>
                 <span class="text-xs truncate min-w-0" :class="proj.id === selectedProjectId ? 'font-semibold text-[var(--text-primary)]' : 'font-medium text-[var(--text-primary)]/90'" :title="proj.name">{{ proj.name }}</span>
               </div>
-              <button v-if="canWrite" type="button" :aria-label="t('删除项目', 'Delete project')" class="ff-hit-40 ff-press opacity-0 group-hover:opacity-100 focus-visible:opacity-100 h-5 w-5 rounded text-[10px] text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 transition-[opacity,color] shrink-0 grid place-items-center" @click.stop="emit('deleteProject', proj)">✕</button>
+              <button v-if="canWrite" type="button" :aria-label="t('删除项目', 'Delete project')" class="ff-press opacity-0 group-hover:opacity-100 focus-visible:opacity-100 h-5 w-5 rounded text-[10px] text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 transition-[opacity,color] shrink-0 grid place-items-center" @click.stop="emit('deleteProject', proj)">✕</button>
             </div>
             <div class="mt-0.5 pl-3.5 flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
-              <span class="truncate">{{ statusLabel(proj.status) }}</span>
+              <span class="inline-flex items-center gap-1.5 min-w-0 truncate"><span class="px-1 py-px rounded bg-black/[0.045] dark:bg-white/[0.07] font-mono text-[9.5px] shrink-0">{{ projectTerminalShortTag(proj) }}</span><span class="truncate">{{ statusLabel(proj.status) }}</span></span>
               <span class="tabular-nums shrink-0 opacity-80">{{ formatTime(proj.updatedAt) }}</span>
             </div>
           </div>

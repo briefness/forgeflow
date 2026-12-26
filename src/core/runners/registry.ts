@@ -187,4 +187,15 @@ export class RunnerRegistry {
     if (!found) throw new Error(`Unknown runner: ${id}`);
     return found;
   }
+
+  resolveDefaultRunnerId(): string {
+    const forced = process.env.FORGEFLOW_DEFAULT_RUNNER_ID?.trim();
+    if (forced && this.runners.has(forced)) return forced;
+    const list = this.listInfo();
+    const pick = list.find((r) => r.kind === 'api' && r.configSource === 'web-ui' && r.available)
+      ?? list.find((r) => r.kind !== 'builtin' && r.available)
+      ?? list.find((r) => r.id === 'builtin-sandbox')
+      ?? list[0];
+    return pick?.id ?? 'builtin-sandbox';
+  }
 }

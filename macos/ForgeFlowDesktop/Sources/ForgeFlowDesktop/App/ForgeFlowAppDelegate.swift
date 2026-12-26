@@ -60,21 +60,24 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.onSelectContext = { [weak self] pid, rid in
             self?.store.focusFromMainWindow(projectId: pid, runId: rid)
         }
-        islandController.onOpenMainWindow = { [weak self] pid, rid, tab in
-            self?.mainWindow.showAndFocus(projectId: pid, runId: rid, tab: tab)
+        mainWindow.onWindowHidden = { [weak self] in
+            self?.store.clearPassiveMainWindowFocus()
         }
-        store.onOpenMainWindow = { [weak self] pid, rid, tab in
-            self?.mainWindow.showAndFocus(projectId: pid, runId: rid, tab: tab)
+        islandController.onOpenMainWindow = { [weak self] pid, rid, tab, action in
+            self?.mainWindow.showAndFocus(projectId: pid, runId: rid, tab: tab, action: action)
+        }
+        store.onOpenMainWindow = { [weak self] pid, rid, tab, action in
+            self?.mainWindow.showAndFocus(projectId: pid, runId: rid, tab: tab, action: action)
         }
         store.onGateCreated = { [weak self] item in
-            self?.islandController.triggerAlert(tone: .gate, autoExpand: true)
+            self?.islandController.triggerAlert(tone: .gate, autoExpand: true, autoCollapseAfter: nil)
             self?.postNotification(
                 title: DesktopL10n.t("ForgeFlow · 待审批卡点", "ForgeFlow · Approval Needed"),
                 body: "\(item.project.name)：\(item.pendingGate?.title ?? DesktopL10n.t("请确认后继续推进", "Please review to continue"))"
             )
         }
         store.onRunCompleted = { [weak self] item in
-            self?.islandController.triggerAlert(tone: .success, autoExpand: true)
+            self?.islandController.triggerAlert(tone: .success, autoExpand: true, autoCollapseAfter: 6.0)
             self?.postNotification(
                 title: DesktopL10n.t("ForgeFlow · 交付完成", "ForgeFlow · Delivery Complete"),
                 body: DesktopL10n.t(
@@ -84,7 +87,7 @@ final class ForgeFlowAppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         store.onRunFailed = { [weak self] item in
-            self?.islandController.triggerAlert(tone: .error, autoExpand: true)
+            self?.islandController.triggerAlert(tone: .error, autoExpand: true, autoCollapseAfter: nil)
             self?.postNotification(
                 title: DesktopL10n.t("ForgeFlow · 运行异常", "ForgeFlow · Run Failed"),
                 body: "\(item.project.name)：\(item.run.errorMessage ?? DesktopL10n.t("请打开主窗口排查", "Open main window to inspect"))"

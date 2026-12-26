@@ -53,17 +53,35 @@ const PALETTE_RULES: [RegExp, number][] = [
 
 const hash = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return Math.abs(h); };
 
-export function selectEditorialPalette(requirement: string, designNotes?: string | null, avoidPrimaryHexes?: readonly string[]): EditorialColorStory {
+export function selectEditorialPalette(
+  requirement: string,
+  designNotes?: string | null,
+  avoidPrimaryHexes?: readonly string[],
+  opts?: { preferredPolarity?: 'dark' | 'light'; creativity?: number; workspaceSeed?: string },
+): EditorialColorStory {
   const lower = `${requirement}\n${designNotes ?? ''}`.toLowerCase();
   const explicit = PALETTE_RULES.find(([re]) => re.test(lower));
   if (explicit) return CURATED_EDITORIAL_PALETTES[explicit[1]]!;
   const bp = resolveDynamicAestheticBlueprint(requirement, designNotes);
   const avoid = new Set((avoidPrimaryHexes ?? []).map((h) => h.trim().toLowerCase()));
-  const pool = CURATED_EDITORIAL_PALETTES.filter((p) => p.compatibleFamilies.includes(bp.family.id));
+  const matchPol = (list: readonly EditorialColorStory[]) => {
+    if (!opts?.preferredPolarity) return list;
+    const sub = list.filter((p) => p.polarity === opts.preferredPolarity);
+    return sub.length > 0 ? sub : list;
+  };
+  const pool = matchPol(CURATED_EDITORIAL_PALETTES.filter((p) => p.compatibleFamilies.includes(bp.family.id)));
   const fresh = pool.filter((p) => !avoid.has(p.primary.toLowerCase()));
-  const globalFresh = CURATED_EDITORIAL_PALETTES.filter((p) => !avoid.has(p.primary.toLowerCase()));
-  const cands = fresh.length ? fresh : pool.length ? pool : globalFresh.length ? globalFresh : CURATED_EDITORIAL_PALETTES;
-  return cands[hash(`${bp.family.id}:${requirement.slice(0, 64)}`) % cands.length]!;
+  const globalPolFresh = matchPol(CURATED_EDITORIAL_PALETTES).filter((p) => !avoid.has(p.primary.toLowerCase()));
+  const cands = fresh.length ? fresh : globalPolFresh.length ? globalPolFresh : pool.length ? pool : matchPol(CURATED_EDITORIAL_PALETTES);
+  const extraParts = [
+    opts?.preferredPolarity ?? '',
+    opts?.creativity !== undefined && opts.creativity !== 50 ? `c${opts.creativity}` : '',
+    opts?.workspaceSeed ?? '',
+  ].filter(Boolean);
+  const hashInput = extraParts.length > 0
+    ? `${bp.family.id}:${requirement.slice(0, 64)}:${extraParts.join(':')}`
+    : `${bp.family.id}:${requirement.slice(0, 64)}`;
+  return cands[hash(hashInput) % cands.length]!;
 }
 
 const EXEMPLARS: readonly CompositionExemplar[] = [

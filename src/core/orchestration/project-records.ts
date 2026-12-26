@@ -32,7 +32,8 @@ export function prepareProjectRecord(
   const name = input.name.trim(), requirement = input.requirement.trim();
   if (!name) throw new Error('项目名称不能为空');
   if (!requirement) throw new Error('项目需求描述不能为空');
-  runners.get(input.runnerId);
+  const runnerId = input.runnerId !== undefined && input.runnerId !== '' ? input.runnerId : runners.resolveDefaultRunnerId();
+  runners.get(runnerId);
   const mobileTestTarget = normalizeMobileTestTarget(input.mobileTestTarget);
   const deployTarget = normalizeDeployTarget(input.deployTarget);
   const now = new Date().toISOString(), slug = slugify(name);
@@ -40,7 +41,7 @@ export function prepareProjectRecord(
     id: crypto.randomUUID(), name, slug, requirement,
     requestedProfileId: input.requestedProfileId || 'auto', resolvedProfileId: null,
     stackPreferences: normalizeStackPreferences(input.stackPreferences),
-    workspacePath: path.join(workspacesRoot, slug), runnerId: input.runnerId,
+    workspacePath: path.join(workspacesRoot, slug), runnerId,
     sandboxMode: input.sandboxMode === 'docker' ? 'docker' : 'host',
     sandboxImage: validateSandboxImage(input.sandboxImage),
     customCommands: sanitizeCustomCommands(input.customCommands),

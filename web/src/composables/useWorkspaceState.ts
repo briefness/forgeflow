@@ -38,6 +38,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   const actionBusy = ref(false);
   const previewBusy = ref(false);
   const virtualDeviceOpen = ref(false);
+  const inlineWebPreviewOpen = ref(false);
   const toastMessage = ref<string | null>(null);
   const preferredRunnerId = ref<string | null>(typeof localStorage !== 'undefined' ? localStorage.getItem('ff-preferred-runner') : null);
   const sseConnected = ref(false);
@@ -536,8 +537,11 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
         if (!isSilent) virtualDeviceOpen.value = true;
         return t(`内置虚拟真机已就绪：${activeTerminalSpec.value.shortBadge}`, `Virtual device ready: ${translateTerminalBadge(activeTerminalSpec.value.shortBadge)}`);
       }
-      if (!isSilent) window.open(preview.previewUrl, '_blank', 'noopener,noreferrer');
-      return t(`临时实时预览已就绪：${preview.previewUrl}`, `Live preview ready: ${preview.previewUrl}`);
+      if (!isSilent) {
+        inlineWebPreviewOpen.value = true;
+        if (activeTab.value !== 'gate' && activeTab.value !== 'quality') activeTab.value = 'files';
+      }
+      return t(`实时应用预览已就绪：${preview.previewUrl}`, `Live preview ready: ${preview.previewUrl}`);
     }, t('启动预览失败', 'Failed to start preview'), previewBusy);
   };
   const openVirtualDevicePreview = () => {
@@ -604,7 +608,10 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     if (next && canWrite.value && next !== prev) activeTab.value = 'gate';
     else if (!next && activeTab.value === 'gate') activeTab.value = canCancel.value ? 'logs' : 'files';
   }, { immediate: true });
-  watch([selectedProjectId, selectedRunId], () => { if (!requiresLogin.value) void refreshSelectedRun(); });
+  watch([selectedProjectId, selectedRunId], () => {
+    inlineWebPreviewOpen.value = false;
+    if (!requiresLogin.value) void refreshSelectedRun();
+  });
 
   const onOnline = () => { browserOnline.value = true; showToast(t('网络已恢复，正在同步最新运行状态...', 'Back online — syncing pipeline state...')); void bootApp(); };
   const onOffline = () => { browserOnline.value = false; sseConnected.value = false; };
@@ -626,7 +633,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
   return {
     authState, loginError, meta, projects, selectedProjectId, selectedRunId, runDetail,
     selectedFilePath, fileContent, fileLoading, liveLogs, replayStep,
-    submitting, settingsSaving, gateBusy, actionBusy, previewBusy, virtualDeviceOpen, toastMessage,
+    submitting, settingsSaving, gateBusy, actionBusy, previewBusy, virtualDeviceOpen, inlineWebPreviewOpen, toastMessage,
     preferredRunnerId, sseConnected, sseDisconnected, browserOnline, confirmDialogState,
     themePreference, themeLabel, locale, cycleLocale, requiresLogin, canWrite, isAdmin,
     selectedProject, selectedProjectRunnerInfo, selectedProjectStackPlan,
@@ -637,7 +644,7 @@ export function useWorkspaceState(activeTab: Ref<ActiveTab>) {
     getStageRecord, pipelineProgressRatio, mergedLogSections, latestLiveActivityLine,
     primaryWorkspaceTabs, secondaryWorkspaceTabs, activeSecondaryTab,
     formatLogStageLabel, formatSectionElapsed, settleConfirmDialog, cycleThemePreference,
-    bootApp, handleTeamLogin, openWorkspaceFile, handleRunnersUpdated, handleCreateProject,
+    bootApp, refreshProjectsAndRun, refreshSelectedRun, handleTeamLogin, openWorkspaceFile, handleRunnersUpdated, handleCreateProject,
     handleStartIteration, handleResumeRun, handleCancelRun, handleSwitchRunnerAndResume,
     handleResolveGate, handleSaveSecret, handleDeleteSecret, handleUpdateDesignComposition,
     handleDesignStudioSaved, handleSaveProjectSettings, handleProbeProduction,

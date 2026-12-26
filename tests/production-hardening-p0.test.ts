@@ -131,7 +131,7 @@ describe('Company Production P0/P1 Hardening: Rollback Redeploy, S5->S4 Self-Hea
             .replace("'x-content-type-options': 'nosniff',", "'x-custom-tag': 'missing-nosniff',");
           fs.writeFileSync(svcPath, broken, 'utf8');
         } else if (
-          ctx.stageId === 'S4_BUILD_HEAL' &&
+          ctx.stageId === 'S5_STAGE_VERIFY' &&
           ctx.role === 'repair-engineer' &&
           ctx.repairContext?.gateLayer === 'L3_E2E' &&
           ctx.repairContext.errorOutput.includes('DAST_SECURITY_HEADERS')

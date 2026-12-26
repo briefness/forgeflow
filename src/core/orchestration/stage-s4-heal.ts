@@ -220,8 +220,25 @@ function loadS4Progress(ws: string, runId: string, iterationNo: number): S4Progr
         iterationNo,
         draftedSlices: Array.isArray(p.draftedSlices) ? [...p.draftedSlices] : [],
         verifiedSlices: Array.isArray(p.verifiedSlices) ? [...p.verifiedSlices] : [],
+        ...(typeof p.fullGateVerified === 'boolean' ? { fullGateVerified: p.fullGateVerified } : {}),
       }
     : { runId, iterationNo, draftedSlices: [], verifiedSlices: [] };
+}
+
+export function hasUnfinishedS4FullGateProgress(
+  ws: string,
+  runId: string,
+  iterationNo: number,
+  activeTasks: TaskSlice[],
+): boolean {
+  const p = readJsonFileSafe<Partial<S4Progress>>(ws, '.pipeline/s4-progress.json');
+  if (!p || p.runId !== runId || p.iterationNo !== iterationNo) return false;
+  if (p.fullGateVerified === false) return true;
+  const activeIds = new Set(activeTasks.map((t) => t.id));
+  const verifiedSet = new Set(Array.isArray(p.verifiedSlices) ? p.verifiedSlices : []);
+  const drafted = Array.isArray(p.draftedSlices) ? p.draftedSlices : [];
+  if (drafted.some((id) => !activeIds.has(id) && !verifiedSet.has(id))) return true;
+  return activeTasks.some((t) => !verifiedSet.has(t.id));
 }
 
 function saveS4Progress(ws: string, progress: S4Progress): void {
@@ -328,7 +345,13 @@ export async function runVerificationGates(
 
   const checks: Array<{ layer: GateLayer; name: string; command: string | null }> = options?.compileAndMigrateOnly
     ? [{ layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck }, { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate }]
-    : [{ layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck }, { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate }, { layer: 'L2_TEST', name: 'acceptance-test', command: bf.commands.test }, { layer: 'L3_E2E', name: 'e2e-smoke', command: bf.commands.e2e }];
+    : [
+        { layer: 'L1_STATIC', name: 'typecheck', command: bf.commands.typecheck },
+        { layer: 'L1_STATIC', name: 'build', command: bf.commands.build },
+        { layer: 'L2_TEST', name: 'migrate', command: bf.commands.migrate },
+        { layer: 'L2_TEST', name: 'acceptance-test', command: bf.commands.test },
+        { layer: 'L3_E2E', name: 'e2e-smoke', command: bf.commands.e2e },
+      ];
   for (const c of checks) {
     if (!c.command) continue;
     const r = await host.runProfileCommand(project, run, activeStageId, c.name, c.command, signal);
@@ -388,8 +411,8 @@ export async function runBuildAndSelfHealStage(
   }
 
   const allGates = host.db.listGates(run.id);
-  const lgApproved = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
-  const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
+  const lgApproved = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && (g.status === 'approved' || g.status === 'changes_requested'));
+  const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && (g.status === 'approved' || g.status === 'changes_requested')).length;
   const lgLimits = computeAdaptiveBlastRadiusLimits(ws, { approvedOverride: lgApproved });
   const isNonBuiltin = host.runners.get(project.runnerId).info.kind !== 'builtin';
   let qaArbitrationRounds = 0;
@@ -400,14 +423,27 @@ export async function runBuildAndSelfHealStage(
     return { baseCap, maxSliceAttempts, maxRunRepairs };
   };
 
+  const activeTaskIdSet = new Set(tasks.map((t) => t.id));
+  const hasFoldedUnverifiedDraft = progress.draftedSlices.some(
+    (id) => !activeTaskIdSet.has(id) && !progress.verifiedSlices.includes(id),
+  );
+
   for (let sliceIdx = 0; sliceIdx < tasks.length; sliceIdx++) {
     const slice = tasks[sliceIdx]!;
+    const isInter = sliceIdx < tasks.length - 1;
     if (signal.aborted) return { summary: '运行已中止', artifacts: allArtifacts, pausedForGate: true };
-    if (progress.verifiedSlices.includes(slice.id)) continue;
+    const canSkipVerified =
+      progress.verifiedSlices.includes(slice.id) &&
+      (isInter || (progress.fullGateVerified !== false && !hasFoldedUnverifiedDraft));
+    if (canSkipVerified) continue;
+    if (!isInter && progress.verifiedSlices.includes(slice.id)) {
+      progress.verifiedSlices = progress.verifiedSlices.filter((id) => id !== slice.id);
+      progress.fullGateVerified = false;
+      saveS4Progress(ws, progress);
+    }
 
     const sliceProject = host.db.getProject(project.id) ?? project;
     const sliceRun = host.db.getRun(run.id) ?? run;
-    const isInter = sliceIdx < tasks.length - 1;
     const verOpts = { compileAndMigrateOnly: isInter };
     if (!progress.draftedSlices.includes(slice.id)) {
       const buildRes = await host.invokeRunner(sliceProject, sliceRun, { role: 'fullstack-coder', stageId: 'S4_BUILD_HEAL', projectName: sliceProject.name, slug: sliceProject.slug, requirement: sliceProject.requirement, profile, workspacePath: ws, humanFeedback, slice, lockedTestFiles, signal });
@@ -429,7 +465,9 @@ export async function runBuildAndSelfHealStage(
     }
 
     let guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
-    const persisted = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId === slice.id);
+    const persisted = host.db
+      .listRepairAttempts(run.id)
+      .filter((r) => r.sliceId === slice.id || (!isInter && !activeTaskIdSet.has(r.sliceId) && r.sliceId !== 'S5_VERIFY'));
     guard.hydrateFromPersistedAttempts(persisted, { clearTerminalBlockForHumanOverride: overrides > 0 });
     let attempt = persisted.length, seeded = false, currentFailure: GateFailureInfo | null = null;
     let l2PivotCount = 0;
@@ -448,7 +486,9 @@ export async function runBuildAndSelfHealStage(
       }
       const fail: GateFailureInfo | null = currentFailure ?? (await runVerificationGates(host, curProject, curRun, profile, signal, verOpts));
       if (!fail) {
-        if (!progress.verifiedSlices.includes(slice.id)) { progress.verifiedSlices.push(slice.id); saveS4Progress(ws, progress); }
+        if (!progress.verifiedSlices.includes(slice.id)) progress.verifiedSlices.push(slice.id);
+        progress.fullGateVerified = !isInter;
+        saveS4Progress(ws, progress);
         host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `✓ 里程碑 ${sliceIdx + 1}/${tasks.length} [${slice.id}] 静态安全、SQL 迁移保护与门禁校验通过\n`, ws);
         host.recordAudit(run, 'slice_verified', 'S4_BUILD_HEAL', 'verifier', isInter ? `切片 ${slice.id} (${sliceIdx + 1}/${tasks.length}) 通过 L1 安全/静态语法/质量门禁与数据库迁移校验（全量验收测试将在末位切片完成后统一执行）` : `切片 ${slice.id} 通过安全/迁移扫描、L1/L2/L3 门禁与测试锁校验`, { sliceId: slice.id, repairRounds: attempt, compileAndMigrateOnly: isInter });
         break;
@@ -485,6 +525,39 @@ export async function runBuildAndSelfHealStage(
         }
       }
 
+      if (
+        fail.layer === 'L3_E2E' &&
+        isNonBuiltin &&
+        lockedTestFiles.includes('tests/mobile-contract-e2e.mjs') &&
+        qaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS &&
+        !signal.aborted
+      ) {
+        const staleE2eDeadlocks = inspectSelfContradictoryTestDeadlocks(ws, ['tests/mobile-contract-e2e.mjs']);
+        if (staleE2eDeadlocks.length > 0) {
+          qaArbitrationRounds++;
+          const arb = await tryIndependentQaTestArbitration({
+            host,
+            project: curProject,
+            run: curRun,
+            profile,
+            stageId: 'S4_BUILD_HEAL',
+            lockedTestFiles,
+            lockManifest,
+            conflictSummary: staleE2eDeadlocks[0]!,
+            errorOutput: fail.output,
+            round: qaArbitrationRounds,
+            signal,
+          });
+          if (arb.resolved) {
+            Object.assign(lockManifest, host.loadTestLock(ws));
+            currentFailure = null;
+            guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), lgLimits);
+            seeded = false;
+            continue;
+          }
+        }
+      }
+
       const fp = !seeded ? guard.recordInitialFailure(fail.layer, fail.output) : normalizeErrorFingerprint(fail.layer, fail.output);
       seeded = true;
       attempt++;
@@ -512,7 +585,7 @@ export async function runBuildAndSelfHealStage(
       const justResumedFromOverride = overrides > 0 && attempt === persisted.length + 1;
       let deadEndMemo = pendingPivotMemo;
       pendingPivotMemo = '';
-      if (!deadEndMemo && attempt >= 3 && strategy.strategy === 'architectural_escalation' && !justResumedFromOverride && l2PivotCount < 2 && !signal.aborted) {
+      if (!deadEndMemo && attempt >= 3 && strategy.strategy === 'architectural_escalation' && !justResumedFromOverride && !guard.isMakingMonotonicProgress() && l2PivotCount < 2 && !signal.aborted) {
         const prePivotDiff = await getWorkingDiffAsync(ws);
         if (prePivotDiff.trim()) {
           await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
@@ -582,7 +655,7 @@ export async function runBuildAndSelfHealStage(
           };
         }
       }
-      const rawEv = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: allowS4ModularSplit });
+      const rawEv = guard.evaluateAttempt({ attemptNo: attempt, previousLayer: fail.layer, previousError: fail.output, nextLayer: recheck?.layer ?? null, nextError: recheck?.output ?? null, rootCause: repairRes.rootCause ?? repairRes.summary, gitDiff: diff, postStateHash: computeWorkspaceStateHash(ws), allowModularRefactorSplit: allowS4ModularSplit });
       const blast = measureDiffBlastRadius(diff);
       const existingUnitsChanged = blast.modifiedExistingUnits ?? blast.modifiedExistingFiles ?? blast.filesChanged;
       const autoAcceptCleanPass =
@@ -656,7 +729,9 @@ export async function runBuildAndSelfHealStage(
         await host.flushRunLogWrites(run.id);
         await commitAllAsync(ws, `fix(s4): verified repair round ${attempt} for ${slice.id}`);
         host.invalidateWorkspaceView(ws);
-        if (!progress.verifiedSlices.includes(slice.id)) { progress.verifiedSlices.push(slice.id); saveS4Progress(ws, progress); }
+        if (!progress.verifiedSlices.includes(slice.id)) progress.verifiedSlices.push(slice.id);
+        progress.fullGateVerified = !isInter;
+        saveS4Progress(ws, progress);
         host.appendLiveLog(run, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `✓ 第 ${attempt} 轮自动修复验证通过，回归测试全绿\n`, ws);
         host.recordAudit(run, 'repair_succeeded', 'S4_BUILD_HEAL', 'repair-engineer', `第 ${attempt} 轮自动修复成功，安全/迁移扫描与门禁回归通过`, { repairId: rec.id, rootCause: rec.rootCause });
         break;
@@ -664,7 +739,9 @@ export async function runBuildAndSelfHealStage(
 
       if (
         isNonBuiltin &&
-        (ev.verdict === 'stop_duplicate_error' || ev.verdict === 'stop_oscillation') &&
+        (ev.verdict === 'stop_duplicate_error' ||
+          ev.verdict === 'stop_oscillation' ||
+          (ev.verdict === 'stop_stagnation' && !ev.reason.includes('自动回滚'))) &&
         l2PivotCount < 1 &&
         attempt < maxSliceAttempts &&
         totalSoFar + 1 < maxRunRepairs &&
@@ -677,7 +754,10 @@ export async function runBuildAndSelfHealStage(
         l2PivotCount++;
         guard.allowOneShotDeadEndPivot(ev.errorFingerprint, computeWorkspaceStateHash(ws));
         pendingPivotMemo = guard.buildDeadEndMemo();
-        const pivotMsg = `检测到修复路径出现重复报错回环 (${ev.errorFingerprint})，已自动回退本轮无效改动并注入死路备忘录换路自愈 (${l2PivotCount}/1)`;
+        const pivotMsg =
+          ev.verdict === 'stop_stagnation'
+            ? `检测到横向修补停滞 (${ev.errorFingerprint})，已自动回退本轮未收敛改动并注入死路备忘录换路自愈 (${l2PivotCount}/1)`
+            : `检测到修复路径出现重复报错回环 (${ev.errorFingerprint})，已自动回退本轮无效改动并注入死路备忘录换路自愈 (${l2PivotCount}/1)`;
         host.appendLiveLog(curRun, 'S4_BUILD_HEAL', 'verifier:s4', 'stdout', `↺ ${pivotMsg}…\n`, ws);
         host.recordAudit(curRun, 's4_auto_pivot_on_duplicate', 'S4_BUILD_HEAL', 'anti-loop-guard', pivotMsg, {
           sliceId: slice.id,

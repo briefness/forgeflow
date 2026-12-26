@@ -197,7 +197,7 @@ export function extractTasteRulesFromGateFeedback(
     if (approvedContext.displayFont && approvedContext.displayFont !== 'system') {
       likes.push({ id: `tr-${crypto.randomBytes(4).toString('hex')}`, text: `展示字体偏好 ${approvedContext.displayFont}`, category: 'typography', source, createdAt: now });
     }
-    if (approvedContext.heroComposition) {
+    if (approvedContext.heroComposition && approvedContext.heroComposition !== 'mobile-native-card-stream') {
       likes.push({ id: `tr-${crypto.randomBytes(4).toString('hex')}`, text: `版式认可 ${approvedContext.heroComposition}`, category: 'layout', source, createdAt: now });
     }
   }

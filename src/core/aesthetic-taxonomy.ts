@@ -309,7 +309,7 @@ type FamilyRow = [
 
 const FAMILY_ROWS: readonly FamilyRow[] = [
   ['obsidian-web3-liquidity', '黑曜石流体金融终端风 (Obsidian Web3 & Liquidity Flagship)', '黑曜石流体金融风', 'OKX · Phantom · Uniswap · Raycast',
-    /虚拟币|加密|行情|交易所|链上|钱包|代币|合约|web3|crypto|defi|nft|token|dex|swap|blockchain/i, [9, 9, 6],
+    /虚拟币|加密|行情|交易所|交易平台|比特币|以太坊|(?<![a-z0-9])(?:btc|eth|usdt)(?![a-z0-9])|现货|盘口|撮合|k\s*线|量化交易|链上|钱包|代币|合约|web3|crypto|defi|nft|token|dex|swap|blockchain/i, [9, 9, 6],
     'asymmetric-split-stage', 'obsidian-glass', 'globe', 'lucide',
     ['stripe-direct-manipulation', 'sonner-optimistic-undo', 'vaul-progressive-disclosure', 'radix-accessible-continuity'],
     ['cobe-orthographic-globe', 'three-procedural-geometry', 'magic-ui-spotlight', 'react-bits-text-bg', 'emil-motion-primitives'],

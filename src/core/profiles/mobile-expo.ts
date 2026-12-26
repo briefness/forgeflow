@@ -100,6 +100,20 @@ export const mobileExpoProfile: StackProfile = {
       ...(fwPlan.hardwareCrypto.tier !== 'standard'
         ? { 'backend/src/hardware-crypto.mjs': buildHardwareCryptoServerModule(fwPlan.hardwareCrypto) }
         : {}),
+      ...(fwPlan.terminalFormFactor === 'miniprogram'
+        ? {
+            'project.config.json': `${JSON.stringify({
+              miniprogramRoot: 'dist/',
+              projectname: ctx.slug,
+              description: ctx.projectName,
+              appid: 'touristappid',
+              setting: { es6: true, enhance: true, minified: true, urlCheck: true, uploadWithSourceMap: false },
+              compileType: 'miniprogram',
+            }, null, 2)}\n`,
+            'src/app.config.ts': `export default {\n  pages: ['pages/index/index', 'pages/records/index'],\n  lazyCodeLoading: 'requiredComponents',\n  __usePrivacyCheck__: true,\n  window: { navigationStyle: 'custom', backgroundTextStyle: 'dark', navigationBarTitleText: ${JSON.stringify(ctx.projectName)} },\n  tabBar: { color: '#8c92a4', selectedColor: '#2563eb', backgroundColor: '#ffffff', list: [{ pagePath: 'pages/index/index', text: '首页' }, { pagePath: 'pages/records/index', text: '记录' }] },\n};\n`,
+            'src/hooks/useCapsuleMetrics.ts': `export function useCapsuleMetrics() {\n  const g = globalThis as { wx?: { getWindowInfo?: () => { statusBarHeight?: number; windowWidth?: number }; getMenuButtonBoundingClientRect?: () => { top: number; height: number; left: number } } };\n  const win = g.wx?.getWindowInfo?.();\n  const menu = g.wx?.getMenuButtonBoundingClientRect?.();\n  const statusBarHeight = win?.statusBarHeight ?? 44;\n  if (!menu) return { statusBarHeight, navHeight: 44, rightSafePadding: 104 };\n  return {\n    statusBarHeight,\n    navHeight: Math.max(40, (menu.top - statusBarHeight) * 2 + menu.height),\n    rightSafePadding: Math.max(98, (win?.windowWidth ?? 390) - menu.left + 12),\n  };\n}\n`,
+          }
+        : {}),
       'AGENTS.md': buildProjectAgentsCharter(ctx, 'mobile'),
       'package.json': `${JSON.stringify({
         name: ctx.slug, version: '0.1.0', private: true, type: 'module',

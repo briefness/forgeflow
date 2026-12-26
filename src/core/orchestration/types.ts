@@ -33,6 +33,7 @@ export interface S4Progress {
   iterationNo: number;
   draftedSlices: string[];
   verifiedSlices: string[];
+  fullGateVerified?: boolean;
 }
 
 export interface GateFailureInfo {

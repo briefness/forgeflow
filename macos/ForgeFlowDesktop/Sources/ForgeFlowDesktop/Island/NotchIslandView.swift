@@ -10,10 +10,10 @@ struct NotchIslandView: View {
     @State private var rejectNote = ""
     @State private var showRejectInput = false
     @State private var confirmCancelArmed = false
+    @State private var armedRejectOptionId: String?
     @State private var quickReq = ""
-    @State private var quickProfile = "web-fullstack"
+    @State private var quickTerminal: QuickTerminalKind = .web
     @State private var deepTab: IslandDeepTab = .overview
-    @State private var ringSpin = false
     @FocusState private var rejectFocused: Bool
     @FocusState private var quickFocused: Bool
 
@@ -21,6 +21,7 @@ struct NotchIslandView: View {
     private var mood: MascotMood { store.currentMood }
     private var metrics: NotchMetrics { controller.metrics }
     private var mode: IslandPresentationMode { controller.mode }
+    private var canAnimateContinuously: Bool { !reduceMotion && !controller.isPowerSavingPaused }
 
     private var currentThumbnail: NSImage? {
         guard let item else { return nil }
@@ -32,15 +33,21 @@ struct NotchIslandView: View {
     }
 
     private var compactWidth: CGFloat {
-        metrics.hasNotch ? (metrics.notchWidth + 244) : 296
+        metrics.hasNotch ? (metrics.notchWidth + 272) : 320
     }
 
     private var expandedWidth: CGFloat {
-        metrics.hasNotch ? max(472, metrics.notchWidth + 260) : 472
+        metrics.hasNotch ? max(504, metrics.notchWidth + 292) : 472
     }
 
     private var deepExpandedWidth: CGFloat {
-        metrics.hasNotch ? max(536, metrics.notchWidth + 260) : 536
+        metrics.hasNotch ? max(564, metrics.notchWidth + 296) : 536
+    }
+
+    /// Accounts for NotchShape's concave top-ear horizontal inset (`shapeTopRadius`) on notched MacBooks
+    /// so inner cards keep a true 16pt breathing margin from the vertical glass walls.
+    private var bodyHorizontalPadding: CGFloat {
+        metrics.hasNotch ? (shapeTopRadius + 16) : 18
     }
 
     private var hasUpdateBanner: Bool {
@@ -65,10 +72,15 @@ struct NotchIslandView: View {
         case .expanded:
             let hasThumb = currentThumbnail != nil
             let bannerPad: CGFloat = hasUpdateBanner ? 42 : 0
+            let multiProjectPad: CGFloat = store.activeItems.count > 1 ? 32 : 0
+            let feedbackPad: CGFloat = (store.lastActionFeedback?.isEmpty == false) ? 18 : 0
             let baseH: CGFloat = {
                 guard let item else { return 230 }
                 if item.isWaitingGate {
-                    if !item.effectiveEscalationOptions.isEmpty { return 302 }
+                    let escCount = min(3, item.effectiveEscalationOptions.count)
+                    if escCount > 0 {
+                        return 228 + CGFloat(escCount) * 33
+                    }
                     let extra: CGFloat = (hasThumb ? 96 : 0) + (showRejectInput ? 40 : 0)
                     return 264 + extra
                 }
@@ -77,11 +89,12 @@ struct NotchIslandView: View {
                 if item.isFailed { return 244 }
                 return 258
             }()
-            return CGSize(width: expandedWidth, height: baseH + notchPad + bannerPad)
+            return CGSize(width: expandedWidth, height: baseH + notchPad + bannerPad + multiProjectPad + feedbackPad)
         case .deepExpanded:
-            return CGSize(width: deepExpandedWidth, height: 476 + notchPad)
+            let multiProjectPad: CGFloat = store.activeItems.count > 1 ? 26 : 0
+            return CGSize(width: deepExpandedWidth, height: 476 + notchPad + multiProjectPad)
         case .quickCapture:
-            return CGSize(width: expandedWidth, height: 220 + notchPad)
+            return CGSize(width: expandedWidth, height: 222 + notchPad)
         }
     }
 
@@ -94,8 +107,8 @@ struct NotchIslandView: View {
         switch mode {
         case .dormant: return 10
         case .compact: return 18
-        case .expanded, .quickCapture: return 26
-        case .deepExpanded: return 28
+        case .expanded, .quickCapture: return 24
+        case .deepExpanded: return 26
         }
     }
 
@@ -113,26 +126,37 @@ struct NotchIslandView: View {
                 islandShell
                     .frame(width: targetSize.width, height: targetSize.height)
                     .animation(
-                        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.78),
-                        value: mode
-                    )
-                    .animation(
-                        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.80),
-                        value: showRejectInput
+                        reduceMotion ? .easeOut(duration: 0.12) : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22),
+                        value: targetSize
                     )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { controller.updateReportedIslandSize(targetSize) }
+        .onAppear {
+            controller.updateReportedIslandSize(targetSize)
+        }
         .onChange(of: targetSize) { _, newSize in controller.updateReportedIslandSize(newSize) }
         .onChange(of: rejectFocused) { _, focused in controller.setInputFocused(focused) }
         .onChange(of: quickFocused) { _, focused in controller.setInputFocused(focused) }
+        .onChange(of: item?.id) { _, _ in
+            armedRejectOptionId = nil
+            confirmCancelArmed = false
+        }
         .onChange(of: mode) { _, newMode in
             if newMode == .quickCapture {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { quickFocused = true }
             } else {
+                if newMode == .deepExpanded {
+                    if let pref = controller.preferredDeepTab {
+                        deepTab = pref
+                        controller.preferredDeepTab = nil
+                    } else if let item {
+                        deepTab = item.isWaitingGate ? .gateDetail : (item.isRunning || item.isFailed) ? .logs : .overview
+                    }
+                }
                 showRejectInput = false
                 confirmCancelArmed = false
+                armedRejectOptionId = nil
                 rejectFocused = false
                 quickFocused = false
             }
@@ -145,48 +169,46 @@ struct NotchIslandView: View {
             bottomCornerRadius: shapeBottomRadius,
             hasNotch: metrics.hasNotch
         )
+        let rimShape = NotchRimShape(
+            topCornerRadius: shapeTopRadius,
+            bottomCornerRadius: shapeBottomRadius,
+            hasNotch: metrics.hasNotch
+        )
         return ZStack {
-            // Obsidian glass surface
+            // Obsidian glass surface — shadow is attached strictly to the static background shape
+            // so internal mascot/progress animations never trigger per-frame RBPathCopyCGPath shadow rebuilds
             shape
                 .fill(Color(red: 0.025, green: 0.027, blue: 0.035))
+                .shadow(
+                    color: (controller.alertTone != .none ? controller.alertTone.color : Color.black).opacity(mode == .compact ? 0.42 : 0.58),
+                    radius: mode == .compact ? 10 : 24,
+                    y: mode == .compact ? 4 : 10
+                )
 
-            // Specular inner rim light (subtle 1px glass edge)
-            shape
+            // Open-top specular inner rim light (pure GPU CAShapeLayer solid stroke, zero CPU PaintShapeLayer)
+            rimShape
                 .stroke(
-                    LinearGradient(
-                        colors: [
-                            borderGlowColor.opacity(controller.alertTone != .none ? 0.82 : 0.42),
-                            Color.white.opacity(0.08),
-                            borderGlowColor.opacity(controller.alertTone != .none ? 0.50 : 0.12),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
+                    borderGlowColor.opacity(controller.alertTone != .none ? 0.72 : (metrics.hasNotch ? 0.15 : 0.28)),
                     lineWidth: controller.alertTone != .none ? 1.25 : 0.9
                 )
 
-            // Subtle ambient top light tint matching current mood
+            // Subtle ambient top light tint matching current mood (pure GPU CAGradientLayer, no custom clipShape)
             if mode != .compact && mood != .sleeping {
-                VStack {
+                VStack(spacing: 0) {
                     LinearGradient(
-                        colors: [mood.accentColor.opacity(0.11), .clear],
+                        colors: [mood.accentColor.opacity(0.09), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .frame(height: 54)
-                    Spacer()
+                    .frame(height: 48)
+                    .padding(.horizontal, shapeTopRadius)
+                    Spacer(minLength: 0)
                 }
-                .clipShape(shape)
+                .allowsHitTesting(false)
             }
 
             contentForMode
-                .clipShape(shape)
         }
-        .shadow(
-            color: (controller.alertTone != .none ? controller.alertTone.color : Color.black).opacity(mode == .compact ? 0.42 : 0.58),
-            radius: mode == .compact ? 10 : 24,
-            y: mode == .compact ? 4 : 10
-        )
         .contentShape(shape)
         .onTapGesture {
             if mode == .compact {
@@ -215,12 +237,13 @@ struct NotchIslandView: View {
 
     private var compactView: some View {
         HStack(spacing: 0) {
-            // Left wing: animated mascot + stage badge
+            // Left wing: expressive mascot (event-driven forge sparks) + stage badge
             HStack(spacing: 6) {
                 ForgeSparkMascot(
                     mood: mood,
-                    size: 17,
-                    isActive: mode == .compact && (item?.isRunning == true || item?.isWaitingGate == true)
+                    size: 17.5,
+                    isActive: mode == .compact && canAnimateContinuously && controller.alertTone != .none,
+                    eventPulseToken: store.mascotPulseToken
                 )
                 if let item {
                     Text(
@@ -251,7 +274,7 @@ struct NotchIslandView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, metrics.hasNotch ? 20 : 12)
+            .padding(.leading, metrics.hasNotch ? 22 : 14)
 
             if metrics.hasNotch {
                 // Strictly clear the physical camera notch with 4pt breathing room per side
@@ -259,23 +282,23 @@ struct NotchIslandView: View {
                     .frame(width: metrics.notchWidth + 8)
             }
 
-            // Right wing: mini progress ring + elapsed / count
-            HStack(spacing: 5) {
+            // Right wing: 6-segment deterministic stage ring (with 1Hz live heartbeat core) + active execution elapsed
+            HStack(spacing: 5.5) {
                 if let item {
                     let count = store.activeItems.count
                     if count > 1 {
                         Text("\(count)")
-                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
                             .foregroundColor(.black)
-                            .padding(.horizontal, 4.5)
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Color.white.opacity(0.86)))
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    miniProgressRing(for: item)
+                    miniStageRing(for: item, heartbeatOn: store.isLiveHeartbeatOn)
                     Text(store.elapsedText(for: item))
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
-                        .foregroundColor(Color.white.opacity(0.76))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced).monospacedDigit())
+                        .foregroundColor(Color.white.opacity(0.72))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 } else {
@@ -285,39 +308,49 @@ struct NotchIslandView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, metrics.hasNotch ? 20 : 12)
+            .padding(.trailing, metrics.hasNotch ? 22 : 14)
         }
         .padding(.top, metrics.hasNotch ? 2 : 0)
     }
 
-    private func miniProgressRing(for item: ActiveIslandItem) -> some View {
-        let fraction: Double = item.isCompleted ? 1.0 : Double(item.currentStageInfo.index + (item.isWaitingGate ? 1 : 0)) / 6.0 + (item.isRunning ? 0.08 : 0)
+    /// 6-segment deterministic stage ring (`S1..S6`) with a 1Hz live heartbeat core driven by the existing 1s clock tick (0% continuous spinner CPU).
+    private func miniStageRing(for item: ActiveIslandItem, heartbeatOn: Bool) -> some View {
+        let activeIdx = item.currentStageInfo.index
         return ZStack {
-            Circle().stroke(Color.white.opacity(0.16), lineWidth: 2)
-            Circle()
-                .trim(from: 0, to: min(1, max(0.12, fraction)))
-                .stroke(mood.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            if item.isRunning && !reduceMotion {
+            ForEach(0..<6, id: \.self) { idx in
+                let segStart = Double(idx) / 6.0 + 0.018
+                let segEnd = Double(idx + 1) / 6.0 - 0.018
+                let stInfo = IslandStageInfo.allCases[idx]
+                let isDone = item.isCompleted || item.stages.contains(where: { $0.stageId == stInfo.rawValue && $0.status == "completed" })
+                let isCurrent = !isDone && idx == activeIdx && (item.isRunning || item.isWaitingGate || item.isInterrupted)
+                let segColor: Color = isDone
+                    ? Color(red: 0.28, green: 0.86, blue: 0.56)
+                    : isCurrent
+                        ? mood.accentColor
+                        : Color.white
+                let segOpacity: Double = isDone
+                    ? 0.92
+                    : isCurrent
+                        ? (item.isRunning ? (heartbeatOn ? 1.0 : 0.38) : 0.88)
+                        : 0.16
                 Circle()
-                    .trim(from: 0, to: 0.24)
-                    .stroke(mood.accentColor.opacity(0.95), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(ringSpin ? 270 : -90))
-                    .onAppear {
-                        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-                            ringSpin = true
-                        }
-                    }
-                    .onDisappear {
-                        ringSpin = false
-                    }
-            } else if item.isRunning {
+                    .trim(from: segStart, to: segEnd)
+                    .stroke(segColor, style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    .opacity(segOpacity)
+                    .rotationEffect(.degrees(-90))
+            }
+            if item.isRunning {
                 Circle()
                     .fill(mood.accentColor)
-                    .frame(width: 4, height: 4)
+                    .frame(width: 3.6, height: 3.6)
+                    .opacity(heartbeatOn ? 1.0 : 0.24)
+            } else if item.isWaitingGate || item.isInterrupted {
+                Circle()
+                    .fill(mood.accentColor)
+                    .frame(width: 3.4, height: 3.4)
             }
         }
-        .frame(width: 13, height: 13)
+        .frame(width: 13.5, height: 13.5)
     }
 
     // MARK: - Top Flank Bar (Strict hardware notch clearance)
@@ -354,21 +387,25 @@ struct NotchIslandView: View {
 
     private func notchFlankActionButtons(isDeep: Bool) -> some View {
         Group {
-            headerIconButton(systemName: "plus", help: DesktopL10n.t("新建任务 (⌥⇧F)", "New Task (⌥⇧F)"), size: 21) {
+            headerIconButton(systemName: "plus", help: DesktopL10n.t("新建任务 (⌥⇧F)", "New Task (⌥⇧F)"), size: 22, hitSize: 27) {
                 controller.openQuickCapture()
             }
             if item != nil {
                 headerIconButton(
                     systemName: isDeep ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    help: isDeep ? DesktopL10n.t("收起详情", "Collapse Details") : DesktopL10n.t("展开更多信息", "Expand Details"),
-                    size: 21
+                    help: isDeep ? DesktopL10n.t("返回简版", "Compact Card") : DesktopL10n.t("展开更多信息", "Expand Details"),
+                    size: 22,
+                    hitSize: 27
                 ) {
                     if isDeep { controller.collapseToExpanded() }
                     else { controller.expandDeep() }
                 }
             }
-            headerIconButton(systemName: "macwindow", help: DesktopL10n.t("打开主窗口", "Open Workspace"), size: 21) {
+            headerIconButton(systemName: "macwindow", help: DesktopL10n.t("打开主窗口", "Open Workspace"), size: 22, hitSize: 27) {
                 controller.openMainWindow(projectId: item?.project.id, runId: item?.id, tab: item?.isWaitingGate == true ? "gate" : nil)
+            }
+            headerIconButton(systemName: "chevron.up", help: DesktopL10n.t("收起灵动岛 (Esc)", "Collapse (Esc)"), size: 22, hitSize: 27) {
+                controller.collapse()
             }
         }
     }
@@ -419,7 +456,7 @@ struct NotchIslandView: View {
                     .padding(.top, -4)
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, bodyHorizontalPadding)
             .padding(.top, metrics.hasNotch ? 8 : 12)
             .padding(.bottom, 14)
         }
@@ -455,7 +492,7 @@ struct NotchIslandView: View {
                                             .fill(deepTab == tab ? Color.white.opacity(0.92) : Color.clear)
                                     )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
                         }
                     }
                     .padding(3)
@@ -475,9 +512,15 @@ struct NotchIslandView: View {
                         islandButton(label: DesktopL10n.t("主窗口", "Workspace"), icon: "macwindow", style: .subtle) {
                             controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: item.isWaitingGate ? "gate" : "files")
                         }
-                        if item.isCompleted || item.livePreviewURL != nil {
+                        if item.isAppReadyForPreview {
                             islandButton(label: DesktopL10n.t("实时预览", "Live Preview"), icon: "arrow.up.right.square", style: .primary(mood.accentColor)) {
-                                Task { await store.openLivePreview(runId: item.id) }
+                                store.openLivePreview(projectId: item.project.id, runId: item.id)
+                                controller.collapse()
+                            }
+                        } else if item.hasDesignPrototype {
+                            islandButton(label: DesktopL10n.t("看设计稿", "Prototype"), icon: "paintbrush", style: .primary(mood.accentColor)) {
+                                store.openDesignPrototype(projectId: item.project.id, runId: item.id)
+                                controller.collapse()
                             }
                         }
                         if let wsPath = item.project.workspacePath {
@@ -495,7 +538,7 @@ struct NotchIslandView: View {
                     Spacer()
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, metrics.hasNotch ? (shapeTopRadius + 18) : 20)
             .padding(.top, metrics.hasNotch ? 8 : 12)
             .padding(.bottom, 16)
         }
@@ -521,7 +564,7 @@ struct NotchIslandView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    ForgeSparkMascot(mood: .thinking, size: 28, isActive: true)
+                    ForgeSparkMascot(mood: .thinking, size: 28, isActive: canAnimateContinuously)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(DesktopL10n.t("一句话新建锻造任务", "Quick Forge a New Project"))
                             .font(.system(size: 13, weight: .semibold))
@@ -536,14 +579,14 @@ struct NotchIslandView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(Color.white.opacity(0.6))
-                                .frame(width: 24, height: 24)
+                                .frame(width: 26, height: 26)
                                 .background(Circle().fill(Color.white.opacity(0.08)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
                     }
                 }
 
-                TextField(DesktopL10n.t("例如：做一个支持多币种记账的极简桌面工具…", "e.g., A minimal multi-currency expense tracker…"), text: $quickReq)
+                TextField(DesktopL10n.t("例如：做一个支持多币种记账的极简应用…", "e.g., A minimal multi-currency expense tracker…"), text: $quickReq)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .foregroundColor(.white)
@@ -561,25 +604,20 @@ struct NotchIslandView: View {
                     .onSubmit { submitQuickCreate() }
 
                 HStack(spacing: 6) {
-                    ForEach([
-                        ("web-fullstack", "Web"),
-                        ("miniprogram", DesktopL10n.t("小程序", "MiniApp")),
-                        ("mobile-expo", "App"),
-                        ("desktop-app", "Desktop"),
-                    ], id: \.0) { id, label in
+                    ForEach(QuickTerminalKind.allCases) { kind in
                         Button {
-                            quickProfile = id
+                            quickTerminal = kind
                         } label: {
-                            Text(label)
-                                .font(.system(size: 10.5, weight: quickProfile == id ? .semibold : .medium))
-                                .foregroundColor(quickProfile == id ? .black : Color.white.opacity(0.74))
+                            Text(kind.label)
+                                .font(.system(size: 10.5, weight: quickTerminal == kind ? .semibold : .medium))
+                                .foregroundColor(quickTerminal == kind ? .black : Color.white.opacity(0.74))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4.5)
                                 .background(
-                                    Capsule().fill(quickProfile == id ? Color.white.opacity(0.92) : Color.white.opacity(0.07))
+                                    Capsule().fill(quickTerminal == kind ? Color.white.opacity(0.92) : Color.white.opacity(0.07))
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
                     }
                     Spacer()
                     islandButton(
@@ -592,7 +630,7 @@ struct NotchIslandView: View {
                     .disabled(store.actionBusy || quickReq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, bodyHorizontalPadding)
             .padding(.top, metrics.hasNotch ? 8 : 12)
             .padding(.bottom, 14)
         }
@@ -625,14 +663,19 @@ struct NotchIslandView: View {
                                     Capsule().fill(selected ? Color.white.opacity(0.14) : Color.white.opacity(0.05))
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
                         }
                     }
                 }
             }
 
             HStack(spacing: 10) {
-                ForgeSparkMascot(mood: mood, size: 30, isActive: true)
+                ForgeSparkMascot(
+                    mood: mood,
+                    size: 30,
+                    isActive: canAnimateContinuously,
+                    eventPulseToken: store.mascotPulseToken
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item?.project.name ?? DesktopL10n.t("ForgeFlow 灵动岛", "ForgeFlow Island"))
@@ -646,7 +689,11 @@ struct NotchIslandView: View {
                         if let item {
                             Text("·")
                                 .foregroundColor(Color.white.opacity(0.32))
-                            Text("v\(item.run.iterationNo ?? 1) · \(store.elapsedText(for: item))")
+                            let costSuffix: String = {
+                                guard let cost = item.run.estimatedCostUsd, cost > 0 else { return "" }
+                                return cost < 0.01 ? String(format: " · $%.3f", cost) : String(format: " · $%.2f", cost)
+                            }()
+                            Text("v\(item.run.iterationNo ?? 1) · \(store.elapsedText(for: item))\(costSuffix)")
                                 .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
                                 .foregroundColor(Color.white.opacity(0.58))
                         }
@@ -663,7 +710,7 @@ struct NotchIslandView: View {
                         if item != nil {
                             headerIconButton(
                                 systemName: isDeep ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                                help: isDeep ? DesktopL10n.t("收起详情", "Collapse Details") : DesktopL10n.t("展开更多信息", "Expand Details")
+                                help: isDeep ? DesktopL10n.t("返回简版", "Compact Card") : DesktopL10n.t("展开更多信息", "Expand Details")
                             ) {
                                 if isDeep { controller.collapseToExpanded() }
                                 else { controller.expandDeep() }
@@ -672,21 +719,26 @@ struct NotchIslandView: View {
                         headerIconButton(systemName: "macwindow", help: DesktopL10n.t("打开主窗口", "Open Workspace")) {
                             controller.openMainWindow(projectId: item?.project.id, runId: item?.id, tab: item?.isWaitingGate == true ? "gate" : nil)
                         }
+                        headerIconButton(systemName: "chevron.up", help: DesktopL10n.t("收起灵动岛 (Esc)", "Collapse (Esc)")) {
+                            controller.collapse()
+                        }
                     }
                 }
             }
         }
     }
 
-    private func headerIconButton(systemName: String, help: String, size: CGFloat = 24, action: @escaping () -> Void) -> some View {
+    private func headerIconButton(systemName: String, help: String, size: CGFloat = 24, hitSize: CGFloat = 28, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: size < 23 ? 9.5 : 10.5, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.76))
+                .foregroundColor(Color.white.opacity(0.78))
                 .frame(width: size, height: size)
-                .background(RoundedRectangle(cornerRadius: size < 23 ? 6 : 7, style: .continuous).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: size < 23 ? 6 : 7, style: .continuous).fill(Color.white.opacity(0.09)))
+                .frame(width: max(size, hitSize), height: max(size, hitSize))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
         .help(help)
     }
 
@@ -756,23 +808,34 @@ struct NotchIslandView: View {
     }
 
     private func stageRail(for item: ActiveIslandItem) -> some View {
-        HStack(spacing: 5) {
+        let heartbeatOn = store.isLiveHeartbeatOn
+        return HStack(spacing: 5) {
             ForEach(IslandStageInfo.allCases) { st in
                 let stRec = item.stages.first(where: { $0.stageId == st.rawValue })
                 let isDone = stRec?.status == "completed" || item.isCompleted
                 let isActive = st.rawValue == item.run.currentStage && (item.isRunning || item.isWaitingGate || item.isInterrupted)
                 let isLiveRunning = isActive && item.isRunning
-                let color: Color = isDone
-                    ? Color(red: 0.28, green: 0.84, blue: 0.55)
-                    : isActive
-                        ? (item.isInterrupted ? Color(red: 0.96, green: 0.68, blue: 0.28) : st.accent)
-                        : Color.white.opacity(0.14)
+                let activeColor = item.isInterrupted ? Color(red: 0.96, green: 0.68, blue: 0.28) : st.accent
                 VStack(spacing: 3) {
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .fill(color)
+                    RoundedRectangle(cornerRadius: 2.25, style: .continuous)
+                        .fill(
+                            isDone
+                                ? Color(red: 0.28, green: 0.84, blue: 0.55)
+                                : isActive
+                                    ? activeColor
+                                    : Color.white
+                        )
+                        .opacity(
+                            isDone
+                                ? 1.0
+                                : isLiveRunning
+                                    ? (heartbeatOn ? 1.0 : 0.48)
+                                    : isActive
+                                        ? 0.90
+                                        : 0.14
+                        )
                         .frame(height: isLiveRunning ? 4.5 : 3.5)
-                        .shadow(color: isLiveRunning ? st.accent.opacity(0.65) : .clear, radius: isLiveRunning ? 4 : 0)
-                        .opacity(isLiveRunning && !reduceMotion ? (ringSpin ? 1.0 : 0.72) : 1.0)
+
                     Text(st.shortCode)
                         .font(.system(size: 9, weight: isActive ? .bold : .medium, design: .monospaced))
                         .foregroundColor(isLiveRunning ? st.accent : isActive ? .white : isDone ? Color.white.opacity(0.66) : Color.white.opacity(0.32))
@@ -799,33 +862,67 @@ struct NotchIslandView: View {
             if !opts.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(opts.prefix(3)) { opt in
+                        let isReject = opt.action == "reject"
+                        let isArmed = isReject && armedRejectOptionId == opt.id
                         Button {
-                            Task { await store.resolveGate(gateId: gate.id, runId: item.id, action: opt.action, note: opt.note) }
+                            if isReject && !isArmed {
+                                armedRejectOptionId = opt.id
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                    if armedRejectOptionId == opt.id { armedRejectOptionId = nil }
+                                }
+                                return
+                            }
+                            armedRejectOptionId = nil
+                            Task {
+                                let ok = await store.resolveGate(gateId: gate.id, runId: item.id, action: opt.action, note: opt.note)
+                                if ok { controller.collapseSoonAfterAction() }
+                            }
                         } label: {
                             HStack(spacing: 8) {
-                                Text(opt.recommended == true ? DesktopL10n.t("推荐", "Best") : DesktopL10n.t("选项", "Opt"))
+                                Text(
+                                    isArmed
+                                        ? DesktopL10n.t("确认", "Confirm")
+                                        : (opt.recommended == true ? DesktopL10n.t("推荐", "Best") : DesktopL10n.t("选项", "Opt"))
+                                )
                                     .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundColor(opt.recommended == true ? .black : Color.white.opacity(0.72))
+                                    .foregroundColor(isArmed ? .white : (opt.recommended == true ? .black : Color.white.opacity(0.72)))
                                     .padding(.horizontal, 5.5)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill(opt.recommended == true ? Color(red: 1.0, green: 0.78, blue: 0.28) : Color.white.opacity(0.12)))
-                                Text(opt.label)
+                                    .background(
+                                        Capsule().fill(
+                                            isArmed
+                                                ? Color(red: 1.0, green: 0.34, blue: 0.38)
+                                                : (opt.recommended == true ? Color(red: 1.0, green: 0.78, blue: 0.28) : Color.white.opacity(0.12))
+                                        )
+                                    )
+                                Text(isArmed ? DesktopL10n.t("再次点击确认终止流水线", "Click again to stop pipeline") : opt.localizedLabel)
                                     .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(isArmed ? Color(red: 1.0, green: 0.76, blue: 0.78) : .white)
                                     .lineLimit(1)
                                 Spacer()
-                                Image(systemName: "arrow.right")
+                                Image(systemName: isArmed ? "exclamationmark.triangle.fill" : "arrow.right")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(Color.white.opacity(0.45))
+                                    .foregroundColor(isArmed ? Color(red: 1.0, green: 0.48, blue: 0.52) : Color.white.opacity(0.45))
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6.5)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(opt.recommended == true ? 0.12 : 0.06)))
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .fill(isArmed ? Color(red: 0.55, green: 0.14, blue: 0.18).opacity(0.42) : Color.white.opacity(opt.recommended == true ? 0.12 : 0.06))
+                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
                         .disabled(store.actionBusy)
                     }
                 }
+                HStack {
+                    Spacer()
+                    islandButton(label: DesktopL10n.t("在工作台查看详情", "Inspect in Workspace"), icon: "macwindow", style: .ghost) {
+                        controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "gate")
+                    }
+                }
+                .padding(.top, -3)
             } else {
                 if let thumb = store.thumbnailsByRunId[item.id] {
                     thumbnailPreviewButton(image: thumb, height: 92, label: DesktopL10n.t("设计稿预览 · 点击看大图", "Prototype · Click to enlarge")) {
@@ -851,7 +948,10 @@ struct NotchIslandView: View {
 
                 HStack(spacing: 7) {
                     islandButton(label: store.actionBusy ? DesktopL10n.t("处理中…", "Working…") : DesktopL10n.t("批准放行", "Approve"), icon: "checkmark", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
-                        Task { await store.resolveGate(gateId: gate.id, runId: item.id, action: "approve") }
+                        Task {
+                            let ok = await store.resolveGate(gateId: gate.id, runId: item.id, action: "approve")
+                            if ok { controller.collapseSoonAfterAction() }
+                        }
                     }
                     .disabled(store.actionBusy)
 
@@ -871,25 +971,33 @@ struct NotchIslandView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     private func runningCard(item: ActiveIslandItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let heartbeatOn = store.isLiveHeartbeatOn
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Circle().fill(item.currentStageInfo.accent).frame(width: 6, height: 6)
+                Circle()
+                    .fill(item.currentStageInfo.accent)
+                    .frame(width: 6, height: 6)
+                    .opacity(heartbeatOn ? 1.0 : 0.34)
                 Text("\(item.currentStageInfo.shortCode) · \(item.currentStageInfo.activeVerb)")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Spacer()
-                Text(DesktopL10n.t("查看全部日志", "View Logs"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(Color.white.opacity(0.55))
-                    .onTapGesture {
-                        deepTab = .logs
-                        controller.expandDeep()
-                    }
+                Spacer(minLength: 4)
+                Button {
+                    controller.expandDeep(tab: .logs)
+                } label: {
+                    Text(DesktopL10n.t("全部日志 ↗", "Logs ↗"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.72))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+                .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
             }
 
             let recent = Array(item.logs.suffix(2))
@@ -901,9 +1009,9 @@ struct NotchIslandView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(recent) { log in
                         HStack(spacing: 6) {
-                            Text(log.stageCode)
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(Color.white.opacity(0.38))
+                            Circle()
+                                .fill(log.tone.color.opacity(0.85))
+                                .frame(width: 4.5, height: 4.5)
                             Text(log.text)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundColor(log.tone.color)
@@ -915,11 +1023,22 @@ struct NotchIslandView: View {
 
             HStack(spacing: 7) {
                 islandButton(label: DesktopL10n.t("展开详情", "Details"), icon: "list.bullet.rectangle", style: .subtle) {
-                    deepTab = .overview
-                    controller.expandDeep()
+                    controller.expandDeep(tab: .overview)
                 }
-                islandButton(label: DesktopL10n.t("实时预发", "Preview"), icon: "play.circle", style: .subtle) {
-                    Task { await store.openLivePreview(runId: item.id) }
+                if item.isAppReadyForPreview {
+                    islandButton(label: DesktopL10n.t("实时预览", "Preview"), icon: "play.circle", style: .subtle) {
+                        store.openLivePreview(projectId: item.project.id, runId: item.id)
+                        controller.collapse()
+                    }
+                } else if item.hasDesignPrototype {
+                    islandButton(label: DesktopL10n.t("看设计稿", "Prototype"), icon: "paintbrush", style: .subtle) {
+                        store.openDesignPrototype(projectId: item.project.id, runId: item.id)
+                        controller.collapse()
+                    }
+                } else {
+                    islandButton(label: DesktopL10n.t("主工作台", "Workspace"), icon: "macwindow", style: .subtle) {
+                        controller.openMainWindow(projectId: item.project.id, runId: item.id, tab: "logs")
+                    }
                 }
                 Spacer()
                 islandButton(
@@ -941,7 +1060,7 @@ struct NotchIslandView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     private func completedCard(item: ActiveIslandItem) -> some View {
@@ -962,7 +1081,8 @@ struct NotchIslandView: View {
 
             HStack(spacing: 7) {
                 islandButton(label: DesktopL10n.t("打开预览", "Open Preview"), icon: "arrow.up.right.square", style: .primary(Color(red: 0.28, green: 0.86, blue: 0.56))) {
-                    Task { await store.openLivePreview(runId: item.id) }
+                    store.openLivePreview(projectId: item.project.id, runId: item.id)
+                    controller.collapse()
                 }
                 if let wsPath = item.project.workspacePath {
                     islandButton(label: "Finder", icon: "folder", style: .subtle) {
@@ -977,7 +1097,7 @@ struct NotchIslandView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     private func interruptedCard(item: ActiveIslandItem) -> some View {
@@ -1018,7 +1138,7 @@ struct NotchIslandView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     private func failedCard(item: ActiveIslandItem) -> some View {
@@ -1039,7 +1159,7 @@ struct NotchIslandView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     private var idleGreetingCard: some View {
@@ -1066,7 +1186,7 @@ struct NotchIslandView: View {
             }
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.055)))
     }
 
     // MARK: - Deep Tab Subviews
@@ -1116,7 +1236,7 @@ struct NotchIslandView: View {
                     let covered = Set(item.quality?.coveredAcIds ?? [])
                     VStack(alignment: .leading, spacing: 5) {
                         Text(DesktopL10n.t("验收标准覆盖 (\(covered.count)/\(acIds.count))", "Acceptance Criteria (\(covered.count)/\(acIds.count))"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundColor(Color.white.opacity(0.66))
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 5)], spacing: 5) {
                             ForEach(acIds.prefix(18), id: \.self) { ac in
@@ -1222,10 +1342,10 @@ struct NotchIslandView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
     }
 
     private func detailBulletSection(title: String, items: [String], color: Color) -> some View {
@@ -1279,7 +1399,7 @@ struct NotchIslandView: View {
             .padding(.vertical, 5.5)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(buttonBg(style)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IslandPressButtonStyle(reduceMotion: reduceMotion))
     }
 
     private func buttonFg(_ style: IslandButtonStyle) -> Color {
@@ -1317,6 +1437,7 @@ struct NotchIslandView: View {
             if ok {
                 rejectNote = ""
                 showRejectInput = false
+                controller.collapseSoonAfterAction()
             }
         }
     }
@@ -1325,11 +1446,22 @@ struct NotchIslandView: View {
         let req = quickReq.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !req.isEmpty else { return }
         Task {
-            let ok = await store.quickCreateProject(requirement: req, profileId: quickProfile)
+            let ok = await store.quickCreateProject(requirement: req, terminal: quickTerminal)
             if ok {
                 quickReq = ""
                 controller.collapseToExpanded()
             }
         }
+    }
+}
+
+private struct IslandPressButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.86 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

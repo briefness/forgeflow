@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 /// Chunked background SSE parser backed by a serial DispatchQueue so high-frequency
 /// agent log streaming never hops onto @MainActor per byte.
@@ -147,34 +148,51 @@ final class ForgeFlowStore: ObservableObject {
     @Published private(set) var runDetailsById: [String: RunDetailDTO] = [:]
     @Published private(set) var logsByRunId: [String: [LiveLogItem]] = [:]
     @Published private(set) var thumbnailsByRunId: [String: NSImage] = [:]
+    @Published private(set) var mascotPulseToken: UInt64 = 0
+    @Published private(set) var activeItems: [ActiveIslandItem] = []
     @Published private(set) var isConnected = false
     @Published private(set) var actionBusy = false
     @Published private(set) var lastActionFeedback: String?
-    @Published var selectedRunId: String?
+    @Published var selectedRunId: String? {
+        didSet {
+            if oldValue != selectedRunId { setActionFeedback(nil) }
+        }
+    }
     @Published private(set) var focusedProjectId: String?
     @Published private(set) var focusedRunId: String?
     @Published private(set) var nowTick = Date()
 
+    /// 1Hz cadence toggle piggybacking on the existing elapsed clock timer (0 extra timers, 0% 120fps spinner drain).
+    var isLiveHeartbeatOn: Bool {
+        Int(nowTick.timeIntervalSinceReferenceDate) % 2 == 0
+    }
+
     var onGateCreated: ((ActiveIslandItem) -> Void)?
     var onRunCompleted: ((ActiveIslandItem) -> Void)?
     var onRunFailed: ((ActiveIslandItem) -> Void)?
-    var onOpenMainWindow: ((String?, String?, String?) -> Void)?
+    var onOpenMainWindow: ((String?, String?, String?, String?) -> Void)?
 
     private var baseURL: URL?
     private var desktopToken: String = ""
     private var sseTask: Task<Void, Never>?
     private var activeSSEClient: BackgroundSSEClient?
     private var refreshDebounceTasks: [String: Task<Void, Never>] = [:]
+    private var logStorageByRunId: [String: [LiveLogItem]] = [:]
+    private var lastMascotPulseUptime: TimeInterval = 0
     private var pendingLogs: [String: [LiveLogItem]] = [:]
     private var logFlushTask: Task<Void, Never>?
+    private var feedbackClearTask: Task<Void, Never>?
+    private var isIslandExpandedVisible = false
     private var clockTimer: Timer?
     private var knownAlertedGates = Set<String>()
     private var recentlyFinishedRuns = Set<String>()
+    private var dismissedInterruptedRuns = Set<String>()
     private var thumbnailOrder: [String] = []
     private var thumbnailFetchesInFlight = Set<String>()
 
-    var activeItems: [ActiveIslandItem] {
+    private func rebuildActiveItems() {
         var out: [ActiveIslandItem] = []
+        out.reserveCapacity(min(projects.count, 8))
         for proj in projects {
             let isFocusedProject = (focusedProjectId != nil && proj.id == focusedProjectId)
             let rid = (isFocusedProject ? focusedRunId : nil) ?? proj.latestRunId
@@ -186,12 +204,11 @@ final class ForgeFlowStore: ObservableObject {
                 startedAt: proj.updatedAt, finishedAt: nil,
                 errorMessage: nil, estimatedCostUsd: nil, durationMs: nil
             )
-            let isFocused = isFocusedProject || (focusedRunId != nil && rid == focusedRunId)
             let isRelevant = run.status == "running"
                 || run.status == "queued"
                 || run.status == "waiting_gate"
+                || (run.status == "interrupted" && !dismissedInterruptedRuns.contains(rid))
                 || recentlyFinishedRuns.contains(rid)
-                || isFocused
             guard isRelevant else { continue }
             let pendingGate = run.status == "waiting_gate"
                 ? detail?.gates?.last(where: { $0.status == "pending" })
@@ -205,15 +222,18 @@ final class ForgeFlowStore: ObservableObject {
                 quality: detail?.qualityScorecard,
                 verification: detail?.verificationReport,
                 hasDesignPrototype: detail?.hasDesignPrototype ?? false,
-                livePreviewURL: detail?.livePreview?.url,
-                logs: logsByRunId[rid] ?? []
+                livePreviewURL: detail?.livePreview?.effectiveURL,
+                logs: isIslandExpandedVisible ? (logStorageByRunId[rid] ?? []) : []
             ))
         }
-        return out.sorted { lhs, rhs in
+        out.sort { lhs, rhs in
             let lScore = lhs.isWaitingGate ? 3 : lhs.isRunning ? 2 : (lhs.isInterrupted || lhs.isFailed) ? 1 : 0
             let rScore = rhs.isWaitingGate ? 3 : rhs.isRunning ? 2 : (rhs.isInterrupted || rhs.isFailed) ? 1 : 0
             if lScore != rScore { return lScore > rScore }
             return (lhs.project.updatedAt ?? "") > (rhs.project.updatedAt ?? "")
+        }
+        if activeItems != out {
+            activeItems = out
         }
     }
 
@@ -257,24 +277,71 @@ final class ForgeFlowStore: ObservableObject {
         activeSSEClient = nil
         logFlushTask?.cancel()
         logFlushTask = nil
+        feedbackClearTask?.cancel()
+        feedbackClearTask = nil
         refreshDebounceTasks.values.forEach { $0.cancel() }
         refreshDebounceTasks.removeAll()
         stopClockTimer()
     }
 
+    func setIslandExpandedVisible(_ visible: Bool) {
+        guard isIslandExpandedVisible != visible else { return }
+        isIslandExpandedVisible = visible
+        if visible {
+            logsByRunId = logStorageByRunId
+        }
+        rebuildActiveItems()
+    }
+
+    private func setActionFeedback(_ text: String?) {
+        feedbackClearTask?.cancel()
+        feedbackClearTask = nil
+        lastActionFeedback = text
+        guard let text, !text.isEmpty else { return }
+        feedbackClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.lastActionFeedback = nil
+        }
+    }
+
     func elapsedText(for item: ActiveIslandItem) -> String {
-        guard let raw = item.run.startedAt, let start = Self.parseISO(raw) else {
-            return "00:00"
-        }
-        let end: Date
-        if item.isRunning {
-            end = nowTick
-        } else if let finRaw = item.run.finishedAt, let fin = Self.parseISO(finRaw) {
-            end = fin
+        // Sum actual active stage execution duration (excluding hours spent paused at human review gates or interrupted)
+        var activeSeconds: Double = 0
+        let recordedMs = item.run.durationMs ?? 0
+        if recordedMs > 0 {
+            activeSeconds = recordedMs / 1000.0
         } else {
-            end = nowTick
+            for st in item.stages where st.status == "completed" {
+                if let sRaw = st.startedAt, let fRaw = st.finishedAt,
+                   let sDate = Self.parseISO(sRaw), let fDate = Self.parseISO(fRaw) {
+                    activeSeconds += max(0, fDate.timeIntervalSince(sDate))
+                }
+            }
         }
-        let total = max(0, Int(end.timeIntervalSince(start)))
+        if item.isRunning {
+            let runningStage = item.stages.first(where: { $0.stageId == item.run.currentStage && $0.status == "running" })
+                ?? item.stages.first(where: { $0.status == "running" })
+            if let sRaw = runningStage?.startedAt, var sDate = Self.parseISO(sRaw) {
+                // Guard against legacy pre-fix rows where resumed stage_runs kept an earlier attempt's started_at
+                if recordedMs > 0,
+                   let runStartRaw = item.run.startedAt,
+                   let runStart = Self.parseISO(runStartRaw) {
+                    let earliestCurrentAttemptStart = runStart.addingTimeInterval(recordedMs / 1000.0)
+                    if sDate < earliestCurrentAttemptStart {
+                        sDate = earliestCurrentAttemptStart
+                    }
+                }
+                activeSeconds += max(0, nowTick.timeIntervalSince(sDate))
+            } else if activeSeconds == 0, let raw = item.run.startedAt, let start = Self.parseISO(raw) {
+                activeSeconds = max(0, nowTick.timeIntervalSince(start))
+            }
+        } else if activeSeconds == 0, let raw = item.run.startedAt, let start = Self.parseISO(raw) {
+            if let finRaw = item.run.finishedAt, let fin = Self.parseISO(finRaw) {
+                activeSeconds = max(0, fin.timeIntervalSince(start))
+            }
+        }
+        let total = max(0, Int(activeSeconds.rounded()))
         let mins = total / 60
         let secs = total % 60
         if mins >= 60 {
@@ -287,16 +354,25 @@ final class ForgeFlowStore: ObservableObject {
         focusedProjectId = projectId
         let targetRunId = runId ?? projects.first(where: { $0.id == projectId })?.latestRunId
         focusedRunId = targetRunId
-        if let targetRunId {
-            selectedRunId = targetRunId
-            Task { [weak self] in
-                guard let self else { return }
-                if let pid = projectId, !self.projects.contains(where: { $0.id == pid }) {
-                    await self.refreshProjects()
-                }
-                await self.refreshRunDetail(runId: targetRunId)
+        rebuildActiveItems()
+        if let targetRunId, let matched = activeItems.first(where: { $0.id == targetRunId }) {
+            // Only switch island selection if the focused run is itself active and we don't demote a waiting gate
+            let currentIsGate = primaryItem?.isWaitingGate == true
+            if !currentIsGate || matched.isWaitingGate || matched.isRunning {
+                selectedRunId = targetRunId
             }
-        } else {
+        } else if selectedRunId == nil || !activeItems.contains(where: { $0.id == selectedRunId }) {
+            selectedRunId = activeItems.first?.id
+        }
+        updateClockTimerState()
+        updateDockBadge()
+    }
+
+    func clearPassiveMainWindowFocus() {
+        focusedProjectId = nil
+        focusedRunId = nil
+        rebuildActiveItems()
+        if let sel = selectedRunId, !activeItems.contains(where: { $0.id == sel }) {
             selectedRunId = activeItems.first?.id
         }
         updateClockTimerState()
@@ -310,13 +386,28 @@ final class ForgeFlowStore: ObservableObject {
            let matched = resp.projects.first(where: { $0.id == pid }),
            let rid = matched.latestRunId {
             focusedRunId = rid
-            selectedRunId = rid
         }
-        for proj in resp.projects {
-            if let rid = proj.latestRunId,
-               proj.status == "running" || proj.status == "queued" || proj.status == "waiting_gate" || proj.id == focusedProjectId {
-                await refreshRunDetail(runId: rid)
+        let activeRunIds: [String] = resp.projects.compactMap { proj in
+            guard let rid = proj.latestRunId else { return nil }
+            let needDetail = proj.status == "running"
+                || proj.status == "queued"
+                || proj.status == "waiting_gate"
+                || (proj.status == "interrupted" && !dismissedInterruptedRuns.contains(rid))
+                || recentlyFinishedRuns.contains(rid)
+            return needDetail ? rid : nil
+        }
+        if !activeRunIds.isEmpty {
+            await withTaskGroup(of: Void.self) { group in
+                for rid in activeRunIds {
+                    group.addTask { [weak self] in
+                        await self?.refreshRunDetail(runId: rid)
+                    }
+                }
             }
+        }
+        rebuildActiveItems()
+        if selectedRunId == nil || !activeItems.contains(where: { $0.id == selectedRunId }) {
+            selectedRunId = activeItems.first?.id
         }
         updateClockTimerState()
         updateDockBadge()
@@ -324,6 +415,9 @@ final class ForgeFlowStore: ObservableObject {
 
     func refreshRunDetail(runId: String) async {
         guard let detail: RunDetailDTO = await requestJSON(path: "/api/runs/\(runId)") else { return }
+        if detail.run.status == "running" || detail.run.status == "queued" {
+            dismissedInterruptedRuns.remove(runId)
+        }
         runDetailsById[runId] = detail
         if let idx = projects.firstIndex(where: { $0.id == detail.run.projectId }) {
             let old = projects[idx]
@@ -345,13 +439,14 @@ final class ForgeFlowStore: ObservableObject {
                 )
             }
         }
-        if (logsByRunId[runId]?.isEmpty ?? true) {
+        if (logStorageByRunId[runId]?.isEmpty ?? true) {
             Task { [weak self] in
                 await self?.fetchRunLogsIfEmpty(runId: runId)
             }
         }
+        rebuildActiveItems()
         if selectedRunId == nil || !activeItems.contains(where: { $0.id == selectedRunId }) {
-            selectedRunId = focusedRunId ?? activeItems.first?.id
+            selectedRunId = activeItems.first?.id
         }
         updateClockTimerState()
         updateDockBadge()
@@ -379,96 +474,119 @@ final class ForgeFlowStore: ObservableObject {
     }
 
     /// Condenses raw multi-line runner chunks into human-centric 1-line Dynamic Island updates and drops machine exploration spam.
-    private static func humanizeIslandLogLine(_ rawText: String) -> String? {
+    private static func humanizeIslandLogLines(_ rawText: String) -> [String] {
         let lines = rawText
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return nil }
+        guard !lines.isEmpty else { return [] }
 
-        // Handle 2-line `$ <cmd>\n✓ 命令校验通过` or `$ <cmd>\n⚠ 命令校验未通过：...`
-        if lines.first?.hasPrefix("$ ") == true {
-            let cmd = String(lines[0].dropFirst(2)).trimmingCharacters(in: .whitespaces)
-            if lines.count >= 2 {
-                let second = lines[1]
-                if second == "✓ 命令校验通过" {
-                    return "✓ 校验通过 (\(cmd))"
+        var out: [String] = []
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            if line.hasPrefix("$ ") {
+                let cmd = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                if idx + 1 < lines.count {
+                    let second = lines[idx + 1]
+                    if second == "✓ 命令校验通过" {
+                        out.append("✓ 校验通过 (\(cmd))")
+                        idx += 2
+                        continue
+                    }
+                    if second.hasPrefix("⚠ 命令校验未通过") {
+                        out.append(String(second.prefix(200)))
+                        idx += 2
+                        continue
+                    }
                 }
-                if second.hasPrefix("⚠ 命令校验未通过") {
-                    return second
-                }
+                idx += 1
+                continue
             }
-            return nil
+            if line.hasPrefix("↳") {
+                idx += 1
+                continue
+            }
+            if line.hasPrefix("▶ 任务目标：") {
+                let title = String(line.dropFirst("▶ 任务目标：".count)).trimmingCharacters(in: .whitespaces)
+                if !title.isEmpty { out.append("▶ \(title)") }
+                idx += 1
+                continue
+            }
+            if line.hasPrefix("📖 读取文件：")
+                || line.hasPrefix("📂 浏览目录：")
+                || line.hasPrefix("🔍 搜索代码：")
+                || line.hasPrefix("(node:")
+                || line.hasPrefix("# (node:")
+                || line.hasPrefix("(Use `node --trace-warnings")
+                || line.hasPrefix("Node.js v") {
+                idx += 1
+                continue
+            }
+            if line.hasPrefix("💭 思考：") || line.hasPrefix("💭 思考:") {
+                let body = line.replacingOccurrences(of: "💭 思考：", with: "").replacingOccurrences(of: "💭 思考:", with: "")
+                if containsCJK(body) {
+                    out.append(String(line.prefix(200)))
+                }
+                idx += 1
+                continue
+            }
+            out.append(String(line.prefix(200)))
+            idx += 1
         }
-
-        // Handle `▶ 任务目标：...\n  ↳ 模型引擎：...`
-        if let first = lines.first, first.hasPrefix("▶ 任务目标：") {
-            let title = String(first.dropFirst("▶ 任务目标：".count)).trimmingCharacters(in: .whitespaces)
-            return title.isEmpty ? nil : "▶ \(title)"
-        }
-
-        let primary = lines[0]
-        // Drop low-signal read/search/experimental-warning machine noise from the tiny Island view
-        if primary.hasPrefix("📖 读取文件：")
-            || primary.hasPrefix("📂 浏览目录：")
-            || primary.hasPrefix("🔍 搜索代码：")
-            || primary.hasPrefix("(node:")
-            || primary.hasPrefix("# (node:")
-            || primary.hasPrefix("(Use `node --trace-warnings")
-            || primary.hasPrefix("Node.js v") {
-            return nil
-        }
-        if primary.hasPrefix("💭 思考：") || primary.hasPrefix("💭 思考:") {
-            // Only show concise CJK thoughts in Dynamic Island; skip raw English internal CoT monologues
-            let body = primary.replacingOccurrences(of: "💭 思考：", with: "").replacingOccurrences(of: "💭 思考:", with: "")
-            guard containsCJK(body) else { return nil }
-        }
-        return String(primary.prefix(200))
+        return out
     }
 
     private func fetchRunLogsIfEmpty(runId: String) async {
-        guard logsByRunId[runId]?.isEmpty ?? true else { return }
+        guard logStorageByRunId[runId]?.isEmpty ?? true else { return }
         guard let resp: [String: AnyCodable] = await requestJSON(path: "/api/runs/\(runId)/logs"),
               let rawLogs = resp["logs"]?.value as? [[String: Any]], !rawLogs.isEmpty else { return }
         var items: [LiveLogItem] = []
         items.reserveCapacity(min(40, rawLogs.count))
         for entry in rawLogs.suffix(60) {
-            guard let rawText = entry["text"] as? String,
-                  let normalized = Self.humanizeIslandLogLine(rawText) else { continue }
+            guard let rawText = entry["text"] as? String else { continue }
+            let humanized = Self.humanizeIslandLogLines(rawText)
+            guard !humanized.isEmpty else { continue }
             let stage = IslandStageInfo.from(entry["stageId"] as? String).shortCode
             let stream = entry["stream"] as? String ?? "stdout"
-            let item = LiveLogItem(
-                id: (entry["id"] as? String) ?? UUID().uuidString,
-                timestamp: (entry["timestamp"] as? String) ?? "",
-                stageCode: stage,
-                text: normalized,
-                tone: classifyLogTone(text: normalized, stream: stream)
-            )
-            if let prev = items.last, prev.stageCode == stage {
-                if prev.text == normalized { continue }
-                if prev.text.hasPrefix("⏳") && normalized.hasPrefix("⏳") {
-                    items[items.count - 1] = item
-                    continue
+            let baseId = (entry["id"] as? String) ?? UUID().uuidString
+            let ts = (entry["timestamp"] as? String) ?? ""
+            for (lineIdx, normalized) in humanized.enumerated() {
+                let item = LiveLogItem(
+                    id: lineIdx == 0 ? baseId : "\(baseId)#\(lineIdx)",
+                    timestamp: ts,
+                    stageCode: stage,
+                    text: normalized,
+                    tone: classifyLogTone(text: normalized, stream: stream)
+                )
+                if let prev = items.last, prev.stageCode == stage {
+                    if prev.text == normalized { continue }
+                    if prev.text.hasPrefix("⏳") && (normalized.hasPrefix("⏳") || normalized.hasPrefix("📄") || normalized.hasPrefix("✎") || normalized.hasPrefix("✓")) {
+                        items[items.count - 1] = item
+                        continue
+                    }
                 }
-                if prev.text.hasPrefix("⏳") && (normalized.hasPrefix("📄") || normalized.hasPrefix("✎") || normalized.hasPrefix("✓")) {
-                    items[items.count - 1] = item
-                    continue
-                }
+                items.append(item)
             }
-            items.append(item)
         }
         if items.count > 40 { items.removeFirst(items.count - 40) }
-        if !items.isEmpty && (logsByRunId[runId]?.isEmpty ?? true) {
-            logsByRunId[runId] = items
+        if !items.isEmpty && (logStorageByRunId[runId]?.isEmpty ?? true) {
+            logStorageByRunId[runId] = items
+            if isIslandExpandedVisible {
+                logsByRunId[runId] = items
+                rebuildActiveItems()
+            }
         }
     }
 
     func dismissFinishedItem(runId: String) {
         recentlyFinishedRuns.remove(runId)
+        dismissedInterruptedRuns.insert(runId)
         if focusedRunId == runId {
             focusedRunId = nil
             focusedProjectId = nil
         }
+        rebuildActiveItems()
         if selectedRunId == runId { selectedRunId = activeItems.first?.id }
         updateClockTimerState()
     }
@@ -487,12 +605,16 @@ final class ForgeFlowStore: ObservableObject {
             method: "POST",
             body: body
         ) else {
-            lastActionFeedback = DesktopL10n.t("审批请求失败，请打开主窗口重试", "Approval failed — please retry in workspace")
+            setActionFeedback(DesktopL10n.t("审批请求失败，请打开主窗口重试", "Approval failed — please retry in workspace"))
             return false
         }
-        lastActionFeedback = action == "approve"
-            ? DesktopL10n.t("已批准放行，流水线继续推进", "Approved — pipeline continuing")
-            : DesktopL10n.t("已反馈修改意见", "Revision feedback sent")
+        if action == "approve" {
+            setActionFeedback(DesktopL10n.t("已批准放行，流水线继续推进", "Approved — pipeline continuing"))
+        } else if action == "reject" {
+            setActionFeedback(DesktopL10n.t("已终止当前流水线并保留快照", "Pipeline stopped — snapshot preserved"))
+        } else {
+            setActionFeedback(DesktopL10n.t("已提交修改方向，流水线继续推进", "Revision sent — pipeline resuming"))
+        }
         await refreshRunDetail(runId: runId)
         return true
     }
@@ -500,15 +622,16 @@ final class ForgeFlowStore: ObservableObject {
     func resumeRun(runId: String) async -> Bool {
         actionBusy = true
         defer { actionBusy = false }
+        dismissedInterruptedRuns.remove(runId)
         guard let _: [String: AnyCodable] = await requestJSON(
             path: "/api/runs/\(runId)/resume",
             method: "POST",
             body: [:]
         ) else {
-            lastActionFeedback = DesktopL10n.t("断点续跑失败，请打开主窗口重试", "Resume failed — please retry in workspace")
+            setActionFeedback(DesktopL10n.t("断点续跑失败，请打开主窗口重试", "Resume failed — please retry in workspace"))
             return false
         }
-        lastActionFeedback = DesktopL10n.t("已从断点恢复执行", "Resumed from checkpoint")
+        setActionFeedback(DesktopL10n.t("已从断点恢复执行", "Resumed from checkpoint"))
         await refreshRunDetail(runId: runId)
         return true
     }
@@ -521,49 +644,63 @@ final class ForgeFlowStore: ObservableObject {
             method: "POST",
             body: ["reason": "Cancelled from macOS Dynamic Island"]
         )
-        await refreshRunDetail(runId: runId)
         recentlyFinishedRuns.remove(runId)
+        await refreshRunDetail(runId: runId)
         updateClockTimerState()
     }
 
-    func openLivePreview(runId: String) async {
-        guard let baseURL else { return }
-        if let urlStr = runDetailsById[runId]?.livePreview?.url, !urlStr.isEmpty {
-            let full = urlStr.hasPrefix("http") ? URL(string: urlStr) : URL(string: urlStr, relativeTo: baseURL)
-            if let full { NSWorkspace.shared.open(full); return }
-        }
-        actionBusy = true
-        defer { actionBusy = false }
-        if let resp: [String: AnyCodable] = await requestJSON(path: "/api/runs/\(runId)/preview/start", method: "POST", body: [:]),
-           let preview = resp["preview"]?.value as? [String: Any],
-           let urlStr = preview["url"] as? String {
-            let full = urlStr.hasPrefix("http") ? URL(string: urlStr) : URL(string: urlStr, relativeTo: baseURL)
-            if let full { NSWorkspace.shared.open(full) }
-            await refreshRunDetail(runId: runId)
-        } else {
-            let fallback = baseURL.appendingPathComponent("preview/\(runId)/")
-            NSWorkspace.shared.open(fallback)
-        }
+    func openLivePreview(projectId: String, runId: String) {
+        onOpenMainWindow?(projectId, runId, "files", "preview")
     }
 
-    func quickCreateProject(requirement: String, profileId: String) async -> Bool {
+    func openDesignPrototype(projectId: String, runId: String) {
+        onOpenMainWindow?(projectId, runId, "files", "prototype")
+    }
+
+    private static func deriveQuickProjectName(from raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = ["帮我开发一个", "帮我做一个", "请帮我做", "开发一个", "构建一个", "设计一个", "实现一个", "做一个", "帮我", "我想", "请"]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for p in prefixes where cleaned.hasPrefix(p) && cleaned.count > p.count + 1 {
+                cleaned = String(cleaned.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+                stripped = true
+            }
+        }
+        if let cut = cleaned.firstIndex(where: { "，。！？、；：,.!?;:\n".contains($0) }) {
+            let head = String(cleaned[..<cut]).trimmingCharacters(in: .whitespaces)
+            if head.count >= 2 { cleaned = head }
+        }
+        let clipped = String(cleaned.prefix(18)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return clipped.isEmpty ? DesktopL10n.t("新建工程项目", "New Project") : clipped
+    }
+
+    func quickCreateProject(requirement: String, terminal: QuickTerminalKind) async -> Bool {
         let trimmed = requirement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         actionBusy = true
         defer { actionBusy = false }
-        let shortName = String(trimmed.prefix(18))
         let body: [String: Any] = [
-            "name": shortName,
-            "requirement": trimmed,
-            "requestedProfileId": profileId,
+            "name": Self.deriveQuickProjectName(from: trimmed),
+            "requirement": terminal.normalizedRequirement(from: trimmed),
+            "requestedProfileId": terminal.requestedProfileId,
             "autoStart": true,
         ]
-        guard let _: [String: AnyCodable] = await requestJSON(path: "/api/projects", method: "POST", body: body) else {
-            lastActionFeedback = DesktopL10n.t("创建失败，请检查模型配置", "Creation failed — check model settings")
+        guard let resp: [String: AnyCodable] = await requestJSON(path: "/api/projects", method: "POST", body: body) else {
+            setActionFeedback(DesktopL10n.t("创建失败，请检查模型配置", "Creation failed — check model settings"))
             return false
         }
+        let createdProjectId = (resp["project"]?.value as? [String: Any])?["id"] as? String
+        let createdRunId = (resp["run"]?.value as? [String: Any])?["id"] as? String
         await refreshProjects()
-        lastActionFeedback = DesktopL10n.t("已创建并启动流水线", "Project created & pipeline started")
+        if let createdRunId {
+            selectedRunId = createdRunId
+        }
+        if let createdProjectId, let createdRunId {
+            onOpenMainWindow?(createdProjectId, createdRunId, "logs", nil)
+        }
+        setActionFeedback(DesktopL10n.t("已创建并启动全自动流水线", "Project created & pipeline started"))
         return true
     }
 
@@ -596,8 +733,8 @@ final class ForgeFlowStore: ObservableObject {
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
                   let http = resp as? HTTPURLResponse,
                   http.statusCode == 200,
-                  let image = NSImage(data: data) else { continue }
-            // Keep bounded LRU cache of at most 6 thumbnails
+                  let image = await Self.decodeDownsampledThumbnail(data: data, maxPixelSize: 880) else { continue }
+            // Keep bounded LRU cache of at most 6 downsampled thumbnails
             thumbnailsByRunId[runId] = image
             thumbnailOrder.removeAll(where: { $0 == runId })
             thumbnailOrder.append(runId)
@@ -607,6 +744,25 @@ final class ForgeFlowStore: ObservableObject {
             }
             return
         }
+    }
+
+    nonisolated private static func decodeDownsampledThumbnail(data: Data, maxPixelSize: Int) async -> NSImage? {
+        await Task.detached(priority: .utility) {
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else {
+                return NSImage(data: data)
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                return NSImage(data: data)
+            }
+            return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+        }.value
     }
 
     // MARK: - SSE Event Stream (Single Connection + Exponential Backoff)
@@ -655,6 +811,9 @@ final class ForgeFlowStore: ObservableObject {
     }
 
     private func patchRunStatusInMemory(runId: String, projectId: String?, status: String, currentStage: String?) {
+        if status == "running" || status == "queued" {
+            dismissedInterruptedRuns.remove(runId)
+        }
         if let detail = runDetailsById[runId] {
             let old = detail.run
             let patchedRun = RunDTO(
@@ -667,8 +826,8 @@ final class ForgeFlowStore: ObservableObject {
             runDetailsById[runId] = RunDetailDTO(
                 run: patchedRun, stages: detail.stages, gates: detail.gates,
                 qualityScorecard: detail.qualityScorecard, verificationReport: detail.verificationReport,
-                gateDigest: detail.gateDigest, hasDesignPrototype: detail.hasDesignPrototype,
-                livePreview: detail.livePreview
+                gateDigest: detail.gateDigest,
+                hasDesignPrototype: detail.hasDesignPrototype, livePreview: detail.livePreview
             )
         }
         if let idx = projects.firstIndex(where: { $0.latestRunId == runId || (projectId != nil && $0.id == projectId && $0.latestRunId == runId) }) {
@@ -680,6 +839,7 @@ final class ForgeFlowStore: ObservableObject {
                 workspacePath: old.workspacePath, updatedAt: old.updatedAt
             )
         }
+        rebuildActiveItems()
         updateClockTimerState()
     }
 
@@ -712,45 +872,84 @@ final class ForgeFlowStore: ObservableObject {
             runDetailsById[runId] = RunDetailDTO(
                 run: patchedRun, stages: nextStages, gates: detail.gates,
                 qualityScorecard: detail.qualityScorecard, verificationReport: detail.verificationReport,
-                gateDigest: detail.gateDigest, hasDesignPrototype: detail.hasDesignPrototype,
-                livePreview: detail.livePreview
+                gateDigest: detail.gateDigest,
+                hasDesignPrototype: detail.hasDesignPrototype, livePreview: detail.livePreview
             )
         }
         if stageStatus == "running" {
             patchRunStatusInMemory(runId: runId, projectId: projectId, status: "running", currentStage: stageId)
+        } else {
+            rebuildActiveItems()
         }
     }
 
-    private func handleStreamPayload(_ json: String) {
+    func seedFixtureForTesting(projectsJSON: String, runDetailJSON: String) {
+        if let pData = projectsJSON.data(using: .utf8),
+           let resp = try? JSONDecoder().decode(ProjectsResponseDTO.self, from: pData) {
+            projects = resp.projects
+        }
+        if let dData = runDetailJSON.data(using: .utf8),
+           let detail = try? JSONDecoder().decode(RunDetailDTO.self, from: dData) {
+            runDetailsById[detail.run.id] = detail
+        }
+        rebuildActiveItems()
+        selectedRunId = activeItems.first?.id
+        updateClockTimerState()
+    }
+
+    func replayStreamPayloadForTesting(_ json: String, skipServerSync: Bool = true) {
+        if skipServerSync {
+            refreshDebounceTasks.values.forEach { $0.cancel() }
+            refreshDebounceTasks.removeAll()
+        }
+        handleStreamPayload(json, skipServerSync: skipServerSync)
+    }
+
+    private func handleStreamPayload(_ json: String, skipServerSync: Bool = false) {
         guard let data = json.data(using: .utf8),
               let env = try? JSONDecoder().decode(StreamEventEnvelope.self, from: data) else { return }
 
         switch env.type {
         case "log_chunk":
             if let entry = env.data?["entry"]?.value as? [String: Any],
-               let rawText = entry["text"] as? String,
-               let normalized = Self.humanizeIslandLogLine(rawText) {
+               let rawText = entry["text"] as? String {
                 let stage = IslandStageInfo.from(entry["stageId"] as? String).shortCode
+                let humanized = Self.humanizeIslandLogLines(rawText)
+                if !humanized.isEmpty && isIslandExpandedVisible {
+                    let nowUp = ProcessInfo.processInfo.systemUptime
+                    if nowUp - lastMascotPulseUptime >= 2.40 {
+                        lastMascotPulseUptime = nowUp
+                        mascotPulseToken &+= 1
+                    }
+                }
                 let stream = entry["stream"] as? String ?? "stdout"
-                let item = LiveLogItem(
-                    id: (entry["id"] as? String) ?? UUID().uuidString,
-                    timestamp: (entry["timestamp"] as? String) ?? "",
-                    stageCode: stage,
-                    text: normalized,
-                    tone: classifyLogTone(text: normalized, stream: stream)
-                )
-                enqueueLog(runId: env.runId, item: item)
+                let baseId = (entry["id"] as? String) ?? UUID().uuidString
+                let ts = (entry["timestamp"] as? String) ?? ""
+                for (lineIdx, normalized) in humanized.enumerated() {
+                    let item = LiveLogItem(
+                        id: lineIdx == 0 ? baseId : "\(baseId)#\(lineIdx)",
+                        timestamp: ts,
+                        stageCode: stage,
+                        text: normalized,
+                        tone: classifyLogTone(text: normalized, stream: stream)
+                    )
+                    enqueueLog(runId: env.runId, item: item)
+                }
             }
         case "gate_created":
             patchRunStatusInMemory(runId: env.runId, projectId: env.projectId, status: "waiting_gate", currentStage: nil)
+            guard !skipServerSync else { return }
             Task {
-                await refreshProjects()
-                await refreshRunDetail(runId: env.runId)
-                if let item = activeItems.first(where: { $0.id == env.runId }),
+                if !self.projects.contains(where: { $0.latestRunId == env.runId }) {
+                    await self.refreshProjects()
+                } else {
+                    await self.refreshRunDetail(runId: env.runId)
+                }
+                if let item = self.activeItems.first(where: { $0.id == env.runId }),
                    let gid = item.pendingGate?.id,
-                   knownAlertedGates.insert(gid).inserted {
-                    selectedRunId = env.runId
-                    onGateCreated?(item)
+                   self.knownAlertedGates.insert(gid).inserted {
+                    self.selectedRunId = env.runId
+                    self.onGateCreated?(item)
                 }
             }
         case "run_updated":
@@ -759,6 +958,7 @@ final class ForgeFlowStore: ObservableObject {
             if !st.isEmpty && st != "deleted" {
                 patchRunStatusInMemory(runId: env.runId, projectId: env.projectId, status: st, currentStage: nextStage)
             }
+            guard !skipServerSync else { return }
             if st == "completed" || st == "failed" {
                 recentlyFinishedRuns.insert(env.runId)
                 Task {
@@ -778,9 +978,13 @@ final class ForgeFlowStore: ObservableObject {
             if let stageDict = env.data?["stage"]?.value as? [String: Any] {
                 patchStageInMemory(runId: env.runId, projectId: env.projectId, stageDict: stageDict)
             }
-            scheduleRunRefresh(runId: env.runId)
+            if !skipServerSync {
+                scheduleRunRefresh(runId: env.runId)
+            }
         case "gate_resolved", "repair_recorded":
-            scheduleRunRefresh(runId: env.runId)
+            if !skipServerSync {
+                scheduleRunRefresh(runId: env.runId)
+            }
         default:
             break
         }
@@ -792,18 +996,19 @@ final class ForgeFlowStore: ObservableObject {
             return
         }
         if pendingLogs[runId]?.isEmpty ?? true,
-           let lastExisting = logsByRunId[runId]?.last,
+           let lastExisting = logStorageByRunId[runId]?.last,
            lastExisting.stageCode == item.stageCode && lastExisting.text == item.text {
             return
         }
         pendingLogs[runId, default: []].append(item)
         guard logFlushTask == nil else { return }
-        // 200ms coalescing keeps SwiftUI at 120fps even under heavy agent streaming
+        // 200ms coalescing; only publishes to SwiftUI when expanded so collapsed pill burns 0% view diff CPU
         logFlushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard let self else { return }
+            var changedVisible = false
             for (rid, batch) in self.pendingLogs {
-                var existing = self.logsByRunId[rid] ?? []
+                var existing = self.logStorageByRunId[rid] ?? []
                 for entry in batch {
                     if let prev = existing.last, prev.stageCode == entry.stageCode {
                         if prev.text == entry.text { continue }
@@ -815,10 +1020,17 @@ final class ForgeFlowStore: ObservableObject {
                     existing.append(entry)
                 }
                 if existing.count > 40 { existing.removeFirst(existing.count - 40) }
-                self.logsByRunId[rid] = existing
+                self.logStorageByRunId[rid] = existing
+                if self.isIslandExpandedVisible {
+                    self.logsByRunId[rid] = existing
+                    changedVisible = true
+                }
             }
             self.pendingLogs.removeAll()
             self.logFlushTask = nil
+            if changedVisible {
+                self.rebuildActiveItems()
+            }
         }
     }
 

@@ -343,7 +343,12 @@ export async function extractDesignVisualDnaWithVlm(workspacePath: string): Prom
 
 function buildProtoDomAuditScript(formFactor: TerminalFormFactor, designCreativity = 50): string {
   const baseBounds = getTerminalTypographySpec(formFactor).auditBounds;
-  const bounds = formFactor === 'web' && designCreativity >= 66 ? { ...baseBounds, h1MaxPx: 104 } : baseBounds;
+  const bounds =
+    formFactor === 'web' && designCreativity >= 66
+      ? { ...baseBounds, h1MaxPx: 104 }
+      : isMobileLikeTerminal(formFactor) && designCreativity >= 66
+        ? { ...baseBounds, h1MaxPx: Math.max(baseBounds.h1MaxPx, 32) }
+        : baseBounds;
   return `(async () => {
   const bounds = ${JSON.stringify(bounds)};
   const formFactor = ${JSON.stringify(formFactor)};

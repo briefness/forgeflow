@@ -112,21 +112,35 @@ export function extractExplicitUserConstraints(requirement: string, designNotes?
 
 export function readWorkspaceAestheticFingerprint(workspacePath: string): RichAestheticFingerprint | null {
   if (!workspacePath || !fs.existsSync(workspacePath)) return null;
-  let primaryHex: string | null = null, bgHex: string | null = null;
+  let primaryHex: string | null = null, bgHex: string | null = null, briefPolarity: 'dark' | 'light' | null = null;
   const tk = path.join(workspacePath, '.pipeline', 'design-tokens.css');
   if (fs.existsSync(tk)) {
     try {
       const css = fs.readFileSync(tk, 'utf8').slice(0, 8192);
-      primaryHex = css.match(/--ff-color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
-      bgHex = css.match(/--ff-color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
+      primaryHex = css.match(/(?:--ff-(?:color-)?(?:primary|brand)|--brand|\baccent-color)\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
+      bgHex = css.match(/(?:--ff-(?:color-)?(?:bg|canvas|porcelain)|--ff-surface-1|--bg)\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
     } catch { /* ignore */ }
   }
   const sp = path.join(workspacePath, '.pipeline', 'design-spec.json');
   if ((!primaryHex || !bgHex) && fs.existsSync(sp)) {
     try {
-      const spec = JSON.parse(fs.readFileSync(sp, 'utf8')) as { tokens?: { primaryColor?: string; bgColor?: string } };
+      const spec = JSON.parse(fs.readFileSync(sp, 'utf8')) as {
+        tokens?: { primaryColor?: string; backgroundColor?: string; bgColor?: string };
+      };
       primaryHex ??= spec.tokens?.primaryColor?.toLowerCase() ?? null;
-      bgHex ??= spec.tokens?.bgColor?.toLowerCase() ?? null;
+      bgHex ??= (spec.tokens?.backgroundColor ?? spec.tokens?.bgColor)?.toLowerCase() ?? null;
+    } catch { /* ignore */ }
+  }
+  const bpFile = path.join(workspacePath, '.pipeline', 'design-brief.json');
+  if ((!primaryHex || !bgHex) && fs.existsSync(bpFile)) {
+    try {
+      const b = JSON.parse(fs.readFileSync(bpFile, 'utf8')) as {
+        polarity?: 'dark' | 'light';
+        palette?: { primary?: string; bg?: string };
+      };
+      primaryHex ??= b.palette?.primary?.toLowerCase() ?? null;
+      bgHex ??= b.palette?.bg?.toLowerCase() ?? null;
+      if (b.polarity === 'dark' || b.polarity === 'light') briefPolarity = b.polarity;
     } catch { /* ignore */ }
   }
   let heroComposition: HeroCompositionId | null = null, surfaceArchetype: SurfaceArchetypeId | null = null;
@@ -142,8 +156,9 @@ export function readWorkspaceAestheticFingerprint(workspacePath: string): RichAe
     } catch { /* ignore */ }
   }
   const lum = relativeLuminance(bgHex), hs = hexToHueSaturation(primaryHex);
-  if (!primaryHex && !bgHex && !heroComposition && !motionLevel) return null;
-  return { workspaceName: path.basename(workspacePath), polarity: lum === null ? 'unknown' : lum < 0.35 ? 'dark' : 'light', primaryHex, primaryHueDeg: hs && hs.sat >= 0.12 ? hs.hue : null, bgHex, heroComposition, surfaceArchetype, motionLevel, shaderPreset };
+  if (!primaryHex && !bgHex && !heroComposition && !motionLevel && !briefPolarity) return null;
+  const resolvedPol: 'dark' | 'light' | 'unknown' = lum !== null ? (lum < 0.35 ? 'dark' : 'light') : (briefPolarity ?? 'unknown');
+  return { workspaceName: path.basename(workspacePath), polarity: resolvedPol, primaryHex, primaryHueDeg: hs && hs.sat >= 0.12 ? hs.hue : null, bgHex, heroComposition, surfaceArchetype, motionLevel, shaderPreset };
 }
 
 const THREE_D_RULES: [RegExp, WebglHarmonyPresetId[], Exclude<Spatial3dModality, 'none' | 'css-3d-depth'>, string][] = [
@@ -151,7 +166,7 @@ const THREE_D_RULES: [RegExp, WebglHarmonyPresetId[], Exclude<Spatial3dModality,
   [/私行|黑金|奢华|香氛|珠宝|时尚|高奢|财富|wealth|luxury|gold|champagne|atelier/i, ['silk', 'orbital-sculpture', 'polyhedron', 'prism', 'mesh'], 'ambient-backdrop', 'Luxury refinement -> Simplex liquid satin or orbital sculpture'],
   [/硬件|手表|耳机|穿戴|汽车|新能源|机器人|相机|声学|仪表|apple|braun|teenage|hardware|device|ev|robotics/i, ['rings', 'prism', 'orbital-sculpture', 'polyhedron', 'liquid'], 'focal-showcase', 'Precision hardware -> machined titanium rings or orbital sculpture'],
   [/安全|隐私|金库|托管|零知识|zk|vault|custody|security|cipher|crypto\s*wallet|钱包/i, ['prism', 'orbital-sculpture', 'polyhedron', 'rings', 'liquid'], 'card-accent', 'Security & custody -> beveled refractive crystal lens / orbital sculpture'],
-  [/虚拟币|交易所|流动性|合约|代币|defi|web3|crypto|blockchain|dex|swap/i, ['particles', 'kinetic-swarm', 'constellation-globe', 'polyhedron', 'liquid', 'prism'], 'focal-showcase', 'Digital asset flagship -> kinetic swarm / constellation globe / polyhedron'],
+  [/虚拟币|交易所|交易平台|比特币|以太坊|(?<![a-z0-9])(?:btc|eth|usdt)(?![a-z0-9])|现货|盘口|撮合|流动性|合约|代币|defi|web3|crypto|blockchain|dex|swap/i, ['particles', 'kinetic-swarm', 'constellation-globe', 'polyhedron', 'liquid', 'prism'], 'focal-showcase', 'Digital asset flagship -> kinetic swarm / constellation globe / polyhedron'],
   [/ai|智能体|开发者|云|引擎|编译器|基础设施|数据流|工作流|devtools|cloud|infra|telemetry/i, ['beams', 'terrain-lattice', 'particles', 'ribbon', 'polyhedron', 'cosmos'], 'ambient-backdrop', 'Developer & AI infra -> volumetric beams / terrain lattice / particle network'],
   [/支付|金融科技|结算|财资|企业服务|stripe|fintech|payment|treasury/i, ['mesh', 'constellation-globe', 'particles', 'globe', 'silk'], 'ambient-backdrop', 'Fintech atmosphere -> Stripe-grade 3D wave mesh or constellation globe'],
   [/航天|宇宙|科研|算力|空间计算|分布式|space|compute|quantum|research/i, ['cosmos', 'kinetic-swarm', 'particles', 'polyhedron', 'rings'], 'focal-showcase', 'Scientific / compute depth -> 3D bokeh constellation / kinetic swarm'],
@@ -202,13 +217,23 @@ export function synthesizeDynamicAestheticDirection(input: {
     ...(input.siblingWorkspacePaths ?? []).map(readWorkspaceAestheticFingerprint),
   ].filter((x): x is RichAestheticFingerprint => Boolean(x));
 
+  const consecutivePriorPolarity =
+    avoidFps.length >= 2 && avoidFps[0]!.polarity !== 'unknown' && avoidFps[0]!.polarity === avoidFps[1]!.polarity
+      ? avoidFps[0]!.polarity
+      : null;
   const preferredPolarity: 'dark' | 'light' = constraints.polarity
-    ?? input.ideationOverride?.polarity
-    ?? (constraints.isAestheticPivot && avoidFps[0] && avoidFps[0].polarity !== 'unknown' ? (avoidFps[0].polarity === 'dark' ? 'light' : 'dark')
-      : /虚拟币|数字资产|链上|交易所|代币|行情|合约|币圈|夜间|暗房|电台|游戏|电竞|加密|web3|crypto|defi|nft|blockchain|oled|音乐节|影音/i.test(lower) ? 'dark'
-        : /医疗|医院|诊所|宠物|教育|母婴|咖啡|茶|烘焙|书店|建筑|家居|旅行|酒店|新闻|博客|文档|苹果|apple/i.test(lower) ? 'light'
-          : avoidFps.length >= 2 && avoidFps[0]!.polarity !== 'unknown' && avoidFps[0]!.polarity === avoidFps[1]!.polarity ? (avoidFps[0]!.polarity === 'dark' ? 'light' : 'dark')
-            : seed % 2 === 0 ? 'light' : 'dark');
+    ?? (constraints.isAestheticPivot && avoidFps[0] && avoidFps[0].polarity !== 'unknown'
+      ? (avoidFps[0].polarity === 'dark' ? 'light' : 'dark')
+      : input.ideationOverride?.polarity
+        ?? (consecutivePriorPolarity
+          ? (consecutivePriorPolarity === 'dark' ? 'light' : 'dark')
+          : /虚拟币|数字资产|链上|交易所|交易平台|比特币|以太坊|(?<![a-z0-9])(?:btc|eth|usdt)(?![a-z0-9])|现货|盘口|撮合|代币|行情|合约|币圈|夜间|深夜|暗房|电台|游戏|电竞|加密|web3|crypto|defi|nft|blockchain|oled|音乐节|影音/i.test(lower)
+            ? (avoidFps[0]?.polarity === 'dark' && (input.designCreativity ?? 50) >= 66 ? 'light' : 'dark')
+            : /医疗|医院|诊所|宠物|教育|母婴|咖啡|茶|烘焙|书店|建筑|家居|旅行|酒店|新闻|博客|文档|苹果|apple/i.test(lower)
+              ? (avoidFps[0]?.polarity === 'light' && (input.designCreativity ?? 50) >= 66 ? 'dark' : 'light')
+              : avoidFps[0] && avoidFps[0].polarity !== 'unknown'
+                ? (avoidFps[0].polarity === 'dark' ? 'light' : 'dark')
+                : seed % 2 === 0 ? 'light' : 'dark'));
 
   const usedShaders = new Set(avoidFps.map((f) => f.shaderPreset).filter((s): s is string => Boolean(s)));
   const creativity = Number.isFinite(Number(input.designCreativity)) ? Math.max(0, Math.min(100, Math.round(Number(input.designCreativity)))) : 50;
@@ -269,7 +294,7 @@ export function synthesizeDynamicAestheticDirection(input: {
     motionLevel = 'tactile-spring';
     spatial3dModality = 'none';
     motionJustificationRule = 'Mobile native feel — `scale(0.96)` spring press, `[data-ff-tabs]` pill glide, `[data-ff-spring-sheet]` bottom-sheet drawers, Haptics in native S4 source. ZERO heavy WebGL, ZERO web scroll parallax.';
-  } else if (constraints.explicit3dRequested || explicitDesktopCad3d || explicitMobile3dViewer || (formFactor === 'web' && (/虚拟币|web3|crypto|defi|nft|blockchain/i.test(lower) || (creativityTier === 'avant-garde' && input.motionBudgetTier !== 'precision-minimal')))) {
+  } else if (constraints.explicit3dRequested || explicitDesktopCad3d || explicitMobile3dViewer || (formFactor === 'web' && (/虚拟币|交易平台|比特币|(?<![a-z0-9])(?:btc|eth|usdt)(?![a-z0-9])|web3|crypto|defi|nft|blockchain/i.test(lower) || (creativityTier === 'avant-garde' && input.motionBudgetTier !== 'precision-minimal')))) {
     const p3d = selectHarmonious3dPreset({ domainContext: combined, designNotes: input.designNotes, polarity: preferredPolarity, typographyVoice, usedShaders, seed });
     motionLevel = 'spatial-3d'; spatial3dModality = p3d.modality;
     spatial3dRationale = `${p3d.rationale} -> ${p3d.placementGuide}`;
@@ -292,11 +317,20 @@ export function synthesizeDynamicAestheticDirection(input: {
 
   const avoidHueRangesLabel = usedHues.length && !constraints.explicitHex ? usedHues.map((h) => `${h}°`).join(', ') : null;
   const domainFocalVisualPrompt = 'Build ONE domain-authentic centerpiece (live `.ff-window` in `[data-ff-3d-stage]`, `[data-ff-svg-draw]`, ONE `[data-ff-3d-card]`, or subtle WebGL ONLY when earned). 3D = 锦上添花, NEVER a rigid boxed widget.';
+  const nonWebCreativityDirective =
+    creativityBand === 'unbounded'
+      ? 'UNBOUNDED Avant-Garde Native Stage (85-100): maximum visual distinctiveness within native ergonomics — realize the customSpatialConcept metaphor via dramatic dark/light theatrical contrast, bold 360° OKLCH color architecture, expressive tabular hero numerals (up to 30-32px), asymmetric Bento focal rhythm, and a bespoke interactive 2D Canvas / radial kinetic SVG instrument stage (keep >=44px touch targets & zero heavy WebGL/scroll parallax).'
+      : creativityTier === 'avant-garde'
+        ? 'Avant-Garde Native Craft (66-84): bold editorial contrast & signature OKLCH color blocking, asymmetric Bento card rhythm (span-2 focal + 1+1), prominent hero readouts (up to 28-30px), and a bespoke interactive 2D Canvas / multi-layer SVG domain centerpiece (zero heavy WebGL/web parallax).'
+        : creativityTier === 'precision'
+          ? 'Precision Instrument Discipline (0-30): high-density monochrome/duotone clarity (C<=0.012), razor-sharp 1px hairline cards & compact tabular readouts, instant <=150ms feedback, zero decorative illustration or 3D.'
+          : 'Balanced Native Flagship (31-65): original 90-8-2 OKLCH palette harmony, crisp 4-tier tactile surfaces, and 1 domain-authentic interactive 2D/SVG centerpiece — keep platform-native skeleton & zero web parallax/heavy WebGL.';
+
   const promptBlock = [
     'DYNAMIC 6D ART DIRECTION (Taste & Harmony FIRST):',
     constraints.isAestheticPivot ? '   - **AESTHETIC PIVOT**: Flip polarity cleanly, shift primary hue >=45°, switch hero & motion.' : '',
     `   - **Unified Polarity & 4-Tier Surface Ramp**: Polarity=\`${preferredPolarity}\`${constraints.polarity ? ' (locked)' : ''}${constraints.explicitHex ? ` + \`${constraints.explicitHex}\`` : ''}. Canonical \`--ff-color-*\` + 4-tier same-polarity surfaces (\`--ff-surface-1/2/elevated\`, \`--ff-rim-light\`; contrast>=4.5, muted>=3.0); NO unrequested dark/light slab splits.${avoidHueRangesLabel ? ` Avoid [${avoidHueRangesLabel}] (>=${minHueSpread}°).` : ''}`,
-    `   - **Creativity (\`${creativity}/100 · ${creativityTier}/${creativityBand}\`)**: ${formFactor !== 'web' ? 'Channel creativity into original OKLCH palette harmony, crisp native tactile craft, and domain-specific interactive 2D/SVG centerpiece — keep platform-native skeleton & zero web parallax/heavy WebGL.' : creativityBand === 'unbounded' ? 'UNBOUNDED (free spatial layout + `data-ff-scene` true-3D/`polyhedron`/`orbital-sculpture`/`kinetic-swarm`; LOCK polarity & contrast).' : creativityTier === 'avant-garde' ? 'Bold in-domain metaphor; asymmetric rhythm, `polyhedron`/`particles`/`[data-ff-scroll-explode]`.' : creativityTier === 'precision' ? 'Monochrome, tabular clarity, fast feedback.' : '90-8-2 restraint, 1 centerpiece, living UI.'}`,
+    `   - **Creativity (\`${creativity}/100 · ${creativityTier}/${creativityBand}\`)**: ${formFactor !== 'web' ? nonWebCreativityDirective : creativityBand === 'unbounded' ? 'UNBOUNDED (free spatial layout + `data-ff-scene` true-3D/`polyhedron`/`orbital-sculpture`/`kinetic-swarm`; LOCK polarity & contrast).' : creativityTier === 'avant-garde' ? 'Bold in-domain metaphor; asymmetric rhythm, `polyhedron`/`particles`/`[data-ff-scroll-explode]`.' : creativityTier === 'precision' ? 'Monochrome, tabular clarity, fast feedback.' : '90-8-2 restraint, 1 centerpiece, living UI.'}`,
     `   - **Skeleton & Surface**: ${HERO_DESC[heroComposition]} | ${SURFACE_DESC[surfaceArchetype]}`,
     `   - **Typography (${formFactor})**: ${formatTerminalTypographyDirective(formFactor, TYPE_DESC[typographyVoice])}`,
     `   - **Centerpiece & 3D Modality (\`${spatial3dModality}\`)**: ${domainFocalVisualPrompt}`,

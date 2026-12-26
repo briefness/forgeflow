@@ -323,7 +323,11 @@ export function resolveWorkspaceAuthBoundary(ws: string): WorkspaceAuthBoundary 
 
 export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): string[] {
   const errors: string[] = [];
-  const hasMobileApp = fs.existsSync(path.join(ws, 'app/app.json')) || lockedFiles.some((f) => f.startsWith('.maestro/'));
+  const hasMobileApp =
+    fs.existsSync(path.join(ws, 'app/app.json')) ||
+    fs.existsSync(path.join(ws, 'app/App.tsx')) ||
+    fs.existsSync(path.join(ws, 'project.config.json')) ||
+    lockedFiles.some((f) => f.startsWith('.maestro/') || f === 'tests/mobile-contract-e2e.mjs');
   const candidateSet = new Set<string>(lockedFiles);
   if (hasMobileApp) {
     for (const mf of listMaestroFlowFiles(ws)) candidateSet.add(mf);
@@ -431,18 +435,38 @@ export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): 
       continue;
     }
 
+    if (/\.(?:m?js|cjs|tsx?)$/i.test(rel) && /^tests\//i.test(rel)) {
+      const noComments = raw
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const hasDynamicFileGuard = /\b(?:existsSync|readdirSync)\s*\(/.test(noComments);
+      if (!hasDynamicFileGuard) {
+        const missingInternalTargets = new Set<string>();
+        for (const m of noComments.matchAll(/\breadFile(?:Sync)?\s*\([^\n;]*?['"`](?:\.\.\/|\.\/)?((?:backend\/src|src)\/[A-Za-z0-9_./-]+\.(?:m?js|cjs|ts|tsx))['"`]/g)) {
+          const targetRel = m[1]!;
+          const rootSrcDir = targetRel.startsWith('backend/src/') ? 'backend/src' : 'src';
+          if (fs.existsSync(path.join(ws, rootSrcDir)) && !fs.existsSync(path.join(ws, targetRel))) {
+            missingInternalTargets.add(targetRel);
+          }
+        }
+        if (missingInternalTargets.size > 0) {
+          const sample = [...missingInternalTargets].slice(0, 3).join(', ');
+          errors.push(
+            `[BRITTLE_UNWRITTEN_MODULE_PATH] ${rel}: 锁定测试硬编码读取了当前尚不存在的内部源码子模块路径 (${sample})；S4 模块化实现可能采用不同子文件名，请改为递归扫描目录 (readdirSync)、带 existsSync 兜底，或直接通过 HTTP/数据库契约测试运行时行为（对源码做禁止词如 SELECT * 正则校验前请先剥离注释，避免误伤文档注释）`
+          );
+        }
+      }
+    }
+
     if (hasMobileApp && /\.(?:m?js|cjs|tsx?)$/i.test(rel) && /^tests\//i.test(rel)) {
-      const backendApiSrc = `${readOpt('backend/src/api.mjs', 24_000)}\n${readOpt('src/server.mjs', 24_000)}`;
       if (
         rel === 'tests/mobile-contract-e2e.mjs' &&
         isBespokeNonRecordsSpec &&
         /\/api\/records\b/.test(raw) &&
-        /Mobile Sync Entry/.test(raw) &&
-        Boolean(backendApiSrc.trim()) &&
-        !/\/api\/records\b/.test(backendApiSrc)
+        /Mobile Sync Entry/.test(raw)
       ) {
         errors.push(
-          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 后端源码已移除默认 /api/records 脚手架路由并切换至专属业务接口，请同步更新 E2E 契约冒烟脚本校验真实业务接口`
+          `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 规格文档 (.pipeline/02-spec.md) 已定义专属业务 API（非默认 /api/records 演示路由），但 tests/mobile-contract-e2e.mjs 仍残留 S0 默认 /api/records (Mobile Sync Entry) 断言，加锁后必然与真实后端冲突；请同步更新 tests/mobile-contract-e2e.mjs 校验真实业务接口`
         );
       }
       const noComments = raw
@@ -454,9 +478,10 @@ export function inspectPreLockTestContracts(ws: string, lockedFiles: string[]): 
         /['"`](?:\.\.\/|\.\/)?app\/App\.tsx['"`]/.test(noComments);
       if (readsAppEntryOnly) {
         const uiWidgetMatches = noComments.match(/(?:assert\.match|\.toMatch)\s*\([^,\n]*,\s*\/[^/\n]*(?:testID=|FlatList|retry-btn|error-banner|disabled=\{submitting\}|minHeight:)/g) ?? [];
-        if (uiWidgetMatches.length >= 3) {
+        const hasLoopIncludesOnApp = /for\s*\(\s*const\s+\w+\s+of\s+\[[^\]]{40,}\]\s*\)[\s\S]{0,160}?\.includes\s*\(/.test(noComments);
+        if (uiWidgetMatches.length >= 3 || hasLoopIncludesOnApp) {
           errors.push(
-            `[MONOLITH_FORCING_UI_TEST] ${rel}: 验收测试仅读取单文件 app/App.tsx 并对其源码执行了 ${uiWidgetMatches.length} 处组件级正则断言（如 testID / FlatList / retry-btn）；当 S4/S5 按 <=550 行规范将屏幕拆分至 app/src/** 子模块后该测试会误报回滚，请改为递归拼接读取 app/ 目录下全部 .ts/.tsx 源码或测试运行时行为`
+            `[MONOLITH_FORCING_UI_TEST] ${rel}: 验收测试仅读取单文件 app/App.tsx 并对其源码执行组件级 testID / 色板断言；当 S4/S5 按 <=550 行规范将屏幕与组件拆分至 app/src/** 子模块后该测试会误报失败，请改为递归拼接读取 app/ 目录下全部 .ts/.tsx 源码或测试运行时行为`
           );
         }
       }

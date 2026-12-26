@@ -11,6 +11,7 @@ final class MenuBarController: NSObject {
     private let dataDir: URL
     private let onOpenWindow: () -> Void
     private let onQuit: () -> Void
+    private var lastButtonState: (badge: Int, running: Bool, locale: AppLocale)?
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -35,8 +36,8 @@ final class MenuBarController: NSObject {
         updateButton()
         rebuildMenu()
 
-        store.$projects
-            .combineLatest(store.$runDetailsById)
+        store.$activeItems
+            .combineLatest(store.$isConnected)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
                 self?.updateButton()
@@ -66,6 +67,12 @@ final class MenuBarController: NSObject {
         guard let btn = statusItem.button else { return }
         let badgeCount = store.pendingGateCount
         let isRunning = store.runningCount > 0
+        let curLocale = DesktopL10n.shared.locale
+        if let prev = lastButtonState,
+           prev.badge == badgeCount && prev.running == isRunning && prev.locale == curLocale {
+            return
+        }
+        lastButtonState = (badgeCount, isRunning, curLocale)
         let img = Self.renderBrandTemplateIcon(badgeCount: badgeCount, showRunningDot: !isRunning ? false : (badgeCount == 0))
         img.isTemplate = true
         btn.image = img

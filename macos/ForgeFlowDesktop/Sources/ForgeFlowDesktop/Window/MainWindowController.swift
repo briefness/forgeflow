@@ -9,9 +9,10 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
     private let webView: WKWebView
     private var hasLoadedAuth = false
     private var trustedOrigin: (host: String, port: Int)?
-    private var pendingNavigate: (projectId: String?, runId: String?, tab: String?)?
+    private var pendingNavigate: (projectId: String?, runId: String?, tab: String?, action: String?)?
     var onShowIsland: (() -> Void)?
     var onSelectContext: ((String?, String?) -> Void)?
+    var onWindowHidden: (() -> Void)?
 
     init(dataDir: URL) {
         self.dataDir = dataDir
@@ -76,12 +77,12 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         loadEngine(baseURL: baseURL, token: token)
     }
 
-    func showAndFocus(projectId: String? = nil, runId: String? = nil, tab: String? = nil) {
+    func showAndFocus(projectId: String? = nil, runId: String? = nil, tab: String? = nil, action: String? = nil) {
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if projectId != nil || runId != nil || tab != nil {
-            pendingNavigate = (projectId, runId, tab)
+        if projectId != nil || runId != nil || tab != nil || action != nil {
+            pendingNavigate = (projectId, runId, tab, action)
             flushPendingNavigation()
         }
     }
@@ -89,6 +90,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
     func toggleVisibility() {
         if window.isVisible && window.isKeyWindow {
             window.orderOut(nil)
+            onWindowHidden?()
         } else {
             showAndFocus()
         }
@@ -100,6 +102,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
         if let pid = nav.projectId { dict["projectId"] = pid }
         if let rid = nav.runId { dict["runId"] = rid }
         if let t = nav.tab { dict["tab"] = t }
+        if let a = nav.action { dict["action"] = a }
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let json = String(data: data, encoding: .utf8) else { return }
         let js = "if (typeof window.__ffDesktopNavigate === 'function') { window.__ffDesktopNavigate(\(json)); }"
@@ -111,6 +114,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKScriptMessageHan
     // Hide to Menu Bar instead of quitting so Dynamic Island & background runs stay alive
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
+        onWindowHidden?()
         return false
     }
 

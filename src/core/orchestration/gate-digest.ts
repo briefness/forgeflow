@@ -120,10 +120,10 @@ export function buildSmartEscalationOptions(
     return [
       {
         id: 'budget-approve',
-        label: '确认放行，继续完成剩余阶段',
-        labelEn: 'Approve & finish remaining stages',
-        description: '放行本次成本预算卡点，继续完成当前迭代直至交付',
-        descriptionEn: 'Raise the gate block and proceed through the remaining pipeline stages.',
+        label: '确认放行，自动扩容余量并完成剩余阶段',
+        labelEn: 'Approve, auto-expand headroom & finish run',
+        description: '自动为本轮追加预算余量（+$5 或 +50%），继续完成当前迭代直至交付',
+        descriptionEn: 'Automatically grants +$5 (or +50%) budget headroom for this run and finishes remaining stages.',
         action: 'approve',
         note: '管理员已确认放行成本预算卡点，继续完成剩余阶段',
         recommended: true,

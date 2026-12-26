@@ -2009,7 +2009,7 @@ try {
         const repoPath = path.join(ctx.workspacePath, 'src/repository.mjs');
         const leakedFile = path.join(ctx.workspacePath, 'src/untracked-bad-helper.mjs');
         if (
-          ctx.stageId === 'S4_BUILD_HEAL' &&
+          ctx.stageId === 'S5_STAGE_VERIFY' &&
           ctx.role === 'repair-engineer' &&
           ctx.repairContext?.gateLayer === 'L3_E2E'
         ) {

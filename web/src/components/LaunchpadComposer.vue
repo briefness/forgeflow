@@ -68,6 +68,7 @@ const designCreativity = ref(50);
 const creativityPopoverOpen = ref(false);
 const pickedName = ref('');
 const images = ref<DesignUploadImageInput[]>([]);
+const referenceKind = ref<'style-moodboard' | 'exact-mockup'>('style-moodboard');
 const uploadError = ref<string | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragOver = ref(false);
@@ -137,7 +138,7 @@ function submitPrompt() {
   };
   if (images.value.length > 0) {
     payload.designMode = 'imported';
-    payload.designImport = { referenceKind: 'style-moodboard', images: [...images.value] };
+    payload.designImport = { referenceKind: referenceKind.value, images: [...images.value] };
   }
   emit('submit', payload);
 }
@@ -160,10 +161,16 @@ function submitPrompt() {
         <div class="p-4 pb-2">
           <label for="launchpad-prompt" class="visually-hidden">{{ t('输入产品需求', 'Product requirement') }}</label>
           <textarea id="launchpad-prompt" v-model="prompt" rows="3" :disabled="!canWrite || submitting" :placeholder="t('例如：做一个极简手冲精品咖啡微信小程序，支持按产区筛选豆单、购物车与门店自提…（支持直接拖入或 ⌘V 粘贴参考截图）', 'e.g. Build a minimal coffee ordering app with roast filtering, cart, and pickup… (drop or ⌘V paste screenshots)')" class="w-full bg-transparent text-sm leading-relaxed resize-none outline-none placeholder:text-[var(--text-muted)]/75" @input="pickedName = ''" @paste="handlePaste" @keydown.meta.enter.prevent="submitPrompt" @keydown.ctrl.enter.prevent="submitPrompt"></textarea>
-          <div v-if="images.length" class="flex flex-wrap gap-2 pt-2">
-            <div v-for="(img, idx) in images" :key="`${img.name}-${idx}`" class="relative w-14 h-11 rounded-lg overflow-hidden ff-img-outline">
-              <img :src="img.dataUrl" :alt="img.name" class="w-full h-full object-cover" />
-              <button type="button" :aria-label="t('移除参考图', 'Remove image')" class="ff-hit-40 ff-press absolute top-0.5 right-0.5 h-4 w-4 rounded-full bg-black/75 text-white text-[9px] grid place-items-center" @click="images.splice(idx, 1)">✕</button>
+          <div v-if="images.length" class="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <div class="flex flex-wrap gap-2">
+              <div v-for="(img, idx) in images" :key="`${img.name}-${idx}`" class="relative w-14 h-11 rounded-lg overflow-hidden ff-img-outline">
+                <img :src="img.dataUrl" :alt="img.name" class="w-full h-full object-cover" />
+                <button type="button" :aria-label="t('移除参考图', 'Remove image')" class="ff-press absolute top-0.5 right-0.5 h-4 w-4 rounded-full bg-black/75 hover:bg-rose-600 text-white text-[9px] grid place-items-center" @click="images.splice(idx, 1)">✕</button>
+              </div>
+            </div>
+            <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.045] dark:bg-white/[0.06] text-[10.5px]">
+              <button type="button" class="h-6 px-2 rounded-md font-medium ff-press" :class="referenceKind === 'style-moodboard' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="referenceKind = 'style-moodboard'">{{ t('参考风格氛围', 'Moodboard') }}</button>
+              <button type="button" class="h-6 px-2 rounded-md font-medium ff-press" :class="referenceKind === 'exact-mockup' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="referenceKind = 'exact-mockup'">{{ t('1:1 还原设计稿', 'Exact Mockup') }}</button>
             </div>
           </div>
           <p v-if="uploadError" class="text-[11px] text-rose-500 mt-1">{{ uploadError }}</p>

@@ -410,12 +410,33 @@ export function inspectSelfContradictoryTestDeadlocks(ws: string, testFiles: str
     anonGetAssertions.set(route, entry);
   };
 
+  const specAbsForStale = path.join(ws, '.pipeline/02-spec.md');
+  const specRawForStale = fs.existsSync(specAbsForStale) ? fs.readFileSync(specAbsForStale, 'utf8') : '';
+  const isBespokeNonRecordsDomain =
+    Boolean(specRawForStale) &&
+    /\/api\/v\d+\/(?!records\b)[a-z]/i.test(specRawForStale) &&
+    !/\/api\/records\b/i.test(specRawForStale);
+  const backendApiAbs = path.join(ws, 'backend/src/api.mjs');
+  const backendApiRaw = fs.existsSync(backendApiAbs) ? fs.readFileSync(backendApiAbs, 'utf8') : '';
+
   for (const rel of testFiles) {
     if (!/\.(?:m?js|cjs)$/i.test(rel)) continue;
     const abs = path.join(ws, rel);
     if (!fs.existsSync(abs)) continue;
     let raw: string;
     try { raw = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    if (
+      rel === 'tests/mobile-contract-e2e.mjs' &&
+      isBespokeNonRecordsDomain &&
+      /\/api\/records\b/.test(raw) &&
+      /Mobile Sync Entry/.test(raw) &&
+      Boolean(backendApiRaw.trim()) &&
+      !/\/api\/records\b/.test(backendApiRaw)
+    ) {
+      errors.push(
+        `[STALE_SCAFFOLD_TEST_LOCK] ${rel}: 锁定 E2E 冒烟脚本仍残留 S0 默认 /api/records (Mobile Sync Entry) 脚手架断言，但已冻结规格 (.pipeline/02-spec.md) 与后端实现均已切换为专属业务路由（无 /api/records）；请按 02-spec.md 真实接口更新 tests/mobile-contract-e2e.mjs`
+      );
+    }
     const cleaned = stripJsCommentsPreserveLines(raw);
 
     // Track unauthenticated GET status assertions across all locked JS test files to catch cross-file/intra-file 200 vs 401 deadlocks.

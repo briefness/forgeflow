@@ -5,10 +5,10 @@ import { DESIGN_INSPIRATION_BENCHMARKS, selectEditorialPalette, type EditorialCo
 import { deriveMotionBudgetGuide } from './design-system.js';
 import { getTerminalProfileSpec, inferTerminalFormFactor, isMobileLikeTerminal, type TerminalFormFactor } from './profiles/terminal-standards.js';
 import { getTerminalTypographySpec } from './profiles/terminal-typography.js';
-import { deriveCreativityPaletteDirective, clampCreativity } from './design/color-harmony.js';
+import { deriveCreativityPaletteDirective, clampCreativity, hexToOklch, oklchToHex } from './design/color-harmony.js';
 import { formatIdeationContractForPrompt, type IdeationCandidate } from './design/ideation-sampler.js';
 import { selectDisplayFontForVoice } from './profiles/kits/display-fonts.js';
-import { relativeLuminance, selectHarmonious3dPreset, synthesizeDynamicAestheticDirection, type SynthesizedAestheticDirection } from './design/aesthetic-director.js';
+import { computeContrastRatio, hexToHueSaturation, hueDistanceDeg, relativeLuminance, selectHarmonious3dPreset, synthesizeDynamicAestheticDirection, type SynthesizedAestheticDirection } from './design/aesthetic-director.js';
 import { resolveEditorialRecipe, type EditorialRecipe } from './design/editorial-recipes.js';
 import {
   resolveAestheticTraitSelection,
@@ -79,9 +79,35 @@ export function collectRecentDesignFingerprints(currentWorkspacePath: string, ma
   const out: DesignFingerprint[] = [];
   for (const item of cands) {
     let primaryHex: string | null = null, bgHex: string | null = null, accentHex: string | null = null;
-    const sp = path.join(item.dir, '.pipeline/design-spec.json'), tk = path.join(item.dir, '.pipeline/design-tokens.css'), pr = path.join(item.dir, '.pipeline/design-prototype.html');
-    if (fs.existsSync(sp)) try { const s = JSON.parse(fs.readFileSync(sp, 'utf8')) as { tokens?: { primaryColor?: string; bgColor?: string; accentColor?: string } }; primaryHex = s.tokens?.primaryColor?.toLowerCase() ?? null; bgHex = s.tokens?.bgColor?.toLowerCase() ?? null; accentHex = s.tokens?.accentColor?.toLowerCase() ?? null; } catch { /* ignore */ }
-    if ((!primaryHex || !bgHex) && fs.existsSync(tk)) try { const css = fs.readFileSync(tk, 'utf8').slice(0, 8192); primaryHex ??= css.match(/--ff-color-primary\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; bgHex ??= css.match(/--ff-color-bg\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; accentHex ??= css.match(/--ff-color-accent\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null; } catch { /* ignore */ }
+    let briefPolarity: 'dark' | 'light' | null = null;
+    const sp = path.join(item.dir, '.pipeline/design-spec.json'),
+      tk = path.join(item.dir, '.pipeline/design-tokens.css'),
+      bpJson = path.join(item.dir, '.pipeline/design-brief.json'),
+      pr = path.join(item.dir, '.pipeline/design-prototype.html');
+    if (fs.existsSync(tk)) try {
+      const css = fs.readFileSync(tk, 'utf8').slice(0, 8192);
+      primaryHex ??= css.match(/(?:--ff-(?:color-)?(?:primary|brand)|--brand|\baccent-color)\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
+      bgHex ??= css.match(/(?:--ff-(?:color-)?(?:bg|canvas|porcelain)|--ff-surface-1|--bg)\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
+      accentHex ??= css.match(/--ff-(?:color-)?accent\s*:\s*(#[0-9a-f]{3,6})/i)?.[1]?.toLowerCase() ?? null;
+    } catch { /* ignore */ }
+    if ((!primaryHex || !bgHex || !accentHex) && fs.existsSync(sp)) try {
+      const s = JSON.parse(fs.readFileSync(sp, 'utf8')) as {
+        tokens?: { primaryColor?: string; backgroundColor?: string; bgColor?: string; accentColor?: string };
+      };
+      primaryHex ??= s.tokens?.primaryColor?.toLowerCase() ?? null;
+      bgHex ??= (s.tokens?.backgroundColor ?? s.tokens?.bgColor)?.toLowerCase() ?? null;
+      accentHex ??= s.tokens?.accentColor?.toLowerCase() ?? null;
+    } catch { /* ignore */ }
+    if ((!primaryHex || !bgHex || !accentHex) && fs.existsSync(bpJson)) try {
+      const b = JSON.parse(fs.readFileSync(bpJson, 'utf8')) as {
+        polarity?: 'dark' | 'light';
+        palette?: { primary?: string; bg?: string; accent?: string };
+      };
+      primaryHex ??= b.palette?.primary?.toLowerCase() ?? null;
+      bgHex ??= b.palette?.bg?.toLowerCase() ?? null;
+      accentHex ??= b.palette?.accent?.toLowerCase() ?? null;
+      if (b.polarity === 'dark' || b.polarity === 'light') briefPolarity = b.polarity;
+    } catch { /* ignore */ }
     let shaderPreset: string | null = null, choreographySignature: ChoreographySignature | null = null, layoutMotifs: string[] = [];
     if (fs.existsSync(pr)) try {
       const html = fs.readFileSync(pr, 'utf8').slice(0, 65536);
@@ -90,8 +116,9 @@ export function collectRecentDesignFingerprints(currentWorkspacePath: string, ma
       layoutMotifs = MOTIF_PATTERNS.filter(([re]) => re.test(html)).map(([, tag]) => tag);
     } catch { /* ignore */ }
     const lum = relativeLuminance(bgHex);
-    if (primaryHex || bgHex || shaderPreset || choreographySignature || layoutMotifs.length) {
-      out.push({ workspaceName: item.name, polarity: lum === null ? 'unknown' : lum < 0.35 ? 'dark' : 'light', primaryHex, bgHex, accentHex, shaderPreset, choreographySignature, layoutMotifs });
+    const resolvedPol: 'dark' | 'light' | 'unknown' = lum !== null ? (lum < 0.35 ? 'dark' : 'light') : (briefPolarity ?? 'unknown');
+    if (primaryHex || bgHex || shaderPreset || choreographySignature || layoutMotifs.length || briefPolarity) {
+      out.push({ workspaceName: item.name, polarity: resolvedPol, primaryHex, bgHex, accentHex, shaderPreset, choreographySignature, layoutMotifs });
     }
   }
   return out;
@@ -114,6 +141,49 @@ function selectChoreography(domain: string, notes: string | null | undefined, fa
   return (['apple-keynote', 'linear-precision-craft', 'bespoke-canvas-story', 'editorial-monograph', 'tactile-spring-native'] as ChoreographySignature[]).find((s) => !used.has(s)) ?? 'apple-keynote';
 }
 
+function decollidePaletteAgainstRecentHues(
+  palette: { bg: string; primary: string; accent: string },
+  polarity: 'dark' | 'light',
+  recentSrgbHues: readonly number[],
+  minSpreadDeg: number,
+): { bg: string; primary: string; accent: string; rotated: boolean } {
+  if (!recentSrgbHues.length) return { ...palette, rotated: false };
+  const curHs = hexToHueSaturation(palette.primary);
+  if (curHs && curHs.sat >= 0.12 && recentSrgbHues.every((h) => hueDistanceDeg(curHs.hue, h) >= minSpreadDeg)) {
+    return { ...palette, rotated: false };
+  }
+  const baseOk = hexToOklch(palette.primary) ?? { l: polarity === 'light' ? 0.48 : 0.74, c: 0.14, h: 240 };
+  const baseChroma = Math.max(0.12, Math.min(0.18, baseOk.c || 0.14));
+  let bestHex = palette.primary;
+  let bestOkHue = baseOk.h;
+  let bestMinDist = -1;
+  for (let step = 1; step <= 16; step++) {
+    const candOkHue = (baseOk.h + step * 137.508) % 360;
+    let l = polarity === 'light' ? 0.47 : 0.75;
+    let candHex = oklchToHex(l, baseChroma, candOkHue);
+    const btnText = polarity === 'light' ? '#ffffff' : '#090b10';
+    for (let adjust = 0; adjust < 8; adjust++) {
+      const ratio = computeContrastRatio(candHex, btnText) ?? 0;
+      if (ratio >= 4.6) break;
+      l = polarity === 'light' ? Math.max(0.32, l - 0.03) : Math.min(0.86, l + 0.03);
+      candHex = oklchToHex(l, baseChroma, candOkHue);
+    }
+    const hs = hexToHueSaturation(candHex);
+    if (!hs) continue;
+    const minDist = Math.min(...recentSrgbHues.map((rh) => hueDistanceDeg(hs.hue, rh)));
+    if (minDist > bestMinDist) {
+      bestMinDist = minDist;
+      bestHex = candHex;
+      bestOkHue = candOkHue;
+      if (minDist >= minSpreadDeg + 8) break;
+    }
+  }
+  const accentOkHue = (bestOkHue + 46) % 360;
+  const accentHex = oklchToHex(polarity === 'light' ? 0.48 : 0.77, Math.max(0.1, baseChroma * 0.88), accentOkHue);
+  const bgHex = polarity === 'light' ? oklchToHex(0.976, 0.006, bestOkHue) : oklchToHex(0.148, 0.011, bestOkHue);
+  return { bg: bgHex, primary: bestHex, accent: accentHex, rotated: true };
+}
+
 export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): CompiledDesignBrief {
   const domain = `${input.projectName}\n${input.requirement}`;
   const bp = resolveDynamicAestheticBlueprint(domain, input.designNotes);
@@ -121,7 +191,6 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
   const recentFingerprints = collectRecentDesignFingerprints(input.workspacePath);
   const usedPrimary = recentFingerprints.map((f) => f.primaryHex).filter((x): x is string => Boolean(x));
   const usedShaders = new Set(recentFingerprints.map((f) => f.shaderPreset).filter((x): x is string => Boolean(x)));
-  const inspirationSeed = selectEditorialPalette(domain, input.designNotes, usedPrimary);
 
   const formFactor = input.terminalFormFactor ?? inferTerminalFormFactor({ requirement: input.requirement });
   const terminalSpec = getTerminalProfileSpec(formFactor), isMobile = isMobileLikeTerminal(formFactor);
@@ -141,9 +210,33 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
     } : null,
     siblingWorkspacePaths: recentFingerprints.map((f) => (parentDir ? path.join(parentDir, f.workspaceName) : '')).filter(Boolean),
   });
+  const inspirationSeed = selectEditorialPalette(domain, input.designNotes, usedPrimary, {
+    preferredPolarity: dynamicDirection.preferredPolarity,
+    creativity,
+    workspaceSeed: input.workspacePath ? path.basename(input.workspacePath) : undefined,
+  });
+  const recentSrgbHues = usedPrimary
+    .map((hex) => hexToHueSaturation(hex))
+    .filter((hs): hs is { hue: number; sat: number } => Boolean(hs && hs.sat >= 0.12))
+    .map((hs) => hs.hue);
+  const candidateMatchesPolarity = input.ideationCandidate?.polarity === dynamicDirection.preferredPolarity;
+  const rawPalette = candidateMatchesPolarity && input.ideationCandidate
+    ? { bg: input.ideationCandidate.bgHex, primary: input.ideationCandidate.primaryHex, accent: input.ideationCandidate.accentHex }
+    : { bg: inspirationSeed.bg, primary: inspirationSeed.primary, accent: inspirationSeed.accent };
+  const minSpread = creativity >= 66 ? 62 : 42;
+  const decollided = !dynamicDirection.constraints.explicitHex
+    ? decollidePaletteAgainstRecentHues(rawPalette, dynamicDirection.preferredPolarity, recentSrgbHues, minSpread)
+    : { ...rawPalette, rotated: false };
+  const paletteObj = { bg: decollided.bg, primary: decollided.primary, accent: decollided.accent };
+  const effectiveCandidate = input.ideationCandidate
+    ? { ...input.ideationCandidate, polarity: dynamicDirection.preferredPolarity, bgHex: paletteObj.bg, primaryHex: paletteObj.primary, accentHex: paletteObj.accent }
+    : null;
+  const paletteSeedLabel = effectiveCandidate
+    ? `${effectiveCandidate.title} (${decollided.rotated ? 'OKLCH De-Collided Bespoke Harmony' : 'Bespoke Ideation Harmony'})`
+    : inspirationSeed.name;
   const paletteDirective = deriveCreativityPaletteDirective(creativity, dynamicDirection.preferredPolarity);
-  const displayFontId = input.ideationCandidate?.displayFontId ?? selectDisplayFontForVoice(dynamicDirection.typographyVoice, creativity, isMobile);
-  const ideationLine = input.ideationCandidate ? `   - ${formatIdeationContractForPrompt(input.ideationCandidate, creativity)}` : `   - **Offline Display Font**: \`data-ff-display-font="${displayFontId}"\` on \`<html>\`.`;
+  const displayFontId = effectiveCandidate?.displayFontId ?? selectDisplayFontForVoice(dynamicDirection.typographyVoice, creativity, isMobile);
+  const ideationLine = effectiveCandidate ? `   - ${formatIdeationContractForPrompt(effectiveCandidate, creativity)}` : `   - **Offline Display Font**: \`data-ff-display-font="${displayFontId}"\` on \`<html>\`.`;
   const tasteLine = input.tastePromptBlock ? `   - **${input.tastePromptBlock}**` : '';
   const inspLine = input.inspirationAnchorBlock ? `   - **${input.inspirationAnchorBlock}**` : '';
   const assetsLine = input.generatedAssetPaths?.length ? `   - **Local Studio Assets**: Embed ${input.generatedAssetPaths.map((p) => `\`${p}\``).join(', ')} via \`<img src="${input.generatedAssetPaths[0]}" ...>\` (inlined offline by sandbox).` : '';
@@ -171,11 +264,6 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
         : (input.ideationCandidate?.signatureArtifact.renderer === 'webgl-3d' && input.ideationCandidate.signatureArtifact.webglPreset
             ? input.ideationCandidate.signatureArtifact.webglPreset
             : h3d.preset);
-  const paletteObj = {
-    bg: input.ideationCandidate?.bgHex ?? inspirationSeed.bg,
-    primary: input.ideationCandidate?.primaryHex ?? inspirationSeed.primary,
-    accent: input.ideationCandidate?.accentHex ?? inspirationSeed.accent,
-  };
   const frozenBrief: FrozenDesignBrief = {
     version: 1,
     frozenAt: new Date().toISOString(),
@@ -234,7 +322,7 @@ export function compileBespokeDesignBrief(input: BespokeDesignBriefInput): Compi
     inspLine,
     assetsLine,
     `   - **OKLCH Color Physics**: ${paletteDirective}`,
-    `   - **Palette Seed** (polarity=\`${dynamicDirection.preferredPolarity}\`, AA>=4.5): ${inspirationSeed.name} (${inspirationSeed.primary}/${inspirationSeed.bg}/${inspirationSeed.accent}). BAN #38bdf8, #6366f1/#8b5cf6 gradients, blur-3xl blobs.`,
+    `   - **Palette Seed** (\`${dynamicDirection.preferredPolarity}\`, AA>=4.5): ${paletteSeedLabel} (\`${paletteObj.primary}\`/\`${paletteObj.bg}\`/\`${paletteObj.accent}\` -> bind \`--ff-color-primary/bg/accent\`). BAN #38bdf8, #6366f1/#8b5cf6, blur-3xl.`,
     `   - **Mandatory Engine Delegation**: 3D \`<canvas data-ff-webgl>\`/\`<canvas data-ff-scene>\`/\`<canvas data-ff-globe>\` (NO raw shaders); 2D \`<canvas>\`(\`DPR<=2\`)/\`<svg data-ff-svg-draw>\`; Icons \`<i data-ff-icon>\`/inline \`<svg>\`; Reveals \`[data-ff-curtain]\`/\`[data-ff-reveal]\`. Refs: ${DESIGN_INSPIRATION_BENCHMARKS.map((b) => b.source).join('·')}.`,
     antiRep ? `   - ${antiRep}` : '',
     `\n2. CHOREOGRAPHY — ${choreoSpec.label} (V=${bp.dials.variance} M=${bp.dials.motion} D=${bp.dials.density} -> ${spacing}):`,

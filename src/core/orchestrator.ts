@@ -25,7 +25,7 @@ import {
 import { listProjectLessons, recordProjectLesson } from './lessons-memory.js';
 import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
 import { buildGateReviewDigest, formatRunReportMarkdown } from './orchestration/gate-digest.js';
-import { loadNormalizedTaskSlices } from './orchestration/task-slices.js';
+import { loadNormalizedTaskSlices, loadNormalizedTaskSlicesOptional } from './orchestration/task-slices.js';
 import {
   captureProjectFigmaSceneOp, createWorkspaceArchiveOp, getProjectDesignOp,
   importFigmaUrlToProjectOp, readDesignFigmaSvgForRunOp,
@@ -41,7 +41,7 @@ import {
 import {
   runS1PrdStack, runS2ArchDesign, runS3TasksAndTests, runS5StageVerify, runS6DeployVerify,
 } from './orchestration/stage-handlers.js';
-import { clearS4Progress, runBuildAndSelfHealStage } from './orchestration/stage-s4-heal.js';
+import { clearS4Progress, hasUnfinishedS4FullGateProgress, runBuildAndSelfHealStage } from './orchestration/stage-s4-heal.js';
 import { readJsonFileSafe, type BrownfieldExecContext, type OrchestratorHost, type StageOutcome } from './orchestration/types.js';
 import { WorkspaceLogStore } from './orchestration/workspace-logs.js';
 import type { LivePreviewInfo, LivePreviewManager } from './preview-manager.js';
@@ -51,6 +51,7 @@ import type { StackProfile } from './profiles/types.js';
 import type { QualityScorecard } from './quality-gate.js';
 import { RunConcurrencyQueue, type QueueStatus } from './queue.js';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
+import { withNodeTestDiagnosticOptions } from './security.js';
 import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
@@ -386,15 +387,34 @@ export class PipelineOrchestrator extends EventEmitter {
     if (this.activeExecutions.has(runId)) return run;
     if (!['interrupted', 'failed', 'cancelled'].includes(run.status)) throw new Error(`当前状态 (${run.status}) 不可断点续跑`);
     const project = this.db.getProject(run.projectId);
+    let resumeStage: StageId = run.currentStage;
+    if (project && (run.currentStage === 'S5_STAGE_VERIFY' || run.currentStage === 'S6_DEPLOY_VERIFY')) {
+      const activeTasks = loadNormalizedTaskSlicesOptional(project.workspacePath);
+      if (activeTasks.length > 0 && hasUnfinishedS4FullGateProgress(project.workspacePath, run.id, run.iterationNo, activeTasks)) {
+        resumeStage = 'S4_BUILD_HEAL';
+        const s5Rec = this.db.listStageRuns(runId).find((s) => s.stageId === 'S5_STAGE_VERIFY');
+        if (s5Rec && s5Rec.status !== 'pending') {
+          this.db.upsertStageRun({ ...s5Rec, status: 'pending', summary: null, startedAt: null, finishedAt: null });
+        }
+        this.appendLiveLog(
+          run,
+          'S4_BUILD_HEAL',
+          'system:pipeline',
+          'stdout',
+          'ⓘ 检测到前序 S4 切片尚未完成全量构建与验收测试收敛，已自动回退至 S4 先行修复基线后再进入 S5 验收\n',
+          project.workspacePath,
+        );
+      }
+    }
     this.db.updateRun(runId, {
-      status: 'queued', errorMessage: null, finishedAt: null,
+      status: 'queued', currentStage: resumeStage, errorMessage: null, finishedAt: null,
       ...(project ? { maxBudgetUsd: Math.max(run.maxBudgetUsd, project.maxBudgetUsd), maxRepairAttempts: project.maxRepairAttempts } : {}),
     });
     this.reconcileOrphanPendingGates(this.db.getRun(runId)!);
     this.db.updateProject(run.projectId, { status: 'queued', latestRunId: runId });
-    this.recordAudit(run, 'run_resumed', run.currentStage, actor, `从断点阶段 ${run.currentStage} 恢复执行`, {});
-    this.emitStream('run_updated', run.projectId, runId, { status: 'queued', currentStage: run.currentStage });
-    this.scheduleExecution(runId, run.currentStage, null);
+    this.recordAudit(run, 'run_resumed', resumeStage, actor, `从断点阶段 ${resumeStage} 恢复执行`, {});
+    this.emitStream('run_updated', run.projectId, runId, { status: 'queued', currentStage: resumeStage });
+    this.scheduleExecution(runId, resumeStage, null);
     return this.db.getRun(runId)!;
   }
 
@@ -446,9 +466,11 @@ export class PipelineOrchestrator extends EventEmitter {
       } catch { /* non-fatal taste memory */ }
     }
     const stageName = (sid: StageId) => PIPELINE_STAGES.find((s) => s.id === sid)?.label ?? sid;
+    const explicitArchPivot = Boolean(cleanNote && /\[ARCHITECTURAL_PIVOT\]/i.test(cleanNote));
     const wantsS3Rewind = action === 'changes_requested'
       && (gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY')
       && (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER')
+      && !explicitArchPivot
       && (Boolean(gate.description && /(?:tests\/[^\s:：]+|acceptance\.test|测试锁|锁定(?:验收)?(?:测试|剧本)|变异测试|MUTATION_TEST_EFFECTIVENESS|只读.*文件|L1_SECURITY:[^\n]*tests\/)/i.test(gate.description))
         || Boolean(cleanNote && /\[REWIND_S3\]|回退\s*s3|(?:修正|修订|重写)[^\n]{0,28}(?:测试|剧本)|测试锁|锁定(?:验收)?(?:测试|剧本)|变异测试|MUTATION_TEST_EFFECTIVENESS|acceptance\.test|只读.*文件|motion-kit/i.test(cleanNote)));
     const plannedRewindStage: StageId = gate.gateKey === 'GATE_2_RELEASE' ? 'S4_BUILD_HEAL' : wantsS3Rewind ? 'S3_TASKS_TESTS' : gate.stageId;
@@ -743,7 +765,11 @@ export class PipelineOrchestrator extends EventEmitter {
 
   private async runProfileCommand(project: ProjectRecord, run: RunRecord, stageId: StageId, label: string, command: string, signal?: AbortSignal): Promise<{ ok: boolean; output: string }> {
     const liveProject = this.db.getProject(project.id) ?? project;
-    const env = { ...loadProjectEnv(liveProject.workspacePath), ...buildFeatureFlagEnv(liveProject.workspacePath) };
+    const rawEnv = { ...loadProjectEnv(liveProject.workspacePath), ...buildFeatureFlagEnv(liveProject.workspacePath) };
+    const isNodeTestOrE2e =
+      (label === 'acceptance-test' || label === 'red-light-probe' || label === 'e2e-smoke' || label === 'test') &&
+      (/\b(?:node|npm|pnpm|yarn|npx|tsx|vitest)\b/.test(command) || fs.existsSync(path.join(liveProject.workspacePath, 'package.json')));
+    const env = isNodeTestOrE2e ? withNodeTestDiagnosticOptions(rawEnv) : rawEnv;
     const onLog = (chunk: string, stream: 'stdout' | 'stderr') => this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, liveProject.workspacePath);
     this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, liveProject.workspacePath);
     const exec = () => runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? resolveDefaultSandboxImage(liveProject.workspacePath, liveProject.stackPreferences?.backendFramework), onLog });

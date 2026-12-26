@@ -4,7 +4,7 @@ import path from 'node:path';
 import { validateAcceptanceScenariosContent } from '../acceptance-runner.js';
 import { transpileTsxModuleToCommonJs } from '../qa/rn-web-compiler.js';
 import { extractSalientErrorExcerpt } from '../anti-loop.js';
-import { buildSafeSubprocessEnv, redactSecrets } from '../security.js';
+import { buildSafeSubprocessEnv, redactSecrets, withNodeTestDiagnosticOptions } from '../security.js';
 import {
   buildAnthropicMessagesUrl,
   fetchWithRetry,
@@ -66,12 +66,12 @@ const CODING_TOOL_DEFS = [
   { name: 'write_file', description: 'Create or overwrite a workspace file.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } },
   {
     name: 'run_check',
-    description: 'Run workspace verification check: kind="typecheck" (npm run typecheck), kind="test" (npm run test, or pass path="tests/acceptance.test.mjs" / filter="AC-1" for targeted failure output), or kind="syntax" with path.',
+    description: 'Run workspace verification check: kind="typecheck" (typecheck script), kind="build" (scripts/build-bundle.mjs or npm run build), kind="test" (npm run test, or pass path="tests/acceptance.test.mjs" / filter="AC-1" for targeted failure output), kind="e2e" (tests/mobile-contract-e2e.mjs or npm run e2e), or kind="syntax" with path.',
     parameters: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['typecheck', 'test', 'syntax'], description: 'Check kind (default: typecheck)' },
-        path: { type: 'string', description: 'Optional relative test or JS/TS file path (for kind="syntax" or targeted kind="test")' },
+        kind: { type: 'string', enum: ['typecheck', 'build', 'test', 'e2e', 'syntax'], description: 'Check kind (default: typecheck)' },
+        path: { type: 'string', description: 'Optional relative test or JS/TS file path (for kind="syntax" or targeted kind="test"/"e2e")' },
         filter: { type: 'string', description: 'Optional test name pattern when kind="test" (e.g. "AC-1") to inspect full AssertionError details immediately' },
       },
     },
@@ -83,7 +83,7 @@ const TOOL_LOOP_SYSTEM_PROMPT = [
   'You have direct workspace tools (`list_files`, `read_file`, `search_code`, `edit_file`, `write_file`, `run_check`).',
   '1. Inspect files with `read_file` / `list_files` before editing; prefer surgical `edit_file` over full rewrites.',
   '2. NEVER modify locked acceptance test files or read-only built-in kit files, and NEVER create temporary scratch/debug runner scripts (`_debug.mjs`, `tmp-*.mjs`).',
-  '3. Use `run_check({ kind: "typecheck" })`, `run_check({ kind: "test" })`, or `run_check({ kind: "test", path: "tests/acceptance.test.mjs", filter: "AC-1" })` to verify your work and read full assertion errors.',
+  '3. Use `run_check({ kind: "typecheck" })`, `run_check({ kind: "build" })`, `run_check({ kind: "test" })`, `run_check({ kind: "test", path: "tests/acceptance.test.mjs", filter: "AC-1" })`, or `run_check({ kind: "e2e" })` to verify your work and read full assertion errors.',
   '4. When done, reply with concise plain text in Simplified Chinese (简体中文) starting with `SUMMARY:` (include `ROOT_CAUSE:` in Simplified Chinese ONLY when fixing an existing failure).',
   '5. Batch parallel `read_file` calls in turns 1–3; do NOT re-read identical unchanged file ranges.',
   '6. Begin writing code (`write_file` / `edit_file`) by turn 4–6; do not spend the whole turn budget on read-only exploration.',
@@ -232,7 +232,7 @@ export function normalizeTestNameFilterPattern(rawFilter: string): string {
   return pat;
 }
 
-const DIAGNOSTIC_SIGNAL_RE = /(?:\[DEBUG_TRACE\]|\bERR_SQLITE|\bSQLITE_[A-Z_]+|\bCHECK constraint failed|\bNOT NULL constraint failed|\bFOREIGN KEY constraint failed|\bUNIQUE constraint failed|\b(?:SyntaxError|TypeError|ReferenceError|RangeError):)/i;
+const DIAGNOSTIC_SIGNAL_RE = /(?:\[DEBUG_TRACE\]|\[UNHANDLED_ASYNC_REJECTION\]|\[UNCAUGHT_EXCEPTION\]|(?:Command|test) timed out after \d+\s*ms|\bERR_SQLITE|\bSQLITE_[A-Z_]+|\bCHECK constraint failed|\bNOT NULL constraint failed|\bFOREIGN KEY constraint failed|\bUNIQUE constraint failed|\b(?:SyntaxError|TypeError|ReferenceError|RangeError):)/i;
 
 function extractRuntimeDiagnosticsBlock(cleanCombined: string, rawStderr = '', maxChars = 1600): string {
   const seen = new Set<string>();
@@ -308,6 +308,11 @@ export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): s
   let errorIdx = -1;
   for (let i = 0; i < cleaned.length; i++) {
     const l = cleaned[i]!;
+    if (/\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION)\]/.test(l)) {
+      errorLine = l.replace(/^#\s*/, '').trim();
+      errorIdx = i;
+      break;
+    }
     if (!failedTest) {
       const tm = l.match(/^(?:✖|✕|×|not ok\s+\d+\s*-|FAIL\b)\s*(.+)/);
       if (tm?.[1] && !/^failing tests:?$/i.test(tm[1].trim())) failedTest = tm[1].trim();
@@ -327,11 +332,11 @@ export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): s
         continue;
       }
       const tapErr = l.match(/^error:\s*['"]?(.+?)['"]?$/i);
-      if (tapErr?.[1] && !/^\|[-+]?$/.test(tapErr[1].trim())) {
+      if (tapErr?.[1] && !/^\|[-+]?$/.test(tapErr[1].trim()) && !/^test failed$/i.test(tapErr[1].trim())) {
         errorLine = tapErr[1].trim();
         errorIdx = i;
-      } else if (/(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_[A-Z0-9_]+\b|^[A-Z][A-Za-z0-9_]*Error:)/.test(l)) {
-        errorLine = l;
+      } else if (/(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_(?!TEST_FAILURE\b)[A-Z0-9_]+\b|^[A-Z][A-Za-z0-9_]*Error:|(?:Command|test) timed out after \d+\s*ms)/i.test(l)) {
+        errorLine = l.replace(/^#\s*/, '').trim();
         errorIdx = i;
       }
     }
@@ -645,27 +650,82 @@ export async function executeWorkspaceTool(
           const filterPat = typeof args.filter === 'string' ? normalizeTestNameFilterPattern(args.filter) : '';
           if (targetRel && /\.(?:m?js|cjs)$/i.test(targetRel)) {
             bin = process.execPath;
-            argv = ['--test', '--test-force-exit', ...(filterPat ? ['--test-name-pattern', filterPat] : []), targetRel];
+            argv = ['--test', '--test-force-exit', '--test-timeout=15000', ...(filterPat ? ['--test-name-pattern', filterPat] : []), targetRel];
           } else {
             bin = 'npm';
             argv = ['run', 'test'];
           }
-        } else if (args.kind === 'test' || args.kind === 'typecheck') {
+        } else if (args.kind === 'build') {
+          if (typeof args.path === 'string' && args.path.trim()) {
+            const { rel } = resolveInWorkspace(workspacePath, args.path.trim());
+            bin = process.execPath;
+            argv = [rel];
+          } else if (fs.existsSync(path.join(workspacePath, 'scripts/build-bundle.mjs'))) {
+            bin = process.execPath;
+            argv = ['scripts/build-bundle.mjs'];
+          } else if (fs.existsSync(path.join(workspacePath, 'scripts/build.mjs'))) {
+            bin = process.execPath;
+            argv = ['scripts/build.mjs'];
+          } else {
+            bin = 'npm';
+            argv = ['run', 'build'];
+          }
+        } else if (args.kind === 'e2e') {
+          if (typeof args.path === 'string' && args.path.trim()) {
+            const { rel } = resolveInWorkspace(workspacePath, args.path.trim());
+            bin = process.execPath;
+            argv = [rel];
+          } else if (fs.existsSync(path.join(workspacePath, 'tests/mobile-contract-e2e.mjs'))) {
+            bin = process.execPath;
+            argv = ['tests/mobile-contract-e2e.mjs'];
+          } else {
+            bin = 'npm';
+            argv = ['run', 'e2e'];
+          }
+        } else if (args.kind === 'typecheck') {
+          const pkgAbs = path.join(workspacePath, 'package.json');
+          let pkgTypecheck = '';
+          try {
+            if (fs.existsSync(pkgAbs)) {
+              pkgTypecheck = String((JSON.parse(fs.readFileSync(pkgAbs, 'utf8')) as { scripts?: Record<string, unknown> }).scripts?.typecheck ?? '');
+            }
+          } catch { /* ignore */ }
+          if (
+            fs.existsSync(path.join(workspacePath, 'scripts/typecheck.mjs')) &&
+            pkgTypecheck.includes('--prefix app') &&
+            !fs.existsSync(path.join(workspacePath, 'app/node_modules'))
+          ) {
+            bin = process.execPath;
+            argv = ['scripts/typecheck.mjs'];
+          } else {
+            bin = 'npm';
+            argv = ['run', 'typecheck'];
+          }
+        } else if (args.kind === 'test') {
           bin = 'npm';
-          argv = ['run', args.kind];
+          argv = ['run', 'test'];
         } else if (typeof args.command === 'string' && args.command.trim()) {
           const cmd = args.command.trim();
           if (!ALLOWED_CMD_RE.test(cmd) || SHELL_META_RE.test(cmd)) {
-            return `BLOCKED: 不支持含 shell 元字符的复合命令，请改用 run_check({ kind: "typecheck" | "test" | "syntax", path, filter })`;
+            return `BLOCKED: 不支持含 shell 元字符的复合命令，请改用 run_check({ kind: "typecheck" | "build" | "test" | "e2e" | "syntax", path, filter })`;
           }
           const parts = cmd.split(/\s+/);
           bin = parts[0]!;
           argv = parts.slice(1);
         }
+        const isTestOrE2eCheck =
+          args.kind === 'test' ||
+          args.kind === 'e2e' ||
+          argv.includes('--test') ||
+          (bin === 'npm' && (argv.includes('test') || argv.includes('e2e')));
+        const baseCheckEnv = { NO_COLOR: '1', FORCE_COLOR: '0' };
+        const checkEnv = buildSafeSubprocessEnv(
+          isTestOrE2eCheck ? withNodeTestDiagnosticOptions(baseCheckEnv) : baseCheckEnv,
+        );
         try {
           const out = execFileSync(bin, argv, {
             cwd: workspacePath,
-            env: buildSafeSubprocessEnv({ NO_COLOR: '1', FORCE_COLOR: '0' }),
+            env: checkEnv,
             timeout: 45_000,
             maxBuffer: 4 * 1024 * 1024,
             encoding: 'utf8',

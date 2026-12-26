@@ -132,6 +132,49 @@ enum IslandDeepTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum QuickTerminalKind: String, CaseIterable, Identifiable {
+    case web
+    case miniprogram
+    case mobile
+    case api
+
+    var id: String { rawValue }
+
+    @MainActor
+    var label: String {
+        switch self {
+        case .web: return "Web"
+        case .miniprogram: return DesktopL10n.t("小程序", "MiniApp")
+        case .mobile: return "App"
+        case .api: return "API"
+        }
+    }
+
+    var requestedProfileId: String {
+        switch self {
+        case .web: return "web-fullstack"
+        case .miniprogram: return "auto"
+        case .mobile: return "mobile-expo"
+        case .api: return "api-service"
+        }
+    }
+
+    @MainActor
+    func normalizedRequirement(from raw: String) -> String {
+        let lower = raw.lowercased()
+        switch self {
+        case .miniprogram:
+            let hasHint = raw.contains("小程序") || raw.contains("微信") || lower.contains("taro") || lower.contains("uniapp") || lower.contains("miniprogram")
+            return hasHint ? raw : DesktopL10n.t("微信小程序：", "WeChat Mini-Program: ") + raw
+        case .mobile:
+            let hasHint = lower.contains("app") || lower.contains("ios") || lower.contains("android") || raw.contains("移动端") || lower.contains("flutter")
+            return hasHint ? raw : DesktopL10n.t("原生移动 App：", "Mobile App: ") + raw
+        case .web, .api:
+            return raw
+        }
+    }
+}
+
 enum IslandDisplayPolicy: String, CaseIterable {
     case followActiveScreen
     case primaryScreen
@@ -229,10 +272,22 @@ struct GateDTO: Decodable, Identifiable, Equatable {
 struct EscalationOptionDTO: Decodable, Identifiable, Equatable {
     let id: String
     let label: String
+    let labelEn: String?
     let description: String?
+    let descriptionEn: String?
     let recommended: Bool?
     let action: String
     let note: String?
+
+    @MainActor
+    var localizedLabel: String {
+        if DesktopL10n.shared.locale == .en,
+           let en = labelEn?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !en.isEmpty {
+            return en
+        }
+        return label
+    }
 }
 
 struct DestructiveSqlFindingDTO: Decodable, Equatable {
@@ -251,11 +306,18 @@ struct ReleaseSummaryDTO: Decodable, Equatable {
     let deliveryPack: DeliveryPackDTO?
 }
 
+struct TaskSliceDigestDTO: Decodable, Equatable {
+    let id: String
+    let title: String?
+    let scope: String?
+}
+
 struct GateDigestDTO: Decodable, Equatable {
     let prdExcerpt: String?
     let archExcerpt: String?
     let uxCompletions: [String]?
     let autoAssumptions: [String]?
+    let taskSlices: [TaskSliceDigestDTO]?
     let escalationOptions: [EscalationOptionDTO]?
     let destructiveSqlFindings: [DestructiveSqlFindingDTO]?
     let releaseSummary: ReleaseSummaryDTO?
@@ -332,8 +394,16 @@ struct DimensionScoreDTO: Decodable, Equatable {
 }
 
 struct LivePreviewDTO: Decodable, Equatable {
+    let previewUrl: String?
     let url: String?
+    let active: Bool?
     let status: String?
+
+    var effectiveURL: String? {
+        if let p = previewUrl, !p.isEmpty { return p }
+        if let u = url, !u.isEmpty { return u }
+        return nil
+    }
 }
 
 struct LiveLogItem: Identifiable, Equatable {
@@ -374,6 +444,11 @@ struct ActiveIslandItem: Identifiable, Equatable {
         IslandStageInfo.from(run.currentStage ?? pendingGate?.stageId)
     }
 
+    var completedStageCount: Int {
+        if isCompleted { return 6 }
+        return min(6, stages.filter { $0.status == "completed" }.count)
+    }
+
     var isRunning: Bool {
         run.status == "running" || run.status == "queued"
     }
@@ -392,6 +467,12 @@ struct ActiveIslandItem: Identifiable, Equatable {
 
     var isFailed: Bool {
         run.status == "failed"
+    }
+
+    var isAppReadyForPreview: Bool {
+        if isCompleted || livePreviewURL != nil { return true }
+        if currentStageInfo == .s5 || currentStageInfo == .s6 { return true }
+        return stages.contains(where: { $0.stageId == "S4_BUILD_HEAL" && $0.status == "completed" })
     }
 
     var effectiveEscalationOptions: [EscalationOptionDTO] {

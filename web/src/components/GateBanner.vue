@@ -11,6 +11,7 @@ import { translateGateCopy, translateTerminalBadge } from '../i18n/meta-translat
 import { translateAestheticElement, translateDesignCandidate, translateMotionPreset, translateTopology } from '../i18n/catalog-translations.js';
 import DeliveryEvidenceCard from './DeliveryEvidenceCard.vue';
 import DesignCreativityControl from './DesignCreativityControl.vue';
+import LiveWebPreviewFrame from './LiveWebPreviewFrame.vue';
 import VariantPickerStrip from './VariantPickerStrip.vue';
 
 const props = defineProps<{
@@ -25,11 +26,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   resolve: [gateId: string, action: GateAction, note: string];
-  startPreview: [];
-  openVirtualDevice: [];
-  openReleaseCenter: [];
-  openTasteStudio: [];
-  openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs'];
+  startPreview: [silent?: boolean]; stopPreview: []; openVirtualDevice: []; openReleaseCenter: []; openTasteStudio: [];
+  openDesignStudio: [tab?: 'prototype' | 'svg' | 'tokens' | 'refs']; viewLogs: [];
   updateDesign: [payload: { directionId?: string; topology?: string; aestheticElementIds?: string[]; motionPresetId?: string }];
 }>();
 
@@ -77,6 +75,7 @@ function moveSplitResize(e: PointerEvent) { if (draggingSplit.value) splitLeftWi
 function endSplitResize(e: PointerEvent) { if (draggingSplit.value) { draggingSplit.value = false; (e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId); } }
 
 const isHighRiskGate = computed(() => ['GATE_DESTRUCTIVE_SQL', 'GATE_CIRCUIT_BREAKER', 'GATE_LOOP_GUARD', 'GATE_BUDGET_EXCEEDED', 'GATE_FREEZE_WINDOW'].includes(props.gate.gateKey));
+const hasEscalationCards = computed(() => Boolean(props.gateDigest?.escalationOptions?.length));
 const showDesignPanel = computed(() => props.gate.gateKey === 'GATE_1_SPEC' && Boolean(props.designSpec || props.hasDesignPrototype || props.designRefs?.length));
 const canExportFigma = computed(() => Boolean(props.runId && props.designSpec && (props.designSpec.mode === 'generate' || props.designSpec.mode === 'imported')));
 const rev = computed(() => props.designSpec?.generatedAt ?? '');
@@ -84,6 +83,11 @@ const prototypeUrl = computed(() => props.runId && props.hasDesignPrototype ? ap
 const prototypeDownloadUrl = computed(() => props.runId && props.hasDesignPrototype ? api.designPrototypeUrl(props.runId, activeDirectionId.value, rev.value, true) : null);
 const figmaSvgDownloadUrl = computed(() => props.runId && canExportFigma.value ? api.designFigmaSvgUrl(props.runId, { directionId: activeDirectionId.value, rev: rev.value, download: true }) : null);
 const isSplitDesignStudio = computed(() => Boolean(showDesignPanel.value && prototypeUrl.value));
+const isSplitGate2Studio = computed(() => props.gate.gateKey === 'GATE_2_RELEASE' && props.terminalFormFactor !== 'api' && Boolean(props.gateDigest?.releaseSummary));
+const autoBootedGate2Runs = new Set<string>();
+watch(() => [isSplitGate2Studio.value, props.runId, props.livePreview?.active, props.previewBusy] as const, ([splitG2, rid, active, busy]) => {
+  if (splitG2 && rid && !active && !busy && !autoBootedGate2Runs.has(rid)) { autoBootedGate2Runs.add(rid); emit('startPreview', true); }
+}, { immediate: true });
 const activeElementIdSet = computed(() => new Set((props.designSpec?.aestheticElements ?? []).map((e) => e.id)));
 const displayedAestheticElements = computed(() => props.availableAestheticElements?.length ? props.availableAestheticElements : (props.designSpec?.aestheticElements ?? []));
 
@@ -169,11 +173,26 @@ function applyEscalationOption(opt: GateEscalationOption) {
   note.value = opt.note;
   trigger(props.gate.id, opt.action);
 }
+function handleNoteEnterShortcut() {
+  if (props.busy) return;
+  if (note.value.trim().length > 0 || Boolean(pickedRegion.value)) {
+    trigger(props.gate.id, 'changes_requested');
+  }
+}
+
 function trigger(gateId: string, action: GateAction) {
   const rawNote = note.value.trim();
-  const payload = action === 'changes_requested' && pickedRegion.value
+  let payload = action === 'changes_requested' && pickedRegion.value
     ? `[SURGICAL_PATCH:${pickedRegion.value.selector}] ${rawNote || '请仅优化该区域的视觉层次、间距与细节质感'}`
     : rawNote;
+  if (
+    action === 'changes_requested' &&
+    props.gate.gateKey === 'GATE_1_SPEC' &&
+    !/\[AESTHETIC_CREATIVITY:\d+\]/i.test(payload) &&
+    (localCreativity.value !== (props.designCreativity ?? 50) || !pickedRegion.value)
+  ) {
+    payload = `[AESTHETIC_CREATIVITY:${localCreativity.value}]${payload ? ` ${payload}` : ''}`;
+  }
   emit('resolve', gateId, action, payload);
   note.value = '';
   pickedRegion.value = null;
@@ -283,7 +302,7 @@ function trigger(gateId: string, action: GateAction) {
           <button type="button" class="h-6 px-2 rounded-md text-[10px] font-medium tabular-nums ff-press ml-auto" :class="creativityPanelOpen || localCreativity !== 50 ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300' : 'bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)]'" @click="creativityPanelOpen = !creativityPanelOpen">{{ t(`创意度 ${localCreativity}`, `Creativity ${localCreativity}`) }}</button>
         </div>
         <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅修改批注', 'Review notes') }}</label>
-        <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="!busy && trigger(gate.id, 'changes_requested')" @keydown.ctrl.enter.prevent="!busy && trigger(gate.id, 'changes_requested')"></textarea>
+        <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="handleNoteEnterShortcut" @keydown.ctrl.enter.prevent="handleNoteEnterShortcut"></textarea>
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 flex-1">
             <button type="button" :disabled="busy" class="flex-1 h-9 px-3 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50" @click="trigger(gate.id, 'approve')">{{ approveButtonLabel(gate.gateKey) }}</button>
@@ -332,14 +351,97 @@ function trigger(gateId: string, action: GateAction) {
     </div>
   </section>
 
+  <section v-else-if="isSplitGate2Studio && gateDigest?.releaseSummary" :aria-label="t('预发验收分屏审阅工作室', 'Staging release split studio')" class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+    <div class="lg:hidden shrink-0 px-3 py-2 ff-hairline-b bg-[var(--bg-surface)] flex items-center">
+      <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] w-full">
+        <button v-for="p in [['review', t('验收摘要与放行', 'Release Sign-Off')], ['preview', t('实时预发试玩', 'Live Staging')]] as const" :key="p[0]" type="button" class="flex-1 h-7 rounded-md text-xs font-medium ff-press" :class="mobileStudioPane === p[0] ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="mobileStudioPane = p[0]">{{ p[1] }}</button>
+      </div>
+    </div>
+
+    <div class="w-full shrink-0 h-full bg-[var(--bg-surface)] flex-col min-h-0 lg:w-[var(--ff-split-w)]" :class="mobileStudioPane === 'review' ? 'flex flex-1 lg:flex-none' : 'hidden lg:flex'" :style="{ '--ff-split-w': `${splitLeftWidth}px` }">
+      <div class="flex-1 min-h-0 overflow-y-auto scroller px-5 py-4 space-y-4 text-xs">
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+            <div class="flex items-center gap-2"><span class="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0"></span><span class="font-medium text-[var(--text-primary)]/85">{{ t('预发验收就绪', 'Staging Ready') }}</span><span class="opacity-40">·</span><span class="font-mono">{{ gate.gateKey }}</span></div>
+            <button type="button" class="font-medium text-[var(--text-primary)] hover:underline" @click="emit('openReleaseCenter')">{{ t('发布与上架配置 →', 'Release Center →') }}</button>
+          </div>
+          <h2 class="text-[15px] font-semibold tracking-tight leading-snug">{{ gateCopy.title }}</h2>
+          <p class="m-0 text-xs text-[var(--text-muted)] leading-relaxed">{{ gateCopy.description }}</p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 tabular-nums">
+          <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('运行时验证', 'Runtime Verify') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.verificationScore ?? '—' }}/100</div></div>
+          <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('质量 / AC', 'Quality / AC') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.qualityScore ?? '—' }} · {{ gateDigest.releaseSummary.acCoveragePercent ?? 0 }}%</div></div>
+          <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('代码审查', 'Code Review') }}</div><div class="text-base font-semibold mt-0.5" :class="gateDigest.releaseSummary.codeReviewApproved ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'">{{ gateDigest.releaseSummary.codeReviewApproved ? t('通过', 'Approved') : t('发现风险', 'Flagged') }}</div></div>
+          <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('自愈修复', 'Self-Heals') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.repairCount }} {{ t('轮', 'rounds') }}</div></div>
+        </div>
+
+        <div v-if="livePreview?.active && (livePreview.recentErrors?.length ?? 0) > 0" class="rounded-xl px-3 py-2 bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-2">
+          <span class="text-rose-700 dark:text-rose-300 font-medium">{{ t(`捕获 ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} 条预览运行报错：${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`, `Captured ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} preview runtime error(s): ${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`) }}</span>
+          <button type="button" class="h-6 px-2.5 rounded-md text-[11px] font-semibold bg-rose-600 text-white hover:bg-rose-700 shrink-0 ff-press" @click="attachPreviewErrorsToNote">{{ t('一键回传 AI 修复', 'Send Errors to AI') }}</button>
+        </div>
+
+        <DeliveryEvidenceCard v-if="gateDigest.releaseSummary.deliveryPack" :delivery-pack="gateDigest.releaseSummary.deliveryPack" :run-id="runId" />
+      </div>
+
+      <div class="shrink-0 px-4 py-3 ff-hairline-t bg-[var(--bg-surface)] space-y-2.5">
+        <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅批注', 'Review note') }}</label>
+        <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="handleNoteEnterShortcut" @keydown.ctrl.enter.prevent="handleNoteEnterShortcut"></textarea>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 flex-1">
+            <button type="button" :disabled="busy" class="flex-1 h-9 px-3 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50" @click="trigger(gate.id, 'approve')">{{ approveButtonLabel(gate.gateKey) }}</button>
+            <button type="button" :disabled="busy" class="h-9 px-2.5 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press shrink-0" @click="trigger(gate.id, 'changes_requested')">{{ note.trim() ? t('带批注打回', 'Request Changes') : t('打回重跑', 'Re-run') }}<span v-if="note.trim()" class="hidden sm:inline opacity-60 ml-0.5">⌘↵</span></button>
+          </div>
+          <button type="button" :disabled="busy" class="h-9 px-2 rounded-lg text-xs font-medium text-[var(--text-muted)] hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 ff-press shrink-0" @click="trigger(gate.id, 'reject')">{{ t('终止', 'Abort') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <div role="separator" aria-orientation="vertical" :aria-label="t('拖动调整左右分屏宽度', 'Resize split panes')" tabindex="0" class="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-hairline-l ff-hairline-r transition-colors select-none group" :class="draggingSplit ? 'bg-black/[0.09] dark:bg-white/[0.12]' : ''" @pointerdown="startSplitResize" @pointermove="moveSplitResize" @pointerup="endSplitResize" @pointercancel="endSplitResize" @dblclick="splitLeftWidth = 396">
+      <span class="h-8 w-[2px] rounded-full bg-black/15 dark:bg-white/20 group-hover:bg-black/35 dark:group-hover:bg-white/40 transition-colors"></span>
+    </div>
+
+    <div class="flex-1 min-h-0 flex-col ff-dot-canvas overflow-hidden" :class="mobileStudioPane === 'preview' ? 'flex' : 'hidden lg:flex'">
+      <template v-if="isMobileTerminal">
+        <div class="shrink-0 h-10 px-3 sm:px-4 ff-hairline-b bg-[var(--bg-surface)]/90 backdrop-blur-md flex items-center justify-between gap-2">
+          <span class="inline-flex items-center gap-1.5 text-xs font-medium"><span class="h-1.5 w-1.5 rounded-full" :class="livePreview?.active ? 'bg-emerald-500' : 'bg-zinc-400'"></span>{{ translateTerminalBadge(terminalSpec.shortBadge) }}</span>
+          <button type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium ff-btn-ghost" @click="emit('openVirtualDevice')">{{ t('全功能虚拟真机调试台 ⤢', 'Full Virtual Device ⤢') }}</button>
+        </div>
+        <div class="flex-1 min-h-0 p-4 flex items-center justify-center overflow-auto scroller">
+          <div v-if="livePreview?.active" class="w-full max-w-[390px] h-full max-h-[760px] min-h-[500px] flex flex-col rounded-[28px] overflow-hidden shadow-2xl ring-1 ring-black/15 dark:ring-white/15 bg-zinc-950 p-1.5">
+            <div class="shrink-0 flex items-center justify-between px-3.5 py-1.5 text-[10px] text-zinc-300">
+              <span class="font-medium">{{ translateTerminalBadge(terminalSpec.shortBadge) }}</span>
+              <span v-if="terminalSpec.hasWechatCapsule" class="inline-flex items-center px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-[9px] tracking-widest">••• | ◉</span>
+              <span v-else class="font-mono text-zinc-500">390 × 760</span>
+            </div>
+            <iframe :src="livePreview.previewUrl" :title="t('预发移动端实时应用', 'Live mobile staging app')" sandbox="allow-scripts allow-forms" class="flex-1 w-full border-0 bg-white rounded-[22px] overflow-hidden" :class="draggingSplit ? 'pointer-events-none' : ''" />
+          </div>
+          <button v-else type="button" :disabled="previewBusy" class="h-8 px-4 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-50" @click="emit('startPreview', false)">{{ previewBusy ? t('启动虚拟真机中…', 'Booting device…') : t('启动虚拟真机预览', 'Boot Virtual Device') }}</button>
+        </div>
+      </template>
+      <LiveWebPreviewFrame
+        v-else
+        compact-toolbar
+        :live-preview="livePreview"
+        :preview-busy="previewBusy"
+        :can-write="true"
+        @start-preview="emit('startPreview', false)"
+        @stop-preview="emit('stopPreview')"
+      />
+    </div>
+  </section>
+
   <section v-else :aria-label="t('人工审批卡点', 'Human approval gate')" class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
     <div class="flex-1 min-h-0 overflow-y-auto scroller">
       <div class="max-w-3xl mx-auto w-full px-5 py-6 space-y-6">
         <div class="space-y-1.5 pb-4 ff-hairline-b">
-          <div class="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-            <span class="h-1.5 w-1.5 rounded-full shrink-0 animate-pulse" :class="isHighRiskGate ? 'bg-rose-500' : 'bg-amber-500'"></span>
-            <span class="font-medium" :class="isHighRiskGate ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--text-primary)]'">{{ isHighRiskGate ? t('高危风险拦截', 'High-Risk Intercept') : t('等待人工确认', 'Approval Required') }}</span>
-            <span class="opacity-40">·</span><span class="font-mono">{{ gate.gateKey }}</span><span class="opacity-40">·</span><span class="font-mono">{{ gate.stageId }}</span>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+            <div class="flex items-center gap-2">
+              <span class="h-1.5 w-1.5 rounded-full shrink-0 animate-pulse" :class="isHighRiskGate ? 'bg-rose-500' : 'bg-amber-500'"></span>
+              <span class="font-medium" :class="isHighRiskGate ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--text-primary)]'">{{ isHighRiskGate ? t('高危风险拦截', 'High-Risk Intercept') : t('等待人工确认', 'Approval Required') }}</span>
+              <span class="opacity-40">·</span><span class="font-mono">{{ gate.gateKey }}</span><span class="opacity-40">·</span><span class="font-mono">{{ gate.stageId }}</span>
+            </div>
+            <button v-if="isHighRiskGate" type="button" class="font-medium text-blue-600 dark:text-blue-400 hover:underline" @click="emit('viewLogs')">{{ t('查看关联运行日志 →', 'View Run Logs →') }}</button>
           </div>
           <h2 class="text-lg font-semibold tracking-tight">{{ gateCopy.title }}</h2>
           <p class="m-0 text-sm text-[var(--text-muted)] leading-relaxed">{{ gateCopy.description }}</p>
@@ -387,7 +489,7 @@ function trigger(gateId: string, action: GateAction) {
               :key="opt.id"
               type="button"
               :disabled="busy"
-              class="text-left rounded-xl px-3.5 py-2.5 surface-subtle ring-1 transition hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-50 ff-press"
+              class="text-left rounded-xl px-3.5 py-2.5 surface-subtle ring-1 transition-[background-color,box-shadow,transform] duration-150 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-50 ff-press"
               :class="opt.recommended ? 'ring-emerald-500/40' : 'ring-transparent'"
               @click="applyEscalationOption(opt)"
             >
@@ -412,22 +514,13 @@ function trigger(gateId: string, action: GateAction) {
         <div v-if="gate.gateKey === 'GATE_2_RELEASE' && gateDigest?.releaseSummary" class="space-y-3 text-xs">
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium">{{ t('S5 预发验收摘要', 'S5 Staging Verification Summary') }}</span>
-            <div class="flex items-center gap-1.5">
-              <button type="button" class="h-7 px-2.5 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('openReleaseCenter')">{{ t('发布与上架配置', 'Release Center') }}</button>
-              <button v-if="isMobileTerminal" type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center disabled:opacity-50" @click="emit('openVirtualDevice')">{{ previewBusy ? t('启动虚拟真机中…', 'Booting device…') : t('打开虚拟真机', 'Open Virtual Device') }}</button>
-              <a v-else-if="livePreview?.active && livePreview.previewUrl" :href="livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="h-7 px-3 rounded-md font-medium ff-btn-primary inline-flex items-center">{{ t('打开实时预发 ↗', 'Open Staging ↗') }}</a>
-              <button v-else type="button" :disabled="previewBusy" class="h-7 px-3 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('startPreview')">{{ previewBusy ? t('启动中…', 'Starting…') : t('启动预发试玩', 'Launch Staging Preview') }}</button>
-            </div>
+            <button type="button" class="h-7 px-2.5 rounded-md font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="emit('openReleaseCenter')">{{ t('发布与上架配置', 'Release Center') }}</button>
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('运行时验证', 'Runtime Verify') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.verificationScore ?? '—' }}/100</div></div>
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('质量 / AC', 'Quality / AC') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.qualityScore ?? '—' }} · {{ gateDigest.releaseSummary.acCoveragePercent ?? 0 }}%</div></div>
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('代码审查', 'Code Review') }}</div><div class="text-base font-semibold mt-0.5" :class="gateDigest.releaseSummary.codeReviewApproved ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'">{{ gateDigest.releaseSummary.codeReviewApproved ? t('通过', 'Approved') : t('发现风险', 'Flagged') }}</div></div>
             <div class="rounded-xl p-3 surface-subtle"><div class="text-[11px] text-[var(--text-muted)]">{{ t('自愈修复', 'Self-Heals') }}</div><div class="text-base font-semibold mt-0.5">{{ gateDigest.releaseSummary.repairCount }} {{ t('轮', 'rounds') }}</div></div>
-          </div>
-          <div v-if="livePreview?.active && (livePreview.recentErrors?.length ?? 0) > 0" class="rounded-xl px-3 py-2 bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-2">
-            <span class="text-rose-700 dark:text-rose-300 font-medium">{{ t(`捕获 ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} 条预览运行报错：${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`, `Captured ${livePreview.runtimeErrorCount ?? livePreview.recentErrors?.length} preview runtime error(s): ${livePreview.recentErrors?.[0]?.message.slice(0, 68)}`) }}</span>
-            <button type="button" class="h-6 px-2.5 rounded-md text-[11px] font-semibold bg-rose-600 text-white hover:bg-rose-700 shrink-0 ff-press" @click="attachPreviewErrorsToNote">{{ t('一键回传 AI 修复', 'Send Errors to AI') }}</button>
           </div>
           <DeliveryEvidenceCard v-if="gateDigest.releaseSummary.deliveryPack" :delivery-pack="gateDigest.releaseSummary.deliveryPack" :run-id="runId" />
         </div>
@@ -443,18 +536,32 @@ function trigger(gateId: string, action: GateAction) {
     </div>
 
     <div class="shrink-0 ff-hairline-t bg-[var(--bg-surface)]">
-      <div class="max-w-3xl mx-auto w-full px-5 py-3.5 space-y-2.5">
-        <div v-if="(gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER') && (gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY')" class="flex items-center gap-1.5">
-          <button type="button" class="h-6 px-2.5 rounded-md text-[11px] font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ff-press" @click="prefillFeedbackPrefix(t('[回退 S3 修正锁定测试] 请修正 tests/acceptance.test.mjs 中的错误断言并重新加锁；', '[REWIND_S3] Fix inaccurate assertions in tests/acceptance.test.mjs and re-lock SHA-256;'))">{{ t('+ 回退 S3 修正锁定测试', '+ Roll back to S3 & fix locked test') }}</button>
-        </div>
-        <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅批注', 'Review note') }}</label>
-        <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="!busy && trigger(gate.id, 'changes_requested')" @keydown.ctrl.enter.prevent="!busy && trigger(gate.id, 'changes_requested')"></textarea>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <button type="button" :disabled="busy" class="h-9 px-4 rounded-lg text-xs font-medium disabled:opacity-50 ff-press" :class="isHighRiskGate ? 'bg-rose-600 hover:bg-rose-500 text-white' : 'ff-btn-primary'" @click="trigger(gate.id, 'approve')">{{ approveButtonLabel(gate.gateKey) }}</button>
-            <button type="button" :disabled="busy" class="h-9 px-3.5 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press" @click="trigger(gate.id, 'changes_requested')">{{ note.trim() ? t('带批注打回', 'Request Changes') : t('打回重跑', 'Re-run Stage') }}<span class="hidden sm:inline opacity-60 ml-0.5">⌘↵</span></button>
+      <div class="max-w-3xl mx-auto w-full px-5 py-3.5">
+        <details v-if="hasEscalationCards" class="group text-xs">
+          <summary class="cursor-pointer select-none text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center justify-between">
+            <span>{{ t('或填写自定义修复指引并打回（高级选项）', 'Or write custom repair guidance & send back (advanced)') }}</span>
+            <span class="text-[10px] opacity-65 group-open:rotate-180 transition-transform">▾</span>
+          </summary>
+          <div class="pt-2.5 space-y-2">
+            <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅批注', 'Review note') }}</label>
+            <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="handleNoteEnterShortcut" @keydown.ctrl.enter.prevent="handleNoteEnterShortcut"></textarea>
+            <div class="flex items-center justify-between gap-2">
+              <button type="button" :disabled="busy || !note.trim()" class="h-8 px-3.5 rounded-lg text-xs font-medium ff-btn-primary disabled:opacity-40" @click="trigger(gate.id, 'changes_requested')">{{ t('按自定义指引打回重跑', 'Send Custom Guidance') }}<span class="hidden sm:inline opacity-60 ml-1">⌘↵</span></button>
+              <button type="button" :disabled="busy" class="h-8 px-2.5 rounded-lg text-xs font-medium text-[var(--text-muted)] hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 ff-press" @click="trigger(gate.id, 'reject')">{{ t('终止流水线', 'Abort Pipeline') }}</button>
+            </div>
           </div>
-          <button type="button" :disabled="busy" class="h-9 px-2.5 rounded-lg text-xs font-medium text-[var(--text-muted)] hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 ff-press" @click="trigger(gate.id, 'reject')">{{ t('终止流水线', 'Abort Pipeline') }}</button>
+        </details>
+
+        <div v-else class="space-y-2.5">
+          <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅批注', 'Review note') }}</label>
+          <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="handleNoteEnterShortcut" @keydown.ctrl.enter.prevent="handleNoteEnterShortcut"></textarea>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <button type="button" :disabled="busy" class="h-9 px-4 rounded-lg text-xs font-medium disabled:opacity-50 ff-press" :class="gate.gateKey === 'GATE_DESTRUCTIVE_SQL' ? 'bg-rose-600 hover:bg-rose-500 text-white' : 'ff-btn-primary'" @click="trigger(gate.id, 'approve')">{{ approveButtonLabel(gate.gateKey) }}</button>
+              <button type="button" :disabled="busy" class="h-9 px-3.5 rounded-lg text-xs font-medium surface-subtle hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-50 ff-press" @click="trigger(gate.id, 'changes_requested')">{{ note.trim() ? t('带批注打回', 'Request Changes') : t('打回重跑', 'Re-run Stage') }}<span v-if="note.trim()" class="hidden sm:inline opacity-60 ml-0.5">⌘↵</span></button>
+            </div>
+            <button type="button" :disabled="busy" class="h-9 px-2.5 rounded-lg text-xs font-medium text-[var(--text-muted)] hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 ff-press" @click="trigger(gate.id, 'reject')">{{ t('终止流水线', 'Abort Pipeline') }}</button>
+          </div>
         </div>
       </div>
     </div>

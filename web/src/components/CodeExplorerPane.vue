@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, h, ref, watch, type FunctionalComponent } from 'vue';
+import type { LivePreviewInfo } from '../../../src/core/preview-manager.js';
 import type { TerminalProfileSpec } from '../../../src/core/profiles/terminal-standards.js';
 import type { RunDetail } from '../../../src/core/types.js';
 import { api } from '../lib/api.js';
 import { t } from '../i18n/index.js';
 import { translateTerminalBadge } from '../i18n/meta-translations.js';
+import LiveWebPreviewFrame from './LiveWebPreviewFrame.vue';
 import {
   buildWorkspaceFileTree,
   classifySourceDomain,
@@ -35,6 +37,10 @@ const props = defineProps<{
   isDesignTokensFile: boolean;
   isMarkdownFile: boolean;
   isMobileTerminalPreview: boolean;
+  isAppBuilt?: boolean;
+  livePreview?: LivePreviewInfo | null;
+  previewBusy?: boolean;
+  showLiveApp?: boolean;
   activeTerminalSpec: TerminalProfileSpec;
   markdownBlocks: MarkdownBlock[];
 }>();
@@ -43,6 +49,9 @@ const emit = defineEmits<{
   selectFile: [filePath: string];
   'update:previewDesignProto': [value: boolean];
   'update:previewMarkdown': [value: boolean];
+  'update:showLiveApp': [value: boolean];
+  startPreview: [];
+  stopPreview: [];
   copyFigma: [runId: string];
   openDesignStudio: [tab: 'prototype' | 'svg' | 'tokens'];
 }>();
@@ -267,7 +276,7 @@ const highlightedLines = computed(() => {
             <span class="text-[10px] tabular-nums text-[var(--text-muted)]/60 shrink-0">{{ row.fileCount }}</span>
           </button>
 
-          <button v-else type="button" role="treeitem" :aria-selected="selectedFilePath === row.path" class="relative w-full text-left pr-2 py-1 rounded-md text-[11.5px] font-mono flex items-center justify-between gap-2 transition-colors duration-150" :class="selectedFilePath === row.path ? 'bg-black/[0.07] dark:bg-white/[0.09] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'" :style="{ paddingLeft: `${18 + row.depth * 13}px` }" @click="emit('selectFile', row.path)">
+          <button v-else type="button" role="treeitem" :aria-selected="selectedFilePath === row.path && !showLiveApp" class="relative w-full text-left pr-2 py-1 rounded-md text-[11.5px] font-mono flex items-center justify-between gap-2 transition-colors duration-150" :class="selectedFilePath === row.path && !showLiveApp ? 'bg-black/[0.07] dark:bg-white/[0.09] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'" :style="{ paddingLeft: `${18 + row.depth * 13}px` }" @click="emit('update:showLiveApp', false); emit('selectFile', row.path)">
             <span v-if="row.depth > 0" aria-hidden="true" class="absolute top-0 bottom-0 w-px bg-black/[0.07] dark:bg-white/[0.08]" :style="{ left: `${10 + (row.depth - 1) * 13}px` }" />
             <span class="inline-flex items-center gap-1.5 min-w-0">
               <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="describeFileLanguage(row.ext, row.name).dotClass" />
@@ -281,6 +290,16 @@ const highlightedLines = computed(() => {
     </aside>
 
     <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+      <LiveWebPreviewFrame
+        v-if="showLiveApp && !isMobileTerminalPreview && isAppBuilt"
+        :live-preview="livePreview"
+        :preview-busy="previewBusy"
+        :can-write="canWrite"
+        @start-preview="emit('startPreview')"
+        @stop-preview="emit('stopPreview')"
+        @close-inline="emit('update:showLiveApp', false)"
+      />
+      <template v-else>
       <div v-if="selectedFilePath" class="shrink-0 h-10 px-3 sm:px-4 ff-hairline-b bg-[var(--bg-surface)] flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <nav :aria-label="t('文件路径面包屑', 'File breadcrumb')" class="font-mono text-[11.5px] truncate min-w-0 flex items-center gap-1">
@@ -296,6 +315,10 @@ const highlightedLines = computed(() => {
         </div>
 
         <div class="flex items-center gap-1 shrink-0">
+          <button v-if="!isMobileTerminalPreview && isAppBuilt" type="button" class="h-7 px-2.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 ff-press mr-0.5" :class="livePreview?.active ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : 'surface-subtle text-[var(--text-primary)]'" @click="emit('update:showLiveApp', true); if (!livePreview?.active && canWrite && !previewBusy) emit('startPreview')">
+            <span class="h-1.5 w-1.5 rounded-full" :class="livePreview?.active ? 'bg-emerald-500' : 'bg-blue-500'"></span>
+            <span>{{ t('实时成品预览', 'Live App') }}</span>
+          </button>
           <template v-if="(isDesignPrototypeFile || isDesignFigmaSvgFile) && runDetail">
             <div class="inline-flex items-center p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06] mr-1">
               <button type="button" class="h-6 px-2 rounded-md text-[11px] font-medium ff-press" :class="previewDesignProto ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs' : 'text-[var(--text-muted)]'" @click="emit('update:previewDesignProto', true)">{{ isDesignPrototypeFile ? t('预览', 'Preview') : t('画板', 'Canvas') }}</button>
@@ -365,6 +388,7 @@ const highlightedLines = computed(() => {
 
         <div v-else class="flex-1 grid place-items-center p-8 text-xs text-[var(--text-muted)]">{{ t('从左侧文件树选择文件以查看源码或预览（敏感凭据已自动脱敏）', 'Select a file from the tree to view source or preview (secrets redacted).') }}</div>
       </div>
+      </template>
     </div>
   </div>
 </template>

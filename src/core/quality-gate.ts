@@ -425,6 +425,23 @@ function checkProductReadiness(ws: string, targetType: TargetType, allFiles: str
           detail: '后端服务未检测到 SIGTERM/SIGINT 优雅停机处理，滚动发版或重启时可能中断在途请求',
         });
       }
+      for (const bf of beFiles) {
+        if (!/\.(?:m?js|cjs|ts)$/.test(bf)) continue;
+        const bSrc = fs.readFileSync(bf, 'utf8');
+        if (!/\bcreateServer\s*\(/.test(bSrc)) continue;
+        const asyncFns = [...bSrc.matchAll(/\basync\s+function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)].map((m) => m[1]!);
+        const badDirectAsync = /\bcreateServer\s*\(\s*async\b/.test(bSrc) && !/\btry\s*\{/.test(bSrc);
+        const badDelegatedAsync = asyncFns.some((fn) => new RegExp(`createServer\\s*\\([^)]*=>\\s*(?:\\{\\s*(?:void\\s+)?)?${fn}\\s*\\(`).test(bSrc) && !new RegExp(`${fn}\\s*\\([^)]*\\)\\s*\\.catch\\s*\\(`).test(bSrc));
+        if (badDirectAsync || badDelegatedAsync) {
+          issues.push({
+            severity: 'warning',
+            category: 'product_readiness',
+            file: path.relative(ws, bf).replace(/\\/g, '/'),
+            rule: 'UNCAUGHT_ASYNC_HTTP_HANDLER',
+            detail: 'http.createServer 调用 async 请求处理器未包裹 .catch() 或顶层 try/catch 兜底关闭 res，运行时异常会导致连接永久挂起',
+          });
+        }
+      }
     }
   }
   return issues;

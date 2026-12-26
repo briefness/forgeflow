@@ -7,6 +7,7 @@ import { ACCEPTANCE_SCENARIOS_FILE, runAcceptanceScenarios } from '../src/core/a
 import {
   diagnoseCausalFaultContext,
   extractGateFailureMetrics,
+  extractSalientErrorExcerpt,
   isBlastRadiusExceeded,
   RepairLoopGuard,
   summarizeDiffForEpisodicMemory,
@@ -1584,5 +1585,593 @@ describe('Deterministic Root-Cause Fixes for False-Positive Circuit Breakers', (
     expect(selfErrs.some((e) => e.includes('AC-27'))).toBe(true);
     expect(selfErrs.some((e) => e.includes('AC-30') && e.includes('data-nav'))).toBe(true);
     expect(selfErrs.some((e) => e.includes('AC-31') && e.includes('<svg>'))).toBe(true);
+  });
+
+  it('19. prevents false stop_stagnation from 1-test module-crash poisoning (btc-4892 repro), pinpoints !/regex/.test() comment hits, and blocks S3 unwritten-file locks & QA-only slices', async () => {
+    const { extractSalientErrorExcerpt } = await import('../src/core/anti-loop.js');
+    const { normalizeTaskSlices } = await import('../src/core/orchestration/task-slices.js');
+
+    // A. Exact btc-4892 SLICE-3 reproduction:
+    // Initial: # tests 18, # pass 1, # fail 17
+    // Attempt 1: file import crash -> # tests 1, # pass 0, # fail 1 (MUST NOT poison bestSameLayerFailCount = 1!)
+    // Attempt 2: # tests 18, # pass 6, # fail 12 (monotonic improvement!)
+    // Attempt 3: # tests 18, # pass 7, # fail 11 (monotonic improvement!)
+    // Attempt 4: # tests 18, # pass 10, # fail 8 (monotonic improvement — MUST return 'continue', NOT 'stop_stagnation'!)
+    const hubDiff = (n: number) =>
+      `diff --git a/backend/src/btc/contract-store.mjs b/backend/src/btc/contract-store.mjs\n--- a/backend/src/btc/contract-store.mjs\n+++ b/backend/src/btc/contract-store.mjs\n@@ -1 +1 @@\n-export const v = ${n - 1};\n+export const v = ${n};\n`;
+
+    const guard = new RepairLoopGuard('btc-4892-s0');
+    guard.recordInitialFailure(
+      'L2_TEST',
+      'TAP version 13\nok 1 - AC-0\nnot ok 2 - AC-1: 404 !== 200\n# tests 18\n# pass 1\n# fail 17\n',
+    );
+
+    const r1 = guard.evaluateAttempt({
+      attemptNo: 1,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError:
+        "TAP version 13\nnot ok 1 - tests/acceptance.test.mjs\n  ---\n  failureType: 'testCodeFailure'\n  exitCode: 1\n  error: 'test failed'\n  code: 'ERR_TEST_FAILURE'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n",
+      rootCause: 'refactored contract-server export',
+      gitDiff: hubDiff(1),
+      postStateHash: 'btc-4892-s1',
+    });
+    expect(r1.verdict).toBe('continue');
+
+    const r2 = guard.evaluateAttempt({
+      attemptNo: 2,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: 'TAP version 13\nok 1 - AC-1\nok 2 - AC-2\nnot ok 3 - AC-3: 201 !== 200\n# tests 18\n# pass 6\n# fail 12\n',
+      rootCause: 'aligned createContractServer',
+      gitDiff: hubDiff(2),
+      postStateHash: 'btc-4892-s2',
+    });
+    expect(r2.verdict).toBe('continue');
+
+    const r3 = guard.evaluateAttempt({
+      attemptNo: 3,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError: 'TAP version 13\nok 1 - AC-1\nnot ok 4 - AC-3: precision\n# tests 18\n# pass 7\n# fail 11\n',
+      rootCause: 'normalized BTC-USDT symbol',
+      gitDiff: hubDiff(3),
+      postStateHash: 'btc-4892-s3',
+    });
+    expect(r3.verdict).toBe('continue');
+
+    const r4 = guard.evaluateAttempt({
+      attemptNo: 4,
+      previousLayer: 'L2_TEST',
+      nextLayer: 'L2_TEST',
+      nextError:
+        "TAP version 13\nok 1 - AC-1\nok 6 - AC-6\nnot ok 7 - AC-26: error: 'API must not SELECT *'\n# tests 18\n# pass 10\n# fail 8\n",
+      rootCause: 'added significantDecimals & demo session 200',
+      gitDiff: hubDiff(4),
+      postStateHash: 'btc-4892-s4',
+    });
+    expect(r4.verdict).toBe('continue');
+    expect(guard.isMakingMonotonicProgress()).toBe(true);
+
+    // A2. Persisted SQLite error_summary round-trip also preserves TAP scale and ignores 1-test crash poisoning
+    const hydratedGuard = new RepairLoopGuard('btc-4892-hydrated-0');
+    hydratedGuard.hydrateFromPersistedAttempts([
+      {
+        attemptNo: 1,
+        gateLayer: 'L2_TEST',
+        errorFingerprint: 'fp-init',
+        loopVerdict: 'continue',
+        errorSummary: extractSalientErrorExcerpt('TAP version 13\nnot ok 1 - AC-1\n# tests 18\n# pass 1\n# fail 17\n', 1200),
+        rootCause: 'attempt 1',
+        gitDiff: hubDiff(1),
+      },
+      {
+        attemptNo: 2,
+        gateLayer: 'L2_TEST',
+        errorFingerprint: 'fp-crash',
+        loopVerdict: 'continue',
+        errorSummary: extractSalientErrorExcerpt(
+          "TAP version 13\nnot ok 1 - tests/acceptance.test.mjs\n  exitCode: 1\n  code: 'ERR_TEST_FAILURE'\n# tests 1\n# pass 0\n# fail 1\n",
+          1200,
+        ),
+        rootCause: 'attempt 2',
+        gitDiff: hubDiff(2),
+      },
+    ]);
+    hydratedGuard.recordInitialFailure('L2_TEST', 'TAP version 13\nnot ok 3 - AC-3\n# tests 18\n# pass 6\n# fail 12\n');
+    expect(
+      hydratedGuard.evaluateAttempt({
+        attemptNo: 3,
+        previousLayer: 'L2_TEST',
+        nextLayer: 'L2_TEST',
+        nextError: 'TAP version 13\nnot ok 4 - AC-4\n# tests 18\n# pass 7\n# fail 11\n',
+        rootCause: 'attempt 3',
+        gitDiff: hubDiff(3),
+        postStateHash: 'btc-4892-hydrated-3',
+      }).verdict,
+    ).toBe('continue');
+
+    // B. Symmetric case: initial failure itself is a 1-test module-load crash, followed by unlocking the 18-test suite
+    const symGuard = new RepairLoopGuard('sym-0');
+    symGuard.recordInitialFailure(
+      'L2_TEST',
+      "TAP version 13\nnot ok 1 - tests/acceptance.test.mjs\n  code: 'ERR_TEST_FAILURE'\n  exitCode: 1\n# tests 1\n# pass 0\n# fail 1\n",
+    );
+    expect(
+      symGuard.evaluateAttempt({
+        attemptNo: 1,
+        previousLayer: 'L2_TEST',
+        nextLayer: 'L2_TEST',
+        nextError: 'TAP version 13\nok 1 - AC-1\nnot ok 2 - AC-2\n# tests 18\n# pass 5\n# fail 13\n',
+        rootCause: 'fixed missing export',
+        gitDiff: hubDiff(1),
+        postStateHash: 'sym-1',
+      }).verdict,
+    ).toBe('continue');
+    expect(
+      symGuard.evaluateAttempt({
+        attemptNo: 2,
+        previousLayer: 'L2_TEST',
+        nextLayer: 'L2_TEST',
+        nextError: 'TAP version 13\nok 1 - AC-1\nnot ok 3 - AC-3\n# tests 18\n# pass 9\n# fail 9\n',
+        rootCause: 'fixed AC-2',
+        gitDiff: hubDiff(2),
+        postStateHash: 'sym-2',
+      }).verdict,
+    ).toBe('continue');
+    expect(
+      symGuard.evaluateAttempt({
+        attemptNo: 3,
+        previousLayer: 'L2_TEST',
+        nextLayer: 'L2_TEST',
+        nextError: 'TAP version 13\nok 1 - AC-1\nnot ok 4 - AC-4\n# tests 18\n# pass 12\n# fail 6\n',
+        rootCause: 'fixed AC-3',
+        gitDiff: hubDiff(3),
+        postStateHash: 'sym-3',
+      }).verdict,
+    ).toBe('continue');
+
+    // C. diagnoseCausalFaultContext pinpoints !/SELECT \*/i.test(api) matching a JSDoc comment line
+    const commentWs = mkWs({
+      'backend/src/btc/server.mjs': [
+        'export function probeDatabase(db) {',
+        '  // 参数化数据库就绪探针；严禁 SELECT *，只读取显式常量列。',
+        "  return db.prepare('SELECT 1 AS ok').get();",
+        '}',
+      ].join('\n'),
+      'tests/contracts/static-contracts.mjs': [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        "import assert from 'node:assert/strict';",
+        'export function check(ROOT) {',
+        "  const api = fs.readFileSync(path.join(ROOT, 'backend/src/btc/server.mjs'), 'utf8');",
+        "  assert.ok(!/SELECT \\*/i.test(api), 'API must not SELECT *');",
+        '}',
+      ].join('\n'),
+    });
+    const diag = diagnoseCausalFaultContext(
+      commentWs,
+      'L2_TEST',
+      "not ok 7 - AC-26\n  error: 'API must not SELECT *'\n  stack: |-\n    TestContext.<anonymous> (file://" +
+        path.join(commentWs, 'tests/contracts/static-contracts.mjs') +
+        ':6:10)',
+    );
+    expect(diag).toContain('FORBIDDEN_MATCH in backend/src/btc/server.mjs');
+    expect(diag).toContain('L2:');
+    expect(diag).toContain('严禁 SELECT *');
+
+    // D. S3 pre-lock validator catches hardcoded readFileSync on unwritten internal backend submodule paths
+    const brittleS3Ws = mkWs({
+      'backend/src/api.mjs': 'export function createMobileApiServer() {}\n',
+      'backend/src/store.mjs': 'export function openMobileDb() {}\n',
+      'tests/contracts/static-contracts.mjs': [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        "const api = fs.readFileSync(path.join(process.cwd(), 'backend/src/btc/server.mjs'), 'utf8');",
+        "const money = fs.readFileSync(path.join(process.cwd(), 'backend/src/btc/money.mjs'), 'utf8');",
+      ].join('\n'),
+    });
+    const s3Errs = inspectPreLockTestContracts(brittleS3Ws, ['tests/contracts/static-contracts.mjs']);
+    expect(s3Errs.some((e) => e.includes('backend/src/btc/server.mjs'))).toBe(true);
+
+    // E. normalizeTaskSlices folds redundant QA-only gate slice into preceding production slice
+    const sliceWs = mkWs({ 'tests/acceptance.test.mjs': '// test\n' });
+    const folded = normalizeTaskSlices(
+      {
+        tasks: [
+          { id: 'SLICE-1', title: 'BTC 后端账本与接口', scope: 'backend', description: '实现后端 API', acceptanceCriteria: ['AC-1'], testFiles: ['tests/acceptance.test.mjs'] },
+          { id: 'SLICE-2', title: 'Taro 小程序五 Tab', scope: 'mobile', description: '实现小程序前端', acceptanceCriteria: ['AC-2'], testFiles: ['tests/acceptance.test.mjs'] },
+          { id: 'SLICE-3', title: '质量门禁：AC-1..AC-30 契约测试、小程序 Maestro 流程与验收场景', scope: 'integration', description: '由 QA 维护 tests/acceptance.test.mjs 与 .maestro/smoke-flow.yaml', acceptanceCriteria: ['AC-25', 'AC-29'], testFiles: ['tests/acceptance.test.mjs', '.maestro/smoke-flow.yaml'] },
+        ],
+      },
+      sliceWs,
+    );
+    expect(folded.length).toBe(2);
+    expect(folded[1]!.acceptanceCriteria).toContain('AC-25');
+  });
+
+  it('20. self-heals S4/S5 mini-program build-bundle failures instead of crashing, blocks stale S0 e2e lock at S3, traces child build scripts, and rewinds premature folded-slice S5 runs', async () => {
+    // A. S3 pre-lock validator catches unmodified S0 tests/mobile-contract-e2e.mjs (/api/records) EVEN BEFORE S4 replaces backend/src/api.mjs
+    const s3StaleE2eWs = mkWs({
+      'app/App.tsx': 'export default function App() { return null; }\n',
+      '.pipeline/02-spec.md': '# BTC Spot Spec\n- GET /api/v1/markets\n- POST /api/v1/auth/demo-session\n- POST /api/v1/orders\n',
+      'backend/src/api.mjs': "export function createMobileApiServer() { /* still S0 /api/records scaffold during S3 */ return '/api/records'; }\n",
+      'tests/mobile-contract-e2e.mjs':
+        "import assert from 'node:assert/strict';\nawait fetch('/api/records', { method: 'POST', body: JSON.stringify({ title: 'Mobile Sync Entry' }) });\n",
+    });
+    const s3StaleErrs = inspectPreLockTestContracts(s3StaleE2eWs, ['tests/mobile-contract-e2e.mjs']);
+    expect(s3StaleErrs.some((e) => e.includes('STALE_SCAFFOLD_TEST_LOCK'))).toBe(true);
+
+    // Downstream deadlock detector also catches already-locked stale S0 mobile-contract-e2e.mjs once S4 replaced backend/src/api.mjs
+    fs.writeFileSync(path.join(s3StaleE2eWs, 'backend/src/api.mjs'), 'export function createMobileApiServer() { return "/api/v1/markets"; }\n', 'utf8');
+    const postS4Deadlocks = inspectSelfContradictoryTestDeadlocks(s3StaleE2eWs, ['tests/mobile-contract-e2e.mjs']);
+    expect(postS4Deadlocks.some((e) => e.includes('STALE_SCAFFOLD_TEST_LOCK'))).toBe(true);
+
+    // B. diagnoseCausalFaultContext follows gateCommand (`node scripts/build-bundle.mjs` -> `scripts/verify-miniprogram-contract.mjs`) and flags single-file app/App.tsx scan
+    const mpBuildWs = mkWs({
+      'app/App.tsx': "import { OrderForm } from './src/components/OrderForm';\nexport default function App() { return <OrderForm />; }\n",
+      'app/src/components/OrderForm.tsx': '<View testID="order-form"><Pressable testID="review-order" style={{ backgroundColor: "#c94b32" }} /></View>\n',
+      'scripts/build-bundle.mjs': [
+        "import { spawnSync } from 'node:child_process';",
+        "const r = spawnSync(process.execPath, ['scripts/verify-miniprogram-contract.mjs'], { stdio: 'inherit' });",
+        'process.exit(r.status ?? 1);',
+      ].join('\n'),
+      'scripts/verify-miniprogram-contract.mjs': [
+        "import fs from 'node:fs';",
+        "const appSource = fs.readFileSync('app/App.tsx', 'utf8');",
+        "for (const id of ['order-form', 'review-order']) {",
+        '  if (!appSource.includes(id)) { console.error(`主界面缺少 testID ${id}`); process.exit(1); }',
+        '}',
+      ].join('\n'),
+    });
+    const buildDiag = diagnoseCausalFaultContext(
+      mpBuildWs,
+      'L1_STATIC',
+      '小程序契约验证失败：\n- 主界面缺少 testID order-form\n- 主界面缺少 testID review-order\n- 视觉冻结色板缺少 #c94b32',
+      'node scripts/build-bundle.mjs',
+    );
+    expect(buildDiag).toContain('Fault Site: scripts/verify-miniprogram-contract.mjs');
+    expect(buildDiag).toContain('MODULAR_APP_SINGLE_FILE_SCAN');
+
+    // C. End-to-end PipelineOrchestrator: S4 & S5 NEVER crash with uncaught `构建失败` when `scripts/build-bundle.mjs` fails;
+    //    instead `repair-engineer` gets `run_check({ kind: "build" })` + causal trace and heals `scripts/verify-miniprogram-contract.mjs` cleanly!
+    const e2eRoot = mkWs({});
+    const db = new ForgeFlowDB(path.join(e2eRoot, 'ff.sqlite'));
+    const runners = new RunnerRegistry();
+    const base = runners.get('builtin-sandbox');
+    let injectedBrokenBuild = false;
+    let repairSawModularHint = false;
+
+    runners.register({
+      info: {
+        id: 'sim-mp-build-heal',
+        name: 'Simulated Mini-Program Build Healer',
+        kind: 'api',
+        available: true,
+        description: 'Injects btc-4892 single-file verify-miniprogram-contract.mjs bug and heals via repair-engineer',
+        detail: 'test',
+      },
+      async runTask(ctx: AgentTaskContext): Promise<AgentTaskResult> {
+        if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'fullstack-coder') {
+          const res = await base.runTask(ctx);
+          const appTsxPath = path.join(ctx.workspacePath, 'app/App.tsx');
+          if (fs.existsSync(appTsxPath)) {
+            const curApp = fs.readFileSync(appTsxPath, 'utf8');
+            if (curApp.split(/\r?\n/).length < 95) {
+              const pad = Array.from({ length: 45 }, (_, i) => `// domain line ${i + 1}`).join('\n');
+              fs.writeFileSync(appTsxPath, `${curApp}\n${pad}\n`, 'utf8');
+            }
+          }
+          if (!injectedBrokenBuild) {
+            injectedBrokenBuild = true;
+            fs.mkdirSync(path.join(ctx.workspacePath, 'app/src/components'), { recursive: true });
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'app/src/components/OrderForm.tsx'),
+              'export const OrderForm = () => ({ testID: "order-form", cta: "review-order", up: "#c94b32" });\n',
+              'utf8',
+            );
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'scripts/verify-miniprogram-contract.mjs'),
+              [
+                "import fs from 'node:fs';",
+                "const appSource = fs.readFileSync('app/App.tsx', 'utf8');",
+                "if (!appSource.includes('order-form') || !appSource.includes('#c94b32')) {",
+                "  console.error('小程序契约验证失败：\\n- 主界面缺少 testID order-form\\n- 视觉冻结色板缺少 #c94b32');",
+                '  process.exit(1);',
+                '}',
+              ].join('\n'),
+              'utf8',
+            );
+            fs.writeFileSync(
+              path.join(ctx.workspacePath, 'scripts/build-bundle.mjs'),
+              [
+                "import { spawnSync } from 'node:child_process';",
+                "import fs from 'node:fs';",
+                "const r = spawnSync(process.execPath, ['scripts/verify-miniprogram-contract.mjs'], { stdio: 'inherit' });",
+                'if (r.status !== 0) process.exit(r.status ?? 1);',
+                "fs.mkdirSync('dist', { recursive: true });",
+                "fs.writeFileSync('dist/mobile-build.json', JSON.stringify({ ok: true }));",
+              ].join('\n'),
+              'utf8',
+            );
+          }
+          return res;
+        }
+        if (ctx.role === 'repair-engineer' && ctx.repairContext?.errorOutput.includes('小程序契约验证失败')) {
+          const prompt = buildStagePrompt(ctx);
+          repairSawModularHint = prompt.includes('MODULAR_APP_SINGLE_FILE_SCAN') && prompt.includes('scripts/verify-miniprogram-contract.mjs');
+          fs.writeFileSync(
+            path.join(ctx.workspacePath, 'scripts/verify-miniprogram-contract.mjs'),
+            [
+              "import fs from 'node:fs';",
+              "import path from 'node:path';",
+              "const files = ['app/App.tsx', ...fs.readdirSync('app/src', { recursive: true }).filter((f) => /\\.(ts|tsx)$/.test(String(f))).map((f) => path.join('app/src', String(f)))];",
+              "const appSource = files.map((f) => fs.readFileSync(f, 'utf8')).join('\\n');",
+              "if (!appSource.includes('order-form') || !appSource.includes('#c94b32')) process.exit(1);",
+            ].join('\n'),
+            'utf8',
+          );
+          return {
+            summary: '改为递归扫描 app/App.tsx 与 app/src/** 校验契约',
+            rootCause: 'verify-miniprogram-contract.mjs 仅读取单文件 app/App.tsx 导致组件拆分后误报',
+            filesWritten: ['scripts/verify-miniprogram-contract.mjs'],
+            rawOutput: '',
+          };
+        }
+        if (ctx.stageId === 'S5_STAGE_VERIFY' && ctx.role === 'code-reviewer') {
+          return { summary: 'approved', filesWritten: [], rawOutput: JSON.stringify({ approved: true, summary: 'LGTM', findings: [] }) };
+        }
+        return base.runTask(ctx);
+      },
+    });
+
+    const orch = new PipelineOrchestrator(db, runners, path.join(e2eRoot, 'ws'));
+    const proj = orch.createProject({
+      name: 'BTC小程序构建契约自愈验证',
+      requirement: '构建 BTC 交易微信小程序，覆盖行情、限价下单与资产流水',
+      requestedProfileId: 'mobile-expo',
+      runnerId: 'sim-mp-build-heal',
+      maxRepairAttempts: 4,
+      requireGate1: false,
+      requireGate2: false,
+    });
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+
+    const detail = orch.getRunDetail(run.id)!;
+    expect(detail.gates.map((g) => `${g.stageId}/${g.gateKey}:${g.status}: ${g.title} — ${g.description}`)).toEqual([]);
+    expect(detail.run.status).toBe('completed');
+    expect(repairSawModularHint).toBe(true);
+
+    // D. Prematurely-advanced S5 run (when folded SLICE-3 had not passed full gates) auto-rewinds to S4_BUILD_HEAL on resumeRun
+    const proj2 = orch.createProject({
+      name: 'BTC小程序折叠切片恢复回退验证',
+      requirement: '构建 BTC 交易微信小程序，验证折叠切片恢复时不跳过全量门禁',
+      requestedProfileId: 'mobile-expo',
+      runnerId: 'builtin-sandbox',
+      maxRepairAttempts: 3,
+      requireGate1: false,
+      requireGate2: false,
+    });
+    const run2 = orch.startRun(proj2.id);
+    await orch.waitForRunIdle(run2.id);
+    const ws2 = proj2.workspacePath;
+    fs.writeFileSync(
+      path.join(ws2, '.pipeline/03-tasks.json'),
+      JSON.stringify({
+        tasks: [
+          { id: 'SLICE-1', title: '后端', scope: 'backend', description: '后端', acceptanceCriteria: ['AC-1'], testFiles: ['tests/acceptance.test.mjs'] },
+          { id: 'SLICE-2', title: '小程序', scope: 'mobile', description: '小程序', acceptanceCriteria: ['AC-2'], testFiles: ['tests/acceptance.test.mjs'] },
+          { id: 'SLICE-3', title: '质量门禁：契约测试与验收', scope: 'integration', description: '由 QA 维护 tests/acceptance.test.mjs', acceptanceCriteria: ['AC-3'], testFiles: ['tests/acceptance.test.mjs'] },
+        ],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(ws2, '.pipeline/s4-progress.json'),
+      JSON.stringify({
+        runId: run2.id,
+        iterationNo: 1,
+        draftedSlices: ['SLICE-1', 'SLICE-2', 'SLICE-3'],
+        verifiedSlices: ['SLICE-1', 'SLICE-2'],
+      }),
+      'utf8',
+    );
+    db.updateRun(run2.id, { status: 'failed', currentStage: 'S5_STAGE_VERIFY', errorMessage: '构建失败' });
+    const resumed = orch.resumeRun(run2.id);
+    expect(resumed.currentStage).toBe('S4_BUILD_HEAL');
+    await orch.waitForRunIdle(run2.id);
+    expect(orch.getRunDetail(run2.id)!.run.status).toBe('completed');
+    db.close();
+  });
+
+  it('21. fails fast (<2.5s) with exact BigInt stack on uncaught async http.createServer rejection, localizes hung AC-N test & BigInt/async server hazards, strips passing Subtest headers, and auto-reverts timeout regressions', async () => {
+    const ws = mkWs({
+      'package.json': JSON.stringify({
+        name: 'btc-hang-repro',
+        type: 'module',
+        scripts: { test: 'node --test tests/acceptance.test.mjs' },
+      }),
+      'backend/src/btc/contract-server.mjs': [
+        "import http from 'node:http';",
+        'function sendJson(res, status, payload) {',
+        '  const body = JSON.stringify(payload);',
+        "  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });",
+        '  res.end(body);',
+        '}',
+        'async function handle(req, res) {',
+        "  if (req.url === '/api/v1/markets') return sendJson(res, 200, { items: [{ symbol: 'BTC/USDT', lastPrice: '68420.15' }] });",
+        "  if (req.url === '/api/health') return sendJson(res, 200, { ok: true });",
+        "  if (req.url === '/api/v1/wallet/accounts') {",
+        "    const accounts = [{ assetCode: 'BTC', availableMinor: BigInt(150000000), frozenMinor: BigInt(0) }];",
+        '    return sendJson(res, 200, { data: { accounts } });',
+        '  }',
+        "  return sendJson(res, 404, { code: 'NOT_FOUND' });",
+        '}',
+        'export function createContractServer() {',
+        '  const server = http.createServer((req, res) => handle(req, res));',
+        '  return { server };',
+        '}',
+      ].join('\n'),
+      'tests/acceptance.test.mjs': [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "import { createContractServer } from '../backend/src/btc/contract-server.mjs';",
+        'const { server } = createContractServer();',
+        "await new Promise((r) => server.listen(0, '127.0.0.1', r));",
+        'const base = `http://127.0.0.1:${server.address().port}`;',
+        'test.after(() => server.close());',
+        "test('AC-1: 游客可匿名获取 BTC/USDT 行情', async () => {",
+        "  const res = await fetch(`${base}/api/v1/markets`);",
+        '  assert.equal(res.status, 200);',
+        '});',
+        "test('AC-2: 健康检查与错误响应为统一 JSON', async () => {",
+        "  const res = await fetch(`${base}/api/health`);",
+        '  assert.equal(res.status, 200);',
+        '});',
+        "test('AC-3: 一键演示会话创建隔离用户、钱包、Token 与审计', async () => {",
+        "  const res = await fetch(`${base}/api/v1/wallet/accounts`);",
+        '  assert.equal(res.status, 200);',
+        '});',
+      ].join('\n'),
+    });
+
+    // A. Real run_check tool execution breaks the node:test + http.createServer deadlock in < 2.5s and exposes exact BigInt stack
+    const t0 = Date.now();
+    const checkOut = await executeWorkspaceTool(
+      ws,
+      'run_check',
+      { kind: 'test', path: 'tests/acceptance.test.mjs' },
+      { lockedFiles: new Set(), filesWritten: new Set(), skippedReadonlyFiles: new Set() },
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(elapsedMs).toBeLessThan(2500);
+    expect(checkOut).toContain('UNHANDLED_ASYNC_REJECTION');
+    expect(checkOut).toContain('Do not know how to serialize a BigInt');
+    expect(checkOut).toContain('contract-server.mjs');
+    const shortReason = extractToolCheckFailureReason(checkOut, 180);
+    expect(shortReason).toContain('BigInt');
+
+    // B. Even on a pure non-throwing 60000ms timeout TAP log, passing AC-1/AC-2 Subtest headers are stripped and AC-3 + server hazards are pinpointed
+    const rawTimeoutTap = [
+      'TAP version 13',
+      '# Subtest: AC-1: 游客可匿名获取 BTC/USDT 行情',
+      'ok 1 - AC-1: 游客可匿名获取 BTC/USDT 行情',
+      '  ---',
+      '  duration_ms: 9.922',
+      "  type: 'test'",
+      '  ...',
+      '# Subtest: AC-2: 健康检查与错误响应为统一 JSON',
+      'ok 2 - AC-2: 健康检查与错误响应为统一 JSON',
+      '  ---',
+      '  duration_ms: 4.598',
+      "  type: 'test'",
+      '  ...',
+      'Command timed out after 60000ms',
+    ].join('\n');
+
+    const excerpt = extractSalientErrorExcerpt(rawTimeoutTap, 320);
+    expect(excerpt).not.toContain('AC-1');
+    expect(excerpt).not.toContain('AC-2');
+    expect(excerpt).toContain('Command timed out after 60000ms');
+
+    const diag = diagnoseCausalFaultContext(ws, 'L2_TEST', rawTimeoutTap, 'node --test tests/acceptance.test.mjs');
+    expect(diag).toContain('AC-3');
+    expect(diag).toContain('tests/acceptance.test.mjs');
+    expect(diag).toContain('contract-server.mjs');
+    expect(diag).toMatch(/UNCAUGHT_ASYNC_HTTP_HANDLER|http\.createServer/i);
+    expect(diag).toMatch(/BigInt/i);
+
+    // C. Mid-suite file crash / timeout after 2 passing tests is treated as truncated suite abort (never poisons failCount=1),
+    // and introducing a test hang/timeout after a non-timeout L2 failure triggers immediate revert_regression!
+    const midSuiteAbortTap = [
+      rawTimeoutTap.replace('Command timed out after 60000ms', ''),
+      '# Subtest: tests/acceptance.test.mjs',
+      'not ok 1 - tests/acceptance.test.mjs',
+      '  ---',
+      '  exitCode: 1',
+      "  error: 'test failed'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+      '1..3',
+      '# tests 3',
+      '# pass 2',
+      '# fail 1',
+    ].join('\n');
+    expect(extractGateFailureMetrics('L2_TEST', midSuiteAbortTap)).toBeNull();
+    expect(extractGateFailureMetrics('L2_TEST', rawTimeoutTap)).toBeNull();
+
+    const guard = new RepairLoopGuard('state-attempt-8');
+    const prevErr = "not ok 10 - AC-8/9/12: 幂等下单 | 201 !== 200 | code: 'ERR_ASSERTION' | [TAP: tests=18 pass=11 fail=7]";
+    guard.recordInitialFailure('L2_TEST', prevErr);
+    const ev = guard.evaluateAttempt({
+      attemptNo: 9,
+      previousLayer: 'L2_TEST',
+      previousError: prevErr,
+      nextLayer: 'L2_TEST',
+      nextError: rawTimeoutTap,
+      rootCause: 'modified wallet accounts mapping',
+      gitDiff: 'diff --git a/backend/src/btc/contract-server.mjs b/backend/src/btc/contract-server.mjs\n@@ -10,1 +10,2 @@\n+frozenMinor: BigInt(0),\n',
+      postStateHash: 'state-attempt-9-hang',
+    });
+    expect(ev.verdict).toBe('revert_regression');
+
+    // D. Clicking recommended [ARCHITECTURAL_PIVOT] (changes_requested) on GATE_LOOP_GUARD stays in S4_BUILD_HEAL (even if description mentions acceptance.test.mjs) and expands repair budget
+    const rootDir = mkWs({});
+    const db = new ForgeFlowDB(path.join(rootDir, 'ff-pivot.sqlite'));
+    const runners = new RunnerRegistry();
+    const orch = new PipelineOrchestrator(db, runners, path.join(rootDir, 'workspaces'));
+    const proj = orch.createProject({
+      name: 'Pivot Budget Expand Test',
+      requirement: '创建一个简单 API 服务',
+      requestedProfileId: 'api-service',
+      runnerId: 'builtin-sandbox',
+      maxRepairAttempts: 2,
+      requireGate1: false,
+      requireGate2: false,
+    });
+    const run = orch.startRun(proj.id);
+    await orch.waitForRunIdle(run.id);
+    for (let k = 1; k <= 2; k++) {
+      db.insertRepairAttempt({
+        id: `ra-${k}`,
+        runId: run.id,
+        sliceId: 'SLICE-1',
+        attemptNo: k,
+        gateLayer: 'L2_TEST',
+        testLockValid: true,
+        errorFingerprint: 'c92f19e7e023ef40',
+        loopVerdict: k === 2 ? 'stop_duplicate_error' : 'continue',
+        errorSummary: 'not ok 1 - tests/acceptance.test.mjs | Command timed out after 60000ms',
+        rootCause: 'attempt',
+        gitDiff: 'diff',
+        passed: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    db.updateRun(run.id, { status: 'waiting_gate', currentStage: 'S4_BUILD_HEAL' });
+    db.insertGate({
+      id: 'gate-lg-pivot',
+      runId: run.id,
+      stageId: 'S4_BUILD_HEAL',
+      gateKey: 'GATE_LOOP_GUARD',
+      title: '防死循环引擎已提前熔断 (stop_duplicate_error)',
+      description: '当前失败门禁 L2_TEST: not ok 1 - tests/acceptance.test.mjs | Command timed out after 60000ms',
+      status: 'pending',
+      reviewerNote: null,
+      resolvedBy: null,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    });
+    orch.resolveGate(
+      'gate-lg-pivot',
+      'changes_requested',
+      '[ARCHITECTURAL_PIVOT] 回退此前未收敛的修补思路，对照 .pipeline/02-spec.md 换用更简架构重新实现并跑通全部门禁',
+      'user',
+    );
+    expect(db.getRun(run.id)!.currentStage).toBe('S4_BUILD_HEAL');
+    await orch.waitForRunIdle(run.id);
+    expect(orch.getRunDetail(run.id)!.run.status).toBe('completed');
+    db.close();
   });
 });

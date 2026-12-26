@@ -517,6 +517,34 @@ const HOST_CREDENTIAL_ENV_KEYS = new Set([
   'DEPLOY_TOKEN', 'WEBHOOK_SECRET',
 ]);
 
+const NODE_TEST_ASYNC_DIAG_PRELOAD = [
+  'const __ffPending=new Map();',
+  'process.prependListener("rejectionHandled",(p)=>{const t=__ffPending.get(p);if(t){clearTimeout(t);__ffPending.delete(p);}});',
+  'process.prependListener("unhandledRejection",(reason,p)=>{',
+  'const msg=reason instanceof Error?(reason.stack||`${reason.name}: ${reason.message}`):String(reason);',
+  'const t=setTimeout(()=>{__ffPending.delete(p);process.stderr.write(`\\n[UNHANDLED_ASYNC_REJECTION] ${msg}\\n`);process.exitCode=1;setTimeout(()=>process.exit(1),120).unref();},40);',
+  't.unref();__ffPending.set(p,t);',
+  '});',
+  'process.prependListener("uncaughtException",(err)=>{',
+  'const msg=err instanceof Error?(err.stack||`${err.name}: ${err.message}`):String(err);',
+  'process.stderr.write(`\\n[UNCAUGHT_EXCEPTION] ${msg}\\n`);',
+  '});',
+].join('');
+
+export const NODE_TEST_DIAG_IMPORT_FLAG = `--import=data:text/javascript;base64,${Buffer.from(NODE_TEST_ASYNC_DIAG_PRELOAD, 'utf8').toString('base64')}`;
+
+export function withNodeTestDiagnosticOptions(
+  extra?: Record<string, string>,
+  inheritedNodeOptions = process.env.NODE_OPTIONS ?? '',
+): Record<string, string> {
+  const merged = { ...(extra ?? {}) };
+  const base = (merged.NODE_OPTIONS ?? inheritedNodeOptions).trim();
+  merged.NODE_OPTIONS = base.includes(NODE_TEST_DIAG_IMPORT_FLAG)
+    ? base
+    : [base, NODE_TEST_DIAG_IMPORT_FLAG].filter(Boolean).join(' ');
+  return merged;
+}
+
 export function buildSafeSubprocessEnv(
   extra?: Record<string, string>,
   options?: { includeHostCredentials?: boolean }

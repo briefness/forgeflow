@@ -124,8 +124,11 @@ function handleMacHeaderDrag(e: MouseEvent) {
   bridge?.postMessage({ type: 'window_drag' });
 }
 
-type DesktopNavigatePayload = { projectId?: string; runId?: string; tab?: ActiveTab };
-function handleDesktopNavigate(payload: DesktopNavigatePayload) {
+type DesktopNavigatePayload = { projectId?: string; runId?: string; tab?: ActiveTab; action?: 'preview' | 'prototype' };
+async function handleDesktopNavigate(payload: DesktopNavigatePayload) {
+  if (payload.projectId && !ws.projects.value.some((p) => p.id === payload.projectId)) {
+    await ws.refreshProjectsAndRun();
+  }
   if (payload.projectId) {
     const target = ws.projects.value.find((p) => p.id === payload.projectId);
     if (target) selectProject(target);
@@ -133,6 +136,18 @@ function handleDesktopNavigate(payload: DesktopNavigatePayload) {
   }
   if (payload.runId) ws.selectedRunId.value = payload.runId;
   if (payload.tab && VALID_TABS.has(payload.tab)) activeTab.value = payload.tab;
+  if (payload.action === 'preview' || payload.action === 'prototype') {
+    await ws.refreshSelectedRun();
+    if (payload.action === 'prototype') {
+      activeTab.value = 'files';
+      await ws.openWorkspaceFile('.pipeline/design-prototype.html');
+    } else if (ws.isAppCodeBuiltForPreview.value) {
+      await ws.handleStartPreview();
+    } else if (ws.runDetail.value?.hasDesignPrototype) {
+      activeTab.value = 'files';
+      await ws.openWorkspaceFile('.pipeline/design-prototype.html');
+    }
+  }
 }
 
 watch(
@@ -231,7 +246,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="flex items-center gap-1 shrink-0">
-            <button v-if="ws.canWrite.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="showIterationBox = !showIterationBox">{{ t('+ 迭代', '+ Iterate') }}</button>
+            <button v-if="ws.canWrite.value" type="button" :disabled="ws.canCancel.value" :title="ws.canCancel.value ? t('当前流水线正在运行，请等待完成或中止后再发起新迭代', 'Pipeline is currently running — wait or stop before starting a new iteration') : ''" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost disabled:opacity-40 disabled:pointer-events-none" @click="showIterationBox = !showIterationBox">{{ t('+ 迭代', '+ Iterate') }}</button>
             <button v-if="ws.selectedProject.value" type="button" class="hidden sm:inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost" @click="openReleaseCenter()">{{ t('发布与上架', 'Release') }}</button>
 
             <div v-if="ws.selectedProject.value && (ws.hasExportableDesign.value || ws.canWrite.value)" ref="designExportMenuRef" class="relative hidden sm:block">
@@ -278,9 +293,12 @@ onBeforeUnmount(() => {
               <button v-else-if="ws.canCancel.value" type="button" class="h-7 px-2.5 rounded-md text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-500/10 hover:bg-rose-500/18 ff-press ml-1" @click="ws.handleCancelRun">{{ t('中止', 'Stop') }}</button>
               <template v-else-if="ws.runDetail.value">
                 <button v-if="ws.isMobileTerminalPreview.value && (ws.isAppCodeBuiltForPreview.value || ws.runDetail.value.hasDesignPrototype)" type="button" :disabled="ws.previewBusy.value" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.openVirtualDevicePreview">{{ ws.previewBusy.value ? t('启动中…', 'Starting…') : t('虚拟真机', 'Device') }}</button>
-                <a v-else-if="ws.isAppCodeBuiltForPreview.value && ws.runDetail.value.livePreview?.active" :href="ws.runDetail.value.livePreview.previewUrl" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">{{ t('预览 ↗', 'Preview ↗') }}</a>
+                <template v-else-if="ws.isAppCodeBuiltForPreview.value && ws.runDetail.value.livePreview?.active">
+                  <button type="button" class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-medium ff-btn-primary ml-1" @click="activeTab = 'files'; ws.inlineWebPreviewOpen.value = true"><span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span><span>{{ t('实时预览', 'Live App') }}</span></button>
+                  <a :href="ws.runDetail.value.livePreview.previewUrl" target="_blank" rel="noopener noreferrer" :title="t('在新浏览器窗口打开预览', 'Open preview in new tab')" class="inline-flex items-center h-7 px-2 rounded-md text-xs font-medium ff-btn-ghost">↗</a>
+                </template>
                 <button v-else-if="ws.isAppCodeBuiltForPreview.value" type="button" :disabled="ws.previewBusy.value" class="h-7 px-3 rounded-md text-xs font-medium ff-btn-primary disabled:opacity-50 ml-1" @click="ws.handleStartPreview">{{ ws.previewBusy.value ? t('启动中…', 'Starting…') : t('启动预览', 'Start Preview') }}</button>
-                <a v-else-if="ws.runDetail.value.hasDesignPrototype" :href="api.designPrototypeUrl(ws.runDetail.value.run.id, null, ws.runDetail.value.designSpec?.generatedAt ?? '')" target="_blank" rel="noopener noreferrer" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1">{{ t('预览 ↗', 'Preview ↗') }}</a>
+                <button v-else-if="ws.runDetail.value.hasDesignPrototype" type="button" class="inline-flex items-center h-7 px-3 rounded-md text-xs font-medium ff-btn-primary ml-1" @click="activeTab = 'files'; ws.inlineWebPreviewOpen.value = false; previewDesignProto = true; ws.openWorkspaceFile('.pipeline/design-prototype.html')">{{ t('预览设计稿', 'Prototype') }}</button>
               </template>
             </template>
           </div>
@@ -333,11 +351,13 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <nav :aria-label="t('六阶段工程进度', 'Six-stage pipeline progress')" class="hidden xl:flex items-center gap-0.5 shrink-0">
-            <button v-for="stage in ws.meta.value?.stages ?? []" :key="stage.id" type="button" :title="`S${stage.order} ${translateStageMeta(stage).label} · ${statusLabel(ws.getStageRecord(stage.id)?.status ?? 'pending')}${ws.getStageRecord(stage.id)?.commitSha ? ' · ' + ws.getStageRecord(stage.id)?.commitSha?.slice(0, 7) : ''}`" class="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition-colors ff-press" :class="ws.getStageRecord(stage.id)?.status === 'waiting_gate' ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 font-medium' : ws.getStageRecord(stage.id)?.status === 'running' ? 'text-blue-600 dark:text-blue-300 bg-blue-500/10 font-medium' : ws.getStageRecord(stage.id)?.status === 'completed' ? 'text-[var(--text-primary)]/85 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]' : 'text-[var(--text-muted)]/65 hover:text-[var(--text-muted)]'" @click="handleStageCardClick(stage.id)">
+          <nav :aria-label="t('六阶段工程进度', 'Six-stage pipeline progress')" class="hidden md:flex items-center gap-0.5 shrink-0">
+            <button v-for="stage in ws.meta.value?.stages ?? []" :key="stage.id" type="button" :title="`S${stage.order} ${translateStageMeta(stage).label} · ${statusLabel(ws.getStageRecord(stage.id)?.status ?? 'pending')}${ws.getStageRecord(stage.id)?.commitSha ? ' · ' + ws.getStageRecord(stage.id)?.commitSha?.slice(0, 7) : ''}`" class="h-6 px-1.5 xl:px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition-colors ff-press" :class="ws.getStageRecord(stage.id)?.status === 'waiting_gate' ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 font-medium' : ws.getStageRecord(stage.id)?.status === 'running' ? 'text-blue-600 dark:text-blue-300 bg-blue-500/10 font-medium' : ws.getStageRecord(stage.id)?.status === 'completed' ? 'text-[var(--text-primary)]/85 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]' : 'text-[var(--text-muted)]/65 hover:text-[var(--text-muted)]'" @click="handleStageCardClick(stage.id)">
               <span v-if="ws.getStageRecord(stage.id)?.status === 'completed'" class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold" aria-hidden="true">✓</span>
               <span v-else class="h-1.5 w-1.5 rounded-full shrink-0" :class="stageDotClass(ws.getStageRecord(stage.id)?.status ?? 'pending')"></span>
-              <span class="tabular-nums">{{ shortStageLabel(stage.order, translateStageMeta(stage).label) }}</span>
+              <span class="tabular-nums font-mono text-[10.5px] xl:hidden">S{{ stage.order }}</span>
+              <span class="tabular-nums" :class="['running', 'waiting_gate', 'failed'].includes(ws.getStageRecord(stage.id)?.status ?? '') ? 'inline xl:hidden' : 'hidden'">{{ shortStageLabel(stage.order, translateStageMeta(stage).label).replace(/^S\d\s*/, '') }}</span>
+              <span class="tabular-nums hidden xl:inline">{{ shortStageLabel(stage.order, translateStageMeta(stage).label) }}</span>
             </button>
           </nav>
 
@@ -352,7 +372,11 @@ onBeforeUnmount(() => {
             <span class="font-medium text-blue-700 dark:text-blue-300 shrink-0">{{ ws.currentRunningStageLabel.value }}</span>
             <span class="font-mono text-[var(--text-muted)] truncate">{{ ws.latestLiveActivityLine.value }}</span>
           </div>
-          <button v-if="activeTab !== 'logs'" type="button" class="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0" @click="activeTab = 'logs'">{{ t('查看日志 →', 'View Logs →') }}</button>
+          <div class="flex items-center gap-2.5 shrink-0 tabular-nums">
+            <span v-if="ws.mergedLogSections.value.length" class="text-[var(--text-muted)] font-mono">{{ ws.formatSectionElapsed(ws.mergedLogSections.value.at(-1)!.timestamp) }}</span>
+            <span v-if="ws.runDetail.value.run.estimatedCostUsd > 0" class="hidden sm:inline text-[var(--text-muted)] font-mono">${{ ws.runDetail.value.run.estimatedCostUsd.toFixed(3) }}</span>
+            <button v-if="activeTab !== 'logs'" type="button" class="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline" @click="activeTab = 'logs'">{{ t('查看日志 →', 'View Logs →') }}</button>
+          </div>
         </div>
 
         <div v-if="ws.pendingGate.value && ws.canWrite.value && activeTab !== 'gate'" role="status" class="shrink-0 h-8 px-3 sm:px-4 ff-hairline-b bg-amber-500/[0.08] flex items-center justify-between gap-2 text-[11px]">
@@ -372,10 +396,10 @@ onBeforeUnmount(() => {
         <section class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-surface)]">
           <div class="flex-1 min-h-0 overflow-hidden flex flex-col">
             <div v-if="activeTab === 'gate' && ws.pendingGate.value && ws.canWrite.value" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :design-creativity="ws.selectedProject.value?.designCreativity ?? 50" :design-variants="ws.runDetail.value?.designVariants ?? null" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-release-center="openReleaseCenter()" @open-taste-studio="tasteModalOpen = true" @open-design-studio="openDesignStudio($event ?? 'prototype')" @update-design="ws.handleUpdateDesignComposition" />
+              <GateBanner :gate="ws.pendingGate.value" :busy="ws.gateBusy.value" :preview-busy="ws.previewBusy.value" :run-id="ws.runDetail.value?.run.id" :terminal-form-factor="ws.activeTerminalFormFactor.value" :design-spec="ws.runDetail.value?.designSpec" :design-creativity="ws.selectedProject.value?.designCreativity ?? 50" :design-variants="ws.runDetail.value?.designVariants ?? null" :has-design-prototype="ws.runDetail.value?.hasDesignPrototype" :design-refs="ws.runDetail.value?.designRefs" :gate-digest="ws.runDetail.value?.gateDigest" :live-preview="ws.runDetail.value?.livePreview" :available-aesthetic-elements="ws.meta.value?.designCatalog?.aestheticElements" :available-motion-presets="ws.meta.value?.designCatalog?.motionPresets" :available-topologies="ws.meta.value?.designCatalog?.topologies" @resolve="ws.handleResolveGate" @start-preview="ws.handleStartPreview" @stop-preview="ws.handleStopPreview" @open-virtual-device="ws.openVirtualDevicePreview" @open-release-center="openReleaseCenter()" @open-taste-studio="tasteModalOpen = true" @open-design-studio="openDesignStudio($event ?? 'prototype')" @view-logs="activeTab = 'logs'" @update-design="ws.handleUpdateDesignComposition" />
             </div>
 
-            <CodeExplorerPane v-else-if="activeTab === 'files'" :run-detail="ws.runDetail.value" :project-id="ws.selectedProject.value?.id ?? null" :selected-file-path="ws.selectedFilePath.value" :file-content="ws.fileContent.value" :file-loading="ws.fileLoading.value" :can-write="ws.canWrite.value" :preview-design-proto="previewDesignProto" :preview-markdown="previewMarkdown" :is-design-prototype-file="ws.isDesignPrototypeFile.value" :is-design-figma-svg-file="ws.isDesignFigmaSvgFile.value" :is-design-tokens-file="ws.isDesignTokensFile.value" :is-markdown-file="ws.isMarkdownFile.value" :is-mobile-terminal-preview="ws.isMobileTerminalPreview.value" :active-terminal-spec="ws.activeTerminalSpec.value" :markdown-blocks="ws.markdownBlocks.value" @select-file="ws.openWorkspaceFile" @update:preview-design-proto="previewDesignProto = $event" @update:preview-markdown="previewMarkdown = $event" @copy-figma="ws.handleCopyDesignToFigma" @open-design-studio="openDesignStudio" />
+            <CodeExplorerPane v-else-if="activeTab === 'files'" v-model:show-live-app="ws.inlineWebPreviewOpen.value" :run-detail="ws.runDetail.value" :project-id="ws.selectedProject.value?.id ?? null" :selected-file-path="ws.selectedFilePath.value" :file-content="ws.fileContent.value" :file-loading="ws.fileLoading.value" :can-write="ws.canWrite.value" :preview-design-proto="previewDesignProto" :preview-markdown="previewMarkdown" :is-design-prototype-file="ws.isDesignPrototypeFile.value" :is-design-figma-svg-file="ws.isDesignFigmaSvgFile.value" :is-design-tokens-file="ws.isDesignTokensFile.value" :is-markdown-file="ws.isMarkdownFile.value" :is-mobile-terminal-preview="ws.isMobileTerminalPreview.value" :is-app-built="ws.isAppCodeBuiltForPreview.value" :live-preview="ws.runDetail.value?.livePreview" :preview-busy="ws.previewBusy.value" :active-terminal-spec="ws.activeTerminalSpec.value" :markdown-blocks="ws.markdownBlocks.value" @select-file="ws.openWorkspaceFile" @update:preview-design-proto="previewDesignProto = $event" @update:preview-markdown="previewMarkdown = $event" @start-preview="ws.handleStartPreview" @stop-preview="ws.handleStopPreview" @copy-figma="ws.handleCopyDesignToFigma" @open-design-studio="openDesignStudio" />
 
             <LiveActivityPane v-else-if="activeTab === 'logs'" v-model:stage-filter="logStageFilter" :sections="ws.mergedLogSections.value" :run-id="ws.runDetail.value?.run.id ?? null" :can-cancel="ws.canCancel.value && ws.runDetail.value?.run.status === 'running'" :live-elapsed-label="ws.mergedLogSections.value.length ? ws.formatSectionElapsed(ws.mergedLogSections.value.at(-1)!.timestamp) : '0s'" :format-stage-label="ws.formatLogStageLabel" :format-source-label="formatLogSourceLabel" :format-time="formatTime" :summarize-running-section="activeSectionStatusHint" @open-audit="activeTab = 'audit'" @clear-logs="ws.liveLogs.value = []" @open-file="(fp) => { activeTab = 'files'; ws.openWorkspaceFile(fp); }" />
 

@@ -24,7 +24,8 @@ private final class NonActivatingNotchPanel: NSPanel {
 /// tracking to the visible Dynamic Island silhouette (or a narrow dormant notch strip).
 private final class NotchHitFilterView: NSView {
     private let hostedView: NSView
-    private var activeRect: CGRect = .zero
+    private(set) var activeRect: CGRect = .zero
+    private var passthroughClicks = false
     private var trackingArea: NSTrackingArea?
     var onHoverChanged: ((Bool) -> Void)?
 
@@ -49,12 +50,14 @@ private final class NotchHitFilterView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !passthroughClicks else { return nil }
         let local = convert(point, from: superview)
         guard activeRect.contains(local) else { return nil }
         return super.hitTest(point)
     }
 
-    func updateActiveRect(_ rect: CGRect) {
+    func updateActiveRect(_ rect: CGRect, passthroughClicks: Bool = false) {
+        self.passthroughClicks = passthroughClicks
         guard rect != activeRect else { return }
         activeRect = rect
         if let existing = trackingArea {
@@ -88,6 +91,8 @@ final class NotchPanelController: ObservableObject {
     @Published var mode: IslandPresentationMode = .dormant
     @Published var metrics: NotchMetrics
     @Published var alertTone: IslandAlertTone = .none
+    @Published var preferredDeepTab: IslandDeepTab?
+    @Published private(set) var isPowerSavingPaused: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var displayPolicy: IslandDisplayPolicy = .followActiveScreen {
         didSet { updatePanelGeometryAndVisibility() }
     }
@@ -101,12 +106,17 @@ final class NotchPanelController: ObservableObject {
     private var hoverEnterWork: DispatchWorkItem?
     private var hoverExitWork: DispatchWorkItem?
     private var alertResetTask: Task<Void, Never>?
+    private var autoCollapseTask: Task<Void, Never>?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var isPointerInside = false
+    private var isDisplaySleeping = false
     private var isInputFocused = false
     private var isManuallyPinned = false
     private var cancellables = Set<AnyCancellable>()
-    private let maxCanvasSize = CGSize(width: 600, height: 560)
+    private let maxCanvasSize = CGSize(width: 600, height: 580)
 
-    var onOpenMainWindow: ((String?, String?, String?) -> Void)?
+    var onOpenMainWindow: ((String?, String?, String?, String?) -> Void)?
 
     init(store: ForgeFlowStore, updater: EngineUpdateManager) {
         self.store = store
@@ -144,18 +154,20 @@ final class NotchPanelController: ObservableObject {
     }
 
     private func observeStoreAndScreens() {
-        store.$projects
-            .combineLatest(store.$runDetailsById, store.$focusedRunId)
+        store.$activeItems
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _ in
                 self?.syncIdleOrCompactMode()
             }
             .store(in: &cancellables)
 
         $mode
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshHitRegion()
+            .sink { [weak self] nextMode in
+                guard let self else { return }
+                self.store.setIslandExpandedVisible(nextMode == .expanded || nextMode == .deepExpanded)
+                self.syncOutsideClickMonitors(for: nextMode)
+                self.refreshHitRegion()
             }
             .store(in: &cancellables)
 
@@ -169,7 +181,8 @@ final class NotchPanelController: ObservableObject {
             }
         }
 
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
@@ -178,11 +191,87 @@ final class NotchPanelController: ObservableObject {
                 self?.updatePanelGeometryAndVisibility()
             }
         }
+
+        wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.setDisplaySleeping(true) }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.setDisplaySleeping(true) }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.setDisplaySleeping(false) }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.setDisplaySleeping(false) }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPowerSavingState()
+            }
+        }
+    }
+
+    private func setDisplaySleeping(_ sleeping: Bool) {
+        isDisplaySleeping = sleeping
+        refreshPowerSavingState()
+    }
+
+    private func refreshPowerSavingState() {
+        let next = isDisplaySleeping || ProcessInfo.processInfo.isLowPowerModeEnabled
+        if isPowerSavingPaused != next {
+            isPowerSavingPaused = next
+        }
+    }
+
+    private func syncOutsideClickMonitors(for nextMode: IslandPresentationMode) {
+        let shouldMonitor = nextMode == .expanded || nextMode == .deepExpanded || nextMode == .quickCapture
+        if shouldMonitor {
+            if globalClickMonitor == nil {
+                globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.handlePotentialOutsideClick()
+                    }
+                }
+            }
+            if localClickMonitor == nil {
+                localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                    guard let self else { return event }
+                    if event.window !== self.panel {
+                        self.handlePotentialOutsideClick()
+                    } else if let filter = self.hitFilterView {
+                        let pt = filter.convert(event.locationInWindow, from: nil)
+                        if !filter.activeRect.contains(pt) {
+                            self.handlePotentialOutsideClick()
+                        }
+                    }
+                    return event
+                }
+            }
+        } else {
+            if let g = globalClickMonitor { NSEvent.removeMonitor(g); globalClickMonitor = nil }
+            if let l = localClickMonitor { NSEvent.removeMonitor(l); localClickMonitor = nil }
+        }
+    }
+
+    private func handlePotentialOutsideClick() {
+        guard mode == .expanded || mode == .deepExpanded || mode == .quickCapture else { return }
+        guard !store.actionBusy else { return }
+        if let filter = hitFilterView {
+            let screenMouse = NSEvent.mouseLocation
+            let windowPt = panel.convertPoint(fromScreen: screenMouse)
+            let localPt = filter.convert(windowPt, from: nil)
+            if filter.activeRect.contains(localPt) { return }
+        }
+        collapse()
     }
 
     func showInitial() {
         updatePanelGeometryAndVisibility()
-        panel.orderFrontRegardless()
     }
 
     func updateReportedIslandSize(_ size: CGSize) {
@@ -192,12 +281,18 @@ final class NotchPanelController: ObservableObject {
     }
 
     func handleHoverChanged(_ hovering: Bool) {
+        isPointerInside = hovering
         hoverEnterWork?.cancel()
         hoverExitWork?.cancel()
+        if hovering {
+            autoCollapseTask?.cancel()
+        }
         guard displayPolicy != .hidden else { return }
 
         if hovering {
             guard mode == .compact || mode == .dormant else { return }
+            if mode == .dormant && !metrics.hasNotch { return }
+            let dwell: Double = mode == .dormant ? 0.36 : 0.16
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.mode == .compact || self.mode == .dormant else { return }
@@ -205,8 +300,7 @@ final class NotchPanelController: ObservableObject {
                 }
             }
             hoverEnterWork = work
-            // 160ms anti-misclick hysteresis so sweeping past the menu bar never flashes the island
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + dwell, execute: work)
         } else {
             guard mode == .expanded, !isInputFocused, !isManuallyPinned, !store.actionBusy else { return }
             let work = DispatchWorkItem { [weak self] in
@@ -228,18 +322,19 @@ final class NotchPanelController: ObservableObject {
         guard displayPolicy != .hidden else { return }
         hoverEnterWork?.cancel()
         hoverExitWork?.cancel()
-        updatePanelGeometryAndVisibility()
+        autoCollapseTask?.cancel()
         mode = .expanded
-        refreshHitRegion()
+        updatePanelGeometryAndVisibility()
     }
 
-    func expandDeep() {
+    func expandDeep(tab: IslandDeepTab? = nil) {
         guard displayPolicy != .hidden else { return }
         isManuallyPinned = true
         hoverExitWork?.cancel()
-        updatePanelGeometryAndVisibility()
+        autoCollapseTask?.cancel()
+        preferredDeepTab = tab
         mode = .deepExpanded
-        refreshHitRegion()
+        updatePanelGeometryAndVisibility()
     }
 
     func collapseToExpanded() {
@@ -251,9 +346,9 @@ final class NotchPanelController: ObservableObject {
     func openQuickCapture() {
         guard displayPolicy != .hidden else { return }
         isManuallyPinned = true
-        updatePanelGeometryAndVisibility()
+        autoCollapseTask?.cancel()
         mode = .quickCapture
-        refreshHitRegion()
+        updatePanelGeometryAndVisibility()
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -268,34 +363,56 @@ final class NotchPanelController: ObservableObject {
     func collapse() {
         isManuallyPinned = false
         isInputFocused = false
+        isPointerInside = false
         hoverEnterWork?.cancel()
         hoverExitWork?.cancel()
+        autoCollapseTask?.cancel()
         mode = store.hasActiveWork ? .compact : .dormant
-        refreshHitRegion()
+        updatePanelGeometryAndVisibility()
     }
 
-    func triggerAlert(tone: IslandAlertTone, autoExpand: Bool = false) {
+    func collapseSoonAfterAction(delaySeconds: Double = 0.52) {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            if self.mode == .expanded && !self.store.actionBusy {
+                self.collapse()
+            }
+        }
+    }
+
+    func triggerAlert(tone: IslandAlertTone, autoExpand: Bool = false, autoCollapseAfter: Double? = nil) {
         guard displayPolicy != .hidden else { return }
         alertTone = tone
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-        updatePanelGeometryAndVisibility()
         if autoExpand && mode != .deepExpanded && mode != .quickCapture {
             mode = .expanded
         } else if mode == .dormant {
             mode = .compact
         }
-        refreshHitRegion()
+        updatePanelGeometryAndVisibility()
         alertResetTask?.cancel()
         alertResetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.alertTone = .none
+        }
+        autoCollapseTask?.cancel()
+        if let seconds = autoCollapseAfter, seconds > 0, !isPointerInside {
+            autoCollapseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                if self.mode == .expanded && !self.isPointerInside && !self.isManuallyPinned && !self.isInputFocused && !self.store.actionBusy {
+                    self.collapse()
+                }
+            }
         }
     }
 
-    func openMainWindow(projectId: String?, runId: String?, tab: String?) {
+    func openMainWindow(projectId: String?, runId: String?, tab: String?, action: String? = nil) {
         collapse()
-        onOpenMainWindow?(projectId, runId, tab)
+        onOpenMainWindow?(projectId, runId, tab, action)
     }
 
     private func syncIdleOrCompactMode() {
@@ -307,11 +424,13 @@ final class NotchPanelController: ObservableObject {
         }
         if mode == .dormant && store.hasActiveWork {
             mode = .compact
-            panel.orderFrontRegardless()
+            updatePanelGeometryAndVisibility()
         } else if mode == .compact && !store.hasActiveWork && alertTone == .none {
             mode = .dormant
+            updatePanelGeometryAndVisibility()
+        } else {
+            refreshHitRegion()
         }
-        refreshHitRegion()
     }
 
     private func targetScreen() -> NSScreen {
@@ -334,34 +453,45 @@ final class NotchPanelController: ObservableObject {
         let rect: CGRect
         switch mode {
         case .dormant:
-            // Narrow top-center hover trigger aligned to hardware notch (or subtle top lip)
+            guard metrics.hasNotch else {
+                hitFilterView?.updateActiveRect(.zero, passthroughClicks: true)
+                return
+            }
+            // Narrow top-center hover trigger aligned strictly to hardware notch; never intercepts clicks
             let w = max(metrics.notchWidth, 180)
-            let h: CGFloat = metrics.hasNotch ? max(metrics.notchHeight, 32) : 14
+            let h = max(metrics.notchHeight, 32)
             rect = CGRect(x: (canvasW - w) / 2, y: canvasH - h, width: w, height: h)
+            hitFilterView?.updateActiveRect(rect, passthroughClicks: true)
+            return
         case .compact:
-            let w = (metrics.hasNotch ? (metrics.notchWidth + 244) : 296) + 12
+            let w = (metrics.hasNotch ? (metrics.notchWidth + 272) : 320) + 12
             let h = (metrics.hasNotch ? max(36, metrics.notchHeight) : 36) + 8
             rect = CGRect(x: (canvasW - w) / 2, y: canvasH - h, width: w, height: h)
         case .expanded, .deepExpanded, .quickCapture:
             let notchPad: CGFloat = metrics.hasNotch ? max(32, metrics.notchHeight) : 0
             let size = lastReportedIslandSize.width > 100
                 ? lastReportedIslandSize
-                : (mode == .deepExpanded ? CGSize(width: 536, height: 476 + notchPad) : mode == .quickCapture ? CGSize(width: 472, height: 220 + notchPad) : CGSize(width: 472, height: 280 + notchPad))
+                : (mode == .deepExpanded ? CGSize(width: 556, height: 476 + notchPad) : mode == .quickCapture ? CGSize(width: 500, height: 220 + notchPad) : CGSize(width: 500, height: 280 + notchPad))
             let w = min(canvasW, size.width + 16)
             let h = min(canvasH, size.height + 16)
             rect = CGRect(x: (canvasW - w) / 2, y: canvasH - h, width: w, height: h)
         }
-        hitFilterView?.updateActiveRect(rect)
+        hitFilterView?.updateActiveRect(rect, passthroughClicks: false)
     }
 
     func updatePanelGeometryAndVisibility() {
         if displayPolicy == .hidden {
             panel.orderOut(nil)
-            hitFilterView?.updateActiveRect(.zero)
+            hitFilterView?.updateActiveRect(.zero, passthroughClicks: true)
             return
         }
         let screen = targetScreen()
         metrics = NotchMetrics.measure(for: screen)
+        if mode == .dormant && !metrics.hasNotch {
+            panel.orderOut(nil)
+            hitFilterView?.updateActiveRect(.zero, passthroughClicks: true)
+            return
+        }
         panel.setFrame(metrics.panelFrame(for: maxCanvasSize), display: true)
         refreshHitRegion()
         panel.orderFrontRegardless()

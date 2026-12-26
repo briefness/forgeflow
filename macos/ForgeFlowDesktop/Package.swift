@@ -21,6 +21,11 @@ let package = Package(
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("Security"),
             ]
+        ),
+        .testTarget(
+            name: "ForgeFlowDesktopTests",
+            dependencies: ["ForgeFlowDesktop"],
+            path: "Tests/ForgeFlowDesktopTests"
         )
     ]
 )

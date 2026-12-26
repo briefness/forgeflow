@@ -154,6 +154,14 @@ function collectExportedSymbols(src: string): string[] {
   return [...out];
 }
 
+export const isTestTimeoutOrHangError = (rawError?: string | null): boolean =>
+  Boolean(
+    rawError &&
+      /(?:Command|test) timed out after \d+\s*ms|failureType:\s*['"]testTimeoutFailure['"]|\bETIMEDOUT\b.*--test/i.test(
+        rawError,
+      ),
+  );
+
 export function extractFocusedFailureLog(rawError: string, maxChars = 4000): string {
   const cleaned = rawError
     .replace(/^\s*\(node:\d+\)\s*ExperimentalWarning:[^\n]*\n?/gim, '')
@@ -174,14 +182,24 @@ export function extractFocusedFailureLog(rawError: string, maxChars = 4000): str
         kept.push(lines[++i]!);
         while (++i < lines.length) { kept.push(lines[i]!); if (lines[i]!.trim() === '...') break; }
       }
-    } else if (/^#?\s*(?:SyntaxError|ReferenceError|TypeError|AssertionError|RangeError|Error):/i.test(t) || /^#\s+at\s+/.test(t)) {
+    } else if (
+      /^#?\s*(?:\[[A-Z0-9_-]+\]\s*)?(?:SyntaxError|ReferenceError|TypeError|AssertionError|RangeError|Error|[A-Z][A-Za-z0-9_]*Error):/i.test(t) ||
+      /^#?\s*\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION)\]/i.test(t) ||
+      /^#\s+at\s+/.test(t) ||
+      /(?:Command|test) timed out after \d+\s*ms|failureType:\s*['"]testTimeoutFailure['"]/i.test(t)
+    ) {
       kept.push(line);
     }
   }
   return (kept.join('\n').trim() || cleaned).slice(0, maxChars);
 }
 
-export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: GateLayer, errorOutput: string): string {
+export function diagnoseCausalFaultContext(
+  workspacePath: string,
+  gateLayer: GateLayer,
+  errorOutput: string,
+  gateCommand?: string,
+): string {
   if (!fs.existsSync(workspacePath) || !errorOutput.trim()) return '';
   const focused = extractFocusedFailureLog(errorOutput, 5000);
   const sections = [`[CAUSAL FAULT LOCALIZATION & CONTRACT TRACE — Gate ${gateLayer}]`];
@@ -203,6 +221,46 @@ export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: Gat
   scan(focused);
   if (!hits.length) scan(errorOutput);
 
+  if (!hits.length && gateCommand) {
+    const cmdScripts = [...gateCommand.matchAll(/([A-Za-z0-9_./-]+\.(?:m?js|cjs|ts|tsx))\b/g)].map((m) => m[1]!.replace(/^\.\//, ''));
+    const candidateScripts: string[] = [];
+    for (const rel of cmdScripts) {
+      const abs = path.resolve(workspacePath, rel);
+      if (!abs.startsWith(rootAbs + path.sep) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      candidateScripts.push(rel);
+      try {
+        const scriptSrc = fs.readFileSync(abs, 'utf8');
+        for (const sub of scriptSrc.matchAll(/['"`](?:\.\.\/|\.\/)?((?:scripts|tests)\/[A-Za-z0-9_./-]+\.(?:m?js|cjs|ts|tsx))['"`]/g)) {
+          const subRel = sub[1]!;
+          const subAbs = path.resolve(workspacePath, subRel);
+          if (subAbs.startsWith(rootAbs + path.sep) && fs.existsSync(subAbs) && !candidateScripts.includes(subRel)) {
+            candidateScripts.push(subRel);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const errAnchors = errorOutput
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*✕×\s]+/, '').trim())
+      .filter((l) => l.length >= 4 && !/^(?:Exited with code|EXIT NON-ZERO|\$ )/i.test(l))
+      .map((l) => l.split(/[:：]/)[0]!.trim().split(/\s+/).slice(0, 2).join(' '))
+      .filter((tok) => tok.length >= 3);
+    for (const rel of [...candidateScripts].reverse()) {
+      try {
+        const lines = fs.readFileSync(path.join(workspacePath, rel), 'utf8').split(/\r?\n/);
+        let matchedLine = 0;
+        for (const anchor of errAnchors) {
+          const idx = lines.findIndex((ln) => ln.includes(anchor));
+          if (idx >= 0) { matchedLine = idx + 1; break; }
+        }
+        if (matchedLine > 0 || rel === candidateScripts.at(-1)) {
+          hits.push({ relPath: rel, lineNo: matchedLine || 1 });
+          if (matchedLine > 0) break;
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
   for (const hit of hits) {
     try {
       const abs = path.join(workspacePath, hit.relPath);
@@ -216,30 +274,84 @@ export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: Gat
 
       if (isTest) {
         const win = allLines.slice(start - 1, end).join('\n');
-        const refs = [...new Set([...win.matchAll(/\b(?:read|exists|readFileSync)\s*\([^)'"`\n]*['"`]([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)['"`]/g)].map((m) => m[1]!.replace(/^\.\//, '')))].slice(0, 3);
-        const notMatch = [...win.matchAll(/assert\.doesNotMatch\s*\([^,\n]+,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g)];
-        const mustMatch = [...win.matchAll(/assert\.match\s*\([^,\n]+,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g)];
+        const tightWin = allLines.slice(Math.max(0, hit.lineNo - 3), Math.min(allLines.length, hit.lineNo + 3)).join('\n');
+        const refWin = allLines.slice(Math.max(0, hit.lineNo - 28), end).join('\n');
+        const varToRef = new Map<string, string>();
+        for (const vm of refWin.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*[^\n;]*?\b(?:read|readFileSync)\s*\([^\n;]*?['"`]([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)['"`]/g)) {
+          varToRef.set(vm[1]!, vm[2]!.replace(/^\.\//, ''));
+        }
+        const allRefs = [...new Set([...refWin.matchAll(/\b(?:read|exists|readFileSync)\s*\([^\n;]*?['"`]([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)['"`]/g)].map((m) => m[1]!.replace(/^\.\//, '')))].slice(0, 4);
+        const collectForbidden = (src: string) => [
+          ...[...src.matchAll(/assert\.(?:doesNotMatch|notMatch)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)?[^,\n]*,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g)].map((m) => ({ varName: m[1], pattern: m[2]!, flags: m[3] ?? '' })),
+          ...[...src.matchAll(/!\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)\.test\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)?/g)].map((m) => ({ varName: m[3], pattern: m[1]!, flags: m[2] ?? '' })),
+          ...[...src.matchAll(/assert\.(?:strictEqual|equal)\s*\(\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)\.test\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)?[^)]*\)\s*,\s*false\b/g)].map((m) => ({ varName: m[3], pattern: m[1]!, flags: m[2] ?? '' })),
+        ];
+        const collectRequired = (src: string) => [
+          ...[...src.matchAll(/assert\.match\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)?[^,\n]*,\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)/g)].map((m) => ({ varName: m[1], pattern: m[2]!, flags: m[3] ?? '' })),
+          ...[...src.matchAll(/assert(?:\.ok)?\s*\(\s*\/((?:\\\/|[^/\n])+)\/([gimsuy]*)\.test\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)?/g)].map((m) => ({ varName: m[3], pattern: m[1]!, flags: m[2] ?? '' })),
+        ];
+        let notMatch = collectForbidden(tightWin);
+        let mustMatch = collectRequired(tightWin);
+        if (!notMatch.length && !mustMatch.length) {
+          notMatch = collectForbidden(win);
+          mustMatch = collectRequired(win);
+        }
         const notes: string[] = [];
-        for (const refRel of refs) {
+        for (const refRel of allRefs) {
           const refAbs = path.resolve(workspacePath, refRel);
           if (!refAbs.startsWith(rootAbs + path.sep)) continue;
           if (!fs.existsSync(refAbs)) { notes.push(`  ! MISSING_TARGET_FILE: failing test expects "${refRel}", which does not exist`); continue; }
           const refText = fs.readFileSync(refAbs, 'utf8'), refLines = refText.split(/\r?\n/);
+          const seenForbidden = new Set<string>();
           for (const rx of notMatch) {
+            const bound = rx.varName ? varToRef.get(rx.varName) : undefined;
+            if (bound && bound !== refRel) continue;
+            const rxKey = `${rx.pattern}/${rx.flags}`;
+            if (seenForbidden.has(rxKey)) continue;
+            seenForbidden.add(rxKey);
             try {
-              const re = new RegExp(rx[1]!, (rx[2] ?? '').replace(/g/g, ''));
-              const bad = refLines.map((l, idx) => (re.test(l) ? `L${idx + 1}: ${l.trim().slice(0, 140)}` : '')).filter(Boolean).slice(0, 4);
-              if (bad.length) notes.push(`  ! FORBIDDEN_MATCH in ${refRel} for /${rx[1]}/${rx[2] ?? ''} -> ${bad.join(' | ')}`);
+              const re = new RegExp(rx.pattern, rx.flags.replace(/g/g, ''));
+              const bad = refLines
+                .map((l, idx) => {
+                  if (!re.test(l)) return '';
+                  const trimmed = l.trim();
+                  const commentHint = /^(?:\/\/|\/\*|\*)/.test(trimmed)
+                    ? ' (matched inside comment — test runs unstripped regex, so reword comment text too)'
+                    : '';
+                  return `L${idx + 1}: ${trimmed.slice(0, 140)}${commentHint}`;
+                })
+                .filter(Boolean)
+                .slice(0, 4);
+              if (bad.length) notes.push(`  ! FORBIDDEN_MATCH in ${refRel} for /${rx.pattern}/${rx.flags} -> ${bad.join(' | ')}`);
             } catch { /* invalid regex */ }
           }
+          const seenRequired = new Set<string>();
           for (const rx of mustMatch) {
+            const bound = rx.varName ? varToRef.get(rx.varName) : undefined;
+            if (bound && bound !== refRel) continue;
+            const rxKey = `${rx.pattern}/${rx.flags}`;
+            if (seenRequired.has(rxKey)) continue;
+            seenRequired.add(rxKey);
             try {
-              if (!new RegExp(rx[1]!, (rx[2] ?? '').replace(/g/g, '')).test(refText))
-                notes.push(`  ! MISSING_REQUIRED_PATTERN in ${refRel}: expected to match /${rx[1]}/${rx[2] ?? ''}`);
+              if (!new RegExp(rx.pattern, rx.flags.replace(/g/g, '')).test(refText))
+                notes.push(`  ! MISSING_REQUIRED_PATTERN in ${refRel}: expected to match /${rx.pattern}/${rx.flags}`);
             } catch { /* invalid regex */ }
           }
         }
         if (notes.length) snippet.push('Auto-Inspected Target File Evidence (Read + Regex Match):', ...notes);
+      }
+
+      if (
+        (isTest || /^scripts\//i.test(hit.relPath)) &&
+        /['"`](?:\.\.\/|\.\/)?app\/App\.tsx['"`]/.test(raw) &&
+        fs.existsSync(path.join(workspacePath, 'app/src'))
+      ) {
+        const readsAppVar = raw.match(/\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*[^\n;]*?(?:read|readFileSync)\s*\([^\n;]*?['"`](?:\.\.\/|\.\/)?app\/App\.tsx['"`]/);
+        if (readsAppVar?.[1] || !/\breaddirSync\s*\(/.test(raw)) {
+          snippet.push(
+            `  ! MODULAR_APP_SINGLE_FILE_SCAN: ${hit.relPath} inspects ONLY single-file "app/App.tsx"${readsAppVar?.[1] ? ` (via variable "${readsAppVar[1]}")` : ''}, whereas modular components & tokens live under "app/src/**" — concatenate all files across app/App.tsx + app/src/**/*.{ts,tsx,js,wxss} instead of scanning app/App.tsx alone!`
+          );
+        }
       }
 
       const mismatches: string[] = [];
@@ -283,6 +395,98 @@ export function diagnoseCausalFaultContext(workspacePath: string, gateLayer: Gat
       '  - Fast 1-turn diagnosis: temporarily log `console.error("[DEBUG_TRACE]", err)` in the server catch/errorResponse handler, run `run_check({ kind: "test", filter: "AC-..." })` (runtime stderr & `[DEBUG_TRACE]` are pinned at the top of tool output), fix the true root cause across JS & SQL schema, and remove `[DEBUG_TRACE]`.',
     ];
     sections.push(hintLines.join('\n'));
+  }
+  if (
+    (gateLayer === 'L2_TEST' || gateLayer === 'L3_E2E') &&
+    (isTestTimeoutOrHangError(errorOutput) || /\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION)\]/i.test(errorOutput))
+  ) {
+    const hangDiagLines: string[] = [];
+    if (isTestTimeoutOrHangError(errorOutput)) {
+      const passedTitles = new Set<string>();
+      for (const m of errorOutput.matchAll(/^\s*ok\s+\d+\s+-\s+(.+)$/gm)) {
+        if (m[1]) passedTitles.add(m[1].trim());
+      }
+      const cmdTestRel =
+        gateCommand?.match(/([A-Za-z0-9_./-]+\.(?:test|spec|e2e)\.(?:m?js|cjs|ts|tsx))\b/)?.[1]?.replace(/^\.\//, '') ??
+        (fs.existsSync(path.join(workspacePath, 'tests/acceptance.test.mjs')) ? 'tests/acceptance.test.mjs' : '');
+      if (cmdTestRel) {
+        const testAbs = path.resolve(workspacePath, cmdTestRel);
+        if (testAbs.startsWith(rootAbs + path.sep) && fs.existsSync(testAbs)) {
+          try {
+            const testSrc = fs.readFileSync(testAbs, 'utf8');
+            const testLines = testSrc.split(/\r?\n/);
+            for (let idx = 0; idx < testLines.length; idx++) {
+              const tm = testLines[idx]!.match(/^\s*(?:test|it)\s*\(\s*(['"`])((?:\\.|(?!\1).)+)\1/);
+              const title = tm?.[2]?.trim();
+              if (title && !passedTitles.has(title)) {
+                const startLn = idx + 1;
+                const endLn = Math.min(testLines.length, startLn + 14);
+                hangDiagLines.push(
+                  `  - Hung/Timed-Out Test Case Localized: "${title}" at ${cmdTestRel}:${startLn} (first uncompleted test right after ${passedTitles.size} passing test(s); earlier passing AC tests are NOT the fault):`,
+                );
+                for (let ln = startLn; ln <= endLn; ln++) {
+                  hangDiagLines.push(`    ${ln === startLn ? '>>' : '  '} ${String(ln).padStart(4)} | ${testLines[ln - 1] ?? ''}`);
+                }
+                break;
+              }
+            }
+          } catch { /* ignore */ }
+        }
+      }
+    }
+    const scanBackendDirs = ['backend', 'src', 'server'];
+    const backendHazards: string[] = [];
+    const walkBackend = (dirAbs: string) => {
+      if (backendHazards.length >= 6 || !fs.existsSync(dirAbs)) return;
+      let ents: fs.Dirent[] = [];
+      try { ents = fs.readdirSync(dirAbs, { withFileTypes: true }); } catch { return; }
+      for (const ent of ents) {
+        if (backendHazards.length >= 6) break;
+        if (IGNORED_STATE_DIRS.has(ent.name)) continue;
+        const full = path.join(dirAbs, ent.name);
+        if (ent.isDirectory()) walkBackend(full);
+        else if (ent.isFile() && /\.(?:m?js|cjs|ts)$/.test(ent.name)) {
+          let src = '';
+          try { src = fs.readFileSync(full, 'utf8'); } catch { continue; }
+          const rel = path.relative(workspacePath, full).replace(/\\/g, '/');
+          const srcLines = src.split(/\r?\n/);
+          const asyncFns = new Set<string>();
+          for (const fm of src.matchAll(/\basync\s+function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+            if (fm[1]) asyncFns.add(fm[1]);
+          }
+          for (const fm of src.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*async\b/g)) {
+            if (fm[1]) asyncFns.add(fm[1]);
+          }
+          for (let i = 0; i < srcLines.length; i++) {
+            const ln = srcLines[i]!;
+            if (/\bcreateServer\s*\(/.test(ln)) {
+              const win = srcLines.slice(i, Math.min(srcLines.length, i + 6)).join(' ');
+              const invokedAsync = [...asyncFns].find((fn) => new RegExp(`\\b${fn}\\s*\\(`).test(win));
+              if (invokedAsync && !/\.catch\s*\(/.test(win)) {
+                backendHazards.push(
+                  `  ! UNCAUGHT_ASYNC_HTTP_HANDLER at ${rel}:${i + 1}: http.createServer invokes async "${invokedAsync}(...)" without .catch(...) — any thrown error rejects silently without calling res.end(), deadlocking fetch() until timeout! Wrap with Promise.resolve(${invokedAsync}(...)).catch((err) => { if (!res.headersSent) res.writeHead(500, {"content-type":"application/json"}); res.end(JSON.stringify({code:"INTERNAL_ERROR",message:"Internal error"})); })`,
+                );
+              } else if (/\bcreateServer\s*\(\s*async\b/.test(win) && !/\btry\s*\{/.test(srcLines.slice(i, Math.min(srcLines.length, i + 25)).join('\n'))) {
+                backendHazards.push(
+                  `  ! UNCAUGHT_ASYNC_HTTP_HANDLER at ${rel}:${i + 1}: http.createServer(async (req, res) => ...) lacks a top-level try/catch that closes res on error!`,
+                );
+              }
+            }
+            if (/\bBigInt\s*\(/.test(ln) && /\bJSON\.stringify\s*\(/.test(src) && !/\bBigInt\s*\([^)]*\)\.toString\s*\(/.test(ln)) {
+              backendHazards.push(
+                `  ! BIGINT_JSON_SERIALIZATION_HAZARD at ${rel}:${i + 1}: "${ln.trim().slice(0, 120)}" — JSON.stringify throws "TypeError: Do not know how to serialize a BigInt"! Convert BigInt fields to fixed-point strings (.toString()) or numbers before returning in HTTP JSON payloads.`,
+              );
+            }
+          }
+        }
+      }
+    };
+    for (const d of scanBackendDirs) walkBackend(path.join(workspacePath, d));
+    if (hangDiagLines.length || backendHazards.length) {
+      sections.push(
+        ['[ASYNC SERVER HANG / UNHANDLED REJECTION CAUSAL DIAGNOSIS]:', ...hangDiagLines, ...backendHazards].join('\n'),
+      );
+    }
   }
   return sections.length > 1 ? sections.join('\n\n') : '';
 }
@@ -509,11 +713,27 @@ export const isLikelyTransientFlake = (err: string): boolean =>
 
 export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): string {
   const noiseLineRe = /^(?:EXIT NON-ZERO:?$|Command failed:\s*|>\s+\S+@\S+\s+\S+|>\s+(?:node|npm|pnpm|npx|tsc|vitest)\b|TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|✔\s+|ℹ\s+|✖\s+failing tests:?$|\(?node:internal\/|at\s+.*\((?:node:internal\/|node:async_hooks)|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|duration_ms:\s*[\d.]+|type:\s*'(?:test|suite)'|failureType:\s*|location:\s*|stack:\s*\|?-?$|error:\s*\|-?$|'[/*\s]|"\s*\+|\.\.\.\s+\d+\s+more characters|[{}[\]();,:'"`]+$)/i;
-  const lines = rawError.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !noiseLineRe.test(l));
+  const rawTrimmed = rawError.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const withoutPassingSubtests = rawTrimmed.filter((l, i) => {
+    if (/^#\s*Subtest:/i.test(l) && /^ok\s+\d+\b/i.test(rawTrimmed[i + 1] ?? '')) return false;
+    return true;
+  });
+  const lines = withoutPassingSubtests.filter((l) => !noiseLineRe.test(l));
   if (!lines.length) return rawError.replace(/\s+/g, ' ').trim().slice(0, maxChars);
-  const idx = lines.findIndex((l) => /^(?:not ok \d+\b|✖\s+(?!failing tests)|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|Error:|\[[A-Z0-9_-]+\])|error TS\d+:|\(\d+,\d+\):\s*error\b|:\d+:\d+\s*-\s*error\b|\bERR_[A-Z0-9_]+\b/i.test(l));
+  const unhandledIdx = lines.findIndex((l) => /\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION)\]/i.test(l));
+  const idx = unhandledIdx >= 0
+    ? unhandledIdx
+    : lines.findIndex((l) => /^(?:not ok \d+\b|✖\s+(?!failing tests)|#?\s*(?:AssertionError|SyntaxError|TypeError|ReferenceError)\b|Error:|\[[A-Z0-9_-]+\]|(?:Command|test) timed out after \d+\s*ms)|error TS\d+:|\(\d+,\d+\):\s*error\b|:\d+:\d+\s*-\s*error\b|\bERR_[A-Z0-9_]+\b/i.test(l));
   const start = idx > 0 && !lines[idx - 1]!.startsWith('# Subtest:') ? Math.max(0, idx - 1) : Math.max(0, idx);
-  return lines.slice(start, start + 8).join(' | ').slice(0, maxChars);
+  const base = lines.slice(start, start + 8).join(' | ');
+  if (maxChars >= 600 && !/\[TAP:\s*tests=\d+/.test(base)) {
+    const detailed = extractDetailedGateFailureMetrics('L2_TEST', rawError);
+    if (detailed && !detailed.isSuiteAbort && (detailed.totalTests ?? 0) >= 2) {
+      const tag = ` | [TAP: tests=${detailed.totalTests} pass=${detailed.passCount} fail=${detailed.failCount}]`;
+      return `${base.slice(0, Math.max(0, maxChars - tag.length))}${tag}`;
+    }
+  }
+  return base.slice(0, maxChars);
 }
 
 export function normalizeErrorFingerprint(layer: GateLayer, rawError: string): string {
@@ -560,20 +780,57 @@ export function computeWorkspaceStateHash(workspacePath: string): string {
 
 const MAX_CONSECUTIVE_REVERTS = 3;
 
-export function extractGateFailureMetrics(
+interface DetailedGateFailureMetrics {
+  failCount: number;
+  passCount: number;
+  totalTests?: number;
+  isSuiteAbort?: boolean;
+}
+
+function extractDetailedGateFailureMetrics(
   layer: GateLayer,
   rawError: string | null | undefined,
-): { failCount: number; passCount: number } | null {
+): DetailedGateFailureMetrics | null {
   if (!rawError || !rawError.trim()) return null;
-  const tapFail = rawError.match(/(?:^|\n)\s*[#ℹ]\s*fail\s+(\d+)\b/i);
-  const tapPass = rawError.match(/(?:^|\n)\s*[#ℹ]\s*pass\s+(\d+)\b/i);
+  if (isTestTimeoutOrHangError(rawError)) {
+    return { failCount: 1, passCount: 0, totalTests: 1, isSuiteAbort: true };
+  }
+  const persistedTap = rawError.match(/\[TAP:\s*tests=(\d+)\s+pass=(\d+)\s+fail=(\d+)\]/i);
+  if (persistedTap?.[1] && persistedTap[2] && persistedTap[3]) {
+    return {
+      totalTests: Number(persistedTap[1]),
+      passCount: Number(persistedTap[2]),
+      failCount: Number(persistedTap[3]),
+      isSuiteAbort: false,
+    };
+  }
+
+  const tapFail = rawError.match(/(?:^|\n|\|\s*)[#ℹ]\s*fail\s+(\d+)\b/i);
+  const tapPass = rawError.match(/(?:^|\n|\|\s*)[#ℹ]\s*pass\s+(\d+)\b/i);
+  const tapTests = rawError.match(/(?:^|\n|\|\s*)[#ℹ]\s*tests\s+(\d+)\b/i);
   if (tapFail?.[1]) {
-    return { failCount: Number(tapFail[1]), passCount: Number(tapPass?.[1] ?? 0) };
+    const failCount = Number(tapFail[1]);
+    const passCount = Number(tapPass?.[1] ?? 0);
+    const totalTests = Math.max(Number(tapTests?.[1] ?? 0), failCount + passCount);
+    const isFileLevelCrashSubtest =
+      failCount === 1 &&
+      /(?:^|\n|\|\s*)not ok \d+ - [^\n|]*\.(?:test|spec|e2e)\.[a-z0-9]+\b/i.test(rawError) &&
+      (/\bcode:\s*['"]ERR_TEST_FAILURE['"]/i.test(rawError) || /\bexitCode:\s*[1-9]\d*\b/i.test(rawError));
+    const isSuiteAbort =
+      isFileLevelCrashSubtest ||
+      (passCount === 0 &&
+        failCount === 1 &&
+        totalTests <= 1 &&
+        (/\bcode:\s*['"]ERR_TEST_FAILURE['"]/i.test(rawError) ||
+          /\bexitCode:\s*[1-9]\d*\b/i.test(rawError)));
+    return { failCount, passCount, totalTests, isSuiteAbort };
   }
 
   const vitestSummary = rawError.match(/\bTests?:?\s+(\d+)\s+failed(?:\s*[,|]\s*(\d+)\s+passed)?/i);
   if (vitestSummary?.[1]) {
-    return { failCount: Number(vitestSummary[1]), passCount: Number(vitestSummary[2] ?? 0) };
+    const failCount = Number(vitestSummary[1]);
+    const passCount = Number(vitestSummary[2] ?? 0);
+    return { failCount, passCount, totalTests: failCount + passCount, isSuiteAbort: false };
   }
 
   let notOkCount = 0;
@@ -588,7 +845,7 @@ export function extractGateFailureMetrics(
     }
   }
   if (notOkCount > 0 && notOkCount + okCount >= 2) {
-    return { failCount: notOkCount, passCount: okCount };
+    return { failCount: notOkCount, passCount: okCount, totalTests: notOkCount + okCount, isSuiteAbort: false };
   }
   if (ruleIssueCount >= 2) {
     return { failCount: ruleIssueCount, passCount: 0 };
@@ -596,15 +853,26 @@ export function extractGateFailureMetrics(
   return null;
 }
 
+export function extractGateFailureMetrics(
+  layer: GateLayer,
+  rawError: string | null | undefined,
+): { failCount: number; passCount: number } | null {
+  const m = extractDetailedGateFailureMetrics(layer, rawError);
+  if (!m || m.isSuiteAbort) return null;
+  return { failCount: m.failCount, passCount: m.passCount };
+}
+
 export class RepairLoopGuard {
   private readonly visitedStates = new Set<string>();
   private readonly errorCounts = new Map<string, number>();
   private readonly history: RepairHistoryEntry[] = [];
   private lastErrorFingerprint: string | null = null;
+  private lastFailureWasTimeout = false;
   private sameLayerStreak = 0;
   private consecutiveRevertStreak = 0;
   private bestSameLayerFailCount: number | null = null;
   private bestSameLayerPassCount: number | null = null;
+  private maxObservedSameLayerTotalTests: number | null = null;
   private readonly sameLayerFileTouchCounts = new Map<string, number>();
   private readonly maxFilesPerRepair: number;
   private readonly maxLinesPerRepair: number;
@@ -613,6 +881,42 @@ export class RepairLoopGuard {
     this.visitedStates.add(initialStateHash);
     this.maxFilesPerRepair = limits?.maxFilesPerRepair ?? 8;
     this.maxLinesPerRepair = limits?.maxLinesPerRepair ?? 800;
+  }
+
+  private isTruncatedSuiteCrash(m: DetailedGateFailureMetrics): boolean {
+    if (m.isSuiteAbort) return true;
+    if (
+      m.totalTests !== undefined &&
+      this.maxObservedSameLayerTotalTests !== null &&
+      this.maxObservedSameLayerTotalTests >= 3 &&
+      m.totalTests < Math.max(2, Math.floor(this.maxObservedSameLayerTotalTests * 0.6))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private seedSameLayerMetrics(m: DetailedGateFailureMetrics | null): void {
+    if (!m || this.isTruncatedSuiteCrash(m)) return;
+    if (
+      m.totalTests !== undefined &&
+      this.maxObservedSameLayerTotalTests !== null &&
+      m.totalTests > Math.max(this.maxObservedSameLayerTotalTests + 1, Math.ceil(this.maxObservedSameLayerTotalTests * 1.25))
+    ) {
+      this.maxObservedSameLayerTotalTests = m.totalTests;
+      this.bestSameLayerFailCount = m.failCount;
+      this.bestSameLayerPassCount = m.passCount;
+      return;
+    }
+    if (m.totalTests !== undefined) {
+      this.maxObservedSameLayerTotalTests = Math.max(this.maxObservedSameLayerTotalTests ?? 0, m.totalTests);
+    }
+    if (this.bestSameLayerFailCount === null || m.failCount < this.bestSameLayerFailCount) {
+      this.bestSameLayerFailCount = m.failCount;
+    }
+    if (this.bestSameLayerPassCount === null || m.passCount > this.bestSameLayerPassCount) {
+      this.bestSameLayerPassCount = m.passCount;
+    }
   }
 
   hydrateFromPersistedAttempts(persisted: PersistedRepairAttemptSeed[], options?: { clearTerminalBlockForHumanOverride?: boolean }): void {
@@ -633,15 +937,8 @@ export class RepairLoopGuard {
         this.lastErrorFingerprint = item.errorFingerprint;
       }
       if (item.loopVerdict !== 'revert_band_aid' && item.loopVerdict !== 'revert_regression') {
-        const seededMetrics = extractGateFailureMetrics(item.gateLayer, item.errorSummary);
-        if (seededMetrics) {
-          if (this.bestSameLayerFailCount === null || seededMetrics.failCount < this.bestSameLayerFailCount) {
-            this.bestSameLayerFailCount = seededMetrics.failCount;
-          }
-          if (this.bestSameLayerPassCount === null || seededMetrics.passCount > this.bestSameLayerPassCount) {
-            this.bestSameLayerPassCount = seededMetrics.passCount;
-          }
-        }
+        this.seedSameLayerMetrics(extractDetailedGateFailureMetrics(item.gateLayer, item.errorSummary));
+        this.lastFailureWasTimeout = isTestTimeoutOrHangError(item.errorSummary);
       }
     }
     if (options?.clearTerminalBlockForHumanOverride) {
@@ -662,21 +959,14 @@ export class RepairLoopGuard {
   recordInitialFailure(layer: GateLayer, rawError: string): string {
     const fp = normalizeErrorFingerprint(layer, rawError);
     this.lastErrorFingerprint = fp;
+    this.lastFailureWasTimeout = isTestTimeoutOrHangError(rawError);
     this.errorCounts.set(fp, Math.max(1, this.errorCounts.get(fp) ?? 0));
-    const initMetrics = extractGateFailureMetrics(layer, rawError);
-    if (initMetrics) {
-      if (this.bestSameLayerFailCount === null || initMetrics.failCount < this.bestSameLayerFailCount) {
-        this.bestSameLayerFailCount = initMetrics.failCount;
-      }
-      if (this.bestSameLayerPassCount === null || initMetrics.passCount > this.bestSameLayerPassCount) {
-        this.bestSameLayerPassCount = initMetrics.passCount;
-      }
-    }
+    this.seedSameLayerMetrics(extractDetailedGateFailureMetrics(layer, rawError));
     return fp;
   }
 
   evaluateAttempt(p: {
-    attemptNo: number; previousLayer: GateLayer; nextLayer: GateLayer | null; nextError: string | null;
+    attemptNo: number; previousLayer: GateLayer; previousError?: string | null; nextLayer: GateLayer | null; nextError: string | null;
     rootCause: string; gitDiff: string; postStateHash: string; allowModularRefactorSplit?: boolean;
   }): { verdict: LoopGuardVerdict; reason: string; errorFingerprint: string } {
     const diff = p.gitDiff.trim();
@@ -715,6 +1005,7 @@ export class RepairLoopGuard {
       this.consecutiveRevertStreak = 0;
       this.bestSameLayerFailCount = null;
       this.bestSameLayerPassCount = null;
+      this.maxObservedSameLayerTotalTests = null;
       this.sameLayerFileTouchCounts.clear();
       return record('continue', 'PASSED', '全部门禁与代码质量检查通过', '');
     }
@@ -736,7 +1027,22 @@ export class RepairLoopGuard {
       return record('revert_regression', fp, `修复引发门禁倒退（从 ${p.previousLayer} 恶化为 ${p.nextLayer}），已自动回滚本次错误补丁并注入教训后再试。`);
     }
 
+    const prevWasTimeout = p.previousError !== undefined ? isTestTimeoutOrHangError(p.previousError) : this.lastFailureWasTimeout;
+    const nextIsTimeout = isTestTimeoutOrHangError(p.nextError);
+    if (p.nextLayer === p.previousLayer && !prevWasTimeout && nextIsTimeout) {
+      this.consecutiveRevertStreak++;
+      if (this.consecutiveRevertStreak >= MAX_CONSECUTIVE_REVERTS) {
+        return record('stop_stagnation', fp, `连续 ${this.consecutiveRevertStreak} 轮修复补丁均触发自动回滚（引入测试进程死锁/超时退化），未产生有效收敛进展，提前熔断防止无效重试。`);
+      }
+      return record(
+        'revert_regression',
+        fp,
+        `修复引入测试死锁/超时退化（上一轮未超时，本轮 ${p.nextLayer} 挂起超时，常见于 http.createServer 未捕获 async 异常或 BigInt JSON.stringify 抛错未关闭响应），已自动回滚本次挂起补丁并保留上一轮可运行基线。`,
+      );
+    }
+
     this.consecutiveRevertStreak = 0;
+    this.lastFailureWasTimeout = nextIsTimeout;
 
     const seen = (this.errorCounts.get(fp) ?? 0) + 1;
     this.errorCounts.set(fp, seen);
@@ -746,19 +1052,26 @@ export class RepairLoopGuard {
     this.lastErrorFingerprint = fp;
 
     if (p.nextLayer === p.previousLayer) {
-      const curMetrics = extractGateFailureMetrics(p.nextLayer, p.nextError);
-      const madeQuantitativeProgress =
-        curMetrics !== null &&
-        ((this.bestSameLayerFailCount !== null && curMetrics.failCount < this.bestSameLayerFailCount) ||
-          (this.bestSameLayerPassCount !== null &&
-            curMetrics.passCount > this.bestSameLayerPassCount &&
-            (this.bestSameLayerFailCount === null || curMetrics.failCount <= this.bestSameLayerFailCount)));
-      if (curMetrics !== null) {
-        if (this.bestSameLayerFailCount === null || curMetrics.failCount < this.bestSameLayerFailCount) {
-          this.bestSameLayerFailCount = curMetrics.failCount;
-        }
-        if (this.bestSameLayerPassCount === null || curMetrics.passCount > this.bestSameLayerPassCount) {
-          this.bestSameLayerPassCount = curMetrics.passCount;
+      const curMetrics = extractDetailedGateFailureMetrics(p.nextLayer, p.nextError);
+      let madeQuantitativeProgress = false;
+      if (curMetrics !== null && !this.isTruncatedSuiteCrash(curMetrics)) {
+        if (this.bestSameLayerFailCount === null && this.bestSameLayerPassCount === null) {
+          madeQuantitativeProgress = curMetrics.passCount > 0 || (curMetrics.totalTests ?? 0) >= 2;
+          this.seedSameLayerMetrics(curMetrics);
+        } else if (
+          curMetrics.totalTests !== undefined &&
+          this.maxObservedSameLayerTotalTests !== null &&
+          curMetrics.totalTests > Math.max(this.maxObservedSameLayerTotalTests + 1, Math.ceil(this.maxObservedSameLayerTotalTests * 1.25))
+        ) {
+          madeQuantitativeProgress = curMetrics.passCount > (this.bestSameLayerPassCount ?? 0);
+          this.seedSameLayerMetrics(curMetrics);
+        } else {
+          madeQuantitativeProgress =
+            (this.bestSameLayerFailCount !== null && curMetrics.failCount < this.bestSameLayerFailCount) ||
+            (this.bestSameLayerPassCount !== null &&
+              curMetrics.passCount > this.bestSameLayerPassCount &&
+              (this.bestSameLayerFailCount === null || curMetrics.failCount <= this.bestSameLayerFailCount));
+          this.seedSameLayerMetrics(curMetrics);
         }
       }
       if (madeQuantitativeProgress) {
@@ -779,9 +1092,10 @@ export class RepairLoopGuard {
     } else {
       this.sameLayerStreak = 0;
       this.sameLayerFileTouchCounts.clear();
-      const nextMetrics = extractGateFailureMetrics(p.nextLayer, p.nextError);
-      this.bestSameLayerFailCount = nextMetrics?.failCount ?? null;
-      this.bestSameLayerPassCount = nextMetrics?.passCount ?? null;
+      this.bestSameLayerFailCount = null;
+      this.bestSameLayerPassCount = null;
+      this.maxObservedSameLayerTotalTests = null;
+      this.seedSameLayerMetrics(extractDetailedGateFailureMetrics(p.nextLayer, p.nextError));
     }
 
     return record('continue', fp, `错误指纹已推进至新问题 (${fp})，允许进入下一轮修复`);
@@ -790,6 +1104,7 @@ export class RepairLoopGuard {
   isMakingMonotonicProgress(): boolean {
     if (!this.history.length || this.history.at(-1)?.verdict !== 'continue') return false;
     for (const c of this.errorCounts.values()) if (c > 1) return false;
+    if (this.bestSameLayerFailCount !== null && this.sameLayerStreak > 0) return false;
     return !this.history.slice(-3).some((h) => h.verdict !== 'continue');
   }
 
@@ -798,6 +1113,8 @@ export class RepairLoopGuard {
     if (prev >= 2) this.errorCounts.set(duplicateFp, 1);
     else this.errorCounts.delete(duplicateFp);
     this.lastErrorFingerprint = null;
+    this.sameLayerStreak = 0;
+    this.sameLayerFileTouchCounts.clear();
     this.visitedStates.add(cleanRollbackStateHash);
   }
 

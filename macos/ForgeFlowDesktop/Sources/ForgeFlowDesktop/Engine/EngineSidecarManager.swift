@@ -162,7 +162,11 @@ final class EngineSidecarManager: ObservableObject {
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
             Task { @MainActor [weak self] in
                 self?.consumeStdout(text)
             }
@@ -170,7 +174,11 @@ final class EngineSidecarManager: ObservableObject {
 
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.stderrTail = String((self.stderrTail + text).suffix(1200))
@@ -304,7 +312,18 @@ final class EngineSidecarManager: ObservableObject {
     }
 
     private static func augmentedPATH(existing: String?) -> String {
-        var parts = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let home = NSHomeDirectory()
+        var parts = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/n/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.local/share/fnm/aliases/default/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
         if let existing, !existing.isEmpty {
             parts.append(contentsOf: existing.split(separator: ":").map(String.init))
         }
@@ -318,20 +337,33 @@ final class EngineSidecarManager: ObservableObject {
             let bundled = resURL.appendingPathComponent("node/bin/node")
             if fm.isExecutableFile(atPath: bundled.path) { return bundled }
         }
+        let home = NSHomeDirectory()
         var candidates: [String] = []
         if let envBin = ProcessInfo.processInfo.environment["FORGEFLOW_NODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envBin.isEmpty {
             candidates.append(envBin)
         }
+        if let nPrefix = ProcessInfo.processInfo.environment["N_PREFIX"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !nPrefix.isEmpty {
+            candidates.append("\(nPrefix)/bin/node")
+        }
         candidates.append(contentsOf: [
+            "\(home)/n/bin/node",
+            "\(home)/.volta/bin/node",
+            "\(home)/.local/share/fnm/aliases/default/bin/node",
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
             "/opt/homebrew/opt/node@22/bin/node",
         ])
-        let nvmDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".nvm/versions/node")
+        let nvmDir = URL(fileURLWithPath: home).appendingPathComponent(".nvm/versions/node")
         if let versions = try? fm.contentsOfDirectory(atPath: nvmDir.path).sorted(by: >) {
             for v in versions {
                 candidates.append(nvmDir.appendingPathComponent("\(v)/bin/node").path)
+            }
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"], !pathEnv.isEmpty {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append("\(dir)/node")
             }
         }
         for path in candidates where fm.isExecutableFile(atPath: path) {

@@ -217,7 +217,9 @@ export async function runS2ArchDesign(
   const wantsCreative = isGenerative && !isBrownfield && !hasPriorProto && !(existingDesign?.customPrototypeImported && !asksVisual) && profile.targetType !== 'api' && project.designMode !== 'preserve-existing' && project.designMode !== 'imported' && existingDesign?.mode !== 'imported';
 
   const preFiles = wantsCreative ? [] : ensureDesignArtifactsForS2({ workspacePath: ws, projectName: project.name, requirement: project.requirement, requestedMode: project.designMode, isBrownfield, targetType: profile.targetType, humanFeedback }).filesWritten;
-  let activeCreativity = project.designCreativity ?? 50;
+  const freshProject = (host.db && typeof host.db.getProject === 'function' ? host.db.getProject(project.id) : null) ?? project;
+  if (typeof freshProject.designCreativity === 'number') project.designCreativity = freshProject.designCreativity;
+  let activeCreativity = freshProject.designCreativity ?? project.designCreativity ?? 50;
   const creMatch = humanFeedback?.match(/\[AESTHETIC_CREATIVITY:(\d{1,3})\]/);
   if (creMatch?.[1]) {
     activeCreativity = Math.max(0, Math.min(100, Math.round(Number(creMatch[1]))));
@@ -322,7 +324,8 @@ export async function runS2ArchDesign(
       }
 
       if (!activeIdeationCandidate && !wantsExploreVariants && s2Checkpoint?.ideationDone) {
-        const cachedIdeation = loadIdeationSession(ws)?.candidates[0] ?? null;
+        const prevSess = loadIdeationSession(ws);
+        const cachedIdeation = (prevSess?.activeSelectedId ? prevSess.candidates.find((c) => c.id === prevSess.activeSelectedId) : null) ?? prevSess?.candidates[0] ?? null;
         if (cachedIdeation) {
           activeIdeationCandidate = cachedIdeation;
           creativeFiles.push('.pipeline/design-ideation.json');
@@ -1021,8 +1024,8 @@ export async function runS5StageVerify(
   }
 
   const allGates = host.db.listGates(run.id);
-  const approvedLg = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && g.status === 'approved');
-  const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && g.status === 'approved').length;
+  const approvedLg = allGates.some((g) => g.gateKey === 'GATE_LOOP_GUARD' && (g.status === 'approved' || g.status === 'changes_requested'));
+  const overrides = allGates.filter((g) => (g.gateKey === 'GATE_CIRCUIT_BREAKER' || g.gateKey === 'GATE_LOOP_GUARD') && (g.status === 'approved' || g.status === 'changes_requested')).length;
   const { maxFilesPerRepair: maxFiles, maxLinesPerRepair: maxLines } = computeAdaptiveBlastRadiusLimits(ws, { approvedOverride: approvedLg });
   const guard = new RepairLoopGuard(computeWorkspaceStateHash(ws), { maxFilesPerRepair: maxFiles, maxLinesPerRepair: maxLines });
   const persisted = host.db.listRepairAttempts(run.id).filter((r) => r.sliceId === 'S5_VERIFY');
@@ -1105,23 +1108,41 @@ export async function runS5StageVerify(
         if (preGate === null) lastVerifiedPreGateHash = curStateHash;
       }
       if (preGate) {
+        if (
+          preGate.layer === 'L3_E2E' &&
+          isNonBuiltin &&
+          lockManifest &&
+          lockedTestFiles.includes('tests/mobile-contract-e2e.mjs') &&
+          s5QaArbitrationRounds < MAX_QA_ARBITRATION_ROUNDS &&
+          !signal.aborted
+        ) {
+          const staleE2e = inspectSelfContradictoryTestDeadlocks(ws, ['tests/mobile-contract-e2e.mjs']);
+          if (staleE2e.length > 0) {
+            s5QaArbitrationRounds++;
+            const arb = await tryIndependentQaTestArbitration({
+              host,
+              project: curProject,
+              run: curRun,
+              profile,
+              stageId,
+              lockedTestFiles,
+              lockManifest,
+              conflictSummary: staleE2e[0]!,
+              errorOutput: preGate.output,
+              round: s5QaArbitrationRounds,
+              signal,
+            });
+            if (arb.resolved) {
+              Object.assign(lockManifest, host.loadTestLock(ws));
+              clearS5EvalCache();
+              s5Attempt--;
+              continue;
+            }
+          }
+        }
         logS5(curRun, `✕ [基线门禁 ${preGate.layer}] 锁定测试或静态门禁存在待修项，已纳入本轮 S5 联合自愈基线：${trimGateExcerpt(extractSalientErrorExcerpt(preGate.output, 220), 200)}`, 'stderr');
       }
       const liveBf = host.resolveBrownfieldContext(curProject, profile);
-      for (const [k, label] of [['build', '构建失败'], ['e2e', '预发 E2E 冒烟失败']] as const) {
-        if (k === 'e2e' && preGate === null) continue;
-        if (liveBf.commands[k]) {
-          const r = await host.runProfileCommand(curProject, curRun, stageId, k, liveBf.commands[k]!, signal);
-          if (!r.ok) {
-            if (pendingS5CommitMsg) {
-              await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
-              pendingS5CommitMsg = null;
-              host.invalidateWorkspaceView(ws);
-            }
-            throw new Error(`${label}：${r.output}`);
-          }
-        }
-      }
       verification = await runRuntimeVerification(ws, profile.targetType, {
         mobile: { target: curProject.mobileTestTarget, endpoint: curProject.mobileDeviceEndpoint, strictRealDevice: curProject.mobileStrictRealDevice },
         boot: { startCommand: curProject.appStartCommand, healthPath: curProject.appHealthPath },

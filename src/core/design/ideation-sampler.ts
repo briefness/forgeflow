@@ -88,7 +88,7 @@ const stableHash = (s: string) => {
 
 function domainArtifactBlueprints(requirement: string): SignatureArtifactSpec[] {
   const lower = requirement.toLowerCase();
-  if (/虚拟币|交易|交易所|金融|钱包|行情|量化|defi|crypto|web3|fintech|trade|wallet/i.test(lower)) {
+  if (/虚拟币|比特币|以太坊|(?<![a-z0-9])(?:btc|eth|usdt)(?![a-z0-9])|交易|交易所|交易平台|现货|盘口|金融|钱包|行情|量化|defi|crypto|web3|fintech|trade|wallet/i.test(lower)) {
     return [
       { name: '交互式深度行情与流动性脉冲图', interactionModel: '悬停十字准星联动成交价/挂单深度与周期切换', renderer: '2d-canvas' },
       { name: '参数化多面体清算引擎雕塑', interactionModel: '随鼠标/滚动折射角度变化并联动风险参数切换', renderer: 'webgl-3d', webglPreset: 'orbital-sculpture' },
@@ -149,16 +149,21 @@ export function buildDeterministicQdCandidates(input: {
   recentFingerprints?: readonly DesignFingerprint[];
 }): IdeationCandidate[] {
   const seed = stableHash(`${input.projectName}::${input.requirement}`);
+  const c = clampCreativity(input.creativity);
   const artifacts = domainArtifactBlueprints(input.requirement);
-  const baseHue = (seed % 360);
+  const creHueShift = Math.floor(c / 16) * 47;
+  const baseHue = (seed + creHueShift) % 360;
   const isMobile = input.isMobile;
+  const recentFirstPol = input.recentFingerprints?.find((f) => f.polarity !== 'unknown')?.polarity ?? null;
+  const tailPolarity: 'dark' | 'light' = recentFirstPol ? (recentFirstPol === 'dark' ? 'light' : 'dark') : (seed % 2 === 0 ? 'dark' : 'light');
+  const chromaScale = c <= 30 ? 0.78 : c >= 85 ? 1.12 : c >= 66 ? 1.05 : 1.0;
   const heroChoices: HeroCompositionId[] = isMobile
     ? ['mobile-native-card-stream', 'mobile-native-card-stream', 'mobile-native-card-stream', 'mobile-native-card-stream', 'mobile-native-card-stream']
     : ['linear-product-window', 'apple-centered-stage', 'editorial-asymmetric-spread', 'swiss-indexed-grid', 'direct-interactive-workbench'];
 
   const specs: Array<{
     title: string; prob: number; metaphor: string; polarity: 'dark' | 'light';
-    hueOffset: number; chroma: number; surface: SurfaceArchetypeId; voice: TypographyVoiceId; rationale: string;
+    hueOffset: number; chroma: number; surface: SurfaceArchetypeId; voice: TypographyVoiceId; rationale: string; customSpatialConcept?: string;
   }> = [
     {
       title: '精密单色产品视窗', prob: 0.42, metaphor: '拉丝阳极氧化铝操作台与 1px 精密发丝刻度',
@@ -182,14 +187,17 @@ export function buildDeterministicQdCandidates(input: {
     },
     {
       title: '先锋破格空间海报流', prob: 0.07, metaphor: '包豪斯几何雕塑撞上实验光影：高反差展示字阶与破格 5/7 节奏',
-      polarity: (seed % 2 === 0 ? 'dark' : 'light'), hueOffset: 292, chroma: 0.17, surface: 'tactile-elevated', voice: 'expressive-studio-contrast',
+      polarity: tailPolarity, hueOffset: 292, chroma: 0.17, surface: 'tactile-elevated', voice: 'expressive-studio-contrast',
       rationale: '极端长尾创意方向：最大胆的视觉隐喻、字体反差与镇馆交互物。',
+      customSpatialConcept: isMobile
+        ? '非对称跨栏 Bento 主焦点仪表舱 + 径向触控刻度舞台 + 底部弹簧抽屉'
+        : '破格 5/7 非对称空间分镜 + 悬浮无框高张力交互主舞台',
     },
   ];
 
   return specs.map((s, idx) => {
     const hue = (baseHue + s.hueOffset) % 360;
-    const palette = makePalette(s.polarity, hue, s.chroma);
+    const palette = makePalette(s.polarity, hue, s.chroma * chromaScale);
     const voice: TypographyVoiceId = isMobile && (s.voice === 'editorial-serif-display' || s.voice === 'expressive-studio-contrast')
       ? (idx % 2 === 0 ? 'geometric-precision-sans' : 'tabular-instrument-mono')
       : s.voice;
@@ -209,6 +217,7 @@ export function buildDeterministicQdCandidates(input: {
       surfaceArchetype: isMobile ? 'tactile-elevated' : s.surface,
       typographyVoice: voice,
       displayFontId,
+      customSpatialConcept: s.customSpatialConcept,
       signatureArtifact: artifact,
       rationale: s.rationale,
     };
@@ -217,14 +226,24 @@ export function buildDeterministicQdCandidates(input: {
 
 function noveltyScoreAgainst(cand: IdeationCandidate, refs: ReadonlyArray<{ polarity?: string; primaryHueDeg?: number | null; heroComposition?: string | null; displayFontId?: string | null }>): number {
   if (!refs.length) return 1;
-  let score = 0;
-  for (const r of refs) {
-    if (r.polarity && r.polarity !== 'unknown' && r.polarity !== cand.polarity) score += 1.2;
-    if (typeof r.primaryHueDeg === 'number') score += Math.min(180, hueDistanceDeg(cand.primaryHueDeg, r.primaryHueDeg)) / 90;
-    if (r.heroComposition && r.heroComposition !== cand.heroComposition) score += 1.0;
-    if (r.displayFontId && r.displayFontId !== cand.displayFontId) score += 0.6;
-  }
-  return score / refs.length;
+  const streakPolarity =
+    refs.length >= 2 && refs[0]?.polarity && refs[0].polarity !== 'unknown' && refs[0].polarity === refs[1]?.polarity
+      ? refs[0].polarity
+      : null;
+  let weightedSum = 0;
+  let totalWeight = 0;
+  refs.forEach((r, idx) => {
+    const w = 1 / (1 + idx * 0.45);
+    totalWeight += w;
+    let s = 0;
+    if (r.polarity && r.polarity !== 'unknown' && r.polarity !== cand.polarity) s += 1.45;
+    if (typeof r.primaryHueDeg === 'number') s += Math.min(180, hueDistanceDeg(cand.primaryHueDeg, r.primaryHueDeg)) / 80;
+    if (r.heroComposition && r.heroComposition !== cand.heroComposition) s += 1.0;
+    if (r.displayFontId && r.displayFontId !== cand.displayFontId) s += 0.6;
+    weightedSum += s * w;
+  });
+  const streakBreakBonus = streakPolarity && cand.polarity !== streakPolarity ? 1.15 : 0;
+  return (totalWeight > 0 ? weightedSum / totalWeight : 1) + streakBreakBonus;
 }
 
 export function sampleCandidatesByCreativity(
@@ -246,22 +265,32 @@ export function sampleCandidatesByCreativity(
   });
 
   let pool: IdeationCandidate[];
-  if (c <= 35) {
-    pool = [...candidates].sort((a, b) => b.typicalityProb - a.typicalityProb);
-  } else if (c <= 65) {
+  if (c <= 30) {
     pool = [...candidates].sort((a, b) => {
-      const midA = a.typicalityProb >= 0.14 && a.typicalityProb <= 0.36 ? 1 : 0;
-      const midB = b.typicalityProb >= 0.14 && b.typicalityProb <= 0.36 ? 1 : 0;
-      if (midA !== midB) return midB - midA;
-      return noveltyScoreAgainst(b, recentRefs) - noveltyScoreAgainst(a, recentRefs);
+      const novA = recentRefs.length ? noveltyScoreAgainst(a, recentRefs) * 0.35 : 0;
+      const novB = recentRefs.length ? noveltyScoreAgainst(b, recentRefs) * 0.35 : 0;
+      return (b.typicalityProb * 3.0 + novB) - (a.typicalityProb * 3.0 + novA);
     });
+  } else if (c <= 65) {
+    // Smooth balanced curve (no hard p<=0.36 cliff that permanently excluded v1 dark flagships!):
+    // targetProb glides from 0.38 (c=31) -> 0.29 (c=50) -> 0.20 (c=65), while cross-project polarity & hue novelty breaks repetition.
+    const targetProb = 0.38 - ((c - 30) / 35) * 0.18;
+    const scoreBalanced = (item: IdeationCandidate) => {
+      const probFit = 1 - Math.min(1, Math.abs(item.typicalityProb - targetProb) / 0.28);
+      const novelty = recentRefs.length ? noveltyScoreAgainst(item, recentRefs) * 1.35 : 0;
+      return probFit + novelty;
+    };
+    pool = [...candidates].sort((a, b) => scoreBalanced(b) - scoreBalanced(a));
   } else {
     const sortedAsc = [...candidates].sort((a, b) => a.typicalityProb - b.typicalityProb);
     const longTail = sortedAsc.filter((item) => item.typicalityProb <= 0.18);
     pool = longTail.length >= Math.min(k, 2) ? longTail : sortedAsc.slice(0, Math.max(k, Math.ceil(sortedAsc.length * 0.6)));
+    const tailBoldnessWeight = (c - 65) / 35; // 0..1 from c=65 to c=100
     pool.sort((a, b) => {
-      const diff = noveltyScoreAgainst(b, recentRefs) - noveltyScoreAgainst(a, recentRefs);
-      return Math.abs(diff) > 0.15 ? diff : a.typicalityProb - b.typicalityProb;
+      const novDiff = recentRefs.length ? (noveltyScoreAgainst(b, recentRefs) - noveltyScoreAgainst(a, recentRefs)) : 0;
+      const tailDiff = (a.typicalityProb - b.typicalityProb) * (1.2 + tailBoldnessWeight * 2.0);
+      const combined = novDiff + tailDiff;
+      return Math.abs(combined) > 0.05 ? combined : a.typicalityProb - b.typicalityProb;
     });
   }
 
@@ -343,6 +372,24 @@ export function sanitizeLlmCandidates(raw: string, fallback: IdeationCandidate[]
       rationale: typeof rawItem.rationale === 'string' && rawItem.rationale.trim() ? clipCleanText(rawItem.rationale, 220) : fb.rationale,
     });
   }
+  if (out.length >= 2 && new Set(out.map((c) => c.polarity)).size === 1) {
+    const solePolarity = out[0]!.polarity;
+    const targetPolarity: 'dark' | 'light' = solePolarity === 'dark' ? 'light' : 'dark';
+    const flipIdx = out.findIndex((_, idx) => fallback[idx % fallback.length]?.polarity === targetPolarity);
+    const slot = flipIdx >= 0 ? flipIdx : 1;
+    const fb = fallback[slot % fallback.length]!;
+    const flippedPal = fb.polarity === targetPolarity
+      ? { bgHex: fb.bgHex, primaryHex: fb.primaryHex, accentHex: fb.accentHex, hue: fb.primaryHueDeg }
+      : { ...makePalette(targetPolarity, out[slot]!.primaryHueDeg, 0.14), hue: out[slot]!.primaryHueDeg };
+    out[slot] = {
+      ...out[slot]!,
+      polarity: targetPolarity,
+      primaryHueDeg: flippedPal.hue,
+      bgHex: flippedPal.bgHex,
+      primaryHex: flippedPal.primaryHex,
+      accentHex: flippedPal.accentHex,
+    };
+  }
   return out;
 }
 
@@ -365,9 +412,18 @@ export async function runVerbalizedIdeationPrepass(input: VerbalizedIdeationInpu
   let source: IdeationSession['source'] = 'deterministic-qd-archive';
 
   if (input.callJsonLlm) {
+    const recentPols = (input.recentFingerprints ?? []).map((f) => f.polarity).filter((p) => p !== 'unknown');
+    const recentHues = (input.recentFingerprints ?? [])
+      .map((f) => hexToHueSaturation(f.primaryHex))
+      .filter((hs): hs is { hue: number; sat: number } => Boolean(hs && hs.sat >= 0.12))
+      .map((hs) => `${hs.hue}°`);
+    const antiRepHint = (recentPols.length || recentHues.length)
+      ? `Anti-Repetition Context: Recent sibling projects used polarities=[${recentPols.slice(0, 3).join(', ') || 'mixed'}] and primaryHues=[${recentHues.slice(0, 4).join(', ') || 'none'}] — ensure your 5 candidates span BOTH dark and light polarities and rotate primary hues >= 45° away from recent hues!`
+      : 'Polarity Balance: Ensure your 5 candidates include BOTH dark and light polarities and distinct OKLCH primary hues across the 360° wheel.';
     const prompt = [
       'Use Verbalized Sampling (arXiv:2510.01171) to propose 5 ORTHOGONAL UI art direction candidates with typicalityProb summing to ~1.0 (at least 2 bold long-tail options with typicalityProb <= 0.16).',
       'CRAFT DISCIPLINE: Innovate in MATERIAL, LIGHTING, OPTICAL DEPTH, SPATIAL RHYTHM & INTERACTIVE 3D ARTIFACT *within* domain credibility — NEVER invent off-domain gimmicks (e.g. turning fintech/devtools into retro arcades or beige archival paper).',
+      antiRepHint,
       `Project: ${input.projectName} | FormFactor: ${input.formFactor} | Creativity: ${creativity}/100${creativity >= 85 ? ' (UNBOUNDED — include customSpatialConcept & optional declarative3dScene JSON!)' : ''}`,
       `Requirement: ${input.requirement.slice(0, 400)}`,
       input.tastePromptBlock ? `User Taste: ${input.tastePromptBlock}` : '',
@@ -391,11 +447,14 @@ export async function runVerbalizedIdeationPrepass(input: VerbalizedIdeationInpu
 
   const selectedCandidates = sampleCandidatesByCreativity(candidates, creativity, input.recentFingerprints ?? [], count);
   const primaryCandidate = selectedCandidates[0]!;
+  const pickedKeys = new Set(selectedCandidates.map((c) => `${c.title}::${c.typicalityProb}`));
+  const unpicked = candidates.filter((c) => !pickedKeys.has(`${c.title}::${c.typicalityProb}`));
+  const alignedCandidates = [...selectedCandidates, ...unpicked].map((item, idx) => ({ ...item, id: `v${idx + 1}` }));
   const session: IdeationSession = {
     generatedAt: new Date().toISOString(),
     creativity,
     source,
-    candidates,
+    candidates: alignedCandidates,
     selectedIds: selectedCandidates.map((c) => c.id),
     activeSelectedId: primaryCandidate.id,
   };
@@ -426,5 +485,6 @@ export function formatIdeationContractForPrompt(candidate: IdeationCandidate | n
     ? `webgl:${candidate.signatureArtifact.webglPreset}`
     : candidate.signatureArtifact.renderer;
   const spatialExtra = creativity >= 85 && candidate.customSpatialConcept ? ` Custom Spatial: ${candidate.customSpatialConcept}.` : '';
-  return `IDEATION (${tailTag} p=${candidate.typicalityProb.toFixed(2)}, c=${creativity}): "${candidate.title}" — ${candidate.physicalMetaphor}. Font \`data-ff-display-font="${candidate.displayFontId}"\` (${font}). Signature Artifact: ${candidate.signatureArtifact.name} [${rendererHint}] (${candidate.signatureArtifact.interactionModel}).${spatialExtra}`.slice(0, 380);
+  const palTag = `Palette(polarity=${candidate.polarity}, bg=${candidate.bgHex}, primary=${candidate.primaryHex}, accent=${candidate.accentHex})`;
+  return `IDEATION (${tailTag} p=${candidate.typicalityProb.toFixed(2)}, c=${creativity}): "${candidate.title}" — ${candidate.physicalMetaphor}. ${palTag}. Font \`data-ff-display-font="${candidate.displayFontId}"\` (${font}). Signature Artifact: ${candidate.signatureArtifact.name} [${rendererHint}] (${candidate.signatureArtifact.interactionModel}).${spatialExtra}`.slice(0, 480);
 }

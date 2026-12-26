@@ -124,10 +124,33 @@ export function normalizeTaskSlices(raw: unknown, ws: string): TaskSlice[] {
       .filter((v): v is string => Boolean(v));
     const testFiles = [...new Set(explicitTests.length > 0 ? explicitTests : fallbackTests)];
 
+    const scope = inferScope(rec);
+    const rawTargetFiles = [
+      ...toStringList(rec.files),
+      ...toStringList(rec.targetFiles),
+      ...toStringList(rec.target_files),
+    ];
+    const hasProductionTargetFile = rawTargetFiles.some(
+      (f) => !/^(?:\.\/)?(?:tests?|__tests__|\.maestro|\.pipeline)\//i.test(f.trim()),
+    );
+    const isRedundantQaOnlySlice =
+      normalized.length > 0 &&
+      scope === 'integration' &&
+      !hasProductionTargetFile &&
+      (/^(?:质量门禁|QA\s*(?:门禁|验收|测试)|契约测试与验收|锁定测试与验收|测试与验收门禁)\s*[:：—-]/i.test(title) ||
+        /由\s*QA\s*(?:维护|编写|负责)\s*(?:`?tests\/|`?\.maestro\/|`?\.pipeline\/acceptance-scenarios\.json)/i.test(description));
+
+    if (isRedundantQaOnlySlice) {
+      const prev = normalized[normalized.length - 1]!;
+      prev.acceptanceCriteria = [...new Set([...prev.acceptanceCriteria, ...acceptanceCriteria])];
+      prev.testFiles = [...new Set([...prev.testFiles, ...testFiles])];
+      continue;
+    }
+
     normalized.push({
       id,
       title,
-      scope: inferScope(rec),
+      scope,
       description,
       acceptanceCriteria,
       testFiles,

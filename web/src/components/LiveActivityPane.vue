@@ -37,6 +37,7 @@ const emit = defineEmits<{
 
 const viewMode = ref<'structured' | 'raw'>('structured');
 const onlyIssues = ref(false);
+const logSearchQuery = ref('');
 const localStageFilter = ref<StageId | 'ALL'>(props.stageFilter ?? 'ALL');
 const expandedIds = ref<Set<string>>(new Set());
 const seenAutoIds = new Set<string>();
@@ -123,13 +124,17 @@ const stageChips = computed(() => {
 
 const issueCount = computed(() => parsedSections.value.filter((item) => item.isIssue).length);
 
-const filteredSections = computed(() =>
-  parsedSections.value.filter((item) => {
-    if (onlyIssues.value) return item.isIssue;
-    if (localStageFilter.value !== 'ALL') return item.sec.stageId === localStageFilter.value;
+const filteredSections = computed(() => {
+  const q = logSearchQuery.value.trim().toLowerCase();
+  return parsedSections.value.filter((item) => {
+    if (onlyIssues.value && !item.isIssue) return false;
+    if (!onlyIssues.value && localStageFilter.value !== 'ALL' && item.sec.stageId !== localStageFilter.value) return false;
+    if (q) {
+      return item.sec.text.toLowerCase().includes(q) || item.sec.source.toLowerCase().includes(q);
+    }
     return true;
-  })
-);
+  });
+});
 
 // Auto-expand newly arriving latest section or any section that hits an error, while letting users collapse any card freely.
 watch(parsedSections, (list) => {
@@ -298,6 +303,10 @@ function fileBadgeClass(kind: FileChangeKind): string {
         :class="onlyIssues ? 'bg-rose-600 text-white font-medium' : 'bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/18'"
         @click="onlyIssues = !onlyIssues"
       >{{ t('仅看异常 / 自愈', 'Issues & Heals') }} ({{ issueCount }})</button>
+      <div class="relative ml-auto shrink-0 w-36 sm:w-48">
+        <input v-model="logSearchQuery" type="search" :aria-label="t('搜索日志步骤', 'Search log steps')" :placeholder="t('过滤文件名 / AC / 报错…', 'Filter file / AC / error…')" class="ff-input !h-6 !py-0 !pl-2.5 !pr-5 !text-[11px] !rounded-full" />
+        <button v-if="logSearchQuery" type="button" :aria-label="t('清空日志搜索', 'Clear log search')" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" @click="logSearchQuery = ''">×</button>
+      </div>
     </div>
 
     <div class="relative flex-1 min-h-0 flex flex-col overflow-hidden">

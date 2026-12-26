@@ -441,7 +441,8 @@ export class ForgeFlowDB {
        ON CONFLICT(run_id, stage_id) DO UPDATE SET
          status = excluded.status, summary = excluded.summary, commit_sha = excluded.commit_sha,
          artifact_files_json = excluded.artifact_files_json,
-         started_at = COALESCE(stage_runs.started_at, excluded.started_at), finished_at = excluded.finished_at`
+         started_at = CASE WHEN excluded.status = 'running' AND excluded.started_at IS NOT NULL THEN excluded.started_at ELSE COALESCE(stage_runs.started_at, excluded.started_at) END,
+         finished_at = excluded.finished_at`
     ).run(s.id, s.runId, s.stageId, s.status, s.summary, s.commitSha, JSON.stringify(s.artifactFiles), s.startedAt, s.finishedAt);
   }
 

@@ -336,7 +336,7 @@ describe('Adaptive Multi-Terminal, Domain-Risk & Tiered Stress Verification', ()
         if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && !injected && fs.existsSync(svcPath)) {
           injected = true;
           fs.writeFileSync(svcPath, fs.readFileSync(svcPath, 'utf8').replace("'x-content-type-options': 'nosniff',", "'x-bad': 'missing',"), 'utf8');
-        } else if (ctx.stageId === 'S4_BUILD_HEAL' && ctx.role === 'repair-engineer' && ctx.repairContext?.gateLayer === 'L3_E2E') {
+        } else if (ctx.stageId === 'S5_STAGE_VERIFY' && ctx.role === 'repair-engineer' && ctx.repairContext?.gateLayer === 'L3_E2E') {
           s5RepairCount++;
           fs.appendFileSync(svcPath, `\n// ineffective s5 attempt ${s5RepairCount}\n`, 'utf8');
           return { summary: 'Added comment only', rootCause: 'Ignored header bug', filesWritten: ['src/service.mjs'], rawOutput: '' };

@@ -293,6 +293,8 @@ export class LiveStreamLogBuffer {
   private lastProgressLines = 0;
   private activeFileBytes = 0;
   private lastProgressBytes = 0;
+  private rawContentBytes = 0;
+  private lastStreamHeartbeatMs = 0;
   private loggedSummary = false;
   private loggedRc = false;
   private readonly thoughts = new Set<string>();
@@ -373,6 +375,7 @@ export class LiveStreamLogBuffer {
 
   private scan(text: string): void {
     const comb = this.win + text;
+    this.rawContentBytes += Buffer.byteLength(text, 'utf8');
     if (comb.length > 1400) {
       const nl = comb.indexOf('\n', comb.length - 1400);
       this.win = nl >= 0 ? comb.slice(nl) : comb.slice(-1400);
@@ -466,6 +469,14 @@ export class LiveStreamLogBuffer {
           this.onLog?.(`📄 编写进度：${this.activeFile}（已生成 ${this.activeFileLines} 行 · ${(this.activeFileBytes / 1024).toFixed(1)} KB）\n`, 'stdout');
         }
         if (endIdx >= 0) this.activeFile = null;
+      }
+    } else if (this.files.size === 0 && this.rawContentBytes >= 2048) {
+      const now = Date.now();
+      if (this.lastStreamHeartbeatMs === 0) {
+        this.lastStreamHeartbeatMs = now;
+      } else if (now - this.lastStreamHeartbeatMs >= 12_000) {
+        this.lastStreamHeartbeatMs = now;
+        this.onLog?.(`⏳ 模型正在流式生成结构化分析结论（已接收 ${(this.rawContentBytes / 1024).toFixed(1)} KB）…\n`, 'stdout');
       }
     }
   }
