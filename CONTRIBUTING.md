@@ -39,17 +39,21 @@ pnpm typecheck
 # 4. Run full E2E, security, anti-loop, and design workflow test suite
 pnpm test
 
-# 5. Build production bundle
+# 5. Build production bundle (Web + Server + Typecheck)
 pnpm build
+
+# 6. (macOS only) Package standalone native macOS desktop app + Dynamic Island
+pnpm desktop:bundle
 ```
 
 ## Where to Contribute
 
 - **5-Dimension Dynamic Stack & Terminal Profiles** (`src/core/profiles/`): Add scaffolding, typography rules, and verification contracts for additional Web, Mini-Program, Mobile App, Desktop, or API stacks.
-- **LLM / CLI Runners** (`src/core/runners/`): Improve prompt contracts, domestic/global API presets, local model adapters (Ollama / vLLM), or patch precision.
-- **Design System & 1:1 Figma Bridge** (`src/core/design-system.ts`, `src/core/design/`, `figma-plugin/`): Enhance anti-slop rules, interaction topologies, `.figma-scene.json` fidelity, and vector SVG / W3C DTCG tokens.
-- **3-Pillar Verification & Security Packs** (`src/core/runtime-verifier.ts`, `src/core/qa/`, `src/core/visual-qa.ts`): Expand real-env scoring, DAST, anti-reverse-engineering gates, data-tier hardening, and virtual device checks.
-- **Bilingual Console i18n** (`web/src/i18n/`): Keep Chinese (`zh`) and English (`en`) dictionaries, catalog mappings, and zero-CJK guards in sync.
+- **LLM / CLI Runners & Multi-Turn Tool Loop** (`src/core/runners/`): Improve prompt contracts, role write-scope guards, sliding-window token compaction, domestic/global API presets, local model adapters (Ollama / vLLM), or patch precision.
+- **Design System & 1:1 Figma Bridge** (`src/core/design-system.ts`, `src/core/design/`, `figma-plugin/`): Enhance anti-slop rules, interaction topologies, `.figma-scene.json` fidelity, 3D stage kits, and vector SVG / W3C DTCG tokens.
+- **3-Pillar Verification, QA Arbitration & Security Packs** (`src/core/runtime-verifier.ts`, `src/core/orchestration/`, `src/core/qa/`, `src/core/visual-qa.ts`): Expand real-env scoring, pre-lock deadlock detection, anti-cheat QA test arbitration, DAST, anti-reverse-engineering gates, data-tier hardening, and virtual device checks.
+- **Native macOS Desktop & Dynamic Island** (`macos/ForgeFlowDesktop/`, `scripts/build-macos-app.sh`, `scripts/desktop-update-sign.mjs`): Improve notch-aware Dynamic Island UX, bilingual AppKit menus, and Ed25519-signed OTA update flows.
+- **Bilingual Console i18n & Live Activity Parser** (`web/src/i18n/`, `web/src/lib/log-parser.ts`): Keep Chinese (`zh`) and English (`en`) dictionaries, catalog mappings, structured log cards, and zero-CJK guards in sync.
 
 ## Pull Request Checklist
 

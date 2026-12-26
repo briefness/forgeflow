@@ -7,7 +7,8 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0 + Commercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0%20%2B%20Commercial-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(SQLite%20WAL%20%2B%20Lean%20Runtime)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/Tests-58%20Suites%20%2F%20373%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/Tests-63%20Suites%20%2F%20435%20Passing-10b981)](./tests)
+[![macOS](https://img.shields.io/badge/macOS-Native%20App%20%2B%20Dynamic%20Island-111827)](./macos/ForgeFlowDesktop)
 [![Docker](https://img.shields.io/badge/Deploy-Single%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **English** · **[简体中文](./README.zh-CN.md)**
@@ -16,7 +17,7 @@
 
 ---
 
-**ForgeFlow** orchestrates the full software lifecycle (**S1 PRD → S2 Architecture & Creative UI → S3 SHA-256 Locked Tests → S4 6-Layer Self-Healing Build → S5 3-Pillar Security / Real-Env Perf / Experience Verification → S6 Canary Deploy & Day-2 Auto-Rollback**) on a single machine or team cloud server — built on **native Node.js 22 (`node:sqlite` WAL) + a lean curated runtime (`Hono`, `Zod`, `Playwright Core`, `pixelmatch`) + a bilingual (`中 / EN`) Vue 3 Web Console**.
+**ForgeFlow** orchestrates the full software lifecycle (**S1 PRD → S2 Architecture & Creative UI → S3 SHA-256 Locked Tests → S4 6-Layer Self-Healing Build → S5 3-Pillar Security / Real-Env Perf / Experience Verification → S6 Canary Deploy & Day-2 Auto-Rollback**) on a single machine, as a **native macOS desktop app with a notch-aware Dynamic Island**, or on a team cloud server — built on **native Node.js 22 (`node:sqlite` WAL) + a lean curated runtime (`Hono`, `Zod`, `Playwright Core`, `pixelmatch`) + a bilingual (`中 / EN`) Vue 3 Web Console**.
 
 ![ForgeFlow Live Console — S1–S6 Pipeline, Interactive UI Prototype & 1-Click Figma Export](./docs/assets/forgeflow-hero-gate1.png)
 
@@ -28,13 +29,13 @@ Most AI coding agents stop at generating code snippets and trust the LLM when it
 
 | Real-World Pain Point | Typical Vibe Coding / Generic Agents | How ForgeFlow Solves It |
 | :--- | :--- | :--- |
-| **AI deletes or weakens tests** to fake a green build | Silently passes broken business logic | **SHA-256 Cryptographic Test Lock** auto-restores tampered test files from Git + **Stryker-style Mutation Testing** catches hollow assertions |
-| **Generic purple-gradient "AI Slop" UI** that designers cannot edit | Static HTML/CSS locked away from design tools | **Dedicated Creative Art Director + Built-in UI & 120fps Motion Kits** + **1:1 Bidirectional Figma Bridge Plugin** (`.figma-scene.json`, SVG & W3C Variables) + **Terminal-Aware Typography & Layout** + **S5 Pixel-Level Fidelity Gate** |
+| **AI deletes or weakens tests** to fake a green build | Silently passes broken business logic | **SHA-256 Cryptographic Test Lock** + **S3 Pre-Lock AC Coverage & Deadlock Preflight** + **Independent Anti-Cheat QA Test Arbitration** (resolves locked-test vs frozen-spec drift without gutting assertions) + **Stryker-style Mutation Testing** |
+| **Generic purple-gradient "AI Slop" UI** that designers cannot edit | Static HTML/CSS locked away from design tools | **Creative Art Director + Verbalized Ideation & Taste Memory + 120fps Motion & 3D Globe/WebGL Kits** + **1:1 Bidirectional Figma Bridge Plugin** + **1:1 Deterministic Prototype Promotion** (`Web`, `Mini-Program WXSS`, `Expo RN` tokens & vector icons) + **S5 Pixel-Level Fidelity Gate** |
 | **Locked into one rigid framework or hand-rolled UI** | One-size-fits-all template with monolithic files | **5-Dimension Dynamic Stack Picker** (Frontend Web / Mini-Programs / Mobile App / Desktop / API, CSS Library, UI Kit, Backend, Database) + **Ports & Adapters Modular Architecture Charter** |
 | **Generated apps fail real-world attacks & AI reverse-engineering** | Exposed SourceMaps, SQL injection, IDOR, `0.0.0.0` DBs | **Anti-Reverse-Engineering & Anti-Tamper Gates** (SourceMap stripping, obfuscation, signing/anti-replay, anti-debug) + **6-Layer Data-Tier Security** (loopback `127.0.0.1` binding, column encryption & blind index, anti-IDOR, CSP, parameterized SQL, financial idempotency) |
 | **Legacy (Brownfield) repos** get restyled or broken | Overwrites existing UI frameworks & fails on old tech debt | **Auto `preserve-existing` Style Detection**, **Diff-Only Quality/Security Gates**, native `Node/Python/Go/Rust/Java` command discovery & **GitHub PR delivery** |
 | **Ambiguous prompts lead to wrong architecture** | Guesses silently or asks 10 tedious questions | **Red-Light Requirement Forks + Frozen Contracts**: 0-click smart defaults for minor details, 1–3 fork questions for irreversible architecture choices, and read-only frozen `.pipeline/02-spec.md` & `.pipeline/design-brief.json` |
-| **Infinite repair loops** burn $50 in tokens or run `DROP TABLE` | Loops on the same stack trace or wipes production data | **Autonomous Factory Self-Healing**: **Fast AutoFix** tiered model routing, **L2 Dead-End Reset & Architectural Pivot** (`Dead-End Memo`), **Smart Escalation A/B/C cards**, **6-Layer Anti-Loop Engine**, **Pre-Migration `GATE_DESTRUCTIVE_SQL` Guard**, and hard USD budget cap |
+| **Infinite repair loops** burn $50 in tokens or run `DROP TABLE` | Loops on the same stack trace or wipes production data | **Multi-Turn Tool-Use Coding Agent** (role write-scope guards + sliding-window token compaction + S5 state-hash gate deduplication), **Fast AutoFix**, **L2 Dead-End Reset & Architectural Pivot**, **6-Layer Anti-Loop Engine**, **`GATE_DESTRUCTIVE_SQL` Guard**, and provider-aware per-stage USD budget telemetry |
 | **"Works in mocked tests," crashes in browsers or phones** | No real browser, mobile emulator, weak-net, or security check | **Real-Product & Backend Day-1 Iron Rules** (reload persistence, double-submit & API storm guards, Backend 5-Redline Veto, `X-Request-Id`), **3-Pillar Quality Cockpit** (Security Veto + Real-Env 6-Factor Performance + Experience), **Built-in Virtual Device Emulator**, **Headless Playwright Chromium**, **VLM Dual-Gate Visual QA**, **DAST** & **Chaos TCP faults** |
 | **3 AM production outage** after deployment | Manual firefighting | **Synthetic Production Watchdog** → **1-Click Git Tag Rollback** → **Sentry / Alertmanager Webhook Intake** → **AI Auto-Hotfix** with locked regression test |
 
@@ -72,6 +73,19 @@ FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml u
 FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml --profile mobile-redroid up -d --build
 ```
 
+### Option C: Native macOS Desktop App & Dynamic Island (`ForgeFlow.app`)
+
+Build a standalone native Swift/AppKit macOS application (`macos/ForgeFlowDesktop`) featuring a **camera-notch-aware Dynamic Island** (live active-project stage tracking, expandable progress drawer, and 1-click inline Gate approval) plus **Ed25519-signed remote OTA updates**:
+
+```bash
+# Package standalone dist/macos/ForgeFlow.app (bundles engine, Web UI, prod node_modules & local Node runtime)
+pnpm desktop:bundle
+open dist/macos/ForgeFlow.app
+
+# Optional: share the exact SQLite DB & workspaces with your local Web Console ./data directory
+FORGEFLOW_DATA_DIR="$PWD/data" dist/macos/ForgeFlow.app/Contents/MacOS/ForgeFlowDesktop >/dev/null 2>&1 &
+```
+
 ---
 
 ## End-to-End Lifecycle Architecture
@@ -101,7 +115,7 @@ flowchart LR
 
 ### 1. Bespoke Anti-Slop UI Design & 1:1 Bidirectional Figma Bridge (`src/core/design-system.ts`, [figma-plugin/](./figma-plugin/README.md))
 
-- **Creative Art Director + Multi-Platform Aesthetic Control System**: Stage S2 decouples architecture from a dedicated `creative-director` pass using **shared `brandDna` + 4 native `Platform Adapters`** (`Web`, `Desktop`, `Mini-Program`, `Mobile App`). Features an **Atomic Trait Pool** (2–3 trait quota + mutual-exclusion matrix + Facade/Workbench Zone Demotion), OKLCH color/gradient/token discipline, quantitative **Motion Budget Gate**, honest multi-dimensional variant & prototype scoring (mode-capped with transparent penalties), frozen `.pipeline/design-brief.json`, and **Dual-Gate VLM Review** (Aesthetic Craft + 3-Second Requirement Fit).
+- **Creative Art Director + Multi-Platform Aesthetic Control System**: Stage S2 decouples architecture from a dedicated `creative-director` pass using **Verbalized Ideation Prepass**, **Cross-Domain Taste & Inspiration Memory**, **local bespoke SVG/visual asset generation**, **shared `brandDna` + 4 native `Platform Adapters`** (`Web`, `Desktop`, `Mini-Program`, `Mobile App`), and built-in **120fps Motion & True 3D Globe/WebGL Stage Kits** (`DPR <= 2`, automatic offscreen `0%` GPU hibernation). Approved `.pipeline/design-prototype.html` artifacts are **deterministically promoted 1:1** into production Web (`public/`), Mini-Program (`styles/design-tokens.wxss`), or Expo RN (`app/src/design/tokens.ts` + vector `PrototypeIcons.tsx`) shells so preview and production never drift.
 - **1:1 Bidirectional Figma Bridge Plugin (Free Figma Desktop)**: Install the bundled [ForgeFlow 1:1 Figma Bridge Plugin](./figma-plugin/README.md) (`Plugins → Development → Import plugin from manifest...`) to round-trip pixel-accurate `.figma-scene.json` designs between ForgeFlow and Figma — preserving frames, vector SVGs, gradients, shadows, blur/glassmorphism, typography, and W3C Variables in both directions.
 - **Multi-Artboard Vector SVG & Bidirectional Design Studio**: Also generates editable `.pipeline/design-figma.svg` (**Design System & WCAG Swatches + Desktop `1440×900` + Mobile `390×844`**) and W3C DTCG `.pipeline/design-tokens.figma.json` for 1-click **Copy to Figma (`⌘V`)**. Export, edit, and re-import `.html` prototypes, `.svg`, `.json`/`.css` tokens, or up to 4 reference images (`exact-mockup` vs `style-moodboard`) anytime. Existing repositories imported via `repoUrl` automatically enter `preserve-existing` mode.
 
@@ -117,11 +131,12 @@ Mix and match across **5 independent dimensions + 5 architecture patterns** (aut
 - **Database (4 options)**: `No DB (Mock)`, `SQLite WAL`, `PostgreSQL`, `MySQL 8`.
 - **Architecture Patterns (5 options)**: Dynamic routing with security/performance ratings, risk advisories, and on-demand middleware discipline (Redis TTL & MQ DLQ checks).
 
-### 3. Built-in Virtual Device Emulator & Multi-Terminal Console Experience
+### 3. Native macOS Dynamic Island, Virtual Device Emulator & Multi-Terminal Console
 
-- **Virtual Device Emulator**: App and Mini-Program builds preview and verify directly inside an interactive in-console virtual device frame — supporting WeChat capsule safe-area chrome, **multi-terminal preview switching** (Web / Mini-Program / App), and simulated **weak-network, offline, GPS, and Bluetooth** states.
+- **Native macOS App & Notch-Aware Dynamic Island (`macos/ForgeFlowDesktop`)**: Runs an isolated loopback engine (`127.0.0.1` + ephemeral bearer session) inside a native Swift/AppKit shell with an expandable **Dynamic Island** positioned symmetrically around the MacBook camera notch — following whichever project you select, streaming live stage animations, approving/rejecting human gates in 1 click, auto-localizing the macOS menu bar (`中 / EN`), idling at `0%` GPU when collapsed or hidden, and verifying **Ed25519-signed OTA engine updates** (`pnpm desktop:update:keygen`).
+- **Virtual Device Emulator**: App and Mini-Program builds preview and verify directly inside an interactive in-console virtual device frame — supporting WeChat capsule safe-area chrome, **multi-terminal preview switching** (Web / Mini-Program / App), sandboxed `/preview/:runId/` API routing, and simulated **weak-network, offline, GPS, and Bluetooth** states.
 - **Bilingual Console (`中 / EN`)**: Instant live switching between **Simplified Chinese** and **English** across all workspace chrome, stack catalogs, aesthetic routing badges, quality modules, and log parsers with zero CJK leakage in English mode (enforced by automated tests).
-- **Hierarchical Source Explorer & Live AI Activity Stream**: Collapsible domain-grouped file tree (`app/`, `miniprogram/`, `backend/`, `.pipeline/`) paired with **structured, auto-scrolling, persisted AI thinking & modification logs** that survive page refreshes.
+- **Hierarchical Source Explorer & Human-Centric Live Activity Feed**: Collapsible domain-grouped file tree (`app/`, `miniprogram/`, `backend/`, `.pipeline/`) paired with **structured, persisted AI thinking & execution cards** — surfacing concise `Summary` & `Root Cause` conclusions, distinguishing exploratory TDD self-checks from authoritative gate verdicts, keeping strict per-stage log attribution, and tracking per-stage token & USD cost usage.
 
 ### 4. 3-Pillar Quality Verification Cockpit & Adaptive Packs (`S5`)
 
@@ -157,16 +172,18 @@ Configure LLM providers **directly inside the Web Console (`AI Models`) with zer
 - **Zero-Key Local Models (`Ollama` / `vLLM` / `LM Studio`)**: Auto-discovers installed local models via `/api/tags` at `$0` token cost.
 - **Local CLI Agents**: Auto-detects **`claude`** (Claude Code), **`codex`** (OpenAI Codex CLI), and **`gemini`** (Google Gemini CLI) on the host.
 
-All generative runners support **Aider-style `SEARCH/REPLACE` surgical blocks**, **structured Repo Map symbol indexing**, optional multi-turn tool-use loops (`FORGEFLOW_AGENT_TOOL_LOOP`), and automatic `AGENTS.md` / `CLAUDE.md` discovery with exponential backoff on `429`/`5xx`.
+All generative runners support **Multi-Turn Tool-Use Coding Agent loops** (`list_files`, line-cached `read_file`, `search_code`, surgical `edit_file`, `write_file`, and targeted `run_check` with `--test-name-pattern` filtering, strict role write-scope boundaries, and sliding-window context compaction), **Aider-style `SEARCH/REPLACE` surgical blocks**, **structured Repo Map symbol indexing**, provider-aware domestic/global token pricing, and automatic `AGENTS.md` / `CLAUDE.md` discovery with exponential backoff on `429`/`5xx`.
 
 ---
 
 ## Verification & Development
 
 ```bash
-pnpm typecheck   # Strict TypeScript check across server & Vue 3 web client
-pnpm test        # 58 test suites / 373 tests (anti-loop, autonomous self-heal, honest design scoring, platform adapters, 1:1 Figma bridge, deploy topology & DB guards, anti-reverse & data-tier security, i18n zero-CJK, CDP, DAST, RBAC, Day-2 ops)
-pnpm build       # Production Vite bundle + server compile + typecheck
+pnpm typecheck             # Strict TypeScript check across server & Vue 3 web client
+pnpm test                  # 63 test suites / 435 tests (anti-loop, tool-loop compaction & role guards, QA arbitration, honest design scoring, platform adapters, 1:1 Figma bridge, desktop auth & Ed25519 OTA signing, deploy topology & DB guards, anti-reverse & data-tier security, i18n zero-CJK, CDP, DAST, RBAC, Day-2 ops)
+pnpm build                 # Production Vite bundle + server compile + typecheck
+pnpm desktop:bundle        # Package standalone macOS ForgeFlow.app with native Dynamic Island
+pnpm desktop:update:keygen # Generate Ed25519 keypair for signed desktop OTA engine updates
 ```
 
 ## Contributing & Security

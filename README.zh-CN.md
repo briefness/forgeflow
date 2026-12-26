@@ -7,7 +7,8 @@
 [![CI](https://github.com/briefness/forgeflow/actions/workflows/ci.yml/badge.svg)](https://github.com/briefness/forgeflow/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0 + 商业授权](https://img.shields.io/badge/协议-仅限个人学习%20%2F%20商用须授权-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5%20(SQLite%20WAL%20%2B%20轻量依赖)-339933)](./package.json)
-[![Tests](https://img.shields.io/badge/全链路与安全测试-58%20Suites%20%2F%20373%20Passing-10b981)](./tests)
+[![Tests](https://img.shields.io/badge/全链路与安全测试-63%20Suites%20%2F%20435%20Passing-10b981)](./tests)
+[![macOS](https://img.shields.io/badge/macOS-原生客户端%20%2B%20灵动岛-111827)](./macos/ForgeFlowDesktop)
 [![Docker](https://img.shields.io/badge/部署-单条%20Docker%20Compose-2496ed)](./docker-compose.cloud.yml)
 
 **[English](./README.md)** · **简体中文**
@@ -16,7 +17,7 @@
 
 ---
 
-**ForgeFlow** 是一个可本地单机运行、也可一键部署至团队云端服务器的 **全生命周期（S1 需求选型 → S2 架构 Schema & 艺术主创设计 → S3 任务切片 & SHA-256 锁定测试 → S4 6 层防死循环自愈开发 → S5 安全/性能/体验三柱验收与虚拟真机 → S6 金丝雀发布 & Day-2 自动回滚热修）自主研发编排平台**。后端基于 **Node.js 22 原生 `node:sqlite` WAL + 精选轻量依赖（`Hono`、`Zod`、`Playwright Core`、`pixelmatch`）** 构建，前端搭载支持 **中英文实时切换（`中 / EN`）** 的 **Vue 3 Web 控制台**。
+**ForgeFlow** 是一个可本地单机运行、可打包为**带摄像头避让灵动岛的 macOS 原生桌面端（`ForgeFlow.app`）**、也可一键部署至团队云端服务器的 **全生命周期（S1 需求选型 → S2 架构 Schema & 艺术主创设计 → S3 任务切片 & SHA-256 锁定测试 → S4 6 层防死循环自愈开发 → S5 安全/性能/体验三柱验收与虚拟真机 → S6 金丝雀发布 & Day-2 自动回滚热修）自主研发编排平台**。后端基于 **Node.js 22 原生 `node:sqlite` WAL + 精选轻量依赖（`Hono`、`Zod`、`Playwright Core`、`pixelmatch`）** 构建，前端搭载支持 **中英文实时切换（`中 / EN`）** 的 **Vue 3 Web 控制台**。
 
 ![ForgeFlow 实时控制台 — S1–S6 流水线、交互式设计原型沙箱与一键导出 Figma](./docs/assets/forgeflow-hero-gate1.png)
 
@@ -28,13 +29,13 @@
 
 | 真实研发痛点 | 普通 Vibe Coding / 常规 Agent | ForgeFlow 解决方案 |
 | :--- | :--- | :--- |
-| **AI 写不过测试就偷偷删断言** | 假绿灯带病上线，业务逻辑悄悄损坏 | **SHA-256 测试文件防篡改哈希锁**（违规自动从 Git 还原并熔断）+ **Stryker 式增量变异测试**直接揪出“水测试” |
-| **界面一股蓝紫渐变 AI 味，设计师改不了且成品跑偏** | 只能看死网页，进不了设计流程，成品与设计稿两张皮 | **独立 `creative-director` 艺术主创 + 内置 UI 图标与 120fps 动效引擎** + **1:1 Figma 双向桥接插件**（`.figma-scene.json` / SVG / W3C Variables）+ **多端字体与布局自适应** + **S5 像素级设计稿还原度门禁** |
+| **AI 写不过测试就偷偷删断言** | 假绿灯带病上线，业务逻辑悄悄损坏 | **SHA-256 测试防篡改哈希锁** + **S3 加锁前 AC 覆盖率与死锁预检** + **独立防作弊 QA 测试契约仲裁**（锁定断言与冻结规格冲突时自动合规修正，严禁删减用例）+ **Stryker 式增量变异测试** |
+| **界面一股蓝紫渐变 AI 味，设计师改不了且成品跑偏** | 只能看死网页，进不了设计流程，成品与设计稿两张皮 | **独立 `creative-director` 艺术主创 + 概念预构思与审美记忆库 + 120fps 动效与真 3D Globe/WebGL 底座** + **1:1 Figma 双向桥接插件** + **设计稿 1:1 确定性注入源码**（Web / 小程序 WXSS / Expo RN 设计令牌与矢量图标）+ **S5 像素级还原度门禁** |
 | **技术栈与 UI 组件库写死、代码堆成巨型单文件** | 千篇一律模板，难维护难扩展 | **五维动态技术栈选择器**（前端 Web / 小程序 / 移动 App / 桌面端 / API、CSS 样式库、UI 组件库、后端、数据库）+ **Ports & Adapters 模块拆分治理** |
 | **生成产物易被攻击、被 AI 逆向破解** | 暴露 SourceMap、SQL 拼接、IDOR 越权、数据库裸露 `0.0.0.0` | **防 AI 逆向与反篡改门禁**（去 SourceMap、代码混淆、请求签名防重放、防调试）+ **数据端 6 层纵深防御**（仅绑 `127.0.0.1`、列级加密与盲索引、防 IDOR、CSP、参数化 SQL、金融级幂等与审计） |
 | **存量旧项目（Brownfield）被乱改风格** | 强塞新组件库、全仓扫描被历史债卡死 | **自动识别 `preserve-existing` 保持原风格**、**Diff-Only 增量门禁**、自动探测 `Node/Python/Go/Rust/Java` 原生命令并支持**隔离分支自动提 GitHub PR** |
 | **需求模糊导致架构跑偏** | 盲猜硬写或连问 10 个琐碎问题 | **红灯架构分叉 + 冻结契约**：常规细节 0 交互静默补全，不可逆架构分叉只弹 1–3 道带默认值的单选题，并只读冻结 `.pipeline/02-spec.md` 与 `.pipeline/design-brief.json` |
-| **报错死循环烧光预算，甚至误写 `DROP TABLE`** | 同错反复横跳烧钱，或自动迁移直接删线上表 | **自治工厂级自愈**：**Fast AutoFix** 快修分层路由、**L2 死路回滚与换路重写**（《死路备忘录》）、**智能升级 A/B/C 选项卡片**、**6 层防死循环引擎**、**`GATE_DESTRUCTIVE_SQL` 高危人工审批**与美元预算硬熔断 |
+| **报错死循环烧光预算，甚至误写 `DROP TABLE`** | 同错反复横跳烧钱，或自动迁移直接删线上表 | **多轮 Tool-Use 编码 Agent**（角色职责写护栏 + 滑动窗口无损上下文压缩 + S5 状态哈希门禁去重）、**Fast AutoFix** 快修路由、**L2 死路回滚与换路重写**、**6 层防死循环引擎**、**`GATE_DESTRUCTIVE_SQL` 高危审批**与国内外模型精准计费/分阶段成本账本 |
 | **Mock 测试全绿，真浏览器/弱网/手机一跑就白屏** | 缺少真浏览器、虚拟真机、动态安全与并发实测 | **真可用与后端 Day-1 铁律**（刷新持久化、防连点重复提交、请求风暴守卫、后端 5 条红线否决、`X-Request-Id`）、**安全/性能/体验三柱驾驶舱**、**内置虚拟真机**、**Playwright 无头 Chromium**、**双关 VLM 视觉评审**与 **DAST / 混沌注入** |
 | **上线后半夜崩了没人管** | 依赖人工起床救火排查 | **Watchdog 线上探活** → **一键秒级回滚历史 Release Tag** → **原生接警 Sentry / Alertmanager** → **AI 自动热修并锁死复现回归测试** |
 
@@ -72,6 +73,19 @@ FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml u
 FORGEFLOW_HOST_DATA_DIR=$(pwd)/data docker compose -f docker-compose.cloud.yml --profile mobile-redroid up -d --build
 ```
 
+### 方式三：macOS 原生桌面端 & 灵动岛（`ForgeFlow.app`）
+
+内置基于 Swift/AppKit 的原生 macOS 客户端（`macos/ForgeFlowDesktop`），配备**自动避开 MacBook 摄像头刘海区的桌面灵动岛**（跟随当前所选项目实时展示阶段动画、支持点击展开详情抽屉、支持直接在灵动岛一键审批/驳回人工卡点）以及 **Ed25519 数字签名远程热更新**：
+
+```bash
+# 一键构建独立 macOS 应用包 dist/macos/ForgeFlow.app（内置引擎、Web 界面、生产依赖与本地 Node 运行时）
+pnpm desktop:bundle
+open dist/macos/ForgeFlow.app
+
+# 可选：与本地 Web 端共用同一份 ./data 数据库、模型配置与历史项目工作区启动
+FORGEFLOW_DATA_DIR="$PWD/data" dist/macos/ForgeFlow.app/Contents/MacOS/ForgeFlowDesktop >/dev/null 2>&1 &
+```
+
 ---
 
 ## 全生命周期架构
@@ -101,7 +115,7 @@ flowchart LR
 
 ### 1. 千人千面反 AI 味设计系统 & 1:1 Figma 双向桥接（`src/core/design-system.ts`、[figma-plugin/](./figma-plugin/README.md)）
 
-- **独立艺术主创 + 全端审美控制体系**：S2 在共享 `brandDna` 上叠加 **4 套原生 `Platform Adapter`**（Web / 桌面端 / 小程序 / 移动端 App），内置 **原子化润色特征池**（2–3 项配额 + 互斥矩阵 + 门面/干活区分区降维）、OKLCH 色彩/渐变/Token 纪律、定量 **动效配额门禁**、挤干水分的 **诚实多维评分与模式封顶**、只读冻结 `.pipeline/design-brief.json`，以及 **VLM 双关盲测（审美关 + 3 秒法则需求匹配关）**。
+- **独立艺术主创 + 全端审美控制体系**：S2 在共享 `brandDna` 上叠加**概念发散预构思（Verbalized Ideation）**、**跨领域审美与灵感记忆库**、**本地定制矢量/视觉资产生成**、**4 套原生 `Platform Adapter`**（Web / 桌面端 / 小程序 / 移动端 App）以及内置 **120fps 动效与真 3D Globe/WebGL 舞台底座**（强制 `DPR <= 2`、离屏 `0%` GPU 自动休眠）。经 Gate 1 确认的 `.pipeline/design-prototype.html` 会 **1:1 确定性编译注入**至 Web（`public/`）、小程序（`styles/design-tokens.wxss`）或 Expo RN（`app/src/design/tokens.ts` + 矢量 `PrototypeIcons.tsx`）单源运行壳，彻底杜绝预览与成品两张皮。
 - **1:1 Figma 双向桥接插件（免费版桌面端即用）**：安装内置 [ForgeFlow 1:1 Figma Bridge 插件](./figma-plugin/README.md)（`Plugins → Development → Import plugin from manifest...`），通过 `.figma-scene.json` 实现像素级双向导入/导出，完整还原画板、矢量 SVG、渐变、阴影、毛玻璃、字体与 W3C Variables。
 - **多画板矢量 SVG 与双向设计工作台**：同时自动生成纯矢量多画板 **`.pipeline/design-figma.svg`（色板与 WCAG 对比度 + Desktop `1440×900` + Mobile `390×844`）** 与 **`.pipeline/design-tokens.figma.json`**，支持一键 **`复制至 Figma (⌘V)`** 及随时导出/编辑/重导 `.html`、`.svg`、`.json`/`.css` 与最多 4 张参考图；既有 `repoUrl` 自动进入 `preserve-existing` 保持原风格。
 
@@ -117,11 +131,12 @@ flowchart LR
 - **数据库（4 项）**：`无 DB (Mock)`、`SQLite WAL`、`PostgreSQL`、`MySQL 8`。
 - **架构模式（5 项）**：配合按需中间件纪律（Redis 必须设 TTL、MQ 必须配重试退避与 DLQ）。
 
-### 3. 内置虚拟真机测试台 & 双语控制台体验
+### 3. macOS 原生灵动岛、内置虚拟真机测试台 & 以人为本的实时日志
 
-- **内置虚拟真机测试台（Virtual Device Emulator）**：App 与小程序验收和预发试玩直接在控制台虚拟真机内运行，支持**微信小程序胶囊避让**、**多端区分预览**（Web / 小程序 / App）以及**弱网、离线、定位、蓝牙**等底层能力模拟。
+- **macOS 原生桌面端 & 灵动岛（`macos/ForgeFlowDesktop`）**：原生 Swift/AppKit 容器通过 `127.0.0.1` 回环鉴权隔离拉起引擎，顶部**灵动岛**精准避让摄像头刘海区对称排布，实时同步当前切换项目的执行阶段与精致状态动效，支持展开查看进度详情并**直接在灵动岛内一键放行或打回卡点**；系统顶部菜单栏随系统语言自动切换中英文（`中 / EN`），折叠/后台态 `0%` GPU 占用，并支持基于 **Ed25519 签名的远程热更新**（`pnpm desktop:update:keygen`）。
+- **内置虚拟真机测试台（Virtual Device Emulator）**：App 与小程序验收和预发试玩直接在控制台虚拟真机内运行，支持**微信小程序胶囊避让**、**多端区分预览**（Web / 小程序 / App）、沙盒 `/preview/:runId/` 接口代理以及**弱网、离线、定位、蓝牙**等底层能力模拟。
 - **中英文双语实时切换（`中 / EN`）**：覆盖侧边栏、五维技术栈目录、审美实时路由徽标、质量驾驶舱、弹窗表单与日志解析器，英文模式下经自动化测试保障 **零 CJK 残留**。
-- **层级源码浏览器 & 持久化 AI 思考日志**：按工程域自动分组折叠源码树（`app/`、`miniprogram/`、`backend/`、`.pipeline/`），并配**智能动态滚动、页面刷新后依然保留的结构化 AI 思考与修改日志**。
+- **层级源码浏览器 & 面向人阅读的 AI 执行动态流**：按工程域自动分组折叠源码树（`app/`、`miniprogram/`、`backend/`、`.pipeline/`），实时卡片提炼中文 **「方案结论」与「根因定位」**，智能区分编码期 TDD 探索自检与权威门禁结果（绝不误报红灯），严格保证跨阶段动作日志归属准确，并按阶段精细统计 Token 与美元开销。
 
 ### 4. 安全 / 性能 / 体验三柱独立验收驾驶舱（`S5`）
 
@@ -157,16 +172,18 @@ flowchart LR
 - **免 Key 本地模型（`Ollama` / `vLLM` / `LM Studio`）**：自动通过 `/api/tags` 探测本机已拉取模型，`$0` 成本运行。
 - **本机 CLI Agent**：自动识别宿主机 **`claude`**（Claude Code）、**`codex`**（OpenAI Codex CLI）与 **`gemini`**（Google Gemini CLI）。
 
-所有生成式 Runner 均支持 **Aider 式 `SEARCH/REPLACE` 精准补丁**、**Repo Map 符号索引**、可选多轮工具循环（`FORGEFLOW_AGENT_TOOL_LOOP`）以及 `AGENTS.md` / `CLAUDE.md` 自动发现与 `429`/`5xx` 指数退避重试。
+所有生成式 Runner 均内置支持 **多轮 Tool-Use 编码 Agent 循环**（`list_files`、行级缓存 `read_file`、`search_code`、精准 `edit_file`、`write_file` 与支持 `--test-name-pattern` 定向过滤的 `run_check`，配角色职责写边界护栏与滑动窗口历史压缩）、**Aider 式 `SEARCH/REPLACE` 精准补丁**、**Repo Map 符号索引**、国内外模型差异化精准费率计算，以及 `AGENTS.md` / `CLAUDE.md` 自动发现与 `429`/`5xx` 指数退避重试。
 
 ---
 
-## 本地验证命令
+## 本地验证与桌面端打包命令
 
 ```bash
-pnpm typecheck   # TypeScript 前后端严格类型检查
-pnpm test        # 58 个测试套件 / 373 项测试（防死循环 / 自治自愈 / 诚实设计评分 / 四端适配 / 1:1 Figma 桥接 / 双容器拓扑与 DB 守卫 / 防逆向与数据层安全 / 双语零残留 / CDP / DAST / RBAC / Day-2 运维）
-pnpm build       # 生产前端打包 + 服务端编译 + 类型校验
+pnpm typecheck             # TypeScript 前后端严格类型检查
+pnpm test                  # 63 个测试套件 / 435 项测试（防死循环 / Tool-Loop 压缩与职责护栏 / QA 独立仲裁 / 诚实设计评分 / 四端适配 / 1:1 Figma 桥接 / 桌面端鉴权与 Ed25519 热更新签名 / 双容器拓扑与 DB 守卫 / 防逆向与数据层安全 / 双语零残留 / CDP / DAST / RBAC / Day-2 运维）
+pnpm build                 # 生产前端打包 + 服务端编译 + 类型校验
+pnpm desktop:bundle        # 构建自带灵动岛与本地运行时的 macOS 原生应用 dist/macos/ForgeFlow.app
+pnpm desktop:update:keygen # 生成桌面端远程热更新 Ed25519 签名密钥对
 ```
 
 ## 参与贡献与安全披露
