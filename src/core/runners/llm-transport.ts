@@ -273,6 +273,7 @@ function cleanReasoningSentence(raw: string): string | null {
     .replace(/\s+/g, ' ')
     .trim();
   if (clean.length < 14 || /^(?:```|<<<|<<<<<<<|=======|>>>>>>>|\{|\[|\}|\]|\/\/|\/\*)/.test(clean)) return null;
+  if ((clean.match(/"/g)?.length ?? 0) % 2 === 1) return null;
   if (clean.length < 64 && /^(?:we\s+need(?:\s+need)?|i\s+need|i\s+will|i'?ll|i'?m\s+(?:also|now|still|currently)|let'?s|next,?\s+i'?ll|possible\s+approaches|the\s+exact\s+trigger)\b/i.test(clean) && !/\/|\.[A-Za-z0-9]/.test(clean)) return null;
   if (/^(?:import|export|const|let|var|function|return|CREATE\s+TABLE|INSERT\s+INTO|SELECT\s+)\b/i.test(clean)) return null;
   if (/^<(?:seed:tool_call|tool_call|function|parameter|div|span|main|html|head|body|script|style)\b/i.test(clean)) return null;

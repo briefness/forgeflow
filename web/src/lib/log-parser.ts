@@ -222,7 +222,11 @@ export function parseActivityLog(rawText: string): ParsedActivityLog {
       continue;
     }
     if (line.startsWith('📋 方案摘要：')) {
-      result.summary = line.slice('📋 方案摘要：'.length).trim();
+      const nextSum = line.slice('📋 方案摘要：'.length).trim();
+      const isMechanicalFallback = /^已完成 .+ 的(?:生成与更新|编码与校验)/.test(nextSum);
+      if (!result.summary || !isMechanicalFallback || /^已完成 .+ 的(?:生成与更新|编码与校验)/.test(result.summary)) {
+        result.summary = nextSum;
+      }
       continue;
     }
     if (line.startsWith('🔍 根因诊断：')) {

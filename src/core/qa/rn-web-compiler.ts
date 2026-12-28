@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createRequire, stripTypeScriptTypes as rawNodeStripTs } from 'node:module';
 import path from 'node:path';
+import type { TerminalFormFactor } from '../profiles/terminal-standards.js';
 import { buildVirtualDeviceTwinInitScript } from './virtual-hardware-bus.js';
 
 const nodeStripTs: ((code: string, opts?: { mode?: 'strip' | 'transform' }) => string) | undefined =
@@ -407,10 +408,11 @@ function collectRnModules(ws: string): Record<string, string> {
 
 export function compileExpoRnWorkspaceToHtml(
   workspacePath: string,
-  opts: { projectName?: string; injectTwinScript?: boolean }
+  opts: { projectName?: string; injectTwinScript?: boolean; terminalFormFactor?: TerminalFormFactor }
 ): string {
   const mods = collectRnModules(workspacePath);
   const title = (opts.projectName?.trim() || path.basename(workspacePath)).replace(/[<>]/g, '');
+  const formFactor: TerminalFormFactor = opts.terminalFormFactor === 'miniprogram' ? 'miniprogram' : 'mobile-cross';
   let rootBg = '#0f172a', rootText = '#f8fafc';
   const tokensPath = path.join(workspacePath, '.pipeline/design-tokens.css');
   if (fs.existsSync(tokensPath)) {
@@ -422,13 +424,19 @@ export function compileExpoRnWorkspaceToHtml(
       if (txHit && /^#[0-9a-fA-F]{3,8}$/.test(txHit)) rootText = txHit;
     } catch { /* fallback defaults */ }
   }
-  const twinScript = opts.injectTwinScript === false ? '' : `<script id="ff-virtual-device-twin">${buildVirtualDeviceTwinInitScript({ terminalFormFactor: 'mobile-cross' })}</script>`;
+  const twinScript = opts.injectTwinScript === false ? '' : `<script id="ff-virtual-device-twin">${buildVirtualDeviceTwinInitScript({ terminalFormFactor: formFactor })}</script>`;
+  const capsuleStyle = formFactor === 'miniprogram'
+    ? '\n    #ff-wx-capsule { position: fixed; top: 48px; right: 12px; width: 87px; height: 32px; border-radius: 999px; background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.22); color: #fff; font-size: 11px; letter-spacing: 2px; display: flex; align-items: center; justify-content: center; z-index: 30; pointer-events: none; }'
+    : '';
+  const capsuleHtml = formFactor === 'miniprogram'
+    ? '\n  <div id="ff-wx-capsule" aria-label="微信胶囊按钮安全区">••• | ◉</div>'
+    : '';
   const modEntries = Object.entries(mods)
     .map(([k, code]) => `${JSON.stringify(k)}: function(exports, __require, __h, __frag) {\n${code.replace(/<\/script/gi, '<\\/script')}\n}`)
     .join(',\n');
 
   return `<!doctype html>
-<html lang="zh-CN" data-ff-terminal="mobile-cross" data-ff-compiler="rn-web-tsx">
+<html lang="zh-CN" data-ff-terminal="${formFactor}" data-ff-compiler="rn-web-tsx">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -436,7 +444,7 @@ export function compileExpoRnWorkspaceToHtml(
   ${twinScript}
   <style>
     * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; background: ${rootBg}; color: ${rootText}; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; font-size: 14px; line-height: 1.45; max-width: 393px; margin-inline: auto; -webkit-font-smoothing: antialiased; }
+    html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; background: ${rootBg}; color: ${rootText}; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif; font-size: 14px; line-height: 1.45; max-width: 393px; margin-inline: auto; -webkit-font-smoothing: antialiased; }${capsuleStyle}
     #rn-root { height: 100dvh; max-height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
     #rn-root div, #rn-root span, #rn-root button { min-width: 0; overflow-wrap: anywhere; }
     #rn-root button { padding: 0; margin: 0; border: 0; background: transparent; color: inherit; text-align: left; max-width: 100%; user-select: none; -webkit-tap-highlight-color: transparent; }
@@ -448,7 +456,7 @@ export function compileExpoRnWorkspaceToHtml(
     input, button { font-family: inherit; }
   </style>
 </head>
-<body>
+<body>${capsuleHtml}
   <div id="rn-root"></div>
   <script>
   var process = window.process || (window.process = {
@@ -927,6 +935,14 @@ export function compileExpoRnWorkspaceToHtml(
       if (req === 'expo-network') return {
         getNetworkStateAsync: function(){ return Promise.resolve({ isConnected: navigator.onLine !== false, isInternetReachable: navigator.onLine !== false }); }
       };
+      if (req === '@tarojs/components') return {
+        View: RN.View, Text: RN.Text, ScrollView: RN.ScrollView, Image: RN.Image,
+        Input: RN.TextInput, Textarea: RN.TextInput, Button: RN.Pressable, Switch: RN.Switch
+      };
+      if (req === '@tarojs/taro') {
+        var wxApi = (typeof window !== 'undefined' && window.wx) ? window.wx : {};
+        return Object.assign({ default: wxApi, useDidShow: function(fn){ ReactMod.useEffect(fn, []); }, useReady: function(fn){ ReactMod.useEffect(fn, []); } }, wxApi);
+      }
       if (req.indexOf('./') !== 0 && req.indexOf('../') !== 0) return UnknownModProxy;
       var baseParts = fromKey.split('/').slice(0, -1).filter(function(p){ return p && p !== '.'; });
       req.split('/').forEach(function(p){ if (p === '.' || !p) return; if (p === '..') baseParts.pop(); else baseParts.push(p); });

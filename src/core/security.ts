@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 const REDACT_RULES: [RegExp, string][] = [
@@ -518,20 +519,50 @@ const HOST_CREDENTIAL_ENV_KEYS = new Set([
 ]);
 
 const NODE_TEST_ASYNC_DIAG_PRELOAD = [
+  'import __ffFs from "node:fs";',
   'const __ffPending=new Map();',
+  'const __ffEmit=(tag,msg)=>{',
+  'const line=`\\n[${tag}] ${msg}\\n`;',
+  'process.stderr.write(line);',
+  'const df=process.env.FF_NODE_DIAG_FILE;',
+  'if(df){try{let sz=0;try{sz=__ffFs.statSync(df).size;}catch{}if(sz<16384){__ffFs.appendFileSync(df,`[${tag}] ${msg}\\n`,"utf8");}}catch{}}',
+  '};',
   'process.prependListener("rejectionHandled",(p)=>{const t=__ffPending.get(p);if(t){clearTimeout(t);__ffPending.delete(p);}});',
   'process.prependListener("unhandledRejection",(reason,p)=>{',
   'const msg=reason instanceof Error?(reason.stack||`${reason.name}: ${reason.message}`):String(reason);',
-  'const t=setTimeout(()=>{__ffPending.delete(p);process.stderr.write(`\\n[UNHANDLED_ASYNC_REJECTION] ${msg}\\n`);process.exitCode=1;setTimeout(()=>process.exit(1),120).unref();},40);',
+  'const t=setTimeout(()=>{__ffPending.delete(p);__ffEmit("UNHANDLED_ASYNC_REJECTION",msg);process.exitCode=1;setTimeout(()=>process.exit(1),120).unref();},40);',
   't.unref();__ffPending.set(p,t);',
   '});',
   'process.prependListener("uncaughtException",(err)=>{',
   'const msg=err instanceof Error?(err.stack||`${err.name}: ${err.message}`):String(err);',
-  'process.stderr.write(`\\n[UNCAUGHT_EXCEPTION] ${msg}\\n`);',
+  '__ffEmit("UNCAUGHT_EXCEPTION",msg);',
+  'process.exitCode=1;',
+  'if(process.listenerCount("uncaughtException")<=1){process.exit(1);}',
   '});',
 ].join('');
 
 export const NODE_TEST_DIAG_IMPORT_FLAG = `--import=data:text/javascript;base64,${Buffer.from(NODE_TEST_ASYNC_DIAG_PRELOAD, 'utf8').toString('base64')}`;
+
+export function createNodeDiagCaptureFile(): string {
+  return path.join(os.tmpdir(), `ff-node-diag-${crypto.randomUUID()}.log`);
+}
+
+export function consumeNodeDiagCapture(diagFile: string | null | undefined, existingOutput: string): string {
+  if (!diagFile) return existingOutput;
+  let captured = '';
+  try {
+    if (fs.existsSync(diagFile)) {
+      captured = redactSecrets(fs.readFileSync(diagFile, 'utf8')).trim();
+    }
+  } catch { /* ignore */ } finally {
+    try { fs.rmSync(diagFile, { force: true }); } catch { /* ignore */ }
+  }
+  if (!captured) return existingOutput;
+  const firstDiagLine = captured.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
+  const coreSnippet = firstDiagLine.replace(/^\[(?:UNCAUGHT_EXCEPTION|UNHANDLED_ASYNC_REJECTION)\]\s*/, '').slice(0, 80);
+  if (coreSnippet && existingOutput.includes(coreSnippet)) return existingOutput;
+  return `${existingOutput.trimEnd()}\n[CHILD_PROCESS_CRASH_DIAGNOSTIC]\n${captured.slice(0, 2400)}\n`;
+}
 
 export function withNodeTestDiagnosticOptions(
   extra?: Record<string, string>,

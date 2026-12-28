@@ -128,10 +128,11 @@ export function compileVirtualDeviceSurfaceHtml(
       injectTwinScript: opts.injectTwinScript,
     });
   }
-  if (!m.isMiniProgram && hasExpoRnEntry(workspacePath)) {
+  if (hasExpoRnEntry(workspacePath)) {
     return compileExpoRnWorkspaceToHtml(workspacePath, {
       projectName: m.projectName,
       injectTwinScript: opts.injectTwinScript,
+      terminalFormFactor: opts.terminalFormFactor,
     });
   }
   const safeName = escAttr(m.projectName);

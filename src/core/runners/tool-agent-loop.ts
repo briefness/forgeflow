@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { validateAcceptanceScenariosContent } from '../acceptance-runner.js';
 import { transpileTsxModuleToCommonJs } from '../qa/rn-web-compiler.js';
-import { extractSalientErrorExcerpt } from '../anti-loop.js';
-import { buildSafeSubprocessEnv, redactSecrets, withNodeTestDiagnosticOptions } from '../security.js';
+import { loadBrownfieldBaseline } from '../brownfield.js';
+import { detectVacuousSkippedAcceptanceOutput, extractSalientErrorExcerpt } from '../anti-loop.js';
+import {
+  buildSafeSubprocessEnv, consumeNodeDiagCapture, createNodeDiagCaptureFile,
+  redactSecrets, withNodeTestDiagnosticOptions,
+} from '../security.js';
 import {
   buildAnthropicMessagesUrl,
   fetchWithRetry,
@@ -320,9 +324,10 @@ export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): s
     if (!errorLine) {
       if (/^error:\s*\|[-+]?$/i.test(l)) {
         const blockLines: string[] = [];
-        for (let k = i + 1; k < Math.min(cleaned.length, i + 4) && blockLines.length < 2; k++) {
+        for (let k = i + 1; k < Math.min(cleaned.length, i + 7) && blockLines.length < 2; k++) {
           const cand = cleaned[k]!;
           if (/^(?:✖|✕|×|not ok\s+\d+|ok\s+\d+|FAIL\b|[a-zA-Z_][a-zA-Z0-9_]*:\s)/.test(cand)) break;
+          if (/^[{[]/.test(cand) && (cand.length > 96 || /"(?:token|requestId|data|items|accounts)"/i.test(cand))) continue;
           blockLines.push(cand);
         }
         if (blockLines.length > 0) {
@@ -334,6 +339,12 @@ export function extractToolCheckFailureReason(rawOut: string, maxChars = 160): s
       const tapErr = l.match(/^error:\s*['"]?(.+?)['"]?$/i);
       if (tapErr?.[1] && !/^\|[-+]?$/.test(tapErr[1].trim()) && !/^test failed$/i.test(tapErr[1].trim())) {
         errorLine = tapErr[1].trim();
+        errorIdx = i;
+      } else if (/\bERR_MODULE_NOT_FOUND\b/i.test(l)) {
+        const modDetail = cleaned
+          .slice(Math.max(0, i - 5), i + 1)
+          .find((prevLn) => /Cannot find (?:module|package)\b/i.test(prevLn));
+        errorLine = (modDetail ?? l).replace(/^#\s*/, '').trim();
         errorIdx = i;
       } else if (/(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|error TS\d+|\bERR_(?!TEST_FAILURE\b)[A-Z0-9_]+\b|^[A-Z][A-Za-z0-9_]*Error:|(?:Command|test) timed out after \d+\s*ms)/i.test(l)) {
         errorLine = l.replace(/^#\s*/, '').trim();
@@ -368,7 +379,7 @@ function formatToolFailureHint(fp: string, out: string, verb: '修改' | '写入
   if (/target snippet not found/i.test(out)) {
     return `ⓘ 局部替换片段未精确匹配 (${fp})，正在读取最新行号重新定位…\n`;
   }
-  const cleanMsg = stripAnsi(out).replace(/^(?:ERROR|BLOCKED):\s*/i, '').trim().slice(0, 120);
+  const cleanMsg = stripAnsi(out).replace(/^(?:ERROR|BLOCKED):\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 220);
   return `⚠ ${verb}文件未生效 (${fp})：${cleanMsg}\n`;
 }
 
@@ -718,12 +729,16 @@ export async function executeWorkspaceTool(
           args.kind === 'e2e' ||
           argv.includes('--test') ||
           (bin === 'npm' && (argv.includes('test') || argv.includes('e2e')));
-        const baseCheckEnv = { NO_COLOR: '1', FORCE_COLOR: '0' };
+        const hasTestFilter = typeof args.filter === 'string' && args.filter.trim().length > 0;
+        const diagFile = isTestOrE2eCheck ? createNodeDiagCaptureFile() : null;
+        const baseCheckEnv: Record<string, string> = diagFile
+          ? { NO_COLOR: '1', FORCE_COLOR: '0', FF_NODE_DIAG_FILE: diagFile }
+          : { NO_COLOR: '1', FORCE_COLOR: '0' };
         const checkEnv = buildSafeSubprocessEnv(
           isTestOrE2eCheck ? withNodeTestDiagnosticOptions(baseCheckEnv) : baseCheckEnv,
         );
         try {
-          const out = execFileSync(bin, argv, {
+          const rawOut = execFileSync(bin, argv, {
             cwd: workspacePath,
             env: checkEnv,
             timeout: 45_000,
@@ -731,12 +746,24 @@ export async function executeWorkspaceTool(
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
           });
+          const out = consumeNodeDiagCapture(diagFile, rawOut);
+          if (
+            (args.kind === 'test' || argv.includes('--test') || (bin === 'npm' && argv.includes('test'))) &&
+            !hasTestFilter &&
+            !loadBrownfieldBaseline(workspacePath)?.isBrownfield
+          ) {
+            const vacuous = detectVacuousSkippedAcceptanceOutput(out);
+            if (vacuous.vacuous) {
+              return `EXIT NON-ZERO:\n${vacuous.reason}\n${prioritizeTestFailuresForAgent(out, 2400)}`;
+            }
+          }
           return `OK (exit 0):\n${clipCommandOutputPreservingHeadAndTail(stripAnsi(out), 6000)}`;
         } catch (err: unknown) {
           const e = err as { stdout?: string; stderr?: string; message?: string };
           const rawStdout = typeof e.stdout === 'string' ? e.stdout : '';
           const rawStderr = typeof e.stderr === 'string' ? e.stderr : '';
-          const combined = [rawStdout, rawStderr].filter((s) => s.trim().length > 0).join('\n').trim() || (e.message ?? '');
+          const combinedRaw = [rawStdout, rawStderr].filter((s) => s.trim().length > 0).join('\n').trim() || (e.message ?? '');
+          const combined = consumeNodeDiagCapture(diagFile, combinedRaw);
           return `EXIT NON-ZERO:\n${prioritizeTestFailuresForAgent(combined, 2800, rawStderr)}`;
         }
       }
@@ -1346,6 +1373,7 @@ export async function runToolUseCodingLoop(input: ToolAgentLoopInput): Promise<T
     const blockExploratoryTools = filesWritten.size === 0 && turn > hardWriteTurn;
     const blockAllReadsBeforeFirstWrite = filesWritten.size === 0 && turn > hardWriteTurn + 1;
     const anthropicResults: Array<Record<string, unknown>> = [];
+    const loggedBatchNotices = new Set<string>();
     for (let ci = 0; ci < calls.length; ci++) {
       const c = calls[ci]!;
       const out = await executeWorkspaceTool(input.workspacePath, c.name, c.args, {
@@ -1360,7 +1388,12 @@ export async function runToolUseCodingLoop(input: ToolAgentLoopInput): Promise<T
         blockAllReadsBeforeFirstWrite,
         onLog: input.onLog,
       });
-      input.onLog?.(formatToolActionLog(c.name, c.args, out), 'stdout');
+      const actionLog = formatToolActionLog(c.name, c.args, out);
+      const isRepeatableNotice = actionLog.startsWith('ⓘ ') || actionLog.startsWith('⚠ ');
+      if (!isRepeatableNotice || !loggedBatchNotices.has(actionLog)) {
+        if (isRepeatableNotice) loggedBatchNotices.add(actionLog);
+        input.onLog?.(actionLog, 'stdout');
+      }
       if ((c.name === 'edit_file' || c.name === 'write_file') && out.startsWith('OK:')) {
         hasUnverifiedEdit = true;
       } else if (c.name === 'run_check' && !out.startsWith('BLOCKED:')) {

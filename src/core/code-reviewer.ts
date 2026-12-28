@@ -57,8 +57,28 @@ export function runDeterministicAdversarialAudit(workspacePath: string, options?
       allBackendCode += `\n${c}`;
     }
 
-    if (/\b(?:prepare|exec|query)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(c) && /\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b/i.test(c)) {
-      push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 SQL 模板字符串拼接风险', detail: 'db.prepare/exec/query 中存在 `${...}` 动态拼接，必须改用参数占位符 `?`。' });
+    if (/\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b/i.test(c)) {
+      const staticSqlConsts = new Set<string>();
+      for (const cm of c.matchAll(/\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:'([^'\\]|\\.)*'|"([^"\\]|\\.)*"|`(?:[^`\\$]|\\.|(\$(?!\{)))*`)\s*;/g)) {
+        if (cm[1]) staticSqlConsts.add(cm[1]);
+      }
+      let hasDynamicSqlTpl = false;
+      for (const qm of c.matchAll(/\b(?:prepare|exec|query)\s*\(\s*`((?:[^`\\]|\\.)*)`/g)) {
+        const tplBody = qm[1] ?? '';
+        const slots = [...tplBody.matchAll(/\$\{([^}]+)\}/g)].map((m) => (m[1] ?? '').trim());
+        if (slots.length === 0) continue;
+        if (!/\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|WHERE|FROM|SET|VALUES|ORDER\s+BY|LIMIT)\b/i.test(tplBody) && !slots.some((s) => staticSqlConsts.has(s))) {
+          continue;
+        }
+        const allStaticConsts = slots.every((expr) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(expr) && staticSqlConsts.has(expr));
+        if (!allStaticConsts) {
+          hasDynamicSqlTpl = true;
+          break;
+        }
+      }
+      if (hasDynamicSqlTpl) {
+        push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到 SQL 模板字符串拼接风险', detail: 'db.prepare/exec/query 中存在 `${...}` 动态拼接，必须改用参数占位符 `?`。' });
+      }
     }
     if (/\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(c)) {
       push(rel, { severity: 'critical', category: 'security', file: rel, title: '检测到命令注入风险（exec 模板拼接）', detail: 'exec/execSync 直接拼接变量存在命令注入风险，请改用 execFile/spawn 参数数组。' });
@@ -239,7 +259,7 @@ export function buildAdversarialReviewPrompt(workspacePath: string): string {
   const diff = redactSecrets(getWorkingDiff(workspacePath)).slice(0, 18_000);
   const payload = diff ? `\n--- WORKING DIFF ---\n${diff}` : `\n--- COMMITTED IMPLEMENTATION SNAPSHOT (clean working tree) ---\n${buildCommittedSnapshot(workspacePath, 40_000) || '(no implementation files found)'}`;
 
-  const schema = 'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string", "detail": "string" }] }.';
+  const schema = 'Respond ONLY with valid JSON: { "approved": boolean, "summary": "string (简体中文)", "findings": [{ "severity": "critical"|"high"|"medium", "category": "security"|"idempotency"|"race_condition"|"edge_case"|"logic", "file": "path", "title": "string (简体中文)", "detail": "string (简体中文)" }] }. Write "summary", "title", and "detail" in concise Simplified Chinese.';
   const sandboxRule = 'FORGEFLOW OFFLINE SANDBOX RULE: Workspaces execute inside an offline zero-external-npm-install verification runtime (Node built-in http/sqlite + built-in TSX/WXML virtual device compiler). NEVER flag package.json for omitting external react/react-native/expo/taro npm dependencies, and NEVER flag process.env.EXPO_PUBLIC_API_URL ?? \'http://127.0.0.1:...\' local loopback defaults.';
   const approvalRule = 'APPROVAL & SEVERITY RULE: Reserve severity="critical" strictly for exploitable security flaws, money/ledger corruption, auth/IDOR bypass, deterministic runtime crashes, or broken spec contracts. You MUST set "approved": true whenever there are 0 "critical" findings and 0 "high" security findings (keep medium/non-security suggestions advisory).';
   return isStatic
@@ -289,15 +309,22 @@ export function buildCodeReviewReport(params: { workspacePath: string; reviewerN
       detail: 'AI 审查器未能输出可解析的结构化 JSON 审查报告，已阻断静默放行，请重试或人工复核。',
     });
   }
-  const blockingCount = findings.filter(isBlockingReviewFinding).length;
+  const blockingFindings = findings.filter(isBlockingReviewFinding);
+  const blockingCount = blockingFindings.length;
   const approved = blockingCount === 0;
+  const blockingDigest = blockingFindings
+    .slice(0, 3)
+    .map((f) => `[${f.category}] ${f.file}: ${f.title}`)
+    .join('；');
   const summary = aiParseFailed
     ? '独立对抗式 AI 代码审查输出解析失败，已阻断静默放行'
     : approved
       ? (ai && ai.approved === false
         ? `独立对抗式代码审查放行（0 项阻断级安全/崩溃高危问题，保留 ${findings.length} 项非阻断优化建议）`
         : ai?.summary || `独立对抗式代码审查通过（0 项阻断级问题，${findings.length} 项提示建议）`)
-      : ai?.summary || `独立对抗式代码审查拦截到 ${blockingCount} 项阻断级高危问题，需回流修复`;
+      : (ai && ai.approved === false && ai.summary
+        ? ai.summary
+        : `独立对抗式代码审查拦截 ${blockingCount} 项高危问题：${blockingDigest}`);
   return {
     generatedAt: new Date().toISOString(),
     reviewer: params.reviewerName,

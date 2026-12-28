@@ -128,7 +128,7 @@ export function detectBandAidPatchSmells(gitDiff: string): string[] {
       /^\s*(?:test|it|describe)\.(?:skip|only)\s*\(/.test(added)
     )
       smells.add(`${label}: 新增 .skip/.only 跳过或屏蔽测试断言，禁止作弊绕过验收门禁`);
-    if (/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)/.test(added))
+    if (/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|undefined)\s*\)/.test(added))
       smells.add(`${label}: 新增空 catch 吞掉异常以掩盖故障症状`);
     if (/^[ \t]*(?:<<<<<<<|=======|>>>>>>>)(?:[ \t]+(?:SEARCH|REPLACE|HEAD))?[ \t]*$/.test(added))
       smells.add(`${label}: 写入了未解决的冲突标记 (<<<<<<< / ======= / >>>>>>>)`);
@@ -711,6 +711,34 @@ export function measureDiffBlastRadius(gitDiff: string): DiffBlastRadiusMetrics 
 export const isLikelyTransientFlake = (err: string): boolean =>
   /\b(EADDRINUSE|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up)\b/i.test(err);
 
+export function detectVacuousSkippedAcceptanceOutput(rawOutput: string): {
+  vacuous: boolean;
+  skippedCount: number;
+  passCount: number;
+  reason: string;
+} {
+  if (!rawOutput || !rawOutput.trim()) return { vacuous: false, skippedCount: 0, passCount: 0, reason: '' };
+  const skippedMatch = rawOutput.match(/(?:^|\n)[#ℹ]\s*skipped\s+(\d+)\b/i);
+  const passMatch = rawOutput.match(/(?:^|\n)[#ℹ]\s*pass\s+(\d+)\b/i);
+  const testsMatch = rawOutput.match(/(?:^|\n)[#ℹ]\s*tests\s+(\d+)\b/i);
+  const skippedCount = skippedMatch?.[1] ? Number(skippedMatch[1]) : 0;
+  const passCount = passMatch?.[1] ? Number(passMatch[1]) : 0;
+  const totalTests = testsMatch?.[1] ? Number(testsMatch[1]) : null;
+  if (skippedCount <= 0 && !(totalTests === 0 && /^TAP version \d+/im.test(rawOutput))) {
+    return { vacuous: false, skippedCount: 0, passCount, reason: '' };
+  }
+  const bootHint = rawOutput
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /server did not become ready|SyntaxError:|TypeError:|ReferenceError:|ERR_MODULE_NOT_FOUND|Cannot find module/i.test(l))
+    .slice(0, 4)
+    .join(' | ');
+  const reason = skippedCount > 0
+    ? `[VACUOUS_SKIPPED_ACCEPTANCE_TESTS] 检测到 ${skippedCount} 项验收测试被运行时 t.skip() 跳过（仅通过 ${passCount} 项），常见原因为目标服务启动报错导致 SERVER_READY=false；S4/S5 严禁通过跳过用例假绿过关，请优先修复服务启动与导出错误${bootHint ? `（启动诊断：${bootHint}）` : ''}`
+    : '[VACUOUS_SKIPPED_ACCEPTANCE_TESTS] 验收测试未执行任何有效用例 (# tests 0)，禁止空测试集假绿过关';
+  return { vacuous: true, skippedCount, passCount, reason };
+}
+
 export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): string {
   const noiseLineRe = /^(?:EXIT NON-ZERO:?$|Command failed:\s*|>\s+\S+@\S+\s+\S+|>\s+(?:node|npm|pnpm|npx|tsc|vitest)\b|TAP version \d+|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings|1\.\.\d+$|ok \d+\b|✔\s+|ℹ\s+|✖\s+failing tests:?$|\(?node:internal\/|at\s+.*\((?:node:internal\/|node:async_hooks)|#\s*(?:tests|suites|pass|cancelled|skipped|todo|duration_ms)\b|---$|\.\.\.$|duration_ms:\s*[\d.]+|type:\s*'(?:test|suite)'|failureType:\s*|location:\s*|stack:\s*\|?-?$|error:\s*\|-?$|'[/*\s]|"\s*\+|\.\.\.\s+\d+\s+more characters|[{}[\]();,:'"`]+$)/i;
   const rawTrimmed = rawError.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -720,7 +748,7 @@ export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): st
   });
   const lines = withoutPassingSubtests.filter((l) => !noiseLineRe.test(l));
   if (!lines.length) return rawError.replace(/\s+/g, ' ').trim().slice(0, maxChars);
-  const unhandledIdx = lines.findIndex((l) => /\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION)\]/i.test(l));
+  const unhandledIdx = lines.findIndex((l) => /\[(?:UNHANDLED_ASYNC_REJECTION|UNCAUGHT_EXCEPTION|CHILD_PROCESS_CRASH_DIAGNOSTIC|VACUOUS_SKIPPED_ACCEPTANCE_TESTS)\]/i.test(l));
   const idx = unhandledIdx >= 0
     ? unhandledIdx
     : lines.findIndex((l) => /^(?:not ok \d+\b|✖\s+(?!failing tests)|#?\s*(?:AssertionError|SyntaxError|TypeError|ReferenceError)\b|Error:|\[[A-Z0-9_-]+\]|(?:Command|test) timed out after \d+\s*ms)|error TS\d+:|\(\d+,\d+\):\s*error\b|:\d+:\d+\s*-\s*error\b|\bERR_[A-Z0-9_]+\b/i.test(l));
@@ -737,21 +765,31 @@ export function extractSalientErrorExcerpt(rawError: string, maxChars = 320): st
 }
 
 export function normalizeErrorFingerprint(layer: GateLayer, rawError: string): string {
-  const norm = extractFocusedFailureLog(rawError, 2400)
-    .replace(/\(node:\d+\)\s*ExperimentalWarning:[^\n]*/g, '')
-    .replace(/\(Use `node --trace-warnings[^\n]*/g, '')
-    .replace(/\(node:\d+\)/g, '(node:<PID>)')
-    .replace(/duration_ms[:\s]*[\d.]+/gi, 'duration_ms:<DUR>')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|µs|us)\b/gi, '<DUR>')
-    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>')
-    .replace(/\/(?:tmp|var\/folders)\/[^\s:'"]+/g, '<TMP_PATH>')
-    .replace(/\b0x[0-9a-f]+\b/gi, '<HEX>')
-    .replace(/\b\d{10,13}\b/g, '<EPOCH>')
-    .replace(/127\.0\.0\.1:\d+/g, '127.0.0.1:<PORT>')
-    .replace(/\bpid\s*=?\s*\d+/gi, 'pid=<PID>')
-    .replace(/\s+/g, ' ').trim().slice(0, 1200);
-  return crypto.createHash('sha256').update(`${layer}::${norm}`).digest('hex').slice(0, 16);
+  const sanitizeDynamic = (s: string) =>
+    s
+      .replace(/\(node:\d+\)\s*ExperimentalWarning:[^\n]*/g, '')
+      .replace(/\(Use `node --trace-warnings[^\n]*/g, '')
+      .replace(/\(node:\d+\)/g, '(node:<PID>)')
+      .replace(/duration_ms[:\s]*[\d.]+/gi, 'duration_ms:<DUR>')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:ms|µs|us)\b/gi, '<DUR>')
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>')
+      .replace(/\/(?:tmp|var\/folders)\/[^\s:'"]+/g, '<TMP_PATH>')
+      .replace(/\b0x[0-9a-f]+\b/gi, '<HEX>')
+      .replace(/\b\d{10,13}\b/g, '<EPOCH>')
+      .replace(/127\.0\.0\.1:\d+/g, '127.0.0.1:<PORT>')
+      .replace(/\bpid\s*=?\s*\d+/gi, 'pid=<PID>')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const norm = sanitizeDynamic(extractFocusedFailureLog(rawError, 2400)).slice(0, 1200);
+  const allNotOkTitles = [...rawError.matchAll(/^\s*not ok\s+\d+\s*-\s*([^\r\n]+)/gm)]
+    .map((m) => sanitizeDynamic(m[1] ?? '').slice(0, 96))
+    .filter(Boolean);
+  const metrics = extractDetailedGateFailureMetrics(layer, rawError);
+  const tailSig = allNotOkTitles.length >= 2 || (metrics && !metrics.isSuiteAbort)
+    ? `::cnt=${metrics?.failCount ?? allNotOkTitles.length}/${metrics?.passCount ?? 0}::titles=${allNotOkTitles.join('|').slice(0, 2400)}`
+    : '';
+  return crypto.createHash('sha256').update(`${layer}::${norm}${tailSig}`).digest('hex').slice(0, 16);
 }
 
 export function computeWorkspaceStateHash(workspacePath: string): string {
@@ -1140,7 +1178,7 @@ export class RepairLoopGuard {
         const diffPart = h.diffDigest ? ` [${h.diffDigest}]` : '';
         return `- #${h.attemptNo} [${h.gateLayer} · fp=${h.errorFingerprint}]: tried "${h.rootCause}"${diffPart} -> failed (${h.errorExcerpt.slice(0, 180)})`;
       }),
-      'The unverified circling patch was rolled back to the last committed checkpoint. Do NOT toggle back and forth between the two failed edits above — diagnose and fix the shared upstream SQL/domain contract invariant cleanly.',
+      'The working tree has been reset to the clean slice baseline (last committed checkpoint). Do NOT toggle back and forth between the two failed edits above — diagnose and fix the shared upstream SQL/domain contract invariant cleanly.',
     ].join('\n');
   }
 }

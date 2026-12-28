@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
-import { isLikelyTransientFlake } from './anti-loop.js';
+import { detectVacuousSkippedAcceptanceOutput, isLikelyTransientFlake } from './anti-loop.js';
 import {
   captureBrownfieldBaseline, getChangedFilesSinceBase,
   loadBrownfieldBaseline, resolveEffectiveCommands,
@@ -20,7 +20,7 @@ import { loadDesignVariantsManifest, readDesignVariantArtifact } from './design/
 import { readDesignAssetBuffer } from './design/visual-asset-generator.js';
 import {
   cloneRepository, cloneRepositoryAsync, commitAllAsync, ensureGitRepoAsync,
-  type TestLockManifest,
+  restoreFilesFromHead, type TestLockManifest,
 } from './git.js';
 import { listProjectLessons, recordProjectLesson } from './lessons-memory.js';
 import { sendWebhookNotification, type NotificationPayload } from './notifier.js';
@@ -51,7 +51,9 @@ import type { StackProfile } from './profiles/types.js';
 import type { QualityScorecard } from './quality-gate.js';
 import { RunConcurrencyQueue, type QueueStatus } from './queue.js';
 import { buildFeatureFlagEnv, listFeatureFlags } from './release-policy.js';
-import { withNodeTestDiagnosticOptions } from './security.js';
+import {
+  consumeNodeDiagCapture, createNodeDiagCaptureFile, withNodeTestDiagnosticOptions,
+} from './security.js';
 import type { RunnerRegistry } from './runners/registry.js';
 import type { AgentTaskContext, AgentTaskResult } from './runners/types.js';
 import type { RuntimeVerificationReport } from './runtime-verifier.js';
@@ -387,6 +389,9 @@ export class PipelineOrchestrator extends EventEmitter {
     if (this.activeExecutions.has(runId)) return run;
     if (!['interrupted', 'failed', 'cancelled'].includes(run.status)) throw new Error(`当前状态 (${run.status}) 不可断点续跑`);
     const project = this.db.getProject(run.projectId);
+    if (project) {
+      try { fs.rmSync(path.join(project.workspacePath, '.pipeline/s5-eval-cache.json'), { force: true }); } catch { /* non-fatal */ }
+    }
     let resumeStage: StageId = run.currentStage;
     if (project && (run.currentStage === 'S5_STAGE_VERIFY' || run.currentStage === 'S6_DEPLOY_VERIFY')) {
       const activeTasks = loadNormalizedTaskSlicesOptional(project.workspacePath);
@@ -491,7 +496,17 @@ export class PipelineOrchestrator extends EventEmitter {
       return updatedGate;
     }
 
+    if (gate.gateKey !== 'GATE_BUDGET_EXCEEDED') {
+      try { fs.rmSync(path.join(project.workspacePath, '.pipeline/s5-eval-cache.json'), { force: true }); } catch { /* non-fatal */ }
+    }
+
     if (action === 'changes_requested') {
+      if (explicitArchPivot) {
+        try {
+          restoreFilesFromHead(project.workspacePath, ['.', ':(exclude).pipeline']);
+          this.wsStore.invalidateWorkspaceView(project.workspacePath);
+        } catch { /* non-fatal */ }
+      }
       const fbPath = path.join(project.workspacePath, '.pipeline/human-feedback.md');
       fs.mkdirSync(path.dirname(fbPath), { recursive: true });
       fs.appendFileSync(fbPath, `\n## [${new Date().toISOString()}] ${actor} · Gate ${gate.gateKey} (${gate.stageId})\n${cleanNote ?? '请根据规范修订当前阶段产物'}\n`, 'utf8');
@@ -769,15 +784,28 @@ export class PipelineOrchestrator extends EventEmitter {
     const isNodeTestOrE2e =
       (label === 'acceptance-test' || label === 'red-light-probe' || label === 'e2e-smoke' || label === 'test') &&
       (/\b(?:node|npm|pnpm|yarn|npx|tsx|vitest)\b/.test(command) || fs.existsSync(path.join(liveProject.workspacePath, 'package.json')));
-    const env = isNodeTestOrE2e ? withNodeTestDiagnosticOptions(rawEnv) : rawEnv;
+    const runWithDiag = async () => {
+      const diagFile = isNodeTestOrE2e && liveProject.sandboxMode === 'host' ? createNodeDiagCaptureFile() : null;
+      const env = isNodeTestOrE2e
+        ? withNodeTestDiagnosticOptions(diagFile ? { ...rawEnv, FF_NODE_DIAG_FILE: diagFile } : rawEnv)
+        : rawEnv;
+      const r = await runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? resolveDefaultSandboxImage(liveProject.workspacePath, liveProject.stackPreferences?.backendFramework), onLog });
+      return { ...r, output: consumeNodeDiagCapture(diagFile, r.output) };
+    };
     const onLog = (chunk: string, stream: 'stdout' | 'stderr') => this.appendLiveLog(run, stageId, `cmd:${label}`, stream, chunk, liveProject.workspacePath);
     this.appendLiveLog(run, stageId, `cmd:${label}`, 'stdout', `$ ${command}\n`, liveProject.workspacePath);
-    const exec = () => runInSandbox({ mode: liveProject.sandboxMode, cwd: liveProject.workspacePath, command, env, timeoutMs: 60_000, signal, dockerImage: liveProject.sandboxImage ?? resolveDefaultSandboxImage(liveProject.workspacePath, liveProject.stackPreferences?.backendFramework), onLog });
-    let result = await exec();
+    let result = await runWithDiag();
     if (!result.ok && isLikelyTransientFlake(result.output) && !signal?.aborted) {
       this.recordAudit(run, 'flake_retry', stageId, 'anti-loop-guard', `检测到疑似环境瞬态抖动 (${label})，300ms 后自动重试一次以防假性修复循环`, {});
       await new Promise((r) => setTimeout(r, 300));
-      result = await exec();
+      result = await runWithDiag();
+    }
+    if (result.ok && label === 'acceptance-test' && !loadBrownfieldBaseline(liveProject.workspacePath)?.isBrownfield) {
+      const vacuous = detectVacuousSkippedAcceptanceOutput(result.output);
+      if (vacuous.vacuous) {
+        this.appendLiveLog(run, stageId, `cmd:${label}`, 'stderr', `✕ ${vacuous.reason}\n`, liveProject.workspacePath);
+        result = { ...result, ok: false, output: `${vacuous.reason}\n${result.output}` };
+      }
     }
     this.recordAudit(run, result.ok ? 'command_passed' : 'command_failed', stageId, `gate-runner(${result.modeUsed})`, `[${result.ok ? 'PASS' : 'FAIL'}] ${label}: ${command}`, { output: result.output.slice(0, 1200) });
     return { ok: result.ok, output: result.output };

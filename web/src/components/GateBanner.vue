@@ -553,6 +553,9 @@ function trigger(gateId: string, action: GateAction) {
         </details>
 
         <div v-else class="space-y-2.5">
+          <div v-if="(gate.stageId === 'S4_BUILD_HEAL' || gate.stageId === 'S5_STAGE_VERIFY') && (gate.gateKey === 'GATE_LOOP_GUARD' || gate.gateKey === 'GATE_CIRCUIT_BREAKER')" class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="h-6 px-2.5 rounded-md text-[11px] font-medium bg-black/[0.04] dark:bg-white/[0.06] text-[var(--text-muted)] hover:text-[var(--text-primary)] ff-press" @click="prefillFeedbackPrefix('[REWIND_S3] 请回退 S3 核对并修正锁定验收测试/剧本与规格契约冲突后重新加锁；')">{{ t('+ 回退 S3 修正锁定测试', '+ Rewind S3 to Fix Locked Tests') }}</button>
+          </div>
           <label :for="`gate-note-${gate.id}`" class="visually-hidden">{{ t('审阅批注', 'Review note') }}</label>
           <textarea :id="`gate-note-${gate.id}`" ref="noteInputRef" v-model="note" rows="2" :placeholder="notePlaceholder(gate.gateKey)" class="ff-input !py-2 !px-3 text-xs resize-none" @keydown.meta.enter.prevent="handleNoteEnterShortcut" @keydown.ctrl.enter.prevent="handleNoteEnterShortcut"></textarea>
           <div class="flex flex-wrap items-center justify-between gap-2">

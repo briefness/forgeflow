@@ -13,6 +13,7 @@ import {
   summarizeDiffForEpisodicMemory,
 } from '../src/core/anti-loop.js';
 import type { CodeReviewReport } from '../src/core/code-reviewer.js';
+import { buildCodeReviewReport } from '../src/core/code-reviewer.js';
 import { ForgeFlowDB } from '../src/core/db.js';
 import { inspectMissingStageDeliverables, inspectSelfContradictoryTestDeadlocks } from '../src/core/orchestration/stage-contracts.js';
 import { computeS5FailureFingerprint } from '../src/core/orchestration/stage-handlers.js';
@@ -26,7 +27,10 @@ import { PipelineOrchestrator } from '../src/core/orchestrator.js';
 import { getProfileById } from '../src/core/profiles/registry.js';
 import { extractPrototypeDesignSystemFromStrings, promoteDesignPrototypeToExpoRn } from '../src/core/design/mobile-prototype-promotion.js';
 import { runFinancialLedgerPack, runRbacIdorPack } from '../src/core/qa/domain-risk-packs.js';
-import { bootWorkspaceServer } from '../src/core/runtime-verifier.js';
+import { bootWorkspaceServer, runRuntimeVerification } from '../src/core/runtime-verifier.js';
+import { runMiniProgramVerification } from '../src/core/qa/terminal-verifiers.js';
+import { compileVirtualDeviceSurfaceHtml } from '../src/core/qa/virtual-device-surface.js';
+import { buildSafeSubprocessEnv, withNodeTestDiagnosticOptions } from '../src/core/security.js';
 import { parseMaestroStepsExtended } from '../src/core/qa/maestro-flow-engine.js';
 import { compileExpoRnWorkspaceToHtml, transpileTsxModuleToCommonJs } from '../src/core/qa/rn-web-compiler.js';
 import type { QualityScorecard } from '../src/core/quality-gate.js';
@@ -2173,5 +2177,499 @@ describe('Deterministic Root-Cause Fixes for False-Positive Circuit Breakers', (
     await orch.waitForRunIdle(run.id);
     expect(orch.getRunDetail(run.id)!.run.status).toBe('completed');
     db.close();
+  });
+
+  it('22. fixes mini-program uncaughtException exit-0 false green, TSX virtual-device fake-shell fallback, 0-file/silent-boot scan, self-contradictory code-review summary, and log UX without regressing Web or Mobile App', async () => {
+    const { spawnSync } = await import('node:child_process');
+
+    // 1. uncaughtException diagnostic preload MUST preserve non-zero exit code (status 1, never false-green 0)
+    const crashProbe = spawnSync(
+      process.execPath,
+      ['-e', 'throw new SyntaxError("Unexpected token !");'],
+      { env: buildSafeSubprocessEnv(withNodeTestDiagnosticOptions()), encoding: 'utf8' },
+    );
+    expect(crashProbe.status).not.toBe(0);
+    expect(crashProbe.stderr).toContain('[UNCAUGHT_EXCEPTION]');
+
+    // 2. TSX Mini-Program compiles real app/App.tsx (with WeChat capsule & window.wx twin) instead of fake demo shell,
+    //    while Mobile App (mobile-cross) keeps mobile-cross output with zero WeChat capsule!
+    const mpWs = mkWs({
+      'project.config.json': JSON.stringify({ appid: 'wx123', setting: { urlCheck: true, uploadWithSourceMap: false } }),
+      'app/app.json': JSON.stringify({ expo: { name: 'BTC交易平台' } }),
+      'app/App.tsx': [
+        "import React from 'react';",
+        "import { View, Text, Pressable } from 'react-native';",
+        "import Svg, { Circle } from 'react-native-svg';",
+        'export default function App() {',
+        '  return (',
+        '    <View testID="screen-market" style={{ paddingRight: 104 }}>',
+        '      <Svg width="24" height="24" viewBox="0 0 24 24"><Circle cx="12" cy="12" r="10" stroke="#00c6ba" /></Svg>',
+        '      <Text>BTC/USDT 68420.15</Text>',
+        '      <Pressable testID="tab-market"><Text>行情</Text></Pressable>',
+        '    </View>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'app/src/adapters/menu-button.ts': 'export const getCapsuleRight = () => 104;\n',
+      'backend/src/api.mjs': "import { createCanonicalServer } from './canonical-server.mjs';\nexport { createCanonicalServer as createMobileApiServer };\n",
+      'backend/src/canonical-server.mjs': 'const x = [1, 2].find((n) => n === 1)!;\nexport function createCanonicalServer() { return x; }\n',
+    });
+
+    const mpHtml = compileVirtualDeviceSurfaceHtml(mpWs, { terminalFormFactor: 'miniprogram', projectName: 'BTC交易平台' });
+    expect(mpHtml).toContain('data-ff-compiler="rn-web-tsx"');
+    expect(mpHtml).toContain('data-ff-terminal="miniprogram"');
+    expect(mpHtml).toContain('id="ff-wx-capsule"');
+    expect(mpHtml).toContain('tab-market');
+    expect(mpHtml).not.toContain('虚拟真机示例记录');
+
+    const mobileAppHtml = compileVirtualDeviceSurfaceHtml(mpWs, { terminalFormFactor: 'mobile-cross', projectName: 'BTC App' });
+    expect(mobileAppHtml).toContain('data-ff-compiler="rn-web-tsx"');
+    expect(mobileAppHtml).toContain('data-ff-terminal="mobile-cross"');
+    expect(mobileAppHtml).not.toContain('id="ff-wx-capsule"');
+
+    // 3. Mini-program verifier scans app/ files (>0 files, >0.0KB) AND backend syntax crash fails BOOT_SERVER instead of masquerading as client-only
+    const mpChecks = await runMiniProgramVerification(mpWs, null);
+    const bridgeChk = mpChecks.find((c) => c.id === 'MP_BRIDGE_AND_HTTPS_COMPLIANCE')!;
+    const pkgChk = mpChecks.find((c) => c.id === 'MP_PACKAGE_BUDGET_AND_CONFIG')!;
+    expect(bridgeChk.passed).toBe(true);
+    expect(bridgeChk.detail).not.toContain('已扫描 0 个');
+    expect(pkgChk.passed).toBe(true);
+    expect(pkgChk.detail).not.toContain('主包 0.0KB');
+
+    const brokenVer = await runRuntimeVerification(mpWs, 'mobile', {
+      terminalFormFactor: 'miniprogram',
+      requirement: '微信小程序：BTC交易平台',
+      skipMutationTest: true,
+    });
+    const bootChk = brokenVer.checks.find((c) => c.id === 'BOOT_SERVER');
+    expect(bootChk).toBeDefined();
+    expect(bootChk?.passed).toBe(false);
+    expect(bootChk?.detail).toMatch(/SyntaxError|Unexpected token/);
+
+    // Pure client-only mini-program (no backend/src/api.mjs or src/server.mjs) STILL skips HTTP server cleanly!
+    const pureClientMpWs = mkWs({
+      'project.config.json': JSON.stringify({ appid: 'wx123', setting: { urlCheck: true, uploadWithSourceMap: false } }),
+      'app/App.tsx': mpWs && fs.readFileSync(path.join(mpWs, 'app/App.tsx'), 'utf8'),
+    });
+    const pureBoot = await bootWorkspaceServer(pureClientMpWs, 'mobile');
+    expect(pureBoot).toBeNull();
+
+    // 4. Adversarial code review never emits self-contradictory "未发现 critical/high 问题" summary when deterministic rule blocks
+    const sqlLeakWs = mkWs({
+      'backend/src/ledger.mjs': 'export function q(db, clause) { return db.prepare(`SELECT id FROM orders ${clause}`).all(); }\n',
+    });
+    const review = buildCodeReviewReport({
+      workspacePath: sqlLeakWs,
+      reviewerName: 'adversarial-reviewer(api-cn)',
+      aiReviewRaw: JSON.stringify({
+        approved: true,
+        summary: '本次变更未发现 critical/high 问题。',
+        findings: [],
+      }),
+    });
+    expect(review.approved).toBe(false);
+    expect(review.summary).toContain('SQL');
+    expect(review.summary).not.toBe('本次变更未发现 critical/high 问题。');
+
+    // 5. Log UX: preserve rich summary over mechanical fallback & skip raw JSON payload in TAP failure reason
+    const parsedLog = parseActivityLog([
+      '📋 方案摘要：已定位 L2 移动设计门禁的根因：替换残留默认深色 #0f172a 为锁定暖米色令牌',
+      '📋 方案摘要：已完成 app/app.json, app/src/components/RecordCard.tsx 的生成与更新',
+    ].join('\n'));
+    expect(parsedLog.summary).toContain('已定位 L2 移动设计门禁的根因');
+
+    const tapWithJsonPayload = [
+      'not ok 3 - AC-3: 一键演示会话',
+      '  ---',
+      '  error: |-',
+      '    {"data":{"token":"a3c88ccfe003f81c232fde87b9bffe73ca0dd60323a8fdcf05ab45e51f69d47e","userId":"d2f40329"}}',
+      '',
+      '    201 !== 200',
+      "  code: 'ERR_ASSERTION'",
+      '  ...',
+    ].join('\n');
+    const reason = extractToolCheckFailureReason(tapWithJsonPayload, 160);
+    expect(reason).toContain('201 !== 200');
+  });
+
+  it('23. prevents false L3_E2E -> L2_TEST 3x rollback stop_stagnation across Web (vacuous t.skip + child server crash), Mini-Program & Mobile (stale s5-eval-cache + preGate healing + anti-tamper 401/demo-session + static SQL const)', async () => {
+    const {
+      detectVacuousSkippedAcceptanceOutput,
+      normalizeErrorFingerprint,
+      detectBandAidPatchSmells,
+    } = await import('../src/core/anti-loop.js');
+    const {
+      withNodeTestDiagnosticOptions,
+      createNodeDiagCaptureFile,
+      consumeNodeDiagCapture,
+    } = await import('../src/core/security.js');
+    const { runAntiReverseAndTamperPack } = await import('../src/core/qa/anti-tamper-pack.js');
+    const { bootWorkspaceServer } = await import('../src/core/runtime-verifier.js');
+    const { runDeterministicAdversarialAudit } = await import('../src/core/code-reviewer.js');
+    const { runS5StageVerify } = await import('../src/core/orchestration/stage-handlers.js');
+    const { ForgeFlowDB } = await import('../src/core/db.js');
+    const { RunnerRegistry } = await import('../src/core/runners/registry.js');
+    const { webFullstackProfile } = await import('../src/core/profiles/web-fullstack.js');
+    const { mobileExpoProfile } = await import('../src/core/profiles/mobile-expo.js');
+    const { computeTestLock, ensureGitRepo, commitAll } = await import('../src/core/git.js');
+
+    // 1. Vacuous t.skip(...) output (btc-a5de Web S4 root cause: server crashed on boot -> SERVER_READY=false -> 28 HTTP tests skipped -> exit 0)
+    const skippedTap = [
+      'TAP version 13',
+      '[acceptance] server did not become ready:',
+      "SyntaxError: The requested module './repositories/db.mjs' does not provide an export named 'migrateDatabase'",
+      'ok 1 - AC-1: static HTML check',
+      'ok 2 - AC-2: static schema check',
+      'ok 3 - AC-3: demo-session HTTP check # SKIP 新版交易服务尚未由 S4 实现',
+      'ok 4 - AC-4: orders HTTP check # SKIP 新版交易服务尚未由 S4 实现',
+      '1..4',
+      '# tests 4',
+      '# pass 2',
+      '# fail 0',
+      '# skipped 2',
+    ].join('\n');
+    const vacuous = detectVacuousSkippedAcceptanceOutput(skippedTap);
+    expect(vacuous.vacuous).toBe(true);
+    expect(vacuous.skippedCount).toBe(2);
+    expect(vacuous.reason).toContain('t.skip');
+
+    const cleanTap = ['TAP version 13', 'ok 1 - AC-1', 'ok 2 - AC-2', '1..2', '# tests 2', '# pass 2', '# fail 0', '# skipped 0'].join('\n');
+    expect(detectVacuousSkippedAcceptanceOutput(cleanTap).vacuous).toBe(false);
+
+    // 2. Child server crash diagnostic capture across parent node --test ("fetch failed" hiding child server TypeError)
+    const childCrashWs = mkWs({
+      'src/server.mjs': [
+        "import http from 'node:http';",
+        'const apiRouter = () => {};',
+        'const server = http.createServer((req, res) => {',
+        "  if (req.url === '/api/health') { res.writeHead(200); res.end('ok'); return; }",
+        '  return apiRouter.handle(req, res); // throws TypeError: apiRouter.handle is not a function',
+        '});',
+        "server.listen(Number(process.env.PORT), '127.0.0.1');",
+      ].join('\n'),
+      'tests/acceptance.test.mjs': [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "import { spawn } from 'node:child_process';",
+        'const port = 14300 + Math.floor(Math.random() * 400);',
+        'let proc;',
+        'test.before(async () => {',
+        "  proc = spawn(process.execPath, ['src/server.mjs'], { env: { ...process.env, PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });",
+        '  for (let i = 0; i < 40; i++) {',
+        '    try { const r = await fetch(`http://127.0.0.1:${port}/api/health`); if (r.ok) break; } catch {}',
+        '    await new Promise((r) => setTimeout(r, 40));',
+        '  }',
+        '});',
+        "test.after(() => { try { proc?.kill('SIGKILL'); } catch {} });",
+        "test('AC-23: error requestId', async () => {",
+        '  const r = await fetch(`http://127.0.0.1:${port}/api/v1/orders`);',
+        '  assert.equal(r.status, 401);',
+        '});',
+      ].join('\n'),
+    });
+    const diagFile = createNodeDiagCaptureFile();
+    const { spawnSync } = await import('node:child_process');
+    const childRun = spawnSync(process.execPath, ['--test', 'tests/acceptance.test.mjs'], {
+      cwd: childCrashWs,
+      env: { ...process.env, ...withNodeTestDiagnosticOptions({ FF_NODE_DIAG_FILE: diagFile }) },
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect(childRun.status).not.toBe(0);
+    const enrichedOut = consumeNodeDiagCapture(diagFile, `${childRun.stdout ?? ''}\n${childRun.stderr ?? ''}`);
+    expect(enrichedOut).toContain('apiRouter.handle is not a function');
+
+    // 3. Multi-failure (>1200 chars) fingerprint truncation fix & .catch(() => null) safe JSON parse fallback
+    const makeBigTap = (totalFails: number) => [
+      'TAP version 13',
+      ...Array.from({ length: totalFails }, (_, idx) => [
+        `# Subtest: AC-${idx + 1}: long financial ledger contract invariant check description padding ${'x'.repeat(160)}`,
+        `not ok ${idx + 1} - AC-${idx + 1}: long financial ledger contract invariant check description padding ${'x'.repeat(160)}`,
+        '  ---',
+        `  error: 'Expected 200 but got 500 on route /api/v1/ledger/step-${idx + 1}'`,
+        "  code: 'ERR_ASSERTION'",
+        '  ...',
+      ].join('\n')),
+      `# tests 20`,
+      `# pass ${20 - totalFails}`,
+      `# fail ${totalFails}`,
+    ].join('\n');
+    const fp12Fails = normalizeErrorFingerprint('L2_TEST', makeBigTap(12));
+    const fp6Fails = normalizeErrorFingerprint('L2_TEST', makeBigTap(6));
+    expect(fp12Fails).not.toBe(fp6Fails);
+
+    expect(detectBandAidPatchSmells('diff --git a/src/http.ts b/src/http.ts\n+const body = await req.json().catch(() => null);\n')).toEqual([]);
+    expect(detectBandAidPatchSmells('diff --git a/src/http.ts b/src/http.ts\n+try { save(); } catch (e) {}\n').length).toBe(1);
+
+    // 4. code-reviewer static const SQL fragment (no false positive) vs dynamic SQL concatenation (blocked!)
+    const sqlAuditWs = mkWs({
+      'backend/src/safe-ledger.mjs': [
+        'const ORDER_SELECT_SQL = `SELECT id, user_id, symbol, status FROM orders`;',
+        'export function listOrders(db, userId, status) {',
+        '  return db.prepare(`${ORDER_SELECT_SQL} WHERE user_id = ? AND (? IS NULL OR status = ?) LIMIT ?`).all(userId, status, status, 50);',
+        '}',
+      ].join('\n'),
+      'backend/src/unsafe-ledger.mjs': [
+        'export function listUnsafe(db, rawFilter) {',
+        '  return db.prepare(`SELECT id FROM orders WHERE ${rawFilter}`).all();',
+        '}',
+      ].join('\n'),
+    });
+    const detFindings = runDeterministicAdversarialAudit(sqlAuditWs).filter((f) => f.title.includes('SQL 模板字符串拼接'));
+    expect(detFindings.map((f) => f.file)).toEqual(['backend/src/unsafe-ledger.mjs']);
+
+    // 5. SEC_ANTI_REPLAY_AND_TAMPER: prefix-stripped router + raw http.Server export + demo-session Bearer token + 401 duplicate Nonce + 404 scanner drop
+    const btcMpServerWs = mkWs({
+      'project.config.json': JSON.stringify({ appid: 'wx123', setting: { urlCheck: true, uploadWithSourceMap: false } }),
+      'backend/src/api.mjs': [
+        "import { createCanonicalServer } from './btc/canonical-server.mjs';",
+        'export function createMobileApiServer(opts = {}) {',
+        '  const dbPath = typeof opts === "string" ? opts : (opts.databasePath ?? ":memory:");',
+        '  return createCanonicalServer(dbPath).server;',
+        '}',
+      ].join('\n'),
+      'backend/src/btc/request-integrity.mjs': [
+        "import crypto from 'node:crypto';",
+        'export function createRequestIntegrityGuard({ windowMs = 300_000 } = {}) {',
+        '  const nonces = new Set();',
+        '  return {',
+        '    verify(req, rawBody) {',
+        '      const ts = Number(req.headers["x-timestamp"]);',
+        '      const nonce = String(req.headers["x-nonce"] ?? "");',
+        '      if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > windowMs || nonce.length < 8) return { ok: false, code: "REPLAY_DETECTED" };',
+        '      const expectedHash = req.headers["x-payload-hash"];',
+        '      if (expectedHash) {',
+        '        const actual = crypto.createHash("sha256").update(rawBody ?? "").digest("hex");',
+        '        if (actual !== expectedHash) return { ok: false, code: "PAYLOAD_TAMPERED" };',
+        '      }',
+        '      if (nonces.has(nonce)) return { ok: false, code: "REPLAY_DETECTED" };',
+        '      nonces.add(nonce);',
+        '      return { ok: true };',
+        '    }',
+        '  };',
+        '}',
+      ].join('\n'),
+      'backend/src/btc/canonical-server.mjs': [
+        "import http from 'node:http';",
+        "import crypto from 'node:crypto';",
+        "import { createRequestIntegrityGuard } from './request-integrity.mjs';",
+        'const guard = createRequestIntegrityGuard();',
+        'const scannerRe = /(sqlmap|nikto)/i;',
+        'export function createCanonicalServer() {',
+        '  const sessions = new Set();',
+        '  const server = http.createServer(async (req, res) => {',
+        '    const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" }); res.end(JSON.stringify(obj)); };',
+        '    const url = new URL(req.url ?? "/", "http://127.0.0.1");',
+        '    if (scannerRe.test(req.headers["user-agent"] ?? "")) return send(404, { code: "RESOURCE_NOT_FOUND" });',
+        '    if (req.method === "GET" && url.pathname === "/api/health") return send(200, { ok: true });',
+        '    const path = url.pathname.replace(/^\\/api\\/v1/, "");',
+        '    if (req.method === "GET" && path === "/markets") return send(200, { data: { items: [{ symbol: "BTC/USDT" }] } });',
+        '    const chunks = []; for await (const c of req) chunks.push(c); const raw = Buffer.concat(chunks);',
+        '    if (req.method === "POST" && path === "/auth/demo-session") {',
+        '      if (!req.headers["idempotency-key"]) return send(400, { code: "IDEMPOTENCY_KEY_REQUIRED" });',
+        '      const token = crypto.randomBytes(24).toString("hex"); sessions.add(token);',
+        '      return send(200, { data: { token }, token });',
+        '    }',
+        '    const tok = String(req.headers.authorization ?? "").replace(/^Bearer\\s+/i, "");',
+        '    if (!sessions.has(tok)) return send(401, { code: "UNAUTHORIZED" });',
+        '    if (req.method === "POST" && path === "/orders") {',
+        '      if (!req.headers["idempotency-key"]) return send(400, { code: "IDEMPOTENCY_KEY_REQUIRED" });',
+        '      const v = guard.verify(req, raw);',
+        '      if (!v.ok) return send(401, { code: v.code });',
+        '      const body = JSON.parse(raw.toString("utf8") || "{}");',
+        '      if (!body.symbol) return send(422, { code: "VALIDATION_ERROR" });',
+        '      return send(201, { data: { id: "ord-1" } });',
+        '    }',
+        '    return send(404, { code: "NOT_FOUND" });',
+        '  });',
+        '  return { server, db: { close() {} } };',
+        '}',
+      ].join('\n'),
+    });
+    const bootedBtc = await bootWorkspaceServer(btcMpServerWs, 'mobile');
+    expect(bootedBtc).not.toBeNull();
+    try {
+      const antiChecks = await runAntiReverseAndTamperPack(btcMpServerWs, bootedBtc, {
+        targetType: 'mobile',
+        terminalFormFactor: 'miniprogram',
+      });
+      const replayChk = antiChecks.find((c) => c.id === 'SEC_ANTI_REPLAY_AND_TAMPER')!;
+      expect(replayChk.passed, replayChk.detail).toBe(true);
+    } finally {
+      await bootedBtc?.close();
+    }
+
+    // 6. S5 stale s5-eval-cache.json invalidation & preGate-first healing (btc-4892 S5 root cause: HEAD fails L2_TEST, must NOT assume L3_E2E and revert L2_TEST progress!)
+    const { prepareProjectRecord } = await import('../src/core/orchestration/project-records.js');
+    const { apiServiceProfile } = await import('../src/core/profiles/api-service.js');
+    const s5DataDir = mkWs({});
+    const s5Db = new ForgeFlowDB(path.join(s5DataDir, 'test.sqlite'));
+    const mockRegistry = new RunnerRegistry();
+    let repairCalls = 0;
+    let receivedFeedback: string | null | undefined;
+    let s5Ws = '';
+    mockRegistry.register({
+      info: { id: 'mock-healer', name: 'Mock Healer', kind: 'api', available: true, description: 'test', detail: 'test' },
+      async runTask(ctx) {
+        if (ctx.role === 'repair-engineer') {
+          repairCalls++;
+          if (repairCalls === 1) {
+            receivedFeedback = ctx.humanFeedback;
+            // Round 1: fix valA only (still fails L2_TEST on valB! Must NOT be reverted as L3_E2E -> L2_TEST!)
+            fs.writeFileSync(path.join(s5Ws, 'src/pregate-target.mjs'), 'export const valA = () => 1;\nexport const valB = () => 0;\n', 'utf8');
+            return { summary: 'fixed valA', rootCause: 'valA returned 0', filesWritten: ['src/pregate-target.mjs'], rawOutput: 'fixed valA' };
+          }
+          // Round 2: fix valB too -> preGate L2_TEST becomes 100% green!
+          fs.writeFileSync(path.join(s5Ws, 'src/pregate-target.mjs'), 'export const valA = () => 1;\nexport const valB = () => 2;\n', 'utf8');
+          return { summary: 'fixed valB', rootCause: 'valB returned 0', filesWritten: ['src/pregate-target.mjs'], rawOutput: 'fixed valB' };
+        }
+        return { summary: 'approved', filesWritten: [], rawOutput: JSON.stringify({ approved: true, summary: 'ok', findings: [] }) };
+      },
+    });
+
+    const s5Proj = prepareProjectRecord(
+      {
+        name: 'S5 PreGate',
+        requirement: '创建一个简单 API 服务',
+        requestedProfileId: 'api-service',
+        runnerId: 'mock-healer',
+        maxRepairAttempts: 4,
+        requireGate1: false,
+        requireGate2: false,
+      },
+      mockRegistry,
+      path.join(s5DataDir, 'workspaces'),
+    );
+    s5Ws = s5Proj.workspacePath;
+    apiServiceProfile.scaffold(s5Ws, { projectName: 'S5 PreGate Heal', slug: 's5-pregate', requirement: '创建一个简单 API 服务' });
+    fs.writeFileSync(
+      path.join(s5Ws, '.pipeline/01-prd.md'),
+      '# PRD\n- AC-1: valA equals 1\n- AC-2: valB equals 2\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(s5Ws, '.pipeline/02-spec.md'),
+      '# Spec\n- AC-1: valA equals 1\n- AC-2: valB equals 2\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(s5Ws, '.pipeline/03-tasks.json'),
+      JSON.stringify({ iterationNo: 1, tasks: [{ id: 'SLICE-1', title: 'Core', scope: 'backend', description: 'core', acceptanceCriteria: ['AC-1', 'AC-2'], testFiles: ['tests/BrokenL2.test.mjs'] }] }, null, 2),
+      'utf8',
+    );
+    // Break HEAD at L2_TEST with 2 defects + plant a stale s5-eval-cache.json claiming preGate: null!
+    fs.writeFileSync(
+      path.join(s5Ws, 'tests/BrokenL2.test.mjs'),
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "import { valA, valB } from '../src/pregate-target.mjs';",
+        "test('AC-1: check A', () => assert.equal(valA(), 1));",
+        "test('AC-2: check B', () => assert.equal(valB(), 2));",
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(s5Ws, 'src/pregate-target.mjs'), 'export const valA = () => 0;\nexport const valB = () => 0;\n', 'utf8');
+    const lock = computeTestLock(s5Ws, ['tests/BrokenL2.test.mjs']);
+    fs.writeFileSync(path.join(s5Ws, '.pipeline/test-lock.json'), JSON.stringify(lock, null, 2), 'utf8');
+    await ensureGitRepo(s5Ws);
+    await commitAll(s5Ws, 'chore: broken L2 HEAD');
+
+    const { computeWorkspaceStateHash } = await import('../src/core/anti-loop.js');
+    const s5RunId = 'run-s5-stale-cache';
+    fs.writeFileSync(
+      path.join(s5Ws, '.pipeline/s5-eval-cache.json'),
+      JSON.stringify({
+        runId: s5RunId,
+        stateHash: computeWorkspaceStateHash(s5Ws),
+        preGate: null,
+        verification: { passed: false, overallScore: 55, dimensions: { securityDast: { score: 35 }, performanceBaseline: { score: 90 }, networkResilience: { score: 100 }, uiContract: { score: 75 } }, checks: [{ id: 'FAKE_STALE', title: 'stale', dimension: 'security_dast', passed: false, durationMs: 1, detail: 'stale' }], scenarioResults: [] },
+        scorecard: { passed: true, overallScore: 95, codeQualityScore: 90, acCoveragePercent: 100, productReadinessScore: 100, specAcIds: [], coveredAcIds: [], missingAcIds: [], blockers: [], warnings: [], generatedAt: new Date().toISOString() },
+        codeReview: { approved: true, summary: 'ok', findings: [], reviewer: 'test', generatedAt: new Date().toISOString() },
+      }),
+      'utf8',
+    );
+
+    const s5Run = {
+      id: s5RunId,
+      projectId: s5Proj.id,
+      iterationNo: 1,
+      changeRequest: null,
+      triggeredBy: 'test',
+      status: 'running' as const,
+      currentStage: 'S5_STAGE_VERIFY' as const,
+      maxRepairAttempts: 4,
+      maxBudgetUsd: 10,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      durationMs: 0,
+      releaseTag: null,
+      branchName: null,
+      prUrl: null,
+      errorMessage: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    s5Db.insertProject(s5Proj);
+    s5Db.insertRun(s5Run);
+
+    const customCmds = {
+      typecheck: null,
+      build: null,
+      migrate: null,
+      test: 'node --test tests/BrokenL2.test.mjs',
+      e2e: null,
+      deploy: null,
+      healthcheck: null,
+    };
+    const mockHost = {
+      db: s5Db,
+      runners: mockRegistry,
+      queue: {} as never,
+      requireRunAndProject: () => ({ run: s5Run, project: s5Proj }),
+      resolveProjectProfile: () => apiServiceProfile,
+      resolveBrownfieldContext: () => ({
+        isBrownfield: false,
+        changedFilesOnly: null,
+        commands: customCmds,
+      }),
+      invokeRunner: (_p: unknown, _r: unknown, ctx: Parameters<ReturnType<RunnerRegistry['get']>['runTask']>[0]) =>
+        mockRegistry.get('mock-healer').runTask({ ...ctx, iterationNo: 1, changeRequest: null }),
+      runProfileCommand: async (_p: unknown, _r: unknown, _s: unknown, _l: string, cmd: string) => {
+        const parts = cmd.split(/\s+/);
+        const res = spawnSync(parts[0]!, parts.slice(1), { cwd: s5Ws, encoding: 'utf8', timeout: 15_000 });
+        return { ok: res.status === 0, output: `${res.stdout ?? ''}\n${res.stderr ?? ''}` };
+      },
+      assertRequiredFiles: () => {},
+      loadTaskSlices: () => [],
+      loadTestLock: () => lock,
+      recordAudit: () => {},
+      pauseAtGate: (_r: unknown, _s: unknown, _k: string, title: string, desc: string) => {
+        throw new Error(`UNEXPECTED_GATE_PAUSE: ${title} — ${desc}`);
+      },
+      notify: async () => {},
+      emitStream: () => {},
+      invalidateWorkspaceView: () => {},
+      flushRunLogWrites: async () => {},
+      appendLiveLog: () => {},
+      startRun: () => s5Run,
+      getRunDetail: () => null,
+      exportRunReportMarkdown: () => '',
+    };
+
+    const s5Outcome = await runS5StageVerify(
+      mockHost as never,
+      s5Proj as never,
+      s5Run as never,
+      apiServiceProfile,
+      '[ARCHITECTURAL_PIVOT] 保持简洁架构修复基线门禁',
+      new AbortController().signal,
+    );
+    expect(s5Outcome.pausedForGate).not.toBe(true);
+    expect(repairCalls).toBe(2);
+    expect(receivedFeedback).toContain('[ARCHITECTURAL_PIVOT]');
+    expect(fs.readFileSync(path.join(s5Ws, 'src/pregate-target.mjs'), 'utf8')).toContain('valB = () => 2');
+    s5Db.close();
   });
 });

@@ -86,11 +86,19 @@ function checkMaestroSyntaxIfPresent(ws: string): VerificationCheckItem | null {
 }
 
 export async function runMiniProgramVerification(ws: string, appBaseUrl: string | null, opts?: { plan?: ResolvedVerificationPlan; projectName?: string; requirement?: string }): Promise<VerificationCheckItem[]> {
+  const mpExts = new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss']);
   const clientFiles = [
-    ...walkFiles(path.join(ws, 'src'), new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss'])),
-    ...walkFiles(path.join(ws, 'pages'), new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss'])),
-    ...walkFiles(path.join(ws, 'subpackages'), new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.wxml', '.wxss'])),
-  ].filter((abs) => !/(?:^|\/)(?:server|backend|api-server|service)\.(?:m?js|ts)$/i.test(path.relative(ws, abs).replace(/\\/g, '/')));
+    ...walkFiles(path.join(ws, 'src'), mpExts),
+    ...walkFiles(path.join(ws, 'pages'), mpExts),
+    ...walkFiles(path.join(ws, 'subpackages'), mpExts),
+    ...walkFiles(path.join(ws, 'miniprogram'), mpExts),
+    ...walkFiles(path.join(ws, 'app'), mpExts),
+    ...walkFiles(path.join(ws, 'styles'), mpExts),
+    ...walkFiles(path.join(ws, 'utils'), mpExts),
+  ].filter((abs) => {
+    const rel = path.relative(ws, abs).replace(/\\/g, '/');
+    return !/(?:^|\/)(?:scripts|__tests__|tests|node_modules)\/|\.(?:test|spec|d)\.(?:m?js|tsx?)$|(?:^|\/)(?:server|backend|api-server|service)\.(?:m?js|ts)$/i.test(rel);
+  });
 
   const checks: VerificationCheckItem[] = [];
   // Security first
@@ -111,10 +119,16 @@ export async function runMiniProgramVerification(ws: string, appBaseUrl: string 
   // Performance: 2MB main package + config
   checks.push(await mkCheck('performance_baseline', 'MP_PACKAGE_BUDGET_AND_CONFIG', '小程序主包 <=2MB 分包体积与路由配置校验', () => {
     const issues: string[] = [];
-    const baseDir = fs.existsSync(path.join(ws, 'dist/app.json')) ? path.join(ws, 'dist') : path.join(ws, 'src');
-    const subNames = new Set(['subpackages', 'subPackages']);
-    const mainBytes = dirBytes(baseDir, subNames);
-    const totalBytes = dirBytes(baseDir);
+    const baseDir = fs.existsSync(path.join(ws, 'dist/app.json'))
+      ? path.join(ws, 'dist')
+      : fs.existsSync(path.join(ws, 'miniprogram'))
+        ? path.join(ws, 'miniprogram')
+        : fs.existsSync(path.join(ws, 'src'))
+          ? path.join(ws, 'src')
+          : path.join(ws, 'app');
+    const subNames = new Set(['subpackages', 'subPackages', 'scripts']);
+    const mainBytes = dirBytes(baseDir, subNames) - (fs.existsSync(path.join(baseDir, 'src/subpackages')) ? dirBytes(path.join(baseDir, 'src/subpackages')) : 0);
+    const totalBytes = dirBytes(baseDir, new Set(['scripts']));
     if (mainBytes > 2 * MB) issues.push(`主包体积 ${(mainBytes / MB).toFixed(2)}MB 超出 2MB 红线`);
     if (totalBytes > 20 * MB) issues.push(`总包体积 ${(totalBytes / MB).toFixed(2)}MB 超出 20MB 上限`);
 

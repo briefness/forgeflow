@@ -296,6 +296,7 @@ export async function runMobileChecks(workspacePath: string, options?: MobileVer
     const ids = new Set<string>([
       ...[...code.matchAll(/\btestID\s*=\s*(?:\{\s*)?["'`]([^"'`$]+)["'`]/g)].map((m) => m[1]!),
       ...[...code.matchAll(/\btestID\s*:\s*["'`]([^"'`$]+)["'`]/g)].map((m) => m[1]!),
+      ...[...code.matchAll(/\bdata-testid\s*=\s*(?:\{\s*)?["'`]([^"'`$]+)["'`]/g)].map((m) => m[1]!),
     ]);
     const dynamicPatterns: RegExp[] = [];
     for (const m of code.matchAll(/\btestID\s*=\s*\{\s*`([^`]*\$\{[^}]+\}[^`]*)`\s*\}/g)) {

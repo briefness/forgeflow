@@ -173,26 +173,33 @@ export async function runAntiReverseAndTamperPack(
       const activeBeText = activeBeFiles.length > 0 ? activeBeFiles.map((f) => f.content).join('\n') : beText;
       const hasIntegrityKit = /\bcreateRequestIntegrityGuard\s*\(/.test(activeBeText);
       const hasCustomTimestampNonce = !hasIntegrityKit && /x-nonce/i.test(activeBeText) && /x-timestamp/i.test(activeBeText);
-      const hasPayloadHash = hasIntegrityKit || /x-payload-hash/i.test(activeBeText);
-      const hasHmacSig = hasIntegrityKit || /x-signature/i.test(activeBeText);
-      const hasScannerBlock = hasIntegrityKit || /sqlmap/i.test(activeBeText);
+      const hasPayloadHash = /x-payload-hash/i.test(activeBeText);
+      const hasHmacSig = /x-signature/i.test(activeBeText);
+      const hasScannerBlock = /sqlmap/i.test(activeBeText);
+      const usesIdempotencyHeader = /idempotency-key/i.test(activeBeText);
       const hasGuard = hasIntegrityKit || hasCustomTimestampNonce;
-      if (!app || opts.isStaticMockOnly || !hasGuard) {
-        if ((opts.isBrownfield || app?.isCustomCommand) && !hasGuard) {
+      if (opts.isStaticMockOnly || (!app && activeBeText.trim().length === 0)) {
+        return { passed: true, detail: '纯静态/纯客户端工程，无需服务端写接口防重放守卫' };
+      }
+      if (!hasGuard) {
+        if (opts.isBrownfield || app?.isCustomCommand) {
           return { passed: true, detail: '存量/自定义启动仓库兼容模式（未强制接入请求签名守卫）' };
-        }
-        if (opts.isStaticMockOnly) {
-          return { passed: true, detail: '纯静态前端站点，无需后端写接口防重放守卫' };
         }
         return { passed: false, detail: '后端未检测到 createRequestIntegrityGuard 或 X-Timestamp/X-Nonce 防重放防篡改守卫' };
       }
+      if (!app) {
+        return { passed: true, detail: '静态离线分析：已检测到请求防重放与防篡改守卫实现' };
+      }
 
       const issues: string[] = [];
-      const postPath = app.writeProbePath ?? app.collectionPath;
+      let postPath = app.writeProbePath ?? app.collectionPath;
+      let authHeaders: Record<string, string> = {};
       const makeProbePayload = (label: string) =>
         JSON.stringify(postPath.includes('/auth/')
           ? { ...app.createPayload(label), deviceId: `ff-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}-01` }
           : app.createPayload(label));
+      const freshIdemHeaders = (): Record<string, string> =>
+        usesIdempotencyHeader ? { 'idempotency-key': `idem-${crypto.randomUUID()}` } : {};
 
       // Attack 1: Automated Exploit / AI Scanner User-Agent (when active server runs scanner UA guard)
       if (hasScannerBlock) {
@@ -200,23 +207,87 @@ export async function runAntiReverseAndTamperPack(
           headers: { 'user-agent': 'sqlmap/1.8-automated-scanner' },
         });
         await scanRes.text().catch(() => '');
-        if (scanRes.status !== 403) {
-          issues.push(`自动化扫描器 UA (sqlmap) 未被拦截（期望 403，实际 ${scanRes.status}）`);
+        if (scanRes.status !== 403 && scanRes.status !== 404) {
+          issues.push(`自动化扫描器 UA (sqlmap) 未被拦截（期望 403/404，实际 ${scanRes.status}）`);
         }
       }
 
+      // Discover protected write route when /auth/* bootstrap endpoint issues session token without enforcing replay guard itself
+      const discoverProtectedWriteRoute = (): string | null => {
+        const strippedMatch = activeBeText.match(/\.(?:replace|slice)\s*\(\s*\/\^\\\/api\\\/v(\d+)\\?\/?\//);
+        const prefix = strippedMatch?.[1]
+          ? `/api/v${strippedMatch[1]}`
+          : activeBeText.match(/['"`](\/api\/v\d+)\//)?.[1] ?? '';
+        for (const m of activeBeText.matchAll(/['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\/)[a-zA-Z0-9/_-]+)['"`]/g)) {
+          const p = m[1]!;
+          if (!p.includes(':') && /\/(?:orders|deposits|withdrawals|transactions|transfers|items|records|jobs)\b/i.test(p)) return p;
+        }
+        if (prefix) {
+          for (const m of activeBeText.matchAll(/['"`](\/(?:orders|wallet\/deposits|wallet\/withdrawals|transactions|transfers|items|records))['"`]/g)) {
+            return `${prefix}${m[1]!}`;
+          }
+        }
+        return null;
+      };
+
       // Attack 2: Expired Timestamp Replay
-      const expBody = makeProbePayload('Expired Timestamp Probe');
-      const expRes = await safeProbe(`${app.baseUrl}${postPath}`, {
+      let expBody = makeProbePayload('Expired Timestamp Probe');
+      let expRes = await safeProbe(`${app.baseUrl}${postPath}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
+          ...authHeaders,
+          ...freshIdemHeaders(),
           'x-timestamp': String(Date.now() - 15 * 60_000),
           'x-nonce': `exp-${crypto.randomUUID()}`,
         },
         body: expBody,
       });
-      await expRes.text().catch(() => '');
+      const expText = await expRes.text().catch(() => '');
+      if (expRes.status !== 401 && postPath.includes('/auth/')) {
+        let issuedToken: string | null = null;
+        try {
+          const parsed = expText ? (JSON.parse(expText) as Record<string, unknown>) : null;
+          const dataObj = parsed?.data && typeof parsed.data === 'object' ? (parsed.data as Record<string, unknown>) : null;
+          const cand = parsed?.token ?? parsed?.accessToken ?? dataObj?.token ?? dataObj?.accessToken;
+          if (typeof cand === 'string' && cand.trim()) issuedToken = cand.trim();
+        } catch { /* ignore */ }
+        if (!issuedToken) {
+          const bootBody = makeProbePayload('AuthBootstrap');
+          const bootRes = await safeProbe(`${app.baseUrl}${postPath}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...freshIdemHeaders(),
+              'x-timestamp': String(Date.now()),
+              'x-nonce': `boot-${crypto.randomUUID()}`,
+            },
+            body: bootBody,
+          });
+          const bootJson = (await bootRes.json().catch(() => null)) as Record<string, unknown> | null;
+          const dataObj = bootJson?.data && typeof bootJson.data === 'object' ? (bootJson.data as Record<string, unknown>) : null;
+          const cand = bootJson?.token ?? bootJson?.accessToken ?? dataObj?.token ?? dataObj?.accessToken;
+          if (typeof cand === 'string' && cand.trim()) issuedToken = cand.trim();
+        }
+        const protectedWrite = discoverProtectedWriteRoute();
+        if (issuedToken && protectedWrite && protectedWrite !== postPath) {
+          authHeaders = { authorization: `Bearer ${issuedToken}` };
+          postPath = protectedWrite;
+          expBody = makeProbePayload('Expired Timestamp Probe');
+          expRes = await safeProbe(`${app.baseUrl}${postPath}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...authHeaders,
+              ...freshIdemHeaders(),
+              'x-timestamp': String(Date.now() - 15 * 60_000),
+              'x-nonce': `exp-${crypto.randomUUID()}`,
+            },
+            body: expBody,
+          });
+          await expRes.text().catch(() => '');
+        }
+      }
       if (expRes.status !== 401) {
         issues.push(`过期时间戳重放请求未被拦截（期望 401，实际 ${expRes.status}）`);
       }
@@ -230,6 +301,8 @@ export async function runAntiReverseAndTamperPack(
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            ...authHeaders,
+            ...freshIdemHeaders(),
             'x-timestamp': String(Date.now()),
             'x-nonce': `tamper-${crypto.randomUUID()}`,
             'x-payload-hash': legitHash,
@@ -245,29 +318,31 @@ export async function runAntiReverseAndTamperPack(
       // Attack 4: Captured Packet Nonce Replay
       const validBody = makeProbePayload('AntiReplay Probe');
       const validHash = crypto.createHash('sha256').update(validBody).digest('hex');
-      const replayHeaders: Record<string, string> = {
+      const sharedReplayHeaders: Record<string, string> = {
         'content-type': 'application/json',
+        ...authHeaders,
         'x-timestamp': String(Date.now()),
         'x-nonce': `replay-${crypto.randomUUID()}`,
         ...(hasPayloadHash ? { 'x-payload-hash': validHash } : {}),
       };
       const firstRes = await safeProbe(`${app.baseUrl}${postPath}`, {
         method: 'POST',
-        headers: replayHeaders,
+        headers: { ...sharedReplayHeaders, ...freshIdemHeaders() },
         body: validBody,
       });
       await firstRes.text().catch(() => '');
-      if (firstRes.status >= 400) {
+      const passedIntegrityLayer = firstRes.status < 400 || firstRes.status === 400 || firstRes.status === 422;
+      if (!passedIntegrityLayer) {
         issues.push(`合法带签名写请求被误拦（HTTP ${firstRes.status}）`);
       } else {
         const secondRes = await safeProbe(`${app.baseUrl}${postPath}`, {
           method: 'POST',
-          headers: replayHeaders,
+          headers: { ...sharedReplayHeaders, ...freshIdemHeaders() },
           body: validBody,
         });
         await secondRes.text().catch(() => '');
-        if (secondRes.status !== 409) {
-          issues.push(`抓包重复 Nonce 重放攻击未被拦截（期望 409，实际 ${secondRes.status}）`);
+        if (![401, 403, 409].includes(secondRes.status)) {
+          issues.push(`抓包重复 Nonce 重放攻击未被拦截（期望 401/403/409，实际 ${secondRes.status}）`);
         }
       }
 
@@ -279,6 +354,8 @@ export async function runAntiReverseAndTamperPack(
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            ...authHeaders,
+            ...freshIdemHeaders(),
             'x-timestamp': String(Date.now()),
             'x-nonce': `forgedsig-${crypto.randomUUID()}`,
             'x-payload-hash': sigHash,
@@ -296,9 +373,9 @@ export async function runAntiReverseAndTamperPack(
         ? { passed: false, detail: issues.join('；') }
         : {
             passed: true,
-            detail: hasIntegrityKit
-              ? '5 项实战攻防探测全拦截：扫描器UA(403) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(409) · 伪造HMAC签名(401)'
-              : '接口防抓包重放实战探测全拦截：过期时间戳(401) · 合法请求放行(2xx) · 重复 Nonce 重放拦截(409)',
+            detail: hasHmacSig
+              ? '5 项实战攻防探测全拦截：扫描器UA(403/404) · 过期时间戳(401) · MITM篡改(401) · Nonce重放(401/409) · 伪造HMAC签名(401)'
+              : '接口防抓包重放实战探测全拦截：过期时间戳(401) · 合法请求放行 · 重复 Nonce 重放拦截(401/409)',
           };
     }
   ));

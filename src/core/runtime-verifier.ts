@@ -92,14 +92,30 @@ function discoverBackendProbeRoutes(combinedCode: string, defaultCol: string): {
   if (combinedCode.includes(defaultCol)) {
     return { collectionPath: defaultCol, writeProbePath: defaultCol };
   }
+  const strippedPrefixMatch = combinedCode.match(/\.(?:replace|slice)\s*\(\s*\/\^\\\/api\\\/v(\d+)\\?\/?\//);
+  const apiPrefix = strippedPrefixMatch?.[1]
+    ? `/api/v${strippedPrefixMatch[1]}`
+    : /['"`]\/api\/v(\d+)\//.test(combinedCode)
+      ? `/api/v${combinedCode.match(/['"`]\/api\/v(\d+)\//)?.[1] ?? '1'}`
+      : '';
+  const normalizeCandidateRoute = (raw: string): string | null => {
+    if (raw.startsWith('/api/')) return raw;
+    if (apiPrefix && raw.startsWith('/')) return `${apiPrefix}${raw}`;
+    return null;
+  };
   const getCandidates: string[] = [];
   for (const re of [
     /req\.method\s*===\s*['"]GET['"][^\n]{0,110}['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\b)[a-zA-Z0-9/_-]+)['"`]/g,
     /['"`](\/api\/(?:v\d+\/)?(?!health\b|auth\b)[a-zA-Z0-9/_-]+)['"`][^\n]{0,110}req\.method\s*===\s*['"]GET['"]/g,
+    ...(apiPrefix
+      ? [
+          /req\.method\s*===\s*['"]GET['"][^\n]{0,110}(?:path|authPath|subPath|route)\s*===\s*['"`](\/(?!health\b|auth\b)[a-zA-Z0-9/_-]+)['"`]/g,
+        ]
+      : []),
   ]) {
     for (const m of combinedCode.matchAll(re)) {
-      const p = m[1]!;
-      if (!p.includes(':') && !/\/(?:verify|logout|callback)\b/i.test(p) && !getCandidates.includes(p)) {
+      const p = normalizeCandidateRoute(m[1]!);
+      if (p && !p.includes(':') && !/\/(?:verify|logout|callback)\b/i.test(p) && !getCandidates.includes(p)) {
         getCandidates.push(p);
       }
     }
@@ -117,10 +133,15 @@ function discoverBackendProbeRoutes(combinedCode: string, defaultCol: string): {
   for (const re of [
     /req\.method\s*===\s*['"]POST['"][^\n]{0,110}['"`](\/api\/(?:v\d+\/)?(?!health\b)[a-zA-Z0-9/_-]+)['"`]/g,
     /['"`](\/api\/(?:v\d+\/)?(?!health\b)[a-zA-Z0-9/_-]+)['"`][^\n]{0,110}req\.method\s*===\s*['"]POST['"]/g,
+    ...(apiPrefix
+      ? [
+          /req\.method\s*===\s*['"]POST['"][^\n]{0,110}(?:path|authPath|subPath|route)\s*===\s*['"`](\/(?!health\b)[a-zA-Z0-9/_-]+)['"`]/g,
+        ]
+      : []),
   ]) {
     for (const m of combinedCode.matchAll(re)) {
-      const p = m[1]!;
-      if (!p.includes(':') && !postCandidates.includes(p)) postCandidates.push(p);
+      const p = normalizeCandidateRoute(m[1]!);
+      if (p && !p.includes(':') && !postCandidates.includes(p)) postCandidates.push(p);
     }
   }
   const publicWriteRe = /\/(?:demo-sessions?|guest-sessions?|sessions?|login|bootstrap)\b/i;
@@ -282,12 +303,12 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
   } catch { /* keep fallback */ }
 
   if (useDocker) {
-    const code = `const m=await import(${JSON.stringify(`./${cand.rel}`)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const{server,db}=f('/tmp/ff-s5-verify.sqlite');server.listen(Number(process.env.PORT),'0.0.0.0');process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
+    const code = `const m=await import(${JSON.stringify(`./${cand.rel}`)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const out=f('/tmp/ff-s5-verify.sqlite');const server=typeof out?.listen==='function'?out:out?.server;const db=out?.db;server.listen(Number(process.env.PORT),'0.0.0.0');process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
     return bootDockerServer({ workspacePath, dockerImage: boot?.dockerImage, command: `node --input-type=module -e ${JSON.stringify(code)}`, healthPath: '/api/health', collectionPath: cand.col, writeProbePath, entryRel: cand.rel, isCustomCommand: false, createPayload: (t) => ({ [cand.field]: t }) });
   }
 
   const tmpDb = path.join(os.tmpdir(), `ff-s5-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
-  const code = `const m=await import(${JSON.stringify(pathToFileURL(abs).href)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const{server,db}=f(${JSON.stringify(tmpDb)});server.listen(0,'127.0.0.1',()=>console.log('FF_VERIFY_PORT='+server.address().port));process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
+  const code = `const m=await import(${JSON.stringify(pathToFileURL(abs).href)});const f=m[${JSON.stringify(cand.fn)}];if(typeof f!=='function')process.exit(2);const out=f(${JSON.stringify(tmpDb)});const server=typeof out?.listen==='function'?out:out?.server;const db=out?.db;server.listen(0,'127.0.0.1',()=>console.log('FF_VERIFY_PORT='+server.address().port));process.on('SIGTERM',()=>server.close(()=>{db?.close?.();process.exit(0);}));`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: workspacePath, env: buildSafeSubprocessEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   const tracker = attachProcessCrashTracker(child);
   const port = await new Promise<number | null>((res) => {
@@ -295,7 +316,19 @@ export async function bootWorkspaceServer(workspacePath: string, targetType: Tar
     child.stdout?.on('data', (c: Buffer) => { buf += c.toString('utf8'); const m = buf.match(/FF_VERIFY_PORT=(\d+)/); if (m?.[1]) { clearTimeout(t); res(Number(m[1])); } });
     child.on('exit', () => { clearTimeout(t); res(null); }); child.on('error', () => { clearTimeout(t); res(null); });
   });
-  if (!port) { child.kill('SIGKILL'); fs.rmSync(tmpDb, { force: true }); return null; }
+  if (!port) {
+    const exitCode = child.exitCode;
+    const crashReport = (tracker.getCrashReport() ?? '').trim();
+    child.kill('SIGKILL');
+    fs.rmSync(tmpDb, { force: true });
+    if (exitCode !== 2 && (crashReport || (exitCode !== null && exitCode !== 0))) {
+      const detail = crashReport
+        ? crashReport.split(/\r?\n/).slice(0, 5).join(' | ').slice(0, 360)
+        : `Exited with code ${exitCode}`;
+      throw new Error(`目标后端服务 (${cand.rel}) 启动崩溃：${detail}`);
+    }
+    return null;
+  }
   return {
     baseUrl: `http://127.0.0.1:${port}`, port, healthPath: '/api/health', collectionPath: cand.col, writeProbePath, entryRel: cand.rel, isCustomCommand: false, childPid: child.pid,
     createPayload: (t) => ({ [cand.field]: t }),

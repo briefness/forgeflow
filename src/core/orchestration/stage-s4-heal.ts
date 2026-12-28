@@ -676,7 +676,8 @@ export async function runBuildAndSelfHealStage(
         host.recordAudit(curRun, 'blast_radius_auto_accepted', 'S4_BUILD_HEAL', 'orchestrator', ev.reason, { sliceId: slice.id, attemptNo: attempt, blast });
       }
 
-      const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid')
+      const isTerminalRevertStop = ev.verdict === 'stop_stagnation' && ev.reason.includes('自动回滚');
+      const errSum = (ev.verdict === 'revert_regression' || ev.verdict === 'revert_band_aid' || isTerminalRevertStop)
         ? `[REVERTED ${ev.verdict} -> ${recheck?.layer ?? fail.layer}] ${extractSalientErrorExcerpt(recheck?.output || ev.reason, 900)}` : fail.output;
 
       const lockedTamperConflict = !postLock.valid && !hasBusinessDiff
@@ -799,8 +800,14 @@ export async function runBuildAndSelfHealStage(
             await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
             host.invalidateWorkspaceView(ws);
           }
-        } else if (salient) {
-          gateReason = `${ev.reason}（当前失败门禁 ${activeLayer}：${salient}）`;
+        } else {
+          if (isTerminalRevertStop) {
+            await restoreFilesFromHeadAsync(ws, ['.', ':(exclude).pipeline']);
+            host.invalidateWorkspaceView(ws);
+          }
+          if (salient) {
+            gateReason = `${ev.reason}（当前失败门禁 ${activeLayer}：${salient}）`;
+          }
         }
 
         host.recordAudit(run, 'loop_guard_stopped', 'S4_BUILD_HEAL', 'anti-loop-guard', `[防死循环熔断 · ${ev.verdict}] ${gateReason}`, { sliceId: slice.id, attemptNo: attempt, verdict: ev.verdict, errorFingerprint: ev.errorFingerprint });

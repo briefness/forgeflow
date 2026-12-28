@@ -780,13 +780,16 @@ export class DirectApiAgentRunner implements AgentRunner {
 
     const allFilesWritten = [...new Set([...preWrittenFiles, ...written])];
     const rawSum = parsed.summary?.trim() || '';
+    const inlineCjkSum = rawText.match(/(?:^|\n)[ \t]*SUMMARY:[ \t]*([^\r\n]*[\u4e00-\u9fff][^\r\n]*)/i)?.[1]?.trim() || '';
     const hasCjkSummary = /[\u4e00-\u9fff]/.test(rawSum);
     const cleanFinalSummary = hasCjkSummary
       ? rawSum
-      : allFilesWritten.length > 0
-        ? `已完成 ${allFilesWritten.slice(0, 3).join(', ')}${allFilesWritten.length > 3 ? ` 等 ${allFilesWritten.length} 个文件` : ''} 的生成与更新`
-        : `[${this.config.id}] 完成 ${describeObjective(ctx)}`;
-    if (!hasCjkSummary && rawSum) {
+      : inlineCjkSum
+        ? inlineCjkSum
+        : allFilesWritten.length > 0
+          ? `已完成 ${allFilesWritten.slice(0, 3).join(', ')}${allFilesWritten.length > 3 ? ` 等 ${allFilesWritten.length} 个文件` : ''} 的生成与更新`
+          : `[${this.config.id}] 完成 ${describeObjective(ctx)}`;
+    if (!hasCjkSummary && !inlineCjkSum && rawSum) {
       ctx.onLog?.(`📋 方案摘要：${cleanFinalSummary}\n`, 'stdout');
     }
     ctx.onLog?.(`✓ 阶段生成完成（耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · Token ${usage.inputTokens} in / ${usage.outputTokens} out · $${usage.estimatedCostUsd.toFixed(4)}）\n`, 'stdout');
